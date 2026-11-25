@@ -1,0 +1,119 @@
+//! JSON HTTP API over [`txn_core::Store`], used by the web interface.
+//!
+//! The routes and their JSON bodies are listed in [`txn_core::api`]; all live
+//! under `/api`. Errors are [`txn_core::api::ErrorResponse`] with a status
+//! chosen by [`ApiError::status`].
+
+pub mod error;
+mod routes;
+
+use std::path::Path;
+
+use axum::Router;
+use axum::http::HeaderValue;
+use axum::routing::{get, patch, put};
+use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+use txn_core::Store;
+
+pub use error::ApiError;
+
+/// Builds the API router, with every route nested under `/api`.
+pub fn router(store: Store) -> Router {
+    let api = Router::new()
+        .route("/snapshot", get(routes::snapshot))
+        .route(
+            "/categories",
+            get(routes::list_categories).post(routes::create_category),
+        )
+        .route(
+            "/categories/{id}",
+            put(routes::rename_category).delete(routes::delete_category),
+        )
+        .route("/accounts", get(routes::list_accounts))
+        .route("/accounts/{id}", patch(routes::update_account))
+        .route("/bills", get(routes::list_bills).post(routes::create_bill))
+        .route(
+            "/bills/{id}",
+            put(routes::update_bill).delete(routes::delete_bill),
+        )
+        .route(
+            "/transactions",
+            get(routes::list_transactions).post(routes::create_transaction),
+        )
+        .route(
+            "/transactions/{id}",
+            put(routes::update_transaction).delete(routes::delete_transaction),
+        )
+        .fallback(routes::not_found)
+        .method_not_allowed_fallback(routes::method_not_allowed)
+        .with_state(store);
+    Router::new().nest("/api", api)
+}
+
+/// Serves the built web app from `dist` for every non-API path, falling back
+/// to `index.html` so client-side page URLs load the app.
+pub fn with_web_app(router: Router, dist: &Path) -> Router {
+    let index = ServeFile::new(dist.join("index.html"));
+    router.fallback_service(ServeDir::new(dist).fallback(index))
+}
+
+/// Allows cross-origin requests from `origins` (e.g. a dev server on another
+/// port). An empty list adds no CORS headers, so other sites cannot call the
+/// API from a visitor's browser.
+pub fn with_cors(router: Router, origins: Vec<HeaderValue>) -> Router {
+    if origins.is_empty() {
+        return router;
+    }
+    router.layer(
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods(AllowMethods::mirror_request())
+            .allow_headers(AllowHeaders::mirror_request()),
+    )
+}
+
+/// Parses a comma-separated origin list such as
+/// `"http://127.0.0.1:8080, http://localhost:8080"`, skipping blank and
+/// invalid entries.
+#[must_use]
+pub fn parse_origins(list: &str) -> Vec<HeaderValue> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod parse_origins {
+        use super::*;
+
+        #[test]
+        fn splits_and_trims_entries() {
+            assert_eq!(
+                parse_origins(" http://a:1 ,http://b:2"),
+                [
+                    HeaderValue::from_static("http://a:1"),
+                    HeaderValue::from_static("http://b:2")
+                ]
+            );
+        }
+
+        #[test]
+        fn skips_blank_entries() {
+            assert_eq!(parse_origins(" , ,").len(), 0);
+        }
+
+        #[test]
+        fn skips_invalid_entries() {
+            assert_eq!(
+                parse_origins("http://ok, bad\nvalue"),
+                [HeaderValue::from_static("http://ok")]
+            );
+        }
+    }
+}

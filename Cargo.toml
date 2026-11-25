@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/txn-core",
+    "crates/txn-server",
+    "crates/txn-tui",
+    "crates/txn-desktop",
+    "crates/txn-web",
+]
+# The desktop (gpui) and web (wasm) crates are slow/target-specific builds,
+# so plain `cargo build`/`cargo test` at the root skips them.
+default-members = ["crates/txn-core", "crates/txn-server", "crates/txn-tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+
+[workspace.dependencies]
+txn-core = { path = "crates/txn-core", default-features = false }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+dotenvy = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["chrono", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[workspace.lints.rust]
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -2 }
+pedantic = { level = "warn", priority = -1 }
+redundant_clone = "deny"
+unwrap_used = "warn"
+expect_used = "warn"
+module_name_repetitions = "allow"

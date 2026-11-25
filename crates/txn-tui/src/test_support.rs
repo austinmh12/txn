@@ -1,0 +1,123 @@
+//! Fixtures shared by the unit tests.
+
+use chrono::NaiveDate;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use txn_core::{
+    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Snapshot,
+    Transaction, TransactionId,
+};
+
+pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+}
+
+/// "Today" in every test.
+pub fn today() -> NaiveDate {
+    date(2026, 11, 24)
+}
+
+pub fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+pub fn ch(c: char) -> KeyEvent {
+    key(KeyCode::Char(c))
+}
+
+pub fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+pub fn alt(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+}
+
+pub fn category(id: i64, name: &str) -> Category {
+    Category {
+        id: CategoryId(id),
+        name: name.to_owned(),
+        is_protected: name == OTHER_CATEGORY,
+    }
+}
+
+pub fn account(id: i64, name: &str, tracked: bool) -> Account {
+    Account {
+        id: AccountId(id),
+        name: name.to_owned(),
+        tracked,
+    }
+}
+
+pub fn transaction(
+    id: i64,
+    date: NaiveDate,
+    memo: &str,
+    cents: i64,
+    from: &Account,
+    to: &Account,
+) -> Transaction {
+    Transaction {
+        id: TransactionId(id),
+        date,
+        memo: memo.to_owned(),
+        amount: Money::from_cents(cents),
+        category: category(2, "Groceries"),
+        from: from.clone(),
+        to: to.clone(),
+    }
+}
+
+/// Categories: Groceries(2), Other(1, protected), Subscription(3) in
+/// alphabetical order as the store returns them.
+pub fn categories() -> Vec<Category> {
+    vec![
+        category(2, "Groceries"),
+        category(1, OTHER_CATEGORY),
+        category(3, "Subscription"),
+    ]
+}
+
+/// Accounts: Ally Savings(2), Empower Checking(1), Nat Grid(3, untracked).
+pub fn accounts() -> Vec<Account> {
+    vec![
+        account(2, "Ally Savings", true),
+        account(1, "Empower Checking", true),
+        account(3, "Nat Grid", false),
+    ]
+}
+
+pub fn spotify() -> Bill {
+    Bill {
+        id: BillId(7),
+        memo: "Spotify".into(),
+        amount: Money::from_cents(2199),
+        category: category(3, "Subscription"),
+        from: Some(account(1, "Empower Checking", true)),
+        to: Some(account(9, "Spotify", false)),
+    }
+}
+
+/// A small data set: one bill and three transactions (one yesterday, one
+/// today, one next week).
+pub fn data() -> Snapshot {
+    let checking = account(1, "Empower Checking", true);
+    let savings = account(2, "Ally Savings", true);
+    let grid = account(3, "Nat Grid", false);
+    Snapshot {
+        categories: categories(),
+        accounts: accounts(),
+        bills: vec![spotify()],
+        transactions: vec![
+            transaction(3, date(2026, 12, 1), "Rent", 50_000, &checking, &grid),
+            transaction(2, today(), "Nat Grid", 20_082, &checking, &grid),
+            transaction(
+                1,
+                date(2026, 11, 23),
+                "Paycheck",
+                100_000,
+                &savings,
+                &checking,
+            ),
+        ],
+    }
+}

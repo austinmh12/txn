@@ -1,0 +1,303 @@
+//! The window's root view: tab navigation, the five pages and the status bar.
+//! It runs the pages' commands against the database and reloads afterwards.
+
+use std::rc::Rc;
+
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, Window, div, rgb,
+};
+use txn_core::{Snapshot, StoreError};
+
+use crate::backend::Backend;
+use crate::command::Command;
+use crate::ui::PageEvent;
+use crate::ui::accounts_page::AccountsPage;
+use crate::ui::bills_page::BillsPage;
+use crate::ui::categories_page::CategoriesPage;
+use crate::ui::entry_page::EntryPage;
+use crate::ui::transactions_page::TransactionsPage;
+
+/// The pages, in tab order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    /// New transaction form, balances, today's and upcoming transactions.
+    Entry,
+    /// Recurring bill templates.
+    Bills,
+    /// Category management.
+    Categories,
+    /// Per-day account balances and account settings.
+    Accounts,
+    /// The full, filterable transactions table.
+    Transactions,
+}
+
+impl Page {
+    /// Every page in tab order.
+    pub const ALL: [Self; 5] = [
+        Self::Entry,
+        Self::Bills,
+        Self::Categories,
+        Self::Accounts,
+        Self::Transactions,
+    ];
+
+    /// Tab label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Entry => "Entry",
+            Self::Bills => "Bills",
+            Self::Categories => "Categories",
+            Self::Accounts => "Accounts",
+            Self::Transactions => "Transactions",
+        }
+    }
+}
+
+/// The last message shown in the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Something is in progress.
+    Info(String),
+    /// The last action succeeded.
+    Success(String),
+    /// The last action failed.
+    Error(String),
+}
+
+/// Root view of the main window.
+pub struct TxnApp {
+    backend: Backend,
+    page: Page,
+    status: Status,
+    entry: Entity<EntryPage>,
+    bills: Entity<BillsPage>,
+    categories: Entity<CategoriesPage>,
+    accounts: Entity<AccountsPage>,
+    transactions: Entity<TransactionsPage>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl TxnApp {
+    /// Creates the pages and starts loading data.
+    pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let entry = cx.new(|cx| EntryPage::new(window, cx));
+        let bills = cx.new(|cx| BillsPage::new(window, cx));
+        let categories = cx.new(|cx| CategoriesPage::new(window, cx));
+        let accounts = cx.new(|cx| AccountsPage::new(window, cx));
+        let transactions = cx.new(|cx| TransactionsPage::new(window, cx));
+        let subscriptions = vec![
+            subscribe_page(&entry, window, cx),
+            subscribe_page(&bills, window, cx),
+            subscribe_page(&categories, window, cx),
+            subscribe_page(&accounts, window, cx),
+            subscribe_page(&transactions, window, cx),
+        ];
+        let mut this = Self {
+            backend,
+            page: Page::Entry,
+            status: Status::Info("Loading…".to_owned()),
+            entry,
+            bills,
+            categories,
+            accounts,
+            transactions,
+            _subscriptions: subscriptions,
+        };
+        this.reload(window, cx);
+        this
+    }
+
+    /// Loads fresh data in the background and hands it to every page.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let load = self.backend.load();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(load.await);
+            // The update only fails if the window has closed; nothing to do then.
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(data) => {
+                    if matches!(this.status, Status::Info(_)) {
+                        this.status = Status::Success("Connected".to_owned());
+                    }
+                    this.set_data(Rc::new(data), window, cx);
+                }
+                Err(message) => {
+                    this.status = Status::Error(format!("Could not load data: {message}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
+        self.entry
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.bills
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.categories
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.accounts
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.transactions
+            .update(cx, |page, cx| page.set_data(data, window, cx));
+        cx.notify();
+    }
+
+    fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PageEvent::Run(command) => self.run(command.clone(), window, cx),
+            PageEvent::Error(message) => {
+                self.status = Status::Error(message.clone());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Runs a command, reports the result and reloads.
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend.run(command.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(outcome) => {
+                        this.status = Status::Success(outcome.message());
+                        this.command_succeeded(&command, window, cx);
+                    }
+                    Err(message) => this.status = Status::Error(message),
+                }
+                this.reload(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn command_succeeded(
+        &mut self,
+        command: &Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry
+            .update(cx, |page, cx| page.command_succeeded(command, window, cx));
+        self.bills
+            .update(cx, |page, cx| page.command_succeeded(command, window, cx));
+        self.categories
+            .update(cx, |page, cx| page.command_succeeded(command, window, cx));
+        self.accounts
+            .update(cx, |page, cx| page.command_succeeded(command, window, cx));
+        self.transactions
+            .update(cx, |page, cx| page.command_succeeded(command, window, cx));
+    }
+
+    fn active_page(&self) -> AnyElement {
+        match self.page {
+            Page::Entry => self.entry.clone().into_any_element(),
+            Page::Bills => self.bills.clone().into_any_element(),
+            Page::Categories => self.categories.clone().into_any_element(),
+            Page::Accounts => self.accounts.clone().into_any_element(),
+            Page::Transactions => self.transactions.clone().into_any_element(),
+        }
+    }
+
+    fn render_status(&self, cx: &Context<Self>) -> impl IntoElement {
+        let (text, color) = match &self.status {
+            Status::Info(text) => (text.as_str(), cx.theme().muted_foreground),
+            Status::Success(text) => (text.as_str(), rgb(0x0018_7a3d).into()),
+            Status::Error(text) => (text.as_str(), cx.theme().danger),
+        };
+        h_flex()
+            .w_full()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().status_bar)
+            .text_sm()
+            .child(div().text_color(color).child(text.to_owned()))
+    }
+}
+
+/// Collapses a tokio join result and a store result into one message.
+fn flatten<T>(result: Result<Result<T, StoreError>, tokio::task::JoinError>) -> Result<T, String> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(format!("background task failed: {error}")),
+    }
+}
+
+/// Forwards a page's [`PageEvent`]s to the root.
+fn subscribe_page<P: EventEmitter<PageEvent>>(
+    page: &Entity<P>,
+    window: &mut Window,
+    cx: &mut Context<TxnApp>,
+) -> Subscription {
+    cx.subscribe_in(page, window, |this, _, event: &PageEvent, window, cx| {
+        this.on_page_event(event, window, cx);
+    })
+}
+
+impl Render for TxnApp {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = Page::ALL.iter().position(|p| *p == self.page).unwrap_or(0);
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                TabBar::new("pages")
+                    .selected_index(selected)
+                    .children(Page::ALL.iter().map(|page| Tab::new().label(page.label())))
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        if let Some(&page) = Page::ALL.get(*index) {
+                            this.page = page;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(div().flex_1().min_h_0().child(self.active_page()))
+            .child(self.render_status(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod page_labels {
+        use super::*;
+
+        #[test]
+        fn follow_the_shared_tab_order() {
+            let labels: Vec<&str> = Page::ALL.iter().map(|p| p.label()).collect();
+            assert_eq!(
+                labels,
+                ["Entry", "Bills", "Categories", "Accounts", "Transactions"]
+            );
+        }
+    }
+
+    mod flatten {
+        use super::*;
+
+        #[test]
+        fn passes_value_through() {
+            assert_eq!(flatten::<u8>(Ok(Ok(3))), Ok(3));
+        }
+
+        #[test]
+        fn reports_store_error_message() {
+            let error = StoreError::ProtectedCategory;
+            assert_eq!(
+                flatten::<u8>(Ok(Err(error))),
+                Err("the \"Other\" category cannot be changed or deleted".to_owned())
+            );
+        }
+    }
+}

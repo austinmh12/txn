@@ -1,0 +1,46 @@
+use txn_core::Money;
+
+use super::*;
+use crate::state::tests::fixtures::date;
+
+mod money_class {
+    use super::*;
+
+    #[test]
+    fn negative_is_neg() {
+        assert_eq!(money_class(Money::from_cents(-1)), "neg");
+    }
+
+    #[test]
+    fn positive_is_pos() {
+        assert_eq!(money_class(Money::from_cents(1)), "pos");
+    }
+
+    #[test]
+    fn zero_is_unstyled() {
+        assert_eq!(money_class(Money::ZERO), "");
+    }
+}
+
+mod dates {
+    use super::*;
+
+    #[test]
+    fn input_value_is_iso() {
+        assert_eq!(date_input_value(date(2026, 1, 5)), "2026-01-05");
+    }
+}
+
+mod parse_id {
+    use super::*;
+
+    #[test]
+    fn reads_number() {
+        assert_eq!(parse_id("42"), Some(42));
+    }
+
+    #[test]
+    fn empty_is_none() {
+        assert_eq!(parse_id(""), None);
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "txn-web"
+description = "Browser interface (yew, built with trunk) for the transaction budgeting app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "txn-web"
+path = "src/main.rs"
+
+[dependencies]
+# No `db` feature: the core must compile to wasm.
+txn-core.workspace = true
+# `wasmbind` makes `Local::now()` read the browser clock on wasm.
+chrono = { workspace = true, features = ["wasmbind"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+yew = { version = "0.23", features = ["csr"] }
+gloo-net = { version = "0.8", default-features = false, features = ["http", "json"] }
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlInputElement", "HtmlSelectElement", "Window"] }
+
+[lints]
+workspace = true

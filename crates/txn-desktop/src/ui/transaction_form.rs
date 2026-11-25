@@ -1,0 +1,514 @@
+//! The "New Transaction" form, shared by the Entry page and the Transactions
+//! page's edit dialog. Field state lives in [`EntryForm`]; this view only
+//! mirrors it into gpui-component inputs.
+
+use chrono::NaiveDate;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{Disableable as _, v_flex};
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Window,
+};
+use txn_core::{Bill, CategoryId, EntryForm, Snapshot, TransactionDraft};
+
+use crate::dates::{PICKER_DATE_FORMAT, from_civil, to_civil};
+use crate::ui::account_input::AccountInput;
+use crate::ui::choice::{Choice, category_choices};
+use crate::ui::style::{field, save_hint};
+
+/// What the form reports to the page that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormEvent {
+    /// Save was pressed and the values form a valid draft.
+    Submit(TransactionDraft),
+    /// Save was pressed but the values were rejected; the message says why.
+    Invalid(String),
+}
+
+type CategorySelect = SelectState<Vec<Choice<CategoryId>>>;
+
+/// Date, Description, Amount, Category, From and To inputs plus a Save button.
+pub struct TransactionForm {
+    form: EntryForm,
+    bills: Vec<Bill>,
+    other_category: Option<CategoryId>,
+    date: Entity<DatePickerState>,
+    memo: Entity<InputState>,
+    amount: Entity<InputState>,
+    category: Entity<CategorySelect>,
+    from: AccountInput,
+    to: AccountInput,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<FormEvent> for TransactionForm {}
+
+impl TransactionForm {
+    /// An empty form dated `date`.
+    pub fn new(date: NaiveDate, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let date_picker =
+            cx.new(|cx| DatePickerState::new(window, cx).date_format(PICKER_DATE_FORMAT));
+        let memo = cx.new(|cx| InputState::new(window, cx).placeholder("Description"));
+        let amount = cx.new(|cx| InputState::new(window, cx).placeholder("0.00"));
+        let category = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let from = AccountInput::new("From account", window, cx);
+        let to = AccountInput::new("To account", window, cx);
+
+        let subscriptions = vec![
+            cx.subscribe_in(&date_picker, window, Self::on_date_event),
+            cx.subscribe_in(&memo, window, Self::on_memo_event),
+            cx.subscribe_in(&amount, window, Self::on_amount_event),
+            cx.subscribe_in(&category, window, Self::on_category_event),
+            cx.subscribe_in(&from.input, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.from_account = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&to.input, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.to_account = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+        ];
+
+        let mut this = Self {
+            form: EntryForm::new(date),
+            bills: Vec::new(),
+            other_category: None,
+            date: date_picker,
+            memo,
+            amount,
+            category,
+            from,
+            to,
+            _subscriptions: subscriptions,
+        };
+        this.sync_date(window, cx);
+        this
+    }
+
+    /// The current field values.
+    pub fn form(&self) -> &EntryForm {
+        &self.form
+    }
+
+    /// Updates the bills, categories and accounts the form offers.
+    pub fn set_data(&mut self, data: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.bills.clone_from(&data.bills);
+        self.other_category = data.other_category().map(|c| c.id);
+        self.from.set_accounts(&data.accounts, cx);
+        self.to.set_accounts(&data.accounts, cx);
+        let choices = category_choices(&data.categories);
+        self.category
+            .update(cx, |select, cx| select.set_items(choices, window, cx));
+        self.sync_category(window, cx);
+    }
+
+    /// Replaces every field, e.g. with [`EntryForm::from_transaction`] for editing.
+    pub fn load(&mut self, form: EntryForm, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = form;
+        self.sync_date(window, cx);
+        self.sync_fields(window, cx);
+    }
+
+    /// Clears every field except the date, after a successful save.
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form.clear();
+        self.sync_fields(window, cx);
+    }
+
+    /// Validates the form and emits [`FormEvent::Submit`] or [`FormEvent::Invalid`].
+    pub fn submit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.form.round_amount();
+        let event = match self.other_category {
+            None => FormEvent::Invalid("Data is still loading; try again".to_owned()),
+            Some(other) => match self.form.to_draft(other) {
+                Ok(draft) => FormEvent::Submit(draft),
+                Err(error) => FormEvent::Invalid(capitalize(&error.to_string())),
+            },
+        };
+        cx.emit(event);
+    }
+
+    fn on_date_event(
+        &mut self,
+        _: &Entity<DatePickerState>,
+        event: &DatePickerEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DatePickerEvent::Change(value) = event;
+        if let Some(date) = value.start().and_then(|d| from_civil(d.date())) {
+            self.form.date = date;
+            cx.notify();
+        }
+    }
+
+    fn on_memo_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Change) {
+            return;
+        }
+        let text = input.read(cx).value().to_string();
+        if self.form.set_memo(text, &self.bills).is_some() {
+            self.sync_fields(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_amount_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                self.form.amount = input.read(cx).value().to_string();
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.form.round_amount();
+                if input.read(cx).value() != self.form.amount.as_str() {
+                    let text = self.form.amount.clone();
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Focus => {}
+        }
+    }
+
+    fn on_category_event(
+        &mut self,
+        _: &Entity<CategorySelect>,
+        event: &SelectEvent<Vec<Choice<CategoryId>>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let SelectEvent::Confirm(value) = event;
+        self.form.category_id = *value;
+        cx.notify();
+    }
+
+    /// Pushes memo, amount, category and accounts into their inputs.
+    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let memo = self.form.memo.clone();
+        let amount = self.form.amount.clone();
+        self.memo
+            .update(cx, |input, cx| input.set_value(memo, window, cx));
+        self.amount
+            .update(cx, |input, cx| input.set_value(amount, window, cx));
+        self.from.set_text(&self.form.from_account, window, cx);
+        self.to.set_text(&self.form.to_account, window, cx);
+        self.sync_category(window, cx);
+        cx.notify();
+    }
+
+    fn sync_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.form.category_id;
+        self.category.update(cx, |select, cx| match selected {
+            Some(id) => select.set_selected_value(&id, window, cx),
+            None => select.set_selected_index(None, window, cx),
+        });
+    }
+
+    fn sync_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(date) = to_civil(self.form.date) {
+            self.date
+                .update(cx, |picker, cx| picker.set_date(date, window, cx));
+        }
+    }
+}
+
+/// Upper-cases the first letter of an error message for the status bar.
+fn capitalize(message: &str) -> String {
+    let mut chars = message.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+impl Render for TransactionForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hint = self.form.save_hint();
+        v_flex()
+            .gap_2()
+            .p_2()
+            .child(field("Date", DatePicker::new(&self.date)))
+            .child(field("Description", Input::new(&self.memo)))
+            .child(field("Amount", Input::new(&self.amount)))
+            .child(field(
+                "Category",
+                Select::new(&self.category)
+                    .placeholder(SharedString::from("Other"))
+                    .cleanable(true),
+            ))
+            .child(field("From", self.from.element()))
+            .child(field("To", self.to.element()))
+            .child(
+                Button::new("save-transaction")
+                    .primary()
+                    .label("Save")
+                    .disabled(hint.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+            )
+            .children(save_hint(hint, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::{Focusable as _, TestAppContext, VisualTestContext};
+    use txn_core::Money;
+
+    use super::*;
+    use crate::fixtures::{account, category, date, spotify_bill};
+
+    fn data() -> Snapshot {
+        Snapshot {
+            categories: vec![category(1, "Other"), category(5, "Subscription")],
+            accounts: vec![
+                account(1, "Empower Checking", true),
+                account(9, "Spotify", false),
+            ],
+            bills: vec![spotify_bill()],
+            transactions: Vec::new(),
+        }
+    }
+
+    struct Harness<'a> {
+        form: Entity<TransactionForm>,
+        events: Rc<RefCell<Vec<FormEvent>>>,
+        cx: &'a mut VisualTestContext,
+    }
+
+    impl Harness<'_> {
+        fn type_into(&mut self, pick: fn(&TransactionForm) -> Entity<InputState>, text: &str) {
+            let input = self.form.read_with(self.cx, |form, _| pick(form));
+            // Focus and blur events are derived from a drawn frame.
+            self.draw();
+            self.cx
+                .update(|window, cx| input.focus_handle(cx).focus(window, cx));
+            self.draw();
+            self.cx.simulate_input(text);
+            self.draw();
+        }
+
+        fn draw(&mut self) {
+            self.cx.run_until_parked();
+            self.cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn value(&mut self, pick: fn(&TransactionForm) -> Entity<InputState>) -> String {
+            let input = self.form.read_with(self.cx, |form, _| pick(form));
+            input.read_with(self.cx, |input, _| input.value().to_string())
+        }
+
+        fn form_state(&mut self) -> EntryForm {
+            self.form.read_with(self.cx, |form, _| form.form().clone())
+        }
+    }
+
+    fn mount(cx: &mut TestAppContext) -> Harness<'_> {
+        cx.update(gpui_kit::init);
+        let (form, cx) =
+            cx.add_window_view(|window, cx| TransactionForm::new(date(2026, 11, 24), window, cx));
+        form.update_in(cx, |form, window, cx| form.set_data(&data(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&form, move |_, event: &FormEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        Harness { form, events, cx }
+    }
+
+    fn memo(form: &TransactionForm) -> Entity<InputState> {
+        form.memo.clone()
+    }
+
+    fn amount(form: &TransactionForm) -> Entity<InputState> {
+        form.amount.clone()
+    }
+
+    fn from(form: &TransactionForm) -> Entity<InputState> {
+        form.from.input.clone()
+    }
+
+    fn to(form: &TransactionForm) -> Entity<InputState> {
+        form.to.input.clone()
+    }
+
+    mod typing_a_bill_memo {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn fills_the_amount_input(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(memo, "spotify");
+            assert_eq!(h.value(amount), "21.99");
+        }
+
+        #[gpui_kit::test]
+        fn fills_the_account_inputs(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(memo, "spotify");
+            assert_eq!(
+                (h.value(from), h.value(to)),
+                ("Empower Checking".to_owned(), "Spotify".to_owned())
+            );
+        }
+
+        #[gpui_kit::test]
+        fn selects_the_bill_category(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(memo, "spotify");
+            assert_eq!(h.form_state().category_id, Some(CategoryId(5)));
+        }
+    }
+
+    mod typing_fields {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn enables_save_once_amount_and_accounts_are_filled(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "12");
+            h.type_into(from, "Cash");
+            h.type_into(to, "Store");
+            assert!(h.form_state().can_save());
+        }
+
+        #[gpui_kit::test]
+        fn leaves_save_disabled_without_to_account(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "12");
+            h.type_into(from, "Cash");
+            assert!(!h.form_state().can_save());
+        }
+
+        #[gpui_kit::test]
+        fn save_hint_names_the_missing_to_account(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "12");
+            h.type_into(from, "Cash");
+            assert_eq!(
+                h.form_state().save_hint().as_deref(),
+                Some("Fill in to account to save")
+            );
+        }
+
+        #[gpui_kit::test]
+        fn rounds_the_amount_when_it_loses_focus(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "12.345");
+            h.type_into(memo, "x");
+            assert_eq!(h.value(amount), "12.35");
+        }
+    }
+
+    mod account_suggestions {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn choosing_one_fills_the_input_and_form(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(from, "emp");
+            h.cx.simulate_keystrokes("down");
+            h.cx.simulate_keystrokes("enter");
+            h.cx.run_until_parked();
+            assert_eq!(h.form_state().from_account, "Empower Checking");
+        }
+    }
+
+    mod submit {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn emits_draft_in_other_category_when_none_chosen(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "7.5");
+            h.type_into(from, "Cash");
+            h.type_into(to, "Store");
+            h.form
+                .update_in(h.cx, super::super::TransactionForm::submit);
+            h.cx.run_until_parked();
+            let events = h.events.borrow();
+            assert_eq!(
+                events.as_slice(),
+                [FormEvent::Submit(TransactionDraft {
+                    date: date(2026, 11, 24),
+                    memo: String::new(),
+                    amount: Money::from_cents(750),
+                    category_id: CategoryId(1),
+                    from_account: "Cash".into(),
+                    to_account: "Store".into(),
+                })]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn reports_same_account_as_invalid(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "7.5");
+            h.type_into(from, "Cash");
+            h.type_into(to, "cash");
+            h.form
+                .update_in(h.cx, super::super::TransactionForm::submit);
+            h.cx.run_until_parked();
+            assert_eq!(
+                h.events.borrow().as_slice(),
+                [FormEvent::Invalid(
+                    "From and to must be different accounts".into()
+                )]
+            );
+        }
+    }
+
+    mod clear {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn empties_the_inputs(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(memo, "spotify");
+            h.form.update_in(h.cx, super::super::TransactionForm::clear);
+            assert_eq!(
+                (h.value(memo), h.value(amount)),
+                (String::new(), String::new())
+            );
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_date(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            let later = date(2026, 12, 1);
+            h.form.update_in(h.cx, |form, window, cx| {
+                form.load(EntryForm::new(later), window, cx);
+                form.clear(window, cx);
+            });
+            assert_eq!(h.form_state().date, later);
+        }
+    }
+}

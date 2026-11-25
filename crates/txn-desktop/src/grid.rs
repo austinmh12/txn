@@ -1,0 +1,337 @@
+//! Window-independent table models for the Accounts and Transactions pages.
+//!
+//! The gpui table delegate only draws a [`Grid`]; everything about which
+//! columns and cells exist is decided (and unit tested) here.
+
+use txn_core::{BalanceSheet, Money, SortColumn, Tone, Transaction, TransactionView, format_date};
+
+/// Horizontal alignment of a column's cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    /// Text columns.
+    Left,
+    /// Money columns.
+    Right,
+}
+
+/// A column header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridColumn {
+    /// Header text, including any sort indicator.
+    pub name: String,
+    /// Width in pixels.
+    pub width: u16,
+    /// Cell alignment.
+    pub align: Align,
+}
+
+/// One cell's text and colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridCell {
+    /// Displayed text.
+    pub text: String,
+    /// Background tone; `None` for plain cells.
+    pub tone: Option<Tone>,
+}
+
+impl GridCell {
+    fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tone: None,
+        }
+    }
+
+    fn money(amount: Money) -> Self {
+        Self {
+            text: amount.to_string(),
+            tone: Some(amount.tone()),
+        }
+    }
+}
+
+/// One table row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridRow {
+    /// Id of the record the row shows (transaction id), or 0 when rows are not records.
+    pub id: i64,
+    /// Cells in column order.
+    pub cells: Vec<GridCell>,
+}
+
+/// Columns and rows of a table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grid {
+    /// Column headers.
+    pub columns: Vec<GridColumn>,
+    /// Rows in display order.
+    pub rows: Vec<GridRow>,
+}
+
+/// Header text of a transactions-table column: its label, plus ▲/▼ when the
+/// table is sorted by it.
+pub fn header_label(view: &TransactionView, column: SortColumn) -> String {
+    if view.sort == column {
+        format!("{} {}", column.label(), view.direction.indicator())
+    } else {
+        column.label().to_owned()
+    }
+}
+
+/// Width and alignment of a transactions-table column.
+fn transaction_column_layout(column: SortColumn) -> (u16, Align) {
+    match column {
+        SortColumn::Date => (110, Align::Left),
+        SortColumn::Memo => (240, Align::Left),
+        SortColumn::Amount => (110, Align::Right),
+        SortColumn::Category => (140, Align::Left),
+        SortColumn::From | SortColumn::To => (170, Align::Left),
+    }
+}
+
+/// The text of one transactions-table cell.
+fn transaction_cell(txn: &Transaction, column: SortColumn) -> GridCell {
+    GridCell::text(match column {
+        SortColumn::Date => format_date(txn.date),
+        SortColumn::Memo => txn.memo.clone(),
+        SortColumn::Amount => txn.amount.to_string(),
+        SortColumn::Category => txn.category.name.clone(),
+        SortColumn::From => txn.from.name.clone(),
+        SortColumn::To => txn.to.name.clone(),
+    })
+}
+
+/// The Transactions page table: filtered and sorted rows with
+/// Date | Description | Amount | Category | From | To columns.
+pub fn transaction_grid(view: &TransactionView, transactions: &[Transaction]) -> Grid {
+    let columns = SortColumn::ALL
+        .iter()
+        .map(|&column| {
+            let (width, align) = transaction_column_layout(column);
+            GridColumn {
+                name: header_label(view, column),
+                width,
+                align,
+            }
+        })
+        .collect();
+    let rows = view
+        .apply(transactions)
+        .into_iter()
+        .map(|txn| GridRow {
+            id: txn.id.0,
+            cells: SortColumn::ALL
+                .iter()
+                .map(|&column| transaction_cell(txn, column))
+                .collect(),
+        })
+        .collect();
+    Grid { columns, rows }
+}
+
+/// Width of a balance column: room for its header (about 8px per
+/// character plus padding), between 120 and 320 pixels.
+fn money_column_width(name: &str) -> u16 {
+    let chars = u16::try_from(name.chars().count()).unwrap_or(u16::MAX);
+    chars.saturating_mul(8).saturating_add(32).clamp(120, 320)
+}
+
+/// The Accounts page grid: Date, one column per account in the sheet, and Total.
+pub fn balance_grid(sheet: &BalanceSheet) -> Grid {
+    let money_column = |name: &str| GridColumn {
+        name: name.to_owned(),
+        width: money_column_width(name),
+        align: Align::Right,
+    };
+    let columns = std::iter::once(GridColumn {
+        name: "Date".to_owned(),
+        width: 110,
+        align: Align::Left,
+    })
+    .chain(sheet.accounts.iter().map(|a| money_column(&a.name)))
+    .chain(std::iter::once(money_column("Total")))
+    .collect();
+    let rows = sheet
+        .rows
+        .iter()
+        .map(|row| GridRow {
+            id: 0,
+            cells: std::iter::once(GridCell::text(format_date(row.date)))
+                .chain(row.balances.iter().copied().map(GridCell::money))
+                .chain(std::iter::once(GridCell::money(row.total)))
+                .collect(),
+        })
+        .collect();
+    Grid { columns, rows }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{account, date, txn};
+    use txn_core::{Account, SortDirection};
+
+    fn names(grid: &Grid) -> Vec<&str> {
+        grid.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    fn texts(row: &GridRow) -> Vec<&str> {
+        row.cells.iter().map(|c| c.text.as_str()).collect()
+    }
+
+    mod header_label {
+        use super::*;
+
+        #[test]
+        fn marks_default_date_column_descending() {
+            let view = TransactionView::default();
+            assert_eq!(header_label(&view, SortColumn::Date), "Date ▼");
+        }
+
+        #[test]
+        fn leaves_unsorted_column_plain() {
+            let view = TransactionView::default();
+            assert_eq!(header_label(&view, SortColumn::Memo), "Description");
+        }
+
+        #[test]
+        fn marks_ascending_sort() {
+            let view = TransactionView {
+                sort: SortColumn::Amount,
+                direction: SortDirection::Ascending,
+                ..TransactionView::default()
+            };
+            assert_eq!(header_label(&view, SortColumn::Amount), "Amount ▲");
+        }
+    }
+
+    mod transaction_grid {
+        use super::*;
+
+        fn sample() -> Vec<Transaction> {
+            let checking = account(1, "Checking", true);
+            let grid = account(2, "Nat Grid", false);
+            vec![
+                txn(1, date(2026, 11, 20), 20_082, &checking, &grid),
+                txn(2, date(2026, 11, 24), 1_000, &checking, &grid),
+            ]
+        }
+
+        #[test]
+        fn has_the_six_columns_in_order() {
+            let grid = transaction_grid(&TransactionView::default(), &sample());
+            assert_eq!(
+                names(&grid),
+                ["Date ▼", "Description", "Amount", "Category", "From", "To"]
+            );
+        }
+
+        #[test]
+        fn orders_rows_by_the_view() {
+            let grid = transaction_grid(&TransactionView::default(), &sample());
+            let ids: Vec<i64> = grid.rows.iter().map(|r| r.id).collect();
+            assert_eq!(ids, [2, 1]);
+        }
+
+        #[test]
+        fn formats_cells() {
+            let grid = transaction_grid(&TransactionView::default(), &sample());
+            assert_eq!(
+                texts(&grid.rows[1]),
+                [
+                    "11/20/2026",
+                    "txn 1",
+                    "$200.82",
+                    "Other",
+                    "Checking",
+                    "Nat Grid"
+                ]
+            );
+        }
+
+        #[test]
+        fn shows_dates_without_leading_zeros() {
+            let checking = account(1, "Checking", true);
+            let grid = account(2, "Nat Grid", false);
+            let txns = [txn(1, date(2026, 1, 5), 100, &checking, &grid)];
+            let table = transaction_grid(&TransactionView::default(), &txns);
+            assert_eq!(table.rows[0].cells[0].text, "1/5/2026");
+        }
+
+        #[test]
+        fn right_aligns_amount_column() {
+            let grid = transaction_grid(&TransactionView::default(), &sample());
+            assert_eq!(grid.columns[2].align, Align::Right);
+        }
+
+        #[test]
+        fn leaves_transaction_amounts_uncoloured() {
+            let grid = transaction_grid(&TransactionView::default(), &sample());
+            assert_eq!(grid.rows[0].cells[2].tone, None);
+        }
+    }
+
+    mod balance_grid {
+        use super::*;
+
+        fn sheet() -> BalanceSheet {
+            let accounts: Vec<Account> =
+                vec![account(1, "Checking", true), account(2, "Card", true)];
+            let txns = vec![txn(
+                1,
+                date(2026, 11, 23),
+                2_500,
+                &accounts[1],
+                &accounts[0],
+            )];
+            BalanceSheet::build(&accounts, &txns, date(2026, 11, 24), false)
+        }
+
+        #[test]
+        fn has_date_account_and_total_columns() {
+            assert_eq!(
+                names(&balance_grid(&sheet())),
+                ["Date", "Checking", "Card", "Total"]
+            );
+        }
+
+        #[test]
+        fn lists_days_newest_first_with_balances_and_total() {
+            let grid = balance_grid(&sheet());
+            assert_eq!(
+                texts(&grid.rows[0]),
+                ["11/24/2026", "$25.00", "-$25.00", "$0.00"]
+            );
+        }
+
+        #[test]
+        fn colours_negative_balances_red() {
+            let grid = balance_grid(&sheet());
+            assert_eq!(grid.rows[0].cells[2].tone, Some(Tone::Negative));
+        }
+
+        #[test]
+        fn colours_positive_balances_green() {
+            let grid = balance_grid(&sheet());
+            assert_eq!(grid.rows[0].cells[1].tone, Some(Tone::Positive));
+        }
+
+        #[test]
+        fn widens_columns_for_long_account_names() {
+            let accounts = vec![account(1, "Empower Checking Account", true)];
+            let sheet = BalanceSheet::build(&accounts, &[], date(2026, 11, 24), false);
+            assert_eq!(balance_grid(&sheet).columns[1].width, 224);
+        }
+
+        #[test]
+        fn keeps_short_account_columns_at_minimum_width() {
+            assert_eq!(balance_grid(&sheet()).columns[1].width, 120);
+        }
+
+        #[test]
+        fn leaves_date_cells_uncoloured() {
+            let grid = balance_grid(&sheet());
+            assert_eq!(grid.rows[0].cells[0].tone, None);
+        }
+    }
+}

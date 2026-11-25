@@ -1,0 +1,457 @@
+//! Transactions page: filter bar, sortable table, edit and delete.
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use txn_core::{
+    AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionView, messages,
+};
+
+use crate::command::Command;
+use crate::editor::{EntryEditor, FormEditor};
+use crate::pages::move_selection;
+use crate::reaction::{Confirm, Reaction};
+use crate::text::{edit_text, is_plain, parse_date};
+
+/// The focused part of the Transactions page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TxnFocus {
+    /// The table.
+    #[default]
+    Table,
+    /// Free-text filter.
+    Text,
+    /// Category filter selector.
+    Category,
+    /// Account filter selector.
+    Account,
+    /// Earliest date filter.
+    DateFrom,
+    /// Latest date filter.
+    DateTo,
+}
+
+impl TxnFocus {
+    /// Filter fields in Tab order.
+    pub const FILTERS: [Self; 5] = [
+        Self::Text,
+        Self::Category,
+        Self::Account,
+        Self::DateFrom,
+        Self::DateTo,
+    ];
+
+    /// Label shown in the filter bar.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Table => "Table",
+            Self::Text => "Search",
+            Self::Category => "Category",
+            Self::Account => "Account",
+            Self::DateFrom => "From date",
+            Self::DateTo => "To date",
+        }
+    }
+}
+
+/// State of the Transactions page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransactionsPage {
+    /// Sort and filter.
+    pub view: TransactionView,
+    /// Focused part of the page.
+    pub focus: TxnFocus,
+    /// Highlighted row.
+    pub selected: usize,
+    /// Index into [`SortColumn::ALL`] of the header chosen with ←/→.
+    pub sort_cursor: usize,
+    /// Typed "from date" filter text.
+    pub date_from: String,
+    /// Typed "to date" filter text.
+    pub date_to: String,
+    /// Open edit dialog.
+    pub editor: Option<EntryEditor>,
+}
+
+impl TransactionsPage {
+    /// The filtered, sorted rows.
+    pub fn rows<'a>(&self, data: &'a Snapshot) -> Vec<&'a Transaction> {
+        self.view.apply(&data.transactions)
+    }
+
+    /// The column under the header cursor.
+    pub fn cursor_column(&self) -> SortColumn {
+        SortColumn::ALL[self.sort_cursor % SortColumn::ALL.len()]
+    }
+
+    /// Keeps the selection inside the table.
+    pub fn clamp(&mut self, data: &Snapshot) {
+        let len = self.rows(data).len();
+        self.selected = self.selected.min(len.saturating_sub(1));
+    }
+
+    /// Handles a key. In the table: arrows move, ←/→ pick a header, `s`
+    /// toggles its sort, `/` focuses the filters, `e`/Enter edits, `d`/Delete
+    /// deletes. In the filters: Tab/Shift-Tab move, Esc/Enter return to the table.
+    pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
+        if let Some(editor) = &mut self.editor {
+            let reaction = editor.handle_key(key, data);
+            if reaction == Reaction::Cancel {
+                self.editor = None;
+                return Reaction::Handled;
+            }
+            return reaction;
+        }
+        if self.focus == TxnFocus::Table {
+            self.handle_table_key(key, data)
+        } else {
+            self.handle_filter_key(key, data)
+        }
+    }
+
+    fn handle_table_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
+        let rows = self.rows(data);
+        if move_selection(&mut self.selected, rows.len(), key) {
+            return Reaction::Handled;
+        }
+        if !is_plain(key) {
+            return Reaction::Ignored;
+        }
+        let columns = SortColumn::ALL.len();
+        let selected = rows.get(self.selected).copied();
+        match key.code {
+            KeyCode::Left => self.sort_cursor = (self.sort_cursor + columns - 1) % columns,
+            KeyCode::Right => self.sort_cursor = (self.sort_cursor + 1) % columns,
+            KeyCode::Char('s') => {
+                let column = self.cursor_column();
+                self.view.toggle_sort(column);
+            }
+            KeyCode::Char('/') | KeyCode::Tab => self.focus = TxnFocus::Text,
+            KeyCode::BackTab => self.focus = TxnFocus::DateTo,
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(txn) = selected {
+                    self.editor = Some(EntryEditor::edit(txn));
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(txn) = selected {
+                    return Reaction::Confirm(Confirm {
+                        message: messages::confirm_delete_transaction(txn),
+                        command: Command::DeleteTransaction(txn.clone()),
+                    });
+                }
+            }
+            _ => return Reaction::Ignored,
+        }
+        Reaction::Handled
+    }
+
+    fn handle_filter_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
+        match key.code {
+            KeyCode::Tab => {
+                self.focus = step_filter(self.focus, true);
+                return Reaction::Handled;
+            }
+            KeyCode::BackTab => {
+                self.focus = step_filter(self.focus, false);
+                return Reaction::Handled;
+            }
+            KeyCode::Esc | KeyCode::Enter => {
+                self.focus = TxnFocus::Table;
+                return Reaction::Handled;
+            }
+            _ => {}
+        }
+        let filter = &mut self.view.filter;
+        let consumed = match self.focus {
+            TxnFocus::Table => false,
+            TxnFocus::Text => edit_text(&mut filter.text, key),
+            TxnFocus::Category => {
+                let options: Vec<Option<CategoryId>> = std::iter::once(None)
+                    .chain(data.categories.iter().map(|c| Some(c.id)))
+                    .collect();
+                cycle_option(&options, &mut filter.category_id, key)
+            }
+            TxnFocus::Account => {
+                let options: Vec<Option<AccountId>> = std::iter::once(None)
+                    .chain(data.accounts.iter().map(|a| Some(a.id)))
+                    .collect();
+                cycle_option(&options, &mut filter.account_id, key)
+            }
+            TxnFocus::DateFrom => {
+                let consumed = edit_text(&mut self.date_from, key);
+                filter.date_from = parse_date(&self.date_from);
+                consumed
+            }
+            TxnFocus::DateTo => {
+                let consumed = edit_text(&mut self.date_to, key);
+                filter.date_to = parse_date(&self.date_to);
+                consumed
+            }
+        };
+        if consumed {
+            self.clamp(data);
+        }
+        Reaction::handled_if(consumed)
+    }
+}
+
+/// The filter after (or before) `current`; past either end returns to the table.
+fn step_filter(current: TxnFocus, forward: bool) -> TxnFocus {
+    let filters = TxnFocus::FILTERS;
+    let index = filters.iter().position(|f| *f == current);
+    let next = match (index, forward) {
+        (None, true) => Some(0),
+        (None, false) => filters.len().checked_sub(1),
+        (Some(i), true) => Some(i + 1),
+        (Some(i), false) => i.checked_sub(1),
+    };
+    next.and_then(|i| filters.get(i).copied())
+        .unwrap_or(TxnFocus::Table)
+}
+
+/// Left/Right (or Up/Down) cycle `selected` through `options`, wrapping;
+/// Backspace/Delete reset it to `None`. Returns `true` if consumed.
+fn cycle_option<T: Copy + PartialEq>(
+    options: &[Option<T>],
+    selected: &mut Option<T>,
+    key: &KeyEvent,
+) -> bool {
+    let len = options.len();
+    let index = options.iter().position(|o| o == selected).unwrap_or(0);
+    let next = match key.code {
+        KeyCode::Right | KeyCode::Down => (index + 1) % len,
+        KeyCode::Left | KeyCode::Up => (index + len - 1) % len,
+        KeyCode::Backspace | KeyCode::Delete => 0,
+        _ => return false,
+    };
+    *selected = options.get(next).copied().flatten();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use txn_core::{SortDirection, TransactionId};
+
+    use super::*;
+    use crate::test_support::{ch, data, key, today};
+
+    fn press(page: &mut TransactionsPage, key_event: &KeyEvent) -> Reaction {
+        page.handle_key(key_event, &data())
+    }
+
+    fn row_ids(page: &TransactionsPage) -> Vec<i64> {
+        page.rows(&data()).iter().map(|t| t.id.0).collect()
+    }
+
+    mod table {
+        use super::*;
+
+        #[test]
+        fn rows_default_to_newest_first() {
+            assert_eq!(row_ids(&TransactionsPage::default()), vec![3, 2, 1]);
+        }
+
+        #[test]
+        fn s_on_date_header_flips_to_ascending() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('s'));
+            assert_eq!(page.view.direction, SortDirection::Ascending);
+        }
+
+        #[test]
+        fn right_then_s_sorts_by_description() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &key(KeyCode::Right));
+            press(&mut page, &ch('s'));
+            assert_eq!(page.view.sort, SortColumn::Memo);
+        }
+
+        #[test]
+        fn sorting_by_description_reorders_rows() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &key(KeyCode::Right));
+            press(&mut page, &ch('s'));
+            assert_eq!(row_ids(&page), vec![2, 1, 3]);
+        }
+
+        #[test]
+        fn left_from_first_header_wraps_to_last() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &key(KeyCode::Left));
+            assert_eq!(page.cursor_column(), SortColumn::To);
+        }
+
+        #[test]
+        fn down_selects_next_row() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &key(KeyCode::Down));
+            assert_eq!(page.selected, 1);
+        }
+
+        #[test]
+        fn e_edits_selected_transaction() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &key(KeyCode::Down));
+            press(&mut page, &ch('e'));
+            assert_eq!(page.editor.and_then(|e| e.editing), Some(TransactionId(2)));
+        }
+
+        #[test]
+        fn edit_form_is_prefilled() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &key(KeyCode::Enter));
+            assert_eq!(page.editor.map(|e| e.form.memo), Some("Rent".into()));
+        }
+
+        #[test]
+        fn d_asks_to_confirm_delete() {
+            let mut page = TransactionsPage::default();
+            assert_eq!(
+                press(&mut page, &ch('d')),
+                Reaction::Confirm(Confirm {
+                    message: "Delete transaction \"Rent\" ($500.00) on 12/1/2026?".into(),
+                    command: Command::DeleteTransaction(data().transactions[0].clone()),
+                })
+            );
+        }
+
+        #[test]
+        fn q_is_ignored() {
+            let mut page = TransactionsPage::default();
+            assert_eq!(press(&mut page, &ch('q')), Reaction::Ignored);
+        }
+    }
+
+    mod editor {
+        use super::*;
+
+        #[test]
+        fn esc_closes_editor() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('e'));
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.editor, None);
+        }
+
+        #[test]
+        fn keys_go_to_editor() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('e'));
+            press(&mut page, &ch('!'));
+            assert_eq!(page.editor.map(|e| e.form.memo), Some("Rent!".into()));
+        }
+    }
+
+    mod filters {
+        use super::*;
+
+        fn in_filter() -> TransactionsPage {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('/'));
+            page
+        }
+
+        #[test]
+        fn slash_focuses_search() {
+            assert_eq!(in_filter().focus, TxnFocus::Text);
+        }
+
+        #[test]
+        fn typing_search_filters_rows() {
+            let mut page = in_filter();
+            for c in "rent".chars() {
+                press(&mut page, &ch(c));
+            }
+            assert_eq!(row_ids(&page), vec![3]);
+        }
+
+        #[test]
+        fn q_in_search_is_typed() {
+            let mut page = in_filter();
+            press(&mut page, &ch('q'));
+            assert_eq!(page.view.filter.text, "q");
+        }
+
+        #[test]
+        fn esc_returns_to_table() {
+            let mut page = in_filter();
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.focus, TxnFocus::Table);
+        }
+
+        #[test]
+        fn tab_moves_to_category_filter() {
+            let mut page = in_filter();
+            press(&mut page, &key(KeyCode::Tab));
+            assert_eq!(page.focus, TxnFocus::Category);
+        }
+
+        #[test]
+        fn tab_from_last_filter_returns_to_table() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::DateTo;
+            press(&mut page, &key(KeyCode::Tab));
+            assert_eq!(page.focus, TxnFocus::Table);
+        }
+
+        #[test]
+        fn right_on_category_filter_selects_first_category() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::Category;
+            press(&mut page, &key(KeyCode::Right));
+            assert_eq!(page.view.filter.category_id, Some(CategoryId(2)));
+        }
+
+        #[test]
+        fn left_on_category_filter_wraps_to_last_category() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::Category;
+            press(&mut page, &key(KeyCode::Left));
+            assert_eq!(page.view.filter.category_id, Some(CategoryId(3)));
+        }
+
+        #[test]
+        fn right_on_account_filter_selects_first_account() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::Account;
+            press(&mut page, &key(KeyCode::Right));
+            assert_eq!(page.view.filter.account_id, Some(AccountId(2)));
+        }
+
+        #[test]
+        fn backspace_on_account_filter_clears_it() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::Account;
+            press(&mut page, &key(KeyCode::Right));
+            press(&mut page, &key(KeyCode::Backspace));
+            assert_eq!(page.view.filter.account_id, None);
+        }
+
+        #[test]
+        fn typed_from_date_sets_filter() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::DateFrom;
+            for c in "2026-11-24".chars() {
+                press(&mut page, &ch(c));
+            }
+            assert_eq!(page.view.filter.date_from, Some(today()));
+        }
+
+        #[test]
+        fn typed_to_date_limits_rows() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::DateTo;
+            for c in "11/24/2026".chars() {
+                press(&mut page, &ch(c));
+            }
+            assert_eq!(row_ids(&page), vec![2, 1]);
+        }
+
+        #[test]
+        fn partial_date_leaves_filter_unset() {
+            let mut page = in_filter();
+            page.focus = TxnFocus::DateFrom;
+            press(&mut page, &ch('2'));
+            assert_eq!(page.view.filter.date_from, None);
+        }
+    }
+}

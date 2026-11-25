@@ -1,0 +1,173 @@
+//! Pieces shared by several pages.
+
+use txn_core::{Category, CategoryId, Money, Transaction, completions, format_date};
+use yew::prelude::*;
+
+use super::{Ctx, on_input, on_select};
+use crate::state::entry::{EntryAction, EntryState};
+use crate::state::format::{date_input_value, money_class};
+
+/// Most account names offered by an autocomplete list.
+const SUGGESTION_LIMIT: usize = 20;
+
+/// A right-aligned amount cell, red when negative and green when positive.
+pub fn money_cell(amount: Money) -> Html {
+    html! { <td class={classes!("money", money_class(amount))}>{ amount.to_string() }</td> }
+}
+
+/// A right-aligned amount cell without colouring.
+pub fn amount_cell(amount: Money) -> Html {
+    html! { <td class="money">{ amount.to_string() }</td> }
+}
+
+/// Header row `Date | Description | Amount | Category | From | To`, plus
+/// `extra` blank header cells for action buttons.
+pub fn transaction_header(extra: usize) -> Html {
+    html! {
+        <tr>
+            <th>{ "Date" }</th><th>{ "Description" }</th><th>{ "Amount" }</th>
+            <th>{ "Category" }</th><th>{ "From" }</th><th>{ "To" }</th>
+            { for (0..extra).map(|_| html! { <th></th> }) }
+        </tr>
+    }
+}
+
+/// The six data cells of a transaction row.
+pub fn transaction_cells(txn: &Transaction) -> Html {
+    html! {
+        <>
+            <td>{ format_date(txn.date) }</td>
+            <td>{ txn.memo.clone() }</td>
+            { amount_cell(txn.amount) }
+            <td>{ txn.category.name.clone() }</td>
+            <td>{ txn.from.name.clone() }</td>
+            <td>{ txn.to.name.clone() }</td>
+        </>
+    }
+}
+
+/// A `<select>` of categories with a leading empty option labelled `empty_label`.
+pub fn category_select(
+    categories: &[Category],
+    selected: Option<CategoryId>,
+    empty_label: &'static str,
+    onchange: Callback<Event>,
+) -> Html {
+    html! {
+        <select {onchange}>
+            <option value="" selected={selected.is_none()}>{ empty_label }</option>
+            { for categories.iter().map(|c| html! {
+                <option value={c.id.to_string()} selected={selected == Some(c.id)}>
+                    { c.name.clone() }
+                </option>
+            }) }
+        </select>
+    }
+}
+
+/// A free-text account input with a `<datalist>` of matching account names
+/// (leaving out a name that has been typed exactly).
+pub fn account_input(ctx: &Ctx, list_id: &str, value: &str, oninput: Callback<InputEvent>) -> Html {
+    html! {
+        <>
+            <input type="text" list={list_id.to_owned()} value={value.to_owned()} {oninput}
+                autocomplete="off" />
+            <datalist id={list_id.to_owned()}>
+                { for completions(&ctx.data.accounts, value, SUGGESTION_LIMIT).into_iter().map(|a| html! {
+                    <option value={a.name.clone()} />
+                }) }
+            </datalist>
+        </>
+    }
+}
+
+/// What is still missing before a form can be saved, shown beside its
+/// disabled Save button.
+pub fn save_hint(hint: Option<String>) -> Html {
+    hint.map_or_else(
+        Html::default,
+        |hint| html! { <span class="hint">{ hint }</span> },
+    )
+}
+
+/// Props of [`TransactionForm`].
+#[derive(Properties, PartialEq)]
+pub struct TransactionFormProps {
+    /// Shared app context (categories, accounts, bills).
+    pub ctx: Ctx,
+    /// Current form state.
+    pub state: EntryState,
+    /// Receives every field change.
+    pub on_action: Callback<EntryAction>,
+    /// Save was clicked (only possible when the form can be saved).
+    pub on_save: Callback<()>,
+    /// Shows a Cancel button when set.
+    #[prop_or_default]
+    pub on_cancel: Option<Callback<()>>,
+    /// Makes the autocomplete list ids unique on the page.
+    pub id_prefix: AttrValue,
+}
+
+/// The New/Edit Transaction form used on the Entry and Transactions pages.
+#[component]
+pub fn TransactionForm(props: &TransactionFormProps) -> Html {
+    let form = &props.state.form;
+    let send = &props.on_action;
+    let can_save = form.can_save();
+    let onsubmit = {
+        let on_save = props.on_save.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            if can_save {
+                on_save.emit(());
+            }
+        })
+    };
+    let onblur = send.reform(|_: FocusEvent| EntryAction::RoundAmount);
+    let cancel = props.on_cancel.as_ref().map(|on_cancel| {
+        let onclick = on_cancel.reform(|_: MouseEvent| ());
+        html! { <button type="button" {onclick}>{ "Cancel" }</button> }
+    });
+    html! {
+        <form class="panel" {onsubmit}>
+            <h2>{ props.state.title() }</h2>
+            <table class="form">
+                <tr>
+                    <th>{ "Date" }</th>
+                    <td><input type="date" value={date_input_value(form.date)}
+                        oninput={on_input(send, EntryAction::Date)} /></td>
+                </tr>
+                <tr>
+                    <th>{ "Description" }</th>
+                    <td><input type="text" value={form.memo.clone()}
+                        oninput={on_input(send, EntryAction::Memo)} /></td>
+                </tr>
+                <tr>
+                    <th>{ "Amount" }</th>
+                    <td><input type="text" inputmode="decimal" class="money" value={form.amount.clone()}
+                        oninput={on_input(send, EntryAction::Amount)} {onblur} /></td>
+                </tr>
+                <tr>
+                    <th>{ "Category" }</th>
+                    <td>{ category_select(&props.ctx.data.categories, form.category_id, "",
+                        on_select(send, EntryAction::Category)) }</td>
+                </tr>
+                <tr>
+                    <th>{ "From" }</th>
+                    <td>{ account_input(&props.ctx, &format!("{}-from", props.id_prefix),
+                        &form.from_account, on_input(send, EntryAction::From)) }</td>
+                </tr>
+                <tr>
+                    <th>{ "To" }</th>
+                    <td>{ account_input(&props.ctx, &format!("{}-to", props.id_prefix),
+                        &form.to_account, on_input(send, EntryAction::To)) }</td>
+                </tr>
+            </table>
+            <div class="buttons">
+                <button type="submit" class="primary" disabled={!can_save}>{ "Save" }</button>
+                { for cancel }
+                { save_hint(form.save_hint()) }
+            </div>
+        </form>
+    }
+}

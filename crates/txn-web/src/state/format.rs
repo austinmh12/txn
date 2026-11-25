@@ -1,0 +1,28 @@
+//! Display formatting and parsing of form control values.
+
+use chrono::NaiveDate;
+use txn_core::{Money, Tone};
+
+/// CSS class colouring an amount by its [`Tone`]: `"neg"` (red), `"pos"`
+/// (green) or none for zero.
+pub fn money_class(amount: Money) -> &'static str {
+    match amount.tone() {
+        Tone::Negative => "neg",
+        Tone::Positive => "pos",
+        Tone::Zero => "",
+    }
+}
+
+/// A date as the value of an `<input type="date">`, e.g. `2026-11-24`.
+pub fn date_input_value(date: NaiveDate) -> String {
+    date.format("%Y-%m-%d").to_string()
+}
+
+/// Reads an id from a `<select>` value; the empty "any"/"none" option is `None`.
+pub fn parse_id(value: &str) -> Option<i64> {
+    value.trim().parse().ok()
+}
+
+#[cfg(test)]
+#[path = "tests/format.rs"]
+mod tests;

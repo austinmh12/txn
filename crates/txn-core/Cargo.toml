@@ -1,0 +1,25 @@
+[package]
+name = "txn-core"
+description = "Domain model, shared UI logic and Postgres storage for the transaction budgeting app."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["db"]
+# Postgres storage via sqlx. Disable for wasm consumers (the web UI).
+db = ["dep:sqlx", "dep:tokio"]
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+sqlx = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

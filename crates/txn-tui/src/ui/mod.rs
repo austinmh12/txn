@@ -1,0 +1,558 @@
+//! Drawing the [`App`] with ratatui. Nothing here changes state.
+
+mod accounts;
+mod bills;
+mod categories;
+mod entry;
+mod form;
+mod transactions;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap};
+use txn_core::{Money, Tone, Transaction, format_date};
+
+use crate::app::{App, Page};
+use crate::editor::Field;
+use crate::pages::transactions::TxnFocus;
+
+/// Highlight of the selected table row.
+pub const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
+
+/// Draws the whole screen.
+pub fn render(app: &App, frame: &mut Frame) {
+    let [nav, body, status, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let titles = Page::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, page)| format!("F{} {}", i + 1, page.title()));
+    let tabs = Tabs::new(titles).select(app.page.index()).highlight_style(
+        Style::new()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+    );
+    frame.render_widget(tabs, nav);
+
+    match app.page {
+        Page::Entry => entry::render(app, frame, body),
+        Page::Bills => bills::render(app, frame, body),
+        Page::Categories => categories::render(app, frame, body),
+        Page::Accounts => accounts::render(app, frame, body),
+        Page::Transactions => transactions::render(app, frame, body),
+    }
+
+    let status_line = match &app.status {
+        Some(status) => {
+            let color = if status.is_error {
+                Color::Red
+            } else {
+                Color::Green
+            };
+            Line::from(Span::styled(status.text.as_str(), Style::new().fg(color)))
+        }
+        None => Line::from(Span::styled("Ready", Style::new().fg(Color::DarkGray))),
+    };
+    frame.render_widget(Paragraph::new(status_line), status);
+
+    let hints = format!("F1-F5/Alt+1-5 pages · {}", hints(app));
+    frame.render_widget(
+        Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
+        footer,
+    );
+
+    if let Some(confirm) = &app.confirm {
+        render_confirm(frame, body, &confirm.message);
+    }
+}
+
+/// Context-sensitive key hints for the footer.
+fn hints(app: &App) -> &'static str {
+    const FORM: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Esc cancel";
+    const PROMPT: &str = "Enter save · Esc cancel";
+    if app.confirm.is_some() {
+        return "y/Enter yes · n/Esc no";
+    }
+    match app.page {
+        Page::Entry => match app.entry.focus {
+            Field::Date => "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save",
+            Field::Category => {
+                "Tab/Shift-Tab field · ←→ choose category · letter jump · Ctrl+S save"
+            }
+            Field::From | Field::To => {
+                "Tab/Shift-Tab field · ↑↓ suggestion · Enter accept · Ctrl+S save"
+            }
+            Field::Save => "Tab/Shift-Tab field · Enter save · q quit",
+            Field::Memo | Field::Amount => "Tab/Shift-Tab field · Enter next · Ctrl+S save",
+        },
+        Page::Bills if app.bills.editor.is_some() => FORM,
+        Page::Bills => "↑↓ select · n new · e edit · d delete · q quit",
+        Page::Categories if app.categories.prompt.is_some() => PROMPT,
+        Page::Categories => "↑↓ select · n new · r rename · d delete · q quit",
+        Page::Accounts if app.accounts.prompt.is_some() => PROMPT,
+        Page::Accounts => "↑↓ day · ←→ account · t track/untrack · r rename · u untracked · q quit",
+        Page::Transactions if app.transactions.editor.is_some() => FORM,
+        Page::Transactions if app.transactions.focus != TxnFocus::Table => {
+            "Tab/Shift-Tab filter · ←→ choose · type to filter · Esc/Enter back to table"
+        }
+        Page::Transactions => "↑↓ row · ←→ column · s sort · / filter · e edit · d delete · q quit",
+    }
+}
+
+/// A bordered panel; the active one has a cyan border.
+pub fn panel(title: &str, active: bool) -> Block<'static> {
+    let border = if active { Color::Cyan } else { Color::DarkGray };
+    Block::bordered()
+        .title(format!(" {title} "))
+        .border_style(Style::new().fg(border))
+}
+
+/// Colour of an amount by its [`Tone`]: red negative, green positive,
+/// default zero.
+pub fn money_style(amount: Money) -> Style {
+    match amount.tone() {
+        Tone::Negative => Style::new().fg(Color::Red),
+        Tone::Positive => Style::new().fg(Color::Green),
+        Tone::Zero => Style::new(),
+    }
+}
+
+/// A right-aligned, coloured amount cell.
+pub fn money_cell(amount: Money) -> Cell<'static> {
+    Cell::from(Line::from(Span::styled(amount.to_string(), money_style(amount))).right_aligned())
+}
+
+/// A bold header row.
+pub fn header_row<'a>(labels: impl IntoIterator<Item = &'a str>) -> Row<'a> {
+    Row::new(labels).style(Style::new().add_modifier(Modifier::BOLD))
+}
+
+/// Date | Description | Amount | Category | From | To table.
+pub fn transaction_table<'a>(
+    rows: &[&'a Transaction],
+    header: Option<Row<'static>>,
+    title: &str,
+    active: bool,
+) -> Table<'a> {
+    let header = header
+        .unwrap_or_else(|| header_row(["Date", "Description", "Amount", "Category", "From", "To"]));
+    let rows = rows.iter().map(|txn| {
+        Row::new([
+            Cell::from(format_date(txn.date)),
+            Cell::from(txn.memo.as_str()),
+            Cell::from(Line::from(txn.amount.to_string()).right_aligned()),
+            Cell::from(txn.category.name.as_str()),
+            Cell::from(txn.from.name.as_str()),
+            Cell::from(txn.to.name.as_str()),
+        ])
+    });
+    Table::new(
+        rows,
+        [
+            Constraint::Length(10),
+            Constraint::Fill(2),
+            Constraint::Length(12),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(if active { SELECTED } else { Style::new() })
+    .block(panel(title, active))
+}
+
+/// A centred rectangle of at most `width` x `height` inside `area`.
+pub fn popup(area: Rect, width: u16, height: u16) -> Rect {
+    area.centered(
+        Constraint::Length(width.min(area.width)),
+        Constraint::Length(height.min(area.height)),
+    )
+}
+
+/// A one-line name prompt dialog with the cursor at the end of `text`.
+pub fn render_prompt(frame: &mut Frame, area: Rect, title: &str, text: &str) {
+    let dialog = popup(area, 50, 5);
+    frame.render_widget(Clear, dialog);
+    let block = panel(title, true);
+    let inner = block.inner(dialog);
+    let lines = vec![
+        Line::from(text),
+        Line::from(Span::styled(
+            "Enter save · Esc cancel",
+            Style::new().fg(Color::DarkGray),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines).block(block), dialog);
+    let x = u16::try_from(Span::raw(text).width()).unwrap_or(u16::MAX);
+    if x < inner.width {
+        frame.set_cursor_position((inner.x + x, inner.y));
+    }
+}
+
+fn render_confirm(frame: &mut Frame, area: Rect, message: &str) {
+    let dialog = popup(area, 70, 6);
+    frame.render_widget(Clear, dialog);
+    let lines = vec![
+        Line::from(message),
+        Line::default(),
+        Line::from(Span::styled(
+            "y/Enter = yes · n/Esc = no",
+            Style::new().fg(Color::DarkGray),
+        )),
+    ];
+    let block = panel("Confirm", true).border_style(Style::new().fg(Color::Yellow));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        dialog,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::style::{Color, Modifier};
+
+    use super::*;
+    use crate::app::{Page, Status};
+    use crate::test_support::{ch, data, key, today};
+    use ratatui::crossterm::event::KeyCode;
+
+    fn loaded() -> App {
+        let mut app = App::new(today());
+        app.set_data(data());
+        app
+    }
+
+    fn draw(app: &App) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(160, 32)).unwrap();
+        terminal.draw(|frame| render(app, frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn lines(buffer: &Buffer) -> Vec<String> {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn screen(buffer: &Buffer) -> String {
+        lines(buffer).join("\n")
+    }
+
+    /// Cell position of the first occurrence of `needle`.
+    fn find(buffer: &Buffer, needle: &str) -> (u16, u16) {
+        lines(buffer)
+            .iter()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let byte = line.find(needle)?;
+                let x = line[..byte].chars().count();
+                Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
+            })
+            .unwrap_or_else(|| panic!("`{needle}` not on screen:\n{}", screen(buffer)))
+    }
+
+    fn fg_at(buffer: &Buffer, needle: &str) -> Option<Color> {
+        buffer[find(buffer, needle)].fg.into()
+    }
+
+    mod chrome {
+        use super::*;
+
+        #[test]
+        fn navigation_lists_pages_in_order() {
+            let first_line = lines(&draw(&loaded()))[0].clone();
+            let positions: Vec<usize> = Page::ALL
+                .iter()
+                .map(|p| first_line.find(p.title()).unwrap())
+                .collect();
+            assert!(positions.is_sorted(), "{first_line}");
+        }
+
+        #[test]
+        fn footer_shows_page_shortcuts() {
+            assert!(screen(&draw(&loaded())).contains("F1-F5"));
+        }
+
+        #[test]
+        fn error_status_is_red() {
+            let mut app = loaded();
+            app.status = Some(Status::error("boom happened"));
+            assert_eq!(fg_at(&draw(&app), "boom happened"), Some(Color::Red));
+        }
+
+        #[test]
+        fn success_status_is_green() {
+            let mut app = loaded();
+            app.status = Some(Status::info("Saved it"));
+            assert_eq!(fg_at(&draw(&app), "Saved it"), Some(Color::Green));
+        }
+
+        #[test]
+        fn confirmation_dialog_shows_question() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(ch('d'));
+            assert!(screen(&draw(&app)).contains("Delete bill \"Spotify\"?"));
+        }
+    }
+
+    mod entry {
+        use super::*;
+
+        #[test]
+        fn shows_new_transaction_form() {
+            assert!(screen(&draw(&loaded())).contains("New Transaction"));
+        }
+
+        #[test]
+        fn save_button_is_greyed_out_when_form_incomplete() {
+            assert_eq!(fg_at(&draw(&loaded()), "[ Save ]"), Some(Color::DarkGray));
+        }
+
+        #[test]
+        fn save_button_is_green_when_form_complete() {
+            let mut app = loaded();
+            app.entry.form.amount = "5".into();
+            app.entry.form.from_account = "Empower Checking".into();
+            app.entry.form.to_account = "Nat Grid".into();
+            assert_eq!(fg_at(&draw(&app), "[ Save ]"), Some(Color::Green));
+        }
+
+        #[test]
+        fn negative_balance_is_red() {
+            assert_eq!(fg_at(&draw(&loaded()), "-$1,000.00"), Some(Color::Red));
+        }
+
+        #[test]
+        fn positive_balance_is_green() {
+            assert_eq!(fg_at(&draw(&loaded()), "$799.18"), Some(Color::Green));
+        }
+
+        #[test]
+        fn zero_amount_has_no_colour() {
+            assert_eq!(money_style(Money::ZERO), Style::new());
+        }
+
+        #[test]
+        fn balances_include_total() {
+            assert!(screen(&draw(&loaded())).contains("-$200.82"));
+        }
+
+        #[test]
+        fn todays_panel_shows_sum_in_title() {
+            assert!(screen(&draw(&loaded())).contains("Today's Transactions · $200.82"));
+        }
+
+        #[test]
+        fn upcoming_panel_lists_future_transaction() {
+            assert!(screen(&draw(&loaded())).contains("Upcoming Transactions · $500.00"));
+        }
+
+        #[test]
+        fn todays_panel_shows_formatted_date() {
+            assert!(screen(&draw(&loaded())).contains("11/24/2026"));
+        }
+
+        #[test]
+        fn other_day_heading_shows_formatted_date() {
+            let mut app = loaded();
+            app.entry.form.date = crate::test_support::date(2026, 12, 1);
+            assert!(screen(&draw(&app)).contains("Transactions on 12/1/2026"));
+        }
+
+        #[test]
+        fn incomplete_form_shows_save_hint() {
+            assert!(screen(&draw(&loaded())).contains("Fill in amount, from account"));
+        }
+
+        #[test]
+        fn complete_form_shows_no_save_hint() {
+            let mut app = loaded();
+            app.entry.form.amount = "5".into();
+            app.entry.form.from_account = "Empower Checking".into();
+            app.entry.form.to_account = "Nat Grid".into();
+            assert!(!screen(&draw(&app)).contains("Fill in"));
+        }
+
+        #[test]
+        fn account_suggestions_are_listed_under_field() {
+            let mut app = loaded();
+            app.entry.focus = crate::editor::Field::To;
+            app.handle_key(ch('g'));
+            assert!(screen(&draw(&app)).contains("› Nat Grid"));
+        }
+    }
+
+    mod bills {
+        use super::*;
+
+        #[test]
+        fn lists_bill_with_amount() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            let screen = screen(&draw(&app));
+            assert!(screen.contains("Spotify") && screen.contains("$21.99"));
+        }
+
+        #[test]
+        fn opens_form_panel_on_new() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(ch('n'));
+            assert!(screen(&draw(&app)).contains("New Bill"));
+        }
+
+        #[test]
+        fn new_bill_form_shows_save_hint() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(ch('n'));
+            assert!(screen(&draw(&app)).contains("Fill in memo and amount to save"));
+        }
+    }
+
+    mod categories {
+        use super::*;
+
+        #[test]
+        fn other_is_marked_locked() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            assert!(screen(&draw(&app)).contains("Other [locked]"));
+        }
+
+        #[test]
+        fn add_prompt_is_shown() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            app.handle_key(ch('n'));
+            assert!(screen(&draw(&app)).contains("New Category"));
+        }
+    }
+
+    mod accounts {
+        use super::*;
+
+        #[test]
+        fn grid_has_total_column() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            assert!(screen(&draw(&app)).contains("Total"));
+        }
+
+        #[test]
+        fn grid_has_row_per_day() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            assert!(screen(&draw(&app)).contains("11/27/2026"));
+        }
+
+        #[test]
+        fn untracked_toggle_is_shown_off() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            assert!(screen(&draw(&app)).contains("[ ] Show untracked accounts"));
+        }
+
+        #[test]
+        fn untracked_toggle_is_shown_on_after_u() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            app.handle_key(ch('u'));
+            assert!(screen(&draw(&app)).contains("[x] Show untracked accounts"));
+        }
+
+        #[test]
+        fn negative_grid_balance_is_red() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            assert_eq!(fg_at(&draw(&app), "-$1,000.00"), Some(Color::Red));
+        }
+    }
+
+    mod transactions {
+        use super::*;
+
+        fn on_page() -> App {
+            let mut app = loaded();
+            app.page = Page::Transactions;
+            app
+        }
+
+        #[test]
+        fn date_header_shows_descending_arrow_by_default() {
+            assert!(screen(&draw(&on_page())).contains("Date ▼"));
+        }
+
+        #[test]
+        fn toggled_sort_shows_ascending_arrow() {
+            let mut app = on_page();
+            app.handle_key(ch('s'));
+            assert!(screen(&draw(&app)).contains("Date ▲"));
+        }
+
+        #[test]
+        fn header_under_cursor_is_underlined() {
+            let mut app = on_page();
+            app.handle_key(key(KeyCode::Right));
+            let buffer = draw(&app);
+            let cell = &buffer[find(&buffer, "Description")];
+            assert!(cell.modifier.contains(Modifier::UNDERLINED));
+        }
+
+        #[test]
+        fn shows_filter_bar() {
+            assert!(screen(&draw(&on_page())).contains("Search"));
+        }
+
+        #[test]
+        fn edit_opens_transaction_form() {
+            let mut app = on_page();
+            app.handle_key(ch('e'));
+            assert!(screen(&draw(&app)).contains("Edit Transaction"));
+        }
+
+        #[test]
+        fn edit_form_save_button_reflects_form() {
+            let mut app = on_page();
+            app.handle_key(ch('e'));
+            app.handle_key(key(KeyCode::Tab));
+            for _ in 0..10 {
+                app.handle_key(key(KeyCode::Backspace));
+            }
+            assert_eq!(fg_at(&draw(&app), "[ Save ]"), Some(Color::DarkGray));
+        }
+
+        #[test]
+        fn edit_form_shows_save_hint() {
+            let mut app = on_page();
+            app.handle_key(ch('e'));
+            app.handle_key(key(KeyCode::Tab));
+            for _ in 0..10 {
+                app.handle_key(key(KeyCode::Backspace));
+            }
+            assert!(screen(&draw(&app)).contains("Fill in amount to save"));
+        }
+
+        #[test]
+        fn table_shows_formatted_dates() {
+            assert!(screen(&draw(&on_page())).contains("12/1/2026"));
+        }
+    }
+}

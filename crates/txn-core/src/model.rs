@@ -1,0 +1,448 @@
+//! Domain types shared by storage and every user interface.
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+use crate::Money;
+
+/// Name of the built-in category that cannot be edited or deleted.
+///
+/// Transactions and bills whose category is deleted are moved here.
+pub const OTHER_CATEGORY: &str = "Other";
+
+macro_rules! id_type {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[cfg_attr(feature = "db", derive(sqlx::Type), sqlx(transparent))]
+        #[serde(transparent)]
+        pub struct $name(pub i64);
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
+id_type!(
+    /// Database id of a [`Category`].
+    CategoryId
+);
+id_type!(
+    /// Database id of an [`Account`].
+    AccountId
+);
+id_type!(
+    /// Database id of a [`Bill`].
+    BillId
+);
+id_type!(
+    /// Database id of a [`Transaction`].
+    TransactionId
+);
+
+/// A label used to group transactions, e.g. "Groceries".
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "db", derive(sqlx::FromRow))]
+pub struct Category {
+    /// Database id.
+    pub id: CategoryId,
+    /// Display name, unique ignoring case.
+    pub name: String,
+    /// `true` for the built-in [`OTHER_CATEGORY`], which cannot be edited or deleted.
+    pub is_protected: bool,
+}
+
+/// A place money moves from or to: a bank account, card, loan or payee.
+///
+/// Accounts are created automatically the first time a name is used on a
+/// transaction or bill.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "db", derive(sqlx::FromRow))]
+pub struct Account {
+    /// Database id.
+    pub id: AccountId,
+    /// Display name, unique ignoring case.
+    pub name: String,
+    /// Whether the account counts toward balance totals on the Accounts page.
+    ///
+    /// Payees such as a grocery store are usually untracked.
+    pub tracked: bool,
+}
+
+/// A saved movement of money from one account to another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transaction {
+    /// Database id.
+    pub id: TransactionId,
+    /// Day the transaction applies to.
+    pub date: NaiveDate,
+    /// Free-form description.
+    pub memo: String,
+    /// Always positive; direction is given by `from` and `to`.
+    pub amount: Money,
+    /// Category the transaction is grouped under.
+    pub category: Category,
+    /// Account the money leaves.
+    pub from: Account,
+    /// Account the money enters.
+    pub to: Account,
+}
+
+/// A recurring payment template. Typing its memo on the entry page fills in
+/// the rest of the transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bill {
+    /// Database id.
+    pub id: BillId,
+    /// Memo that triggers the bill; unique ignoring case.
+    pub memo: String,
+    /// Default amount.
+    pub amount: Money,
+    /// Default category.
+    pub category: Category,
+    /// Default source account, if any.
+    pub from: Option<Account>,
+    /// Default destination account, if any.
+    pub to: Option<Account>,
+}
+
+/// Data needed to create or replace a [`Transaction`].
+///
+/// Account names that do not exist yet are created on save.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransactionDraft {
+    /// Day the transaction applies to.
+    pub date: NaiveDate,
+    /// Free-form description; may be empty.
+    pub memo: String,
+    /// Must be positive.
+    pub amount: Money,
+    /// Existing category id.
+    pub category_id: CategoryId,
+    /// Source account name; must not be blank.
+    pub from_account: String,
+    /// Destination account name; must not be blank or equal to `from_account`.
+    pub to_account: String,
+}
+
+/// Data needed to create or replace a [`Bill`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BillDraft {
+    /// Memo that triggers the bill; must not be blank.
+    pub memo: String,
+    /// Must be positive.
+    pub amount: Money,
+    /// Existing category id.
+    pub category_id: CategoryId,
+    /// Optional source account name.
+    pub from_account: Option<String>,
+    /// Optional destination account name.
+    pub to_account: Option<String>,
+}
+
+/// A rule broken by a draft or name before it reaches the database.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+pub enum ValidationError {
+    /// A required text field was empty.
+    #[error("{0} is required")]
+    Blank(String),
+    /// The amount was zero or negative.
+    #[error("amount must be greater than zero")]
+    NonPositiveAmount,
+    /// `from` and `to` name the same account.
+    #[error("from and to must be different accounts")]
+    SameAccount,
+}
+
+/// Returns `true` when two names refer to the same entity: equal after
+/// trimming, ignoring case.
+///
+/// ```
+/// assert!(txn_core::names_match(" Chase Credit Card", "chase credit card "));
+/// ```
+#[must_use]
+pub fn names_match(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Trims `value` and rejects it when nothing is left.
+///
+/// # Errors
+///
+/// [`ValidationError::Blank`] naming `field` when `value` is blank.
+pub fn require_name<'a>(value: &'a str, field: &str) -> Result<&'a str, ValidationError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(ValidationError::Blank(field.to_owned()))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+/// Normalises an optional account name: blank becomes `None`.
+fn optional_name(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+impl TransactionDraft {
+    /// Checks the draft can be saved.
+    ///
+    /// # Errors
+    ///
+    /// - [`ValidationError::NonPositiveAmount`] if `amount <= 0`.
+    /// - [`ValidationError::Blank`] if either account name is blank.
+    /// - [`ValidationError::SameAccount`] if both names match.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.amount.is_positive() {
+            return Err(ValidationError::NonPositiveAmount);
+        }
+        let from = require_name(&self.from_account, "from account")?;
+        let to = require_name(&self.to_account, "to account")?;
+        if names_match(from, to) {
+            return Err(ValidationError::SameAccount);
+        }
+        Ok(())
+    }
+}
+
+impl BillDraft {
+    /// Checks the draft can be saved.
+    ///
+    /// # Errors
+    ///
+    /// - [`ValidationError::Blank`] if the memo is blank.
+    /// - [`ValidationError::NonPositiveAmount`] if `amount <= 0`.
+    /// - [`ValidationError::SameAccount`] if both accounts are set and match.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        require_name(&self.memo, "memo")?;
+        if !self.amount.is_positive() {
+            return Err(ValidationError::NonPositiveAmount);
+        }
+        if let (Some(from), Some(to)) = (self.from_name(), self.to_name())
+            && names_match(from, to)
+        {
+            return Err(ValidationError::SameAccount);
+        }
+        Ok(())
+    }
+
+    /// Trimmed source account name, or `None` when unset or blank.
+    #[must_use]
+    pub fn from_name(&self) -> Option<&str> {
+        optional_name(self.from_account.as_deref())
+    }
+
+    /// Trimmed destination account name, or `None` when unset or blank.
+    #[must_use]
+    pub fn to_name(&self) -> Option<&str> {
+        optional_name(self.to_account.as_deref())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    //! Builders shared by unit tests across the crate.
+
+    use super::*;
+
+    pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    pub fn category(id: i64, name: &str) -> Category {
+        Category {
+            id: CategoryId(id),
+            name: name.to_owned(),
+            is_protected: name == OTHER_CATEGORY,
+        }
+    }
+
+    pub fn account(id: i64, name: &str) -> Account {
+        Account {
+            id: AccountId(id),
+            name: name.to_owned(),
+            tracked: true,
+        }
+    }
+
+    pub fn transaction(
+        id: i64,
+        date: NaiveDate,
+        memo: &str,
+        cents: i64,
+        from: &Account,
+        to: &Account,
+    ) -> Transaction {
+        Transaction {
+            id: TransactionId(id),
+            date,
+            memo: memo.to_owned(),
+            amount: Money::from_cents(cents),
+            category: category(1, OTHER_CATEGORY),
+            from: from.clone(),
+            to: to.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::date;
+    use super::*;
+
+    fn txn_draft() -> TransactionDraft {
+        TransactionDraft {
+            date: date(2026, 11, 24),
+            memo: "Nat Grid".into(),
+            amount: Money::from_cents(20_082),
+            category_id: CategoryId(1),
+            from_account: "Empower Checking".into(),
+            to_account: "Nat Grid".into(),
+        }
+    }
+
+    fn bill_draft() -> BillDraft {
+        BillDraft {
+            memo: "Spotify".into(),
+            amount: Money::from_cents(2199),
+            category_id: CategoryId(1),
+            from_account: Some("Empower Checking".into()),
+            to_account: None,
+        }
+    }
+
+    mod names_match {
+        use super::*;
+
+        #[test]
+        fn ignores_case() {
+            assert!(names_match("Ally Savings", "ally SAVINGS"));
+        }
+
+        #[test]
+        fn ignores_surrounding_whitespace() {
+            assert!(names_match("  Ally Savings", "Ally Savings  "));
+        }
+
+        #[test]
+        fn rejects_different_names() {
+            assert!(!names_match("Ally Savings", "Ally Checking"));
+        }
+    }
+
+    mod require_name {
+        use super::*;
+
+        #[test]
+        fn returns_trimmed_value() {
+            assert_eq!(require_name("  Gas ", "name"), Ok("Gas"));
+        }
+
+        #[test]
+        fn rejects_whitespace_only() {
+            assert_eq!(
+                require_name("   ", "name"),
+                Err(ValidationError::Blank("name".into()))
+            );
+        }
+    }
+
+    mod transaction_draft_validate {
+        use super::*;
+
+        #[test]
+        fn accepts_complete_draft() {
+            assert_eq!(txn_draft().validate(), Ok(()));
+        }
+
+        #[test]
+        fn rejects_zero_amount() {
+            let draft = TransactionDraft {
+                amount: Money::ZERO,
+                ..txn_draft()
+            };
+            assert_eq!(draft.validate(), Err(ValidationError::NonPositiveAmount));
+        }
+
+        #[test]
+        fn rejects_blank_from_account() {
+            let draft = TransactionDraft {
+                from_account: " ".into(),
+                ..txn_draft()
+            };
+            assert_eq!(
+                draft.validate(),
+                Err(ValidationError::Blank("from account".into()))
+            );
+        }
+
+        #[test]
+        fn rejects_blank_to_account() {
+            let draft = TransactionDraft {
+                to_account: String::new(),
+                ..txn_draft()
+            };
+            assert_eq!(
+                draft.validate(),
+                Err(ValidationError::Blank("to account".into()))
+            );
+        }
+
+        #[test]
+        fn rejects_same_account_ignoring_case() {
+            let draft = TransactionDraft {
+                to_account: "empower checking".into(),
+                ..txn_draft()
+            };
+            assert_eq!(draft.validate(), Err(ValidationError::SameAccount));
+        }
+    }
+
+    mod bill_draft_validate {
+        use super::*;
+
+        #[test]
+        fn accepts_bill_with_one_account() {
+            assert_eq!(bill_draft().validate(), Ok(()));
+        }
+
+        #[test]
+        fn rejects_blank_memo() {
+            let draft = BillDraft {
+                memo: "  ".into(),
+                ..bill_draft()
+            };
+            assert_eq!(draft.validate(), Err(ValidationError::Blank("memo".into())));
+        }
+
+        #[test]
+        fn rejects_negative_amount() {
+            let draft = BillDraft {
+                amount: Money::from_cents(-1),
+                ..bill_draft()
+            };
+            assert_eq!(draft.validate(), Err(ValidationError::NonPositiveAmount));
+        }
+
+        #[test]
+        fn rejects_matching_accounts() {
+            let draft = BillDraft {
+                to_account: Some(" EMPOWER CHECKING ".into()),
+                ..bill_draft()
+            };
+            assert_eq!(draft.validate(), Err(ValidationError::SameAccount));
+        }
+
+        #[test]
+        fn treats_blank_account_as_none() {
+            let draft = BillDraft {
+                to_account: Some("   ".into()),
+                ..bill_draft()
+            };
+            assert_eq!(draft.to_name(), None);
+        }
+    }
+}

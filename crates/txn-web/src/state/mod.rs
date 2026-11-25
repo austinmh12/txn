@@ -1,0 +1,19 @@
+//! UI state and request building, free of browser APIs so it runs in host
+//! tests (`cargo test -p txn-web`).
+
+pub mod accounts;
+pub mod api;
+pub mod bills;
+pub mod categories;
+pub mod entry;
+pub mod error;
+pub mod format;
+pub mod pages;
+pub mod rename;
+pub mod status;
+pub mod transactions;
+
+#[cfg(test)]
+mod tests {
+    pub mod fixtures;
+}

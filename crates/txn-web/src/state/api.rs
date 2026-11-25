@@ -1,0 +1,193 @@
+//! Requests to the `txn-server` JSON API, built as plain data so they can be
+//! checked in host tests. [`crate::http`] sends them from the browser.
+
+use serde::Serialize;
+use txn_core::api::{AccountUpdate, ErrorResponse, NameRequest};
+use txn_core::{AccountId, BillDraft, BillId, CategoryId, TransactionDraft, TransactionId};
+
+/// Path prefix of every API route.
+const API_BASE: &str = "/api";
+
+/// HTTP method of an [`ApiRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// `GET`
+    Get,
+    /// `POST`
+    Post,
+    /// `PUT`
+    Put,
+    /// `PATCH`
+    Patch,
+    /// `DELETE`
+    Delete,
+}
+
+/// A fully described API call: method, path and optional JSON body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiRequest {
+    /// HTTP method.
+    pub method: Method,
+    /// Absolute path, e.g. `/api/bills/7`.
+    pub path: String,
+    /// Serialized JSON body, if any.
+    pub body: Option<String>,
+}
+
+/// Why an API call failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApiError {
+    /// The server answered with an error status.
+    #[error("{message}")]
+    Server {
+        /// HTTP status code.
+        status: u16,
+        /// The server's `error` text, or a description of the status.
+        message: String,
+    },
+    /// The request never got a response.
+    #[error("could not reach the server: {0}")]
+    Network(String),
+    /// The request body could not be serialized.
+    #[error("could not encode the request: {0}")]
+    Encode(String),
+    /// The response body was not what the client expected.
+    #[error("unexpected response from the server: {0}")]
+    Decode(String),
+}
+
+impl ApiError {
+    /// Builds the error for a non-success response from its status and body
+    /// text, preferring the server's `{ "error": ... }` message.
+    pub fn from_response(status: u16, body: &str) -> Self {
+        let message = match serde_json::from_str::<ErrorResponse>(body) {
+            Ok(parsed) => parsed.error,
+            Err(_) if !body.trim().is_empty() => body.trim().to_owned(),
+            Err(_) => format!("request failed with status {status}"),
+        };
+        Self::Server { status, message }
+    }
+}
+
+impl ApiRequest {
+    fn new(method: Method, path: &str) -> Self {
+        Self {
+            method,
+            path: format!("{API_BASE}{path}"),
+            body: None,
+        }
+    }
+
+    fn with_json<T: Serialize + ?Sized>(
+        method: Method,
+        path: &str,
+        body: &T,
+    ) -> Result<Self, ApiError> {
+        let json = serde_json::to_string(body).map_err(|e| ApiError::Encode(e.to_string()))?;
+        Ok(Self {
+            body: Some(json),
+            ..Self::new(method, path)
+        })
+    }
+
+    /// `GET /api/snapshot`: every category, account, bill and transaction.
+    pub fn snapshot() -> Self {
+        Self::new(Method::Get, "/snapshot")
+    }
+
+    /// `POST /api/categories` with `{ "name": name }`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn create_category(name: &str) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/categories", &name_request(name))
+    }
+
+    /// `PUT /api/categories/{id}` with `{ "name": name }`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn rename_category(id: CategoryId, name: &str) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Put,
+            &format!("/categories/{id}"),
+            &name_request(name),
+        )
+    }
+
+    /// `DELETE /api/categories/{id}`, answered with
+    /// [`txn_core::api::DeleteCategoryResponse`].
+    pub fn delete_category(id: CategoryId) -> Self {
+        Self::new(Method::Delete, &format!("/categories/{id}"))
+    }
+
+    /// `PATCH /api/accounts/{id}` sending only the fields set in `update`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn update_account(id: AccountId, update: &AccountUpdate) -> Result<Self, ApiError> {
+        Self::with_json(Method::Patch, &format!("/accounts/{id}"), update)
+    }
+
+    /// `POST /api/bills`
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn create_bill(draft: &BillDraft) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/bills", draft)
+    }
+
+    /// `PUT /api/bills/{id}`
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn update_bill(id: BillId, draft: &BillDraft) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/bills/{id}"), draft)
+    }
+
+    /// `DELETE /api/bills/{id}`
+    pub fn delete_bill(id: BillId) -> Self {
+        Self::new(Method::Delete, &format!("/bills/{id}"))
+    }
+
+    /// `POST /api/transactions`
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn create_transaction(draft: &TransactionDraft) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/transactions", draft)
+    }
+
+    /// `PUT /api/transactions/{id}`
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn update_transaction(
+        id: TransactionId,
+        draft: &TransactionDraft,
+    ) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/transactions/{id}"), draft)
+    }
+
+    /// `DELETE /api/transactions/{id}`
+    pub fn delete_transaction(id: TransactionId) -> Self {
+        Self::new(Method::Delete, &format!("/transactions/{id}"))
+    }
+}
+
+fn name_request(name: &str) -> NameRequest {
+    NameRequest {
+        name: name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/api.rs"]
+mod tests;

@@ -1,0 +1,593 @@
+//! Application state and global key routing.
+
+use chrono::NaiveDate;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use txn_core::{BalanceSheet, Snapshot};
+
+use crate::command::{Command, Completion};
+use crate::editor::{EntryEditor, FormEditor};
+use crate::pages::accounts::AccountsPage;
+use crate::pages::bills::BillsPage;
+use crate::pages::categories::CategoriesPage;
+use crate::pages::transactions::TransactionsPage;
+use crate::reaction::{Confirm, Reaction};
+
+/// A page of the top navigation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Page {
+    /// New transaction form, balances and today's/upcoming transactions.
+    #[default]
+    Entry,
+    /// Recurring bill templates.
+    Bills,
+    /// Category list.
+    Categories,
+    /// Per-day account balance grid.
+    Accounts,
+    /// Filterable, sortable transaction table.
+    Transactions,
+}
+
+impl Page {
+    /// Every page in navigation order.
+    pub const ALL: [Self; 5] = [
+        Self::Entry,
+        Self::Bills,
+        Self::Categories,
+        Self::Accounts,
+        Self::Transactions,
+    ];
+
+    /// Navigation title.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Entry => "Entry",
+            Self::Bills => "Bills",
+            Self::Categories => "Categories",
+            Self::Accounts => "Accounts",
+            Self::Transactions => "Transactions",
+        }
+    }
+
+    /// Position in [`Page::ALL`].
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
+}
+
+/// The status line message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// Message text.
+    pub text: String,
+    /// Shown in red when `true`, green otherwise.
+    pub is_error: bool,
+}
+
+impl Status {
+    /// A success message.
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
+    }
+
+    /// An error message.
+    pub fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
+    }
+}
+
+/// Whole-application state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct App {
+    /// Visible page.
+    pub page: Page,
+    /// The current day.
+    pub today: NaiveDate,
+    /// Data loaded from the store.
+    pub data: Snapshot,
+    /// Last success or error message.
+    pub status: Option<Status>,
+    /// Pending yes/no question.
+    pub confirm: Option<Confirm>,
+    /// Entry page form.
+    pub entry: EntryEditor,
+    /// Tracked-account balances at the end of today, for the Entry page.
+    pub balances: BalanceSheet,
+    /// Bills page.
+    pub bills: BillsPage,
+    /// Categories page.
+    pub categories: CategoriesPage,
+    /// Accounts page.
+    pub accounts: AccountsPage,
+    /// Transactions page.
+    pub transactions: TransactionsPage,
+}
+
+impl App {
+    /// An empty app on the Entry page; call [`App::complete`] with a
+    /// [`Command::Reload`] result to load data.
+    pub fn new(today: NaiveDate) -> Self {
+        Self {
+            page: Page::Entry,
+            today,
+            data: Snapshot::default(),
+            status: None,
+            confirm: None,
+            entry: EntryEditor::new(today),
+            balances: Snapshot::default().balances_on(today),
+            bills: BillsPage::default(),
+            categories: CategoriesPage::default(),
+            accounts: AccountsPage::default(),
+            transactions: TransactionsPage::default(),
+        }
+    }
+
+    /// Replaces the data and recomputes everything derived from it.
+    pub fn set_data(&mut self, data: Snapshot) {
+        self.data = data;
+        self.balances = self.data.balances_on(self.today);
+        self.accounts.rebuild(&self.data, self.today);
+        self.bills.clamp(self.data.bills.len());
+        self.categories.clamp(self.data.categories.len());
+        self.transactions.clamp(&self.data);
+    }
+
+    /// Handles a key press and returns a command for the event loop, if any.
+    ///
+    /// Ctrl+C always quits; F1–F5 / Alt+1–5 switch pages; `q` quits when
+    /// the key is not used by the page (e.g. not typing in a field).
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
+        if key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(Command::Quit);
+        }
+        if self.confirm.is_some() {
+            return self.answer_confirmation(&key);
+        }
+        if let Some(page) = page_shortcut(&key) {
+            self.page = page;
+            return None;
+        }
+        let reaction = match self.page {
+            Page::Entry => match self.entry.handle_key(&key, &self.data) {
+                // There is nothing to close on the Entry page.
+                Reaction::Cancel => Reaction::Handled,
+                other => other,
+            },
+            Page::Bills => self.bills.handle_key(&key, &self.data),
+            Page::Categories => self.categories.handle_key(&key, &self.data),
+            Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
+            Page::Transactions => self.transactions.handle_key(&key, &self.data),
+        };
+        match reaction {
+            Reaction::Ignored if key.code == KeyCode::Char('q') && key.modifiers.is_empty() => {
+                Some(Command::Quit)
+            }
+            Reaction::Ignored | Reaction::Handled | Reaction::Cancel => None,
+            Reaction::Run(command) => Some(command),
+            Reaction::Confirm(confirm) => {
+                self.confirm = Some(confirm);
+                None
+            }
+            Reaction::Error(message) => {
+                self.status = Some(Status::error(message));
+                None
+            }
+        }
+    }
+
+    fn answer_confirmation(&mut self, key: &KeyEvent) -> Option<Command> {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.confirm.take().map(|c| c.command),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                self.confirm = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Applies the result of running `command`: new data and a status
+    /// message on success (closing the form that issued it), or the error.
+    pub fn complete(&mut self, command: &Command, result: Result<Completion, String>) {
+        let completion = match result {
+            Ok(completion) => completion,
+            Err(message) => {
+                self.status = Some(Status::error(message));
+                return;
+            }
+        };
+        self.set_data(completion.data);
+        if let Some(message) = completion.outcome.message() {
+            self.status = Some(Status::info(message));
+        }
+        match command {
+            Command::CreateTransaction(_) => self.entry.reset_after_save(),
+            Command::UpdateTransaction(..) => self.transactions.editor = None,
+            Command::CreateBill(_) | Command::UpdateBill(..) => self.bills.editor = None,
+            Command::CreateCategory(_) | Command::RenameCategory(..) => {
+                self.categories.prompt = None;
+            }
+            Command::RenameAccount(..) => self.accounts.prompt = None,
+            Command::Quit
+            | Command::Reload
+            | Command::DeleteTransaction(_)
+            | Command::DeleteBill(_)
+            | Command::DeleteCategory(_)
+            | Command::SetAccountTracked(..) => {}
+        }
+    }
+}
+
+/// The page selected by F1–F5 or Alt+1–5.
+fn page_shortcut(key: &KeyEvent) -> Option<Page> {
+    let index = match key.code {
+        KeyCode::F(n) => usize::from(n).checked_sub(1)?,
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
+            usize::try_from(c.to_digit(10)?.checked_sub(1)?).ok()?
+        }
+        _ => return None,
+    };
+    Page::ALL.get(index).copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use txn_core::{BillDraft, CategoryId, Money};
+
+    use super::*;
+    use crate::command::Outcome;
+    use crate::editor::{BillEditor, Field};
+    use crate::prompt::NamePrompt;
+    use crate::test_support::{alt, category, ch, ctrl, data, key, spotify, today};
+
+    fn loaded() -> App {
+        let mut app = App::new(today());
+        app.set_data(data());
+        app
+    }
+
+    fn completion() -> Completion {
+        Completion {
+            data: data(),
+            outcome: Outcome::Reloaded,
+        }
+    }
+
+    mod navigation {
+        use super::*;
+
+        #[test]
+        fn starts_on_entry_page() {
+            assert_eq!(loaded().page, Page::Entry);
+        }
+
+        #[test]
+        fn f2_opens_bills() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(2)));
+            assert_eq!(app.page, Page::Bills);
+        }
+
+        #[test]
+        fn alt_5_opens_transactions() {
+            let mut app = loaded();
+            app.handle_key(alt('5'));
+            assert_eq!(app.page, Page::Transactions);
+        }
+
+        #[test]
+        fn f6_does_nothing() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(6)));
+            assert_eq!(app.page, Page::Entry);
+        }
+
+        #[test]
+        fn key_release_is_ignored() {
+            let mut app = loaded();
+            app.handle_key(KeyEvent::new_with_kind(
+                KeyCode::F(2),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ));
+            assert_eq!(app.page, Page::Entry);
+        }
+    }
+
+    mod quitting {
+        use super::*;
+
+        #[test]
+        fn ctrl_c_quits_while_typing() {
+            assert_eq!(loaded().handle_key(ctrl('c')), Some(Command::Quit));
+        }
+
+        #[test]
+        fn q_quits_from_accounts_page() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            assert_eq!(app.handle_key(ch('q')), Some(Command::Quit));
+        }
+
+        #[test]
+        fn q_in_entry_description_is_typed() {
+            let mut app = loaded();
+            app.handle_key(ch('q'));
+            assert_eq!(app.entry.form.memo, "q");
+        }
+
+        #[test]
+        fn q_in_entry_description_does_not_quit() {
+            assert_eq!(loaded().handle_key(ch('q')), None);
+        }
+    }
+
+    mod page_reactions {
+        use super::*;
+
+        #[test]
+        fn page_error_is_shown_in_status() {
+            let mut app = loaded();
+            app.handle_key(ctrl('s'));
+            assert!(app.status.is_some_and(|s| s.is_error));
+        }
+
+        #[test]
+        fn complete_entry_form_returns_save_command() {
+            let mut app = loaded();
+            app.entry.form.amount = "5".into();
+            app.entry.form.from_account = "Empower Checking".into();
+            app.entry.form.to_account = "Nat Grid".into();
+            assert!(matches!(
+                app.handle_key(ctrl('s')),
+                Some(Command::CreateTransaction(_))
+            ));
+        }
+
+        #[test]
+        fn esc_on_entry_page_keeps_form() {
+            let mut app = loaded();
+            app.handle_key(ch('x'));
+            app.handle_key(key(KeyCode::Esc));
+            assert_eq!(app.entry.form.memo, "x");
+        }
+    }
+
+    mod confirmation {
+        use super::*;
+
+        fn confirming() -> App {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(ch('d'));
+            app
+        }
+
+        #[test]
+        fn delete_waits_for_confirmation() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            assert_eq!(app.handle_key(ch('d')), None);
+        }
+
+        #[test]
+        fn delete_opens_confirmation() {
+            assert!(confirming().confirm.is_some());
+        }
+
+        #[test]
+        fn y_runs_confirmed_command() {
+            assert_eq!(
+                confirming().handle_key(ch('y')),
+                Some(Command::DeleteBill(spotify()))
+            );
+        }
+
+        #[test]
+        fn enter_runs_confirmed_command() {
+            assert!(confirming().handle_key(key(KeyCode::Enter)).is_some());
+        }
+
+        #[test]
+        fn answering_closes_confirmation() {
+            let mut app = confirming();
+            app.handle_key(ch('y'));
+            assert_eq!(app.confirm, None);
+        }
+
+        #[test]
+        fn esc_dismisses_confirmation() {
+            let mut app = confirming();
+            app.handle_key(key(KeyCode::Esc));
+            assert_eq!(app.confirm, None);
+        }
+
+        #[test]
+        fn n_dismisses_without_command() {
+            assert_eq!(confirming().handle_key(ch('n')), None);
+        }
+
+        #[test]
+        fn q_does_not_quit_while_confirming() {
+            assert_eq!(confirming().handle_key(ch('q')), None);
+        }
+
+        #[test]
+        fn page_keys_are_blocked_while_confirming() {
+            let mut app = confirming();
+            app.handle_key(key(KeyCode::F(1)));
+            assert_eq!(app.page, Page::Bills);
+        }
+    }
+
+    mod complete {
+        use super::*;
+
+        fn draft_command() -> Command {
+            let mut app = loaded();
+            app.entry.form.amount = "5".into();
+            app.entry.form.from_account = "Empower Checking".into();
+            app.entry.form.to_account = "Nat Grid".into();
+            app.handle_key(ctrl('s')).unwrap()
+        }
+
+        #[test]
+        fn reload_loads_data_without_message() {
+            let mut app = App::new(today());
+            app.complete(&Command::Reload, Ok(completion()));
+            assert_eq!((app.data.bills.len(), app.status), (1, None));
+        }
+
+        #[test]
+        fn rebuilds_accounts_grid() {
+            let mut app = App::new(today());
+            app.complete(&Command::Reload, Ok(completion()));
+            assert_eq!(app.accounts.sheet.accounts.len(), 2);
+        }
+
+        #[test]
+        fn rebuilds_entry_balances() {
+            let mut app = App::new(today());
+            app.complete(&Command::Reload, Ok(completion()));
+            assert_eq!(app.balances.accounts.len(), 2);
+        }
+
+        #[test]
+        fn entry_balances_are_as_of_today() {
+            let mut app = App::new(today());
+            app.complete(&Command::Reload, Ok(completion()));
+            assert_eq!(
+                app.balances.rows.first().map(|r| r.total),
+                Some(Money::from_cents(-20_082))
+            );
+        }
+
+        #[test]
+        fn saved_transaction_clears_entry_form() {
+            let mut app = loaded();
+            app.entry.form.amount = "5".into();
+            app.entry.focus = Field::Save;
+            app.complete(&draft_command(), Ok(completion()));
+            assert_eq!(app.entry.form.amount, "");
+        }
+
+        #[test]
+        fn saved_transaction_shows_outcome_message() {
+            let mut app = loaded();
+            let saved = data().transactions[1].clone();
+            app.complete(
+                &draft_command(),
+                Ok(Completion {
+                    data: data(),
+                    outcome: Outcome::TransactionCreated(saved),
+                }),
+            );
+            assert_eq!(
+                app.status,
+                Some(Status::info("Saved transaction \"Nat Grid\" ($200.82)"))
+            );
+        }
+
+        #[test]
+        fn failure_shows_error() {
+            let mut app = loaded();
+            app.complete(&draft_command(), Err("database error: boom".into()));
+            assert_eq!(app.status, Some(Status::error("database error: boom")));
+        }
+
+        #[test]
+        fn failure_keeps_entry_form() {
+            let mut app = loaded();
+            app.entry.form.amount = "5".into();
+            app.complete(&draft_command(), Err("boom".into()));
+            assert_eq!(app.entry.form.amount, "5");
+        }
+
+        #[test]
+        fn updated_transaction_closes_editor() {
+            let mut app = loaded();
+            app.page = Page::Transactions;
+            app.handle_key(ch('e'));
+            let command = app.handle_key(ctrl('s')).unwrap();
+            app.complete(&command, Ok(completion()));
+            assert_eq!(app.transactions.editor, None);
+        }
+
+        #[test]
+        fn saved_bill_closes_bill_form() {
+            let mut app = loaded();
+            app.bills.editor = Some(BillEditor::new());
+            let draft = BillDraft {
+                memo: "Netflix".into(),
+                amount: Money::from_cents(1549),
+                category_id: CategoryId(1),
+                from_account: None,
+                to_account: None,
+            };
+            app.complete(&Command::CreateBill(draft), Ok(completion()));
+            assert_eq!(app.bills.editor, None);
+        }
+
+        #[test]
+        fn added_category_closes_prompt() {
+            let mut app = loaded();
+            app.categories.prompt = Some(NamePrompt::add());
+            app.complete(&Command::CreateCategory("Gas".into()), Ok(completion()));
+            assert_eq!(app.categories.prompt, None);
+        }
+
+        #[test]
+        fn failed_category_keeps_prompt() {
+            let mut app = loaded();
+            app.categories.prompt = Some(NamePrompt::add());
+            app.complete(&Command::CreateCategory("Gas".into()), Err("dup".into()));
+            assert!(app.categories.prompt.is_some());
+        }
+
+        #[test]
+        fn deleted_category_reports_moved_transactions() {
+            let mut app = loaded();
+            let groceries = category(2, "Groceries");
+            app.complete(
+                &Command::DeleteCategory(groceries.clone()),
+                Ok(Completion {
+                    data: data(),
+                    outcome: Outcome::CategoryDeleted {
+                        category: groceries,
+                        moved: 2,
+                    },
+                }),
+            );
+            assert_eq!(
+                app.status.map(|s| s.text),
+                Some("Deleted category \"Groceries\"; 2 transactions moved to \"Other\"".into())
+            );
+        }
+
+        #[test]
+        fn deletion_keeps_selection_in_range() {
+            let mut app = loaded();
+            app.transactions.selected = 2;
+            let mut fewer = data();
+            let deleted = fewer.transactions.remove(1);
+            fewer.transactions.truncate(1);
+            app.complete(
+                &Command::DeleteTransaction(deleted.clone()),
+                Ok(Completion {
+                    data: fewer,
+                    outcome: Outcome::TransactionDeleted(deleted),
+                }),
+            );
+            assert_eq!(app.transactions.selected, 0);
+        }
+    }
+}

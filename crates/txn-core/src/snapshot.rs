@@ -1,0 +1,221 @@
+//! Everything an interface loads from storage, plus the derived views the
+//! Entry page and category dialogs need.
+
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+
+use crate::balances::BalanceSheet;
+use crate::model::{Account, Bill, Category, CategoryId, Transaction};
+use crate::money::Money;
+
+/// All stored data, loaded together after every change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// Categories, alphabetical.
+    pub categories: Vec<Category>,
+    /// Accounts, alphabetical.
+    pub accounts: Vec<Account>,
+    /// Bills, alphabetical by memo.
+    pub bills: Vec<Bill>,
+    /// Transactions, newest first.
+    pub transactions: Vec<Transaction>,
+}
+
+/// How many rows refer to a category, shown when confirming its deletion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryUsage {
+    /// Transactions in the category.
+    pub transactions: usize,
+    /// Bills in the category.
+    pub bills: usize,
+}
+
+impl Snapshot {
+    /// The protected "Other" category, if loaded.
+    #[must_use]
+    pub fn other_category(&self) -> Option<&Category> {
+        self.categories.iter().find(|c| c.is_protected)
+    }
+
+    /// The category with `id`, or "Other" when `id` is `None` or unknown.
+    /// This is what a form's empty category selection saves as.
+    #[must_use]
+    pub fn category_or_other(&self, id: Option<CategoryId>) -> Option<&Category> {
+        id.and_then(|id| self.categories.iter().find(|c| c.id == id))
+            .or_else(|| self.other_category())
+    }
+
+    /// How many transactions and bills use the category.
+    #[must_use]
+    pub fn category_usage(&self, id: CategoryId) -> CategoryUsage {
+        CategoryUsage {
+            transactions: self
+                .transactions
+                .iter()
+                .filter(|t| t.category.id == id)
+                .count(),
+            bills: self.bills.iter().filter(|b| b.category.id == id).count(),
+        }
+    }
+
+    /// Transactions dated `date`, newest entry first (Entry page "Today's Transactions").
+    #[must_use]
+    pub fn transactions_on(&self, date: NaiveDate) -> Vec<&Transaction> {
+        let mut rows: Vec<&Transaction> = self
+            .transactions
+            .iter()
+            .filter(|t| t.date == date)
+            .collect();
+        rows.sort_by_key(|t| std::cmp::Reverse(t.id));
+        rows
+    }
+
+    /// Transactions dated after `today`, soonest first, then in entry order
+    /// (Entry page "Upcoming Transactions").
+    #[must_use]
+    pub fn upcoming(&self, today: NaiveDate) -> Vec<&Transaction> {
+        let mut rows: Vec<&Transaction> = self
+            .transactions
+            .iter()
+            .filter(|t| t.date > today)
+            .collect();
+        rows.sort_by_key(|t| (t.date, t.id));
+        rows
+    }
+
+    /// Tracked-account balances at the end of `date` (Entry page "Balances").
+    #[must_use]
+    pub fn balances_on(&self, date: NaiveDate) -> BalanceSheet {
+        BalanceSheet::on_date(&self.accounts, &self.transactions, date, false)
+    }
+}
+
+/// Sum of the amounts of `transactions` (panel header totals).
+#[must_use]
+pub fn total(transactions: &[&Transaction]) -> Money {
+    transactions.iter().map(|t| t.amount).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::BillId;
+    use crate::model::fixtures::{account, category, date, transaction};
+
+    fn snapshot() -> Snapshot {
+        let (a, b) = (account(1, "Checking"), account(2, "Grid"));
+        let utilities = category(2, "Utilities");
+        let t = |id, day, cents| {
+            let mut txn = transaction(id, date(2026, 11, day), "x", cents, &a, &b);
+            txn.category = utilities.clone();
+            txn
+        };
+        let transactions = vec![
+            t(5, 28, 100),
+            t(4, 26, 200),
+            t(3, 26, 300),
+            t(2, 24, 400),
+            t(1, 24, 500),
+        ];
+        let bill = Bill {
+            id: BillId(1),
+            memo: "Grid".into(),
+            amount: Money::from_cents(1),
+            category: utilities.clone(),
+            from: None,
+            to: None,
+        };
+        Snapshot {
+            categories: vec![category(1, "Other"), utilities],
+            accounts: vec![a.clone(), b.clone()],
+            bills: vec![bill],
+            transactions,
+        }
+    }
+
+    fn ids(rows: &[&Transaction]) -> Vec<i64> {
+        rows.iter().map(|t| t.id.0).collect()
+    }
+
+    #[test]
+    fn other_category_is_the_protected_one() {
+        assert_eq!(
+            snapshot().other_category().map(|c| c.id),
+            Some(CategoryId(1))
+        );
+    }
+
+    #[test]
+    fn category_or_other_finds_selected() {
+        let snap = snapshot();
+        assert_eq!(
+            snap.category_or_other(Some(CategoryId(2)))
+                .map(|c| c.name.as_str()),
+            Some("Utilities")
+        );
+    }
+
+    #[test]
+    fn category_or_other_falls_back_for_none() {
+        let snap = snapshot();
+        assert_eq!(
+            snap.category_or_other(None).map(|c| c.name.as_str()),
+            Some("Other")
+        );
+    }
+
+    #[test]
+    fn category_or_other_falls_back_for_unknown_id() {
+        let snap = snapshot();
+        assert_eq!(
+            snap.category_or_other(Some(CategoryId(99))).map(|c| c.id),
+            Some(CategoryId(1))
+        );
+    }
+
+    #[test]
+    fn category_usage_counts_transactions_and_bills() {
+        assert_eq!(
+            snapshot().category_usage(CategoryId(2)),
+            CategoryUsage {
+                transactions: 5,
+                bills: 1
+            }
+        );
+    }
+
+    #[test]
+    fn transactions_on_lists_newest_entry_first() {
+        let snap = snapshot();
+        assert_eq!(ids(&snap.transactions_on(date(2026, 11, 24))), [2, 1]);
+    }
+
+    #[test]
+    fn upcoming_excludes_today_and_lists_soonest_first() {
+        let snap = snapshot();
+        assert_eq!(ids(&snap.upcoming(date(2026, 11, 24))), [3, 4, 5]);
+    }
+
+    #[test]
+    fn total_sums_amounts() {
+        let snap = snapshot();
+        assert_eq!(
+            total(&snap.transactions_on(date(2026, 11, 26))),
+            Money::from_cents(500)
+        );
+    }
+
+    #[test]
+    fn balances_on_includes_transactions_through_date() {
+        let snap = snapshot();
+        let row = &snap.balances_on(date(2026, 11, 24)).rows[0];
+        assert_eq!(row.balances[0], Money::from_cents(-900));
+    }
+
+    #[test]
+    fn serializes_round_trip() {
+        let snap = snapshot();
+        let json = serde_json::to_string(&snap).unwrap();
+        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
+    }
+}

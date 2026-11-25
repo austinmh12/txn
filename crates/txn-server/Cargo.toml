@@ -1,0 +1,31 @@
+[package]
+name = "txn-server"
+description = "JSON HTTP API over the transaction store, used by the web interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "txn-server"
+path = "src/main.rs"
+
+[dependencies]
+txn-core = { workspace = true, features = ["db"] }
+anyhow.workspace = true
+dotenvy.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
+axum = { version = "0.8", features = ["macros"] }
+tower-http = { version = "0.7", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+sqlx.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

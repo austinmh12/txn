@@ -1,0 +1,110 @@
+//! Builders shared by the state tests.
+
+use chrono::NaiveDate;
+use txn_core::{
+    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Snapshot,
+    Transaction, TransactionId,
+};
+
+pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(y, m, d).unwrap()
+}
+
+pub fn category(id: i64, name: &str) -> Category {
+    Category {
+        id: CategoryId(id),
+        name: name.to_owned(),
+        is_protected: name == OTHER_CATEGORY,
+    }
+}
+
+pub fn account(id: i64, name: &str, tracked: bool) -> Account {
+    Account {
+        id: AccountId(id),
+        name: name.to_owned(),
+        tracked,
+    }
+}
+
+pub fn checking() -> Account {
+    account(1, "Empower Checking", true)
+}
+
+pub fn card() -> Account {
+    account(2, "Chase Credit Card", true)
+}
+
+pub fn grid() -> Account {
+    account(3, "Nat Grid", false)
+}
+
+pub fn txn(
+    id: i64,
+    date: NaiveDate,
+    memo: &str,
+    cents: i64,
+    from: &Account,
+    to: &Account,
+) -> Transaction {
+    Transaction {
+        id: TransactionId(id),
+        date,
+        memo: memo.to_owned(),
+        amount: Money::from_cents(cents),
+        category: category(1, OTHER_CATEGORY),
+        from: from.clone(),
+        to: to.clone(),
+    }
+}
+
+pub fn spotify() -> Bill {
+    Bill {
+        id: BillId(7),
+        memo: "Spotify".into(),
+        amount: Money::from_cents(2199),
+        category: category(5, "Subscription"),
+        from: Some(checking()),
+        to: None,
+    }
+}
+
+pub fn data() -> Snapshot {
+    Snapshot {
+        categories: vec![category(5, "Subscription"), category(1, OTHER_CATEGORY)],
+        accounts: vec![card(), checking(), grid()],
+        bills: vec![spotify()],
+        transactions: vec![
+            txn(
+                1,
+                date(2026, 11, 20),
+                "Paycheck",
+                100_000,
+                &grid(),
+                &checking(),
+            ),
+            txn(
+                2,
+                date(2026, 11, 24),
+                "Nat Grid",
+                20_082,
+                &checking(),
+                &grid(),
+            ),
+            txn(3, date(2026, 11, 24), "Gas", 4_000, &card(), &grid()),
+            txn(4, date(2026, 11, 30), "Rent", 50_000, &checking(), &grid()),
+            txn(
+                5,
+                date(2026, 11, 26),
+                "Spotify",
+                2_199,
+                &checking(),
+                &grid(),
+            ),
+        ],
+    }
+}
+
+/// Parses a request body for comparison with `serde_json::json!`.
+pub fn body_json(body: Option<&str>) -> serde_json::Value {
+    serde_json::from_str(body.unwrap()).unwrap()
+}

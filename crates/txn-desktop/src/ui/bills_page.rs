@@ -1,0 +1,490 @@
+//! Bills page: a table of recurring payment templates and a New/Edit form.
+
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
+};
+use txn_core::messages::confirm_delete_bill;
+use txn_core::{Bill, BillForm, BillId, CategoryId, Snapshot};
+
+use crate::command::Command;
+use crate::grid::Align;
+use crate::ui::account_input::AccountInput;
+use crate::ui::choice::{Choice, category_choices};
+use crate::ui::style::{
+    empty_note, field, header_cell, money_cell, panel, save_hint, sheet_row, text_cell,
+};
+use crate::ui::{PageEvent, row_id};
+
+type CategorySelect = SelectState<Vec<Choice<CategoryId>>>;
+
+/// The Bills page view.
+pub struct BillsPage {
+    data: Rc<Snapshot>,
+    form: BillForm,
+    editing: Option<BillId>,
+    memo: Entity<InputState>,
+    amount: Entity<InputState>,
+    category: Entity<CategorySelect>,
+    from: AccountInput,
+    to: AccountInput,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PageEvent> for BillsPage {}
+
+impl BillsPage {
+    /// Creates the page with an empty "New Bill" form.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let memo = cx.new(|cx| InputState::new(window, cx).placeholder("Memo"));
+        let amount = cx.new(|cx| InputState::new(window, cx).placeholder("0.00"));
+        let category = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let from = AccountInput::new("From account (optional)", window, cx);
+        let to = AccountInput::new("To account (optional)", window, cx);
+        let text_field = |set: fn(&mut BillForm, String)| {
+            move |this: &mut Self,
+                  input: &Entity<InputState>,
+                  event: &InputEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Self>| {
+                if matches!(event, InputEvent::Change) {
+                    set(&mut this.form, input.read(cx).value().to_string());
+                    cx.notify();
+                }
+            }
+        };
+        let subscriptions = vec![
+            cx.subscribe_in(&memo, window, text_field(|f, v| f.memo = v)),
+            cx.subscribe_in(&amount, window, Self::on_amount_event),
+            cx.subscribe_in(&from.input, window, text_field(|f, v| f.from_account = v)),
+            cx.subscribe_in(&to.input, window, text_field(|f, v| f.to_account = v)),
+            cx.subscribe_in(
+                &category,
+                window,
+                |this, _, event: &SelectEvent<Vec<Choice<CategoryId>>>, _, cx| {
+                    let SelectEvent::Confirm(value) = event;
+                    this.form.category_id = *value;
+                    cx.notify();
+                },
+            ),
+        ];
+        Self {
+            data: Rc::default(),
+            form: BillForm::default(),
+            editing: None,
+            memo,
+            amount,
+            category,
+            from,
+            to,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Shows freshly loaded data.
+    pub fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
+        self.from.set_accounts(&data.accounts, cx);
+        self.to.set_accounts(&data.accounts, cx);
+        let choices = category_choices(&data.categories);
+        self.category
+            .update(cx, |select, cx| select.set_items(choices, window, cx));
+        if let Some(id) = self.editing
+            && !data.bills.iter().any(|b| b.id == id)
+        {
+            self.editing = None;
+        }
+        self.data = data;
+        self.sync_inputs(window, cx);
+    }
+
+    /// Resets the form after a bill was saved, or after the edited bill was deleted.
+    pub fn command_succeeded(
+        &mut self,
+        command: &Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reset = match command {
+            Command::CreateBill(_) | Command::UpdateBill(..) => true,
+            Command::DeleteBill(bill) => self.editing == Some(bill.id),
+            _ => false,
+        };
+        if reset {
+            self.new_bill(window, cx);
+        }
+    }
+
+    /// The bill being edited, if any.
+    #[cfg(test)]
+    pub fn editing(&self) -> Option<BillId> {
+        self.editing
+    }
+
+    /// Loads a bill into the form for editing.
+    pub fn edit(&mut self, id: BillId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bill) = self.data.bills.iter().find(|b| b.id == id) else {
+            return;
+        };
+        self.form = BillForm::from_bill(bill);
+        self.editing = Some(id);
+        self.sync_inputs(window, cx);
+    }
+
+    /// Empties the form for a new bill.
+    pub fn new_bill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = BillForm::default();
+        self.editing = None;
+        self.sync_inputs(window, cx);
+    }
+
+    /// Validates the form and asks the app to create or update the bill.
+    pub fn save(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.form.round_amount();
+        let Some(other) = self.data.other_category().map(|c| c.id) else {
+            cx.emit(PageEvent::Error("Data is still loading; try again".into()));
+            return;
+        };
+        match self.form.to_draft(other) {
+            Ok(draft) => cx.emit(PageEvent::Run(match self.editing {
+                Some(id) => Command::UpdateBill(id, draft),
+                None => Command::CreateBill(draft),
+            })),
+            Err(error) => cx.emit(PageEvent::Error(error.to_string())),
+        }
+    }
+
+    /// Asks for confirmation before deleting a bill.
+    pub fn request_delete(&mut self, id: BillId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bill) = self.data.bills.iter().find(|b| b.id == id) else {
+            return;
+        };
+        let bill = bill.clone();
+        let description = confirm_delete_bill(&bill);
+        let page = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let page = page.clone();
+            let bill = bill.clone();
+            alert
+                .title("Delete bill")
+                .description(description.clone())
+                .show_cancel(true)
+                .ok_text("Delete")
+                .on_ok(move |_, _, cx| {
+                    let bill = bill.clone();
+                    page.update(cx, |_, cx| Self::confirm_delete(bill, cx))
+                        .is_ok()
+                })
+        });
+    }
+
+    /// Asks the app to delete the bill (after the user confirmed).
+    pub fn confirm_delete(bill: Bill, cx: &mut Context<Self>) {
+        cx.emit(PageEvent::Run(Command::DeleteBill(bill)));
+    }
+
+    fn on_amount_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                self.form.amount = input.read(cx).value().to_string();
+                cx.notify();
+            }
+            InputEvent::Blur => {
+                self.form.round_amount();
+                if input.read(cx).value() != self.form.amount.as_str() {
+                    let text = self.form.amount.clone();
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Focus => {}
+        }
+    }
+
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let memo = self.form.memo.clone();
+        let amount = self.form.amount.clone();
+        self.memo
+            .update(cx, |input, cx| input.set_value(memo, window, cx));
+        self.amount
+            .update(cx, |input, cx| input.set_value(amount, window, cx));
+        self.from.set_text(&self.form.from_account, window, cx);
+        self.to.set_text(&self.form.to_account, window, cx);
+        let selected = self.form.category_id;
+        self.category.update(cx, |select, cx| match selected {
+            Some(id) => select.set_selected_value(&id, window, cx),
+            None => select.set_selected_index(None, window, cx),
+        });
+        cx.notify();
+    }
+
+    fn render_table(&self, cx: &mut Context<Self>) -> Div {
+        let header = sheet_row(cx)
+            .child(header_cell("Memo", None, Align::Left))
+            .child(header_cell("Amount", Some(100.), Align::Right))
+            .child(header_cell("Category", Some(130.), Align::Left))
+            .child(header_cell("From", Some(160.), Align::Left))
+            .child(header_cell("To", Some(160.), Align::Left))
+            .child(header_cell("", Some(130.), Align::Left));
+        let name = |account: Option<&txn_core::Account>| {
+            account.map(|a| a.name.clone()).unwrap_or_default()
+        };
+        let rows: Vec<Div> = self
+            .data
+            .bills
+            .iter()
+            .map(|bill| {
+                let id = bill.id;
+                let selected = self.editing == Some(id);
+                sheet_row(cx)
+                    .when_selected(selected, cx)
+                    .child(text_cell(bill.memo.clone(), None, Align::Left))
+                    .child(money_cell(bill.amount, Some(100.), false))
+                    .child(text_cell(
+                        bill.category.name.clone(),
+                        Some(130.),
+                        Align::Left,
+                    ))
+                    .child(text_cell(name(bill.from.as_ref()), Some(160.), Align::Left))
+                    .child(text_cell(name(bill.to.as_ref()), Some(160.), Align::Left))
+                    .child(
+                        h_flex()
+                            .w(px(130.))
+                            .gap_1()
+                            .px_1()
+                            .child(
+                                Button::new(row_id("edit-bill", id))
+                                    .label("Edit")
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit(id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(row_id("delete-bill", id))
+                                    .label("Delete")
+                                    .xsmall()
+                                    .danger()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.request_delete(id, window, cx);
+                                    })),
+                            ),
+                    )
+            })
+            .collect();
+        let body = if rows.is_empty() {
+            v_flex().child(empty_note("No bills yet", cx))
+        } else {
+            v_flex().children(rows)
+        };
+        panel("Bills", cx).flex_1().h_full().child(header).child(
+            div()
+                .id("bills-rows")
+                .flex_1()
+                .min_h_0()
+                .child(body)
+                .overflow_y_scrollbar(),
+        )
+    }
+
+    fn render_form(&self, cx: &mut Context<Self>) -> Div {
+        let title = if self.editing.is_some() {
+            "Edit Bill"
+        } else {
+            "New Bill"
+        };
+        let hint = self.form.save_hint();
+        panel(title, cx).w(px(320.)).child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(field("Memo", Input::new(&self.memo)))
+                .child(field("Amount", Input::new(&self.amount)))
+                .child(field(
+                    "Category",
+                    Select::new(&self.category)
+                        .placeholder(SharedString::from("Other"))
+                        .cleanable(true),
+                ))
+                .child(field("From", self.from.element()))
+                .child(field("To", self.to.element()))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("save-bill")
+                                .primary()
+                                .label("Save")
+                                .disabled(hint.is_some())
+                                .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                        )
+                        .child(
+                            Button::new("new-bill")
+                                .label(if self.editing.is_some() {
+                                    "Cancel"
+                                } else {
+                                    "Clear"
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.new_bill(window, cx)),
+                                ),
+                        ),
+                )
+                .children(save_hint(hint, cx)),
+        )
+    }
+}
+
+/// Highlights the row being edited.
+trait SelectedRow {
+    fn when_selected(self, selected: bool, cx: &App) -> Self;
+}
+
+impl SelectedRow for Div {
+    fn when_selected(self, selected: bool, cx: &App) -> Self {
+        if selected {
+            self.bg(cx.theme().table_active)
+        } else {
+            self
+        }
+    }
+}
+
+impl Render for BillsPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .size_full()
+            .items_start()
+            .gap_3()
+            .p_3()
+            .child(self.render_table(cx))
+            .child(self.render_form(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use txn_core::Money;
+
+    use super::*;
+    use crate::fixtures::{category, spotify_bill};
+
+    fn data() -> Rc<Snapshot> {
+        Rc::new(Snapshot {
+            categories: vec![category(1, "Other"), category(5, "Subscription")],
+            bills: vec![spotify_bill()],
+            ..Snapshot::default()
+        })
+    }
+
+    fn mount(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<BillsPage>,
+        Rc<RefCell<Vec<PageEvent>>>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (page, cx) = cx.add_window_view(BillsPage::new);
+        page.update_in(cx, |page, window, cx| page.set_data(data(), window, cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&page, move |_, event: &PageEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        (page, events, cx)
+    }
+
+    #[gpui_kit::test]
+    fn edit_loads_the_bill_into_the_inputs(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| page.edit(BillId(7), window, cx));
+        let amount = page.read_with(cx, |page, cx| page.amount.read(cx).value().to_string());
+        assert_eq!(amount, "21.99");
+    }
+
+    #[gpui_kit::test]
+    fn save_while_editing_emits_update(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.edit(BillId(7), window, cx);
+            page.save(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::UpdateBill(BillId(7), draft))] if draft.amount == Money::from_cents(2199)
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn save_without_editing_emits_create(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.form.memo = "Rent".into();
+            page.form.amount = "1500".into();
+            page.save(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::CreateBill(draft))] if draft.category_id == CategoryId(1)
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn successful_update_resets_to_new_bill(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.edit(BillId(7), window, cx);
+            page.save(window, cx);
+        });
+        let command = Command::UpdateBill(
+            BillId(7),
+            page.read_with(cx, |page, _| page.form.to_draft(CategoryId(1)).unwrap()),
+        );
+        page.update_in(cx, |page, window, cx| {
+            page.command_succeeded(&command, window, cx);
+        });
+        assert_eq!(page.read_with(cx, |page, _| page.editing()), None);
+    }
+
+    #[gpui_kit::test]
+    fn confirm_delete_emits_delete_with_the_bill(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        page.update_in(cx, |_, _, cx| {
+            BillsPage::confirm_delete(spotify_bill(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::DeleteBill(spotify_bill()))]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn save_hint_lists_missing_memo_and_amount(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        let hint = page.read_with(cx, |page, _| page.form.save_hint());
+        assert_eq!(hint.as_deref(), Some("Fill in memo and amount to save"));
+    }
+}

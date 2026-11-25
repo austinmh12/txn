@@ -1,0 +1,34 @@
+//! gpui views. Pages hold their state in plain structs from `txn-core` and
+//! this crate, and ask the app root to change data by emitting [`PageEvent`]s.
+
+pub mod account_input;
+pub mod accounts_page;
+pub mod app;
+pub mod bills_page;
+pub mod categories_page;
+pub mod choice;
+pub mod entry_page;
+pub mod style;
+pub mod table;
+pub mod transaction_form;
+pub mod transactions_page;
+
+use std::fmt::Display;
+
+use gpui_kit::SharedString;
+
+use crate::command::Command;
+
+/// A unique element id for a per-row control, e.g. `edit-bill-7`.
+pub fn row_id(prefix: &str, id: impl Display) -> SharedString {
+    SharedString::from(format!("{prefix}-{id}"))
+}
+
+/// What a page asks of the app root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageEvent {
+    /// Run a database change, then reload.
+    Run(Command),
+    /// Show an error in the status bar without touching the database.
+    Error(String),
+}

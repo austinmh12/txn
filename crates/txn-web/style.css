@@ -1,0 +1,344 @@
+/* Spreadsheet-like look inspired by the Google Sheet the app replaces. */
+
+:root {
+  --border: #c0c0c0;
+  --header: #efefef;
+  --neg: #e99a9a;
+  --pos: #b7e1cd;
+  --accent: #1a73e8;
+  --danger: #c5221f;
+  --text: #202124;
+  --muted: #5f6368;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 13px;
+  color: var(--text);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: #f8f9fa;
+}
+
+/* ---- navigation and status ------------------------------------------ */
+
+nav {
+  display: flex;
+  gap: 2px;
+  padding: 6px 12px 0;
+  background: var(--header);
+  border-bottom: 1px solid var(--border);
+}
+
+nav button {
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  background: #e2e2e2;
+  padding: 6px 16px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+nav button.active {
+  background: #fff;
+  position: relative;
+  top: 1px;
+}
+
+.status {
+  min-height: 26px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border);
+  background: #fff;
+}
+
+.status.ok {
+  background: #e6f4ea;
+  color: #137333;
+}
+
+.status.err {
+  background: #fce8e6;
+  color: var(--danger);
+}
+
+main {
+  padding: 12px;
+}
+
+/* ---- layout ----------------------------------------------------------- */
+
+.entry-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 340px) minmax(220px, 280px) 1fr;
+  gap: 12px;
+  align-items: start;
+}
+
+.split {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.narrow {
+  max-width: 480px;
+}
+
+.scroll {
+  overflow: auto;
+  max-height: calc(100vh - 120px);
+}
+
+.panel {
+  background: #fff;
+  border: 1px solid var(--border);
+  padding: 8px;
+}
+
+.panel h2 {
+  margin: -8px -8px 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  background: var(--header);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.panel h2 .sum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- tables ----------------------------------------------------------- */
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+table.sheet th,
+table.sheet td {
+  border: 1px solid var(--border);
+  padding: 3px 6px;
+  white-space: nowrap;
+}
+
+table.sheet th {
+  background: var(--header);
+  font-weight: bold;
+  text-align: left;
+  position: sticky;
+  top: 0;
+}
+
+table.sheet tr.total td {
+  font-weight: bold;
+  border-top: 2px solid #888;
+}
+
+table.sheet tr.selected td {
+  background: #e8f0fe;
+}
+
+table.sheet tr.today td:first-child {
+  font-weight: bold;
+}
+
+table.sheet tr.locked td {
+  color: var(--muted);
+}
+
+table.grid th.untracked {
+  color: var(--muted);
+  font-style: italic;
+}
+
+th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+
+th.sortable:hover {
+  background: #e2e2e2;
+}
+
+td.money,
+input.money {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+td.neg {
+  background: var(--neg);
+}
+
+td.pos {
+  background: var(--pos);
+}
+
+td.empty {
+  color: var(--muted);
+  text-align: center;
+  font-style: italic;
+}
+
+td.actions {
+  text-align: right;
+}
+
+td.center {
+  text-align: center;
+}
+
+.lock {
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* ---- forms ------------------------------------------------------------ */
+
+table.form th {
+  text-align: right;
+  font-weight: bold;
+  padding: 4px 8px 4px 0;
+  width: 1%;
+  white-space: nowrap;
+}
+
+table.form td {
+  padding: 3px 0;
+}
+
+table.form input,
+table.form select {
+  width: 100%;
+}
+
+input,
+select {
+  font: inherit;
+  padding: 3px 5px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+}
+
+input:focus,
+select:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+button {
+  font: inherit;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: #fff;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #f1f3f4;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: bold;
+}
+
+button.primary:hover:not(:disabled) {
+  background: #1765cc;
+}
+
+button.danger {
+  color: var(--danger);
+}
+
+td.actions button + button {
+  margin-left: 4px;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.buttons .hint {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+form.inline {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+form.inline input {
+  flex: 1;
+}
+
+table.sheet form.inline {
+  margin: 0;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.filters input[type='search'] {
+  min-width: 200px;
+}
+
+.filters .count {
+  margin-left: auto;
+  color: var(--muted);
+}
+
+label.toggle {
+  font-weight: normal;
+  cursor: pointer;
+}
+
+@media (max-width: 1000px) {
+  .entry-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .split {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
