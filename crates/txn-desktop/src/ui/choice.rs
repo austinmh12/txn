@@ -1,8 +1,10 @@
 //! Items for gpui-component `Select` dropdowns.
 
+use std::ops::RangeInclusive;
+
 use gpui_kit::SharedString;
 use gpui_kit::component::select::SelectItem;
-use txn_core::{Account, AccountId, Category, CategoryId};
+use txn_core::{Account, AccountId, Category, CategoryId, MONTH_NAMES};
 
 /// A dropdown entry: the value it selects and the text shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +49,27 @@ pub fn account_choices(accounts: &[Account]) -> Vec<Choice<AccountId>> {
         .collect()
 }
 
+/// January to December, valued by month number (1 = January).
+pub fn month_choices() -> Vec<Choice<u32>> {
+    (1..)
+        .zip(MONTH_NAMES)
+        .map(|(value, name)| Choice {
+            value,
+            title: name.into(),
+        })
+        .collect()
+}
+
+/// One entry per year in `years`, oldest first.
+pub fn year_choices(years: RangeInclusive<i32>) -> Vec<Choice<i32>> {
+    years
+        .map(|year| Choice {
+            value: year,
+            title: year.to_string().into(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +86,33 @@ mod tests {
     fn account_choices_select_account_ids() {
         let choices = account_choices(&[account(3, "Chase", true)]);
         assert_eq!(choices[0].value, AccountId(3));
+    }
+
+    #[test]
+    fn month_choices_run_january_to_december() {
+        let choices = month_choices();
+        let ends = (choices.first().cloned(), choices.last().cloned());
+        assert_eq!(
+            ends,
+            (
+                Some(Choice {
+                    value: 1,
+                    title: "January".into()
+                }),
+                Some(Choice {
+                    value: 12,
+                    title: "December".into()
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn year_choices_list_every_year_in_range() {
+        let titles: Vec<String> = year_choices(2024..=2026)
+            .iter()
+            .map(|c| c.title.to_string())
+            .collect();
+        assert_eq!(titles, ["2024", "2025", "2026"]);
     }
 }

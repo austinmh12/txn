@@ -9,14 +9,17 @@ use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::accounts::AccountsPage;
 use crate::pages::bills::BillsPage;
 use crate::pages::categories::CategoriesPage;
+use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
 
 /// A page of the top navigation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
-    /// New transaction form, balances and today's/upcoming transactions.
+    /// Start and end balances of a chosen month; shown on launch.
     #[default]
+    Summary,
+    /// New transaction form, balances and today's/upcoming transactions.
     Entry,
     /// Recurring bill templates.
     Bills,
@@ -30,7 +33,8 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Summary,
         Self::Entry,
         Self::Bills,
         Self::Categories,
@@ -41,6 +45,7 @@ impl Page {
     /// Navigation title.
     pub const fn title(self) -> &'static str {
         match self {
+            Self::Summary => "Summary",
             Self::Entry => "Entry",
             Self::Bills => "Bills",
             Self::Categories => "Categories",
@@ -95,6 +100,8 @@ pub struct App {
     pub status: Option<Status>,
     /// Pending yes/no question.
     pub confirm: Option<Confirm>,
+    /// Summary page.
+    pub summary: SummaryPage,
     /// Entry page form.
     pub entry: EntryEditor,
     /// Tracked-account balances at the end of today, for the Entry page.
@@ -110,15 +117,16 @@ pub struct App {
 }
 
 impl App {
-    /// An empty app on the Entry page; call [`App::complete`] with a
+    /// An empty app on the Summary page; call [`App::complete`] with a
     /// [`Command::Reload`] result to load data.
     pub fn new(today: NaiveDate) -> Self {
         Self {
-            page: Page::Entry,
+            page: Page::Summary,
             today,
             data: Snapshot::default(),
             status: None,
             confirm: None,
+            summary: SummaryPage::new(today),
             entry: EntryEditor::new(today),
             balances: Snapshot::default().balances_on(today),
             bills: BillsPage::default(),
@@ -140,7 +148,7 @@ impl App {
 
     /// Handles a key press and returns a command for the event loop, if any.
     ///
-    /// Ctrl+C always quits; F1–F5 / Alt+1–5 switch pages; `q` quits when
+    /// Ctrl+C always quits; F1–F6 / Alt+1–6 switch pages; `q` quits when
     /// the key is not used by the page (e.g. not typing in a field).
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         if key.kind == KeyEventKind::Release {
@@ -157,6 +165,7 @@ impl App {
             return None;
         }
         let reaction = match self.page {
+            Page::Summary => self.summary.handle_key(&key, self.today),
             Page::Entry => match self.entry.handle_key(&key, &self.data) {
                 // There is nothing to close on the Entry page.
                 Reaction::Cancel => Reaction::Handled,
@@ -227,7 +236,7 @@ impl App {
     }
 }
 
-/// The page selected by F1–F5 or Alt+1–5.
+/// The page selected by F1–F6 or Alt+1–6.
 fn page_shortcut(key: &KeyEvent) -> Option<Page> {
     let index = match key.code {
         KeyCode::F(n) => usize::from(n).checked_sub(1)?,
@@ -249,9 +258,11 @@ mod tests {
     use crate::prompt::NamePrompt;
     use crate::test_support::{alt, category, ch, ctrl, data, key, spotify, today};
 
+    /// Loaded data, on the Entry page where most key tests start.
     fn loaded() -> App {
         let mut app = App::new(today());
         app.set_data(data());
+        app.page = Page::Entry;
         app
     }
 
@@ -266,29 +277,59 @@ mod tests {
         use super::*;
 
         #[test]
-        fn starts_on_entry_page() {
-            assert_eq!(loaded().page, Page::Entry);
+        fn starts_on_summary_page() {
+            assert_eq!(App::new(today()).page, Page::Summary);
         }
 
         #[test]
-        fn f2_opens_bills() {
+        fn summary_is_the_first_page() {
+            assert_eq!(Page::ALL[0], Page::Summary);
+        }
+
+        #[test]
+        fn f1_opens_summary() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(2)));
+            app.handle_key(key(KeyCode::F(1)));
+            assert_eq!(app.page, Page::Summary);
+        }
+
+        #[test]
+        fn f3_opens_bills() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(3)));
             assert_eq!(app.page, Page::Bills);
         }
 
         #[test]
-        fn alt_5_opens_transactions() {
+        fn alt_6_opens_transactions() {
             let mut app = loaded();
-            app.handle_key(alt('5'));
+            app.handle_key(alt('6'));
             assert_eq!(app.page, Page::Transactions);
         }
 
         #[test]
-        fn f6_does_nothing() {
+        fn f7_does_nothing() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(6)));
+            app.handle_key(key(KeyCode::F(7)));
             assert_eq!(app.page, Page::Entry);
+        }
+
+        #[test]
+        fn arrows_on_summary_change_month() {
+            let mut app = loaded();
+            app.page = Page::Summary;
+            app.handle_key(key(KeyCode::Left));
+            assert_eq!(app.summary.month.number(), 10);
+        }
+
+        #[test]
+        fn bad_typed_month_is_shown_in_status() {
+            let mut app = loaded();
+            app.page = Page::Summary;
+            app.handle_key(ch('g'));
+            app.handle_key(ch('x'));
+            app.handle_key(key(KeyCode::Enter));
+            assert!(app.status.is_some_and(|s| s.is_error));
         }
 
         #[test]
@@ -309,6 +350,13 @@ mod tests {
         #[test]
         fn ctrl_c_quits_while_typing() {
             assert_eq!(loaded().handle_key(ctrl('c')), Some(Command::Quit));
+        }
+
+        #[test]
+        fn q_quits_from_summary_page() {
+            let mut app = loaded();
+            app.page = Page::Summary;
+            assert_eq!(app.handle_key(ch('q')), Some(Command::Quit));
         }
 
         #[test]

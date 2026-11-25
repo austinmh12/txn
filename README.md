@@ -51,3 +51,4 @@ cargo clippy -p txn-web --target wasm32-unknown-unknown -- -D warnings
 - Typing a memo that matches a bill fills in the bill's amount, category and accounts.
 - "Other" is built in and can't be renamed or deleted. Deleting a category moves its transactions and bills to "Other".
 - Accounts marked untracked (e.g. payees) are left out of the balance totals.
+- Every interface opens on the Summary page: each tracked account's balance at the start of the chosen month (end of the previous day) and at the end of its last day. End balances are green when up, red when down and yellow when unchanged. Future months include scheduled transactions. Pick the month with ◀/▶, the month/year picker or "This month" (terminal: ←→ month, ↑↓ year, `t` this month, `g` type a month).

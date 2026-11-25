@@ -13,6 +13,16 @@ pub fn money_class(amount: Money) -> &'static str {
     }
 }
 
+/// CSS class colouring a month-end balance by how it moved: `"pos"` (green,
+/// up), `"neg"` (red, down) or `"flat"` (yellow, unchanged).
+pub fn change_class(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Positive => "pos",
+        Tone::Negative => "neg",
+        Tone::Zero => "flat",
+    }
+}
+
 /// A date as the value of an `<input type="date">`, e.g. `2026-11-24`.
 pub fn date_input_value(date: NaiveDate) -> String {
     date.format("%Y-%m-%d").to_string()

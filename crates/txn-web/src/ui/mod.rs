@@ -6,6 +6,7 @@ pub mod app;
 pub mod bills;
 pub mod categories;
 pub mod entry;
+pub mod summary;
 pub mod transactions;
 pub mod widgets;
 

@@ -3,6 +3,7 @@
 pub mod accounts;
 pub mod bills;
 pub mod categories;
+pub mod summary;
 pub mod transactions;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};

@@ -12,6 +12,7 @@ use super::accounts::AccountsPage;
 use super::bills::BillsPage;
 use super::categories::CategoriesPage;
 use super::entry::EntryPage;
+use super::summary::SummaryPage;
 use super::transactions::TransactionsPage;
 use crate::http;
 use crate::state::pages::Page;
@@ -67,6 +68,7 @@ pub fn App() -> Html {
         None => html! { <div class="status">{ "\u{a0}" }</div> },
     };
     let body = match *page {
+        Page::Summary => html! { <SummaryPage ctx={ctx} /> },
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
         Page::Bills => html! { <BillsPage ctx={ctx} /> },
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },

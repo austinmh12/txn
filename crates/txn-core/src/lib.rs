@@ -9,6 +9,7 @@
 //! - [`matching`]: case-insensitive lookup and autocomplete.
 //! - [`table`]: sorting and filtering of the transactions table.
 //! - [`balances`]: running per-day account balances.
+//! - [`summary`]: start/end balances of a month (Summary page) and [`Month`].
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`dates`]: date parsing and display.
@@ -30,6 +31,7 @@ pub mod money;
 pub mod snapshot;
 #[cfg(feature = "db")]
 pub mod store;
+pub mod summary;
 pub mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -46,4 +48,5 @@ pub use money::{Money, ParseMoneyError, Tone};
 pub use snapshot::{CategoryUsage, Snapshot, total};
 #[cfg(feature = "db")]
 pub use store::{Store, StoreError};
+pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{SortColumn, SortDirection, TransactionFilter, TransactionView};

@@ -44,3 +44,24 @@ mod parse_id {
         assert_eq!(parse_id(""), None);
     }
 }
+
+mod change_class {
+    use txn_core::Tone;
+
+    use super::*;
+
+    #[test]
+    fn rise_is_pos() {
+        assert_eq!(change_class(Tone::Positive), "pos");
+    }
+
+    #[test]
+    fn fall_is_neg() {
+        assert_eq!(change_class(Tone::Negative), "neg");
+    }
+
+    #[test]
+    fn unchanged_is_flat() {
+        assert_eq!(change_class(Tone::Zero), "flat");
+    }
+}

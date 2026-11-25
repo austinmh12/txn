@@ -3,8 +3,10 @@
 /// A top-level page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
-    /// New-transaction form with balances and today's/upcoming transactions.
+    /// Start and end balances of a chosen month; shown on load.
     #[default]
+    Summary,
+    /// New-transaction form with balances and today's/upcoming transactions.
     Entry,
     /// Recurring bill templates.
     Bills,
@@ -18,7 +20,8 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Summary,
         Self::Entry,
         Self::Bills,
         Self::Categories,
@@ -29,6 +32,7 @@ impl Page {
     /// Navigation label.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Summary => "Summary",
             Self::Entry => "Entry",
             Self::Bills => "Bills",
             Self::Categories => "Categories",

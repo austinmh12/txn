@@ -14,6 +14,8 @@ use crate::grid::Align;
 const POSITIVE_BG: u32 = 0x00b7_e1cd;
 /// Background of negative amounts, matching the Google Sheet.
 const NEGATIVE_BG: u32 = 0x00e9_9a9a;
+/// Background of a month-end balance that did not change, matching the Google Sheet.
+const UNCHANGED_BG: u32 = 0x00fc_e8b2;
 /// Grey of header cells.
 const HEADER_BG: u32 = 0x00ef_efef;
 /// Text drawn on the light red/green/grey sheet backgrounds.
@@ -26,6 +28,24 @@ pub fn tone_background(tone: Tone) -> Option<Rgba> {
         Tone::Negative => Some(rgb(NEGATIVE_BG)),
         Tone::Zero => None,
     }
+}
+
+/// Background of a month-end balance by how it moved: green up, red down,
+/// yellow unchanged.
+pub fn change_background(tone: Tone) -> Rgba {
+    match tone {
+        Tone::Positive => rgb(POSITIVE_BG),
+        Tone::Negative => rgb(NEGATIVE_BG),
+        Tone::Zero => rgb(UNCHANGED_BG),
+    }
+}
+
+/// A money cell coloured by [`change_background`] of `tone`.
+pub fn change_cell(amount: Money, tone: Tone, width: Option<f32>) -> Div {
+    cell_base(width, Align::Right)
+        .bg(change_background(tone))
+        .text_color(rgb(SHEET_TEXT))
+        .child(amount.to_string())
 }
 
 /// Thin cell border colour from the theme.
@@ -136,4 +156,34 @@ pub fn empty_note(text: &'static str, cx: &App) -> Div {
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod change_background {
+        use super::*;
+
+        #[test]
+        fn unchanged_is_yellow() {
+            assert_eq!(change_background(Tone::Zero), rgb(UNCHANGED_BG));
+        }
+
+        #[test]
+        fn rise_matches_positive_money_colour() {
+            assert_eq!(
+                Some(change_background(Tone::Positive)),
+                tone_background(Tone::Positive)
+            );
+        }
+
+        #[test]
+        fn fall_matches_negative_money_colour() {
+            assert_eq!(
+                Some(change_background(Tone::Negative)),
+                tone_background(Tone::Negative)
+            );
+        }
+    }
 }

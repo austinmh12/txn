@@ -11,6 +11,7 @@ pub mod format;
 pub mod pages;
 pub mod rename;
 pub mod status;
+pub mod summary;
 pub mod transactions;
 
 #[cfg(test)]

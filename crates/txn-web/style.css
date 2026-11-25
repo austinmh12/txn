@@ -5,6 +5,7 @@
   --header: #efefef;
   --neg: #e99a9a;
   --pos: #b7e1cd;
+  --flat: #fce8b2;
   --accent: #1a73e8;
   --danger: #c5221f;
   --text: #202124;
@@ -193,6 +194,31 @@ td.neg {
 
 td.pos {
   background: var(--pos);
+}
+
+td.flat {
+  background: var(--flat);
+}
+
+th.money {
+  text-align: right;
+}
+
+/* ---- summary ---------------------------------------------------------- */
+
+.summary {
+  max-width: 520px;
+}
+
+.month-picker {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.month-picker input {
+  width: 160px;
 }
 
 td.empty {

@@ -9,6 +9,7 @@ pub mod choice;
 pub mod entry_page;
 pub mod name_input;
 pub mod style;
+pub mod summary_page;
 pub mod table;
 pub mod transaction_form;
 pub mod transactions_page;

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::balances::BalanceSheet;
 use crate::model::{Account, Bill, Category, CategoryId, Transaction};
 use crate::money::Money;
+use crate::summary::{Month, MonthSummary};
 
 /// All stored data, loaded together after every change.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,13 @@ impl Snapshot {
     #[must_use]
     pub fn balances_on(&self, date: NaiveDate) -> BalanceSheet {
         BalanceSheet::on_date(&self.accounts, &self.transactions, date, false)
+    }
+
+    /// Start and end balances of every tracked account over `month`
+    /// (Summary page).
+    #[must_use]
+    pub fn month_summary(&self, month: Month) -> MonthSummary {
+        MonthSummary::build(&self.accounts, &self.transactions, month)
     }
 }
 
@@ -210,6 +218,12 @@ mod tests {
         let snap = snapshot();
         let row = &snap.balances_on(date(2026, 11, 24)).rows[0];
         assert_eq!(row.balances[0], Money::from_cents(-900));
+    }
+
+    #[test]
+    fn month_summary_covers_tracked_accounts_for_the_month() {
+        let summary = snapshot().month_summary(Month::containing(date(2026, 11, 1)));
+        assert_eq!(summary.lines[0].movement.end, Money::from_cents(-1_500));
     }
 
     #[test]

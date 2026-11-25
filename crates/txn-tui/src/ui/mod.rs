@@ -5,6 +5,7 @@ mod bills;
 mod categories;
 mod entry;
 mod form;
+mod summary;
 mod transactions;
 
 use ratatui::Frame;
@@ -43,6 +44,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     frame.render_widget(tabs, nav);
 
     match app.page {
+        Page::Summary => summary::render(app, frame, body),
         Page::Entry => entry::render(app, frame, body),
         Page::Bills => bills::render(app, frame, body),
         Page::Categories => categories::render(app, frame, body),
@@ -63,7 +65,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     frame.render_widget(Paragraph::new(status_line), status);
 
-    let hints = format!("F1-F5/Alt+1-5 pages · {}", hints(app));
+    let hints = format!("F1-F6/Alt+1-6 pages · {}", hints(app));
     frame.render_widget(
         Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
         footer,
@@ -82,6 +84,8 @@ fn hints(app: &App) -> &'static str {
         return "y/Enter yes · n/Esc no";
     }
     match app.page {
+        Page::Summary if app.summary.prompt.is_some() => "Enter go · Esc cancel",
+        Page::Summary => "←→ month · ↑↓ year · t this month · g go to month · q quit",
         Page::Entry => match app.entry.focus {
             Field::Date => "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save",
             Field::Category | Field::From | Field::To => {
@@ -120,6 +124,17 @@ pub fn money_style(amount: Money) -> Style {
         Tone::Positive => Style::new().fg(Color::Green),
         Tone::Zero => Style::new(),
     }
+}
+
+/// Highlight of a month-end balance by how it moved, as in the spreadsheet:
+/// green up, red down, yellow unchanged.
+pub fn change_style(tone: Tone) -> Style {
+    let bg = match tone {
+        Tone::Positive => Color::Green,
+        Tone::Negative => Color::Red,
+        Tone::Zero => Color::Yellow,
+    };
+    Style::new().bg(bg).fg(Color::Black)
 }
 
 /// A right-aligned, coloured amount cell.
@@ -225,9 +240,11 @@ mod tests {
     use crate::test_support::{ch, data, key, today};
     use ratatui::crossterm::event::KeyCode;
 
+    /// Loaded data, on the Entry page where most render tests start.
     fn loaded() -> App {
         let mut app = App::new(today());
         app.set_data(data());
+        app.page = Page::Entry;
         app
     }
 
@@ -283,7 +300,7 @@ mod tests {
 
         #[test]
         fn footer_shows_page_shortcuts() {
-            assert!(screen(&draw(&loaded())).contains("F1-F5"));
+            assert!(screen(&draw(&loaded())).contains("F1-F6"));
         }
 
         #[test]
@@ -306,6 +323,80 @@ mod tests {
             app.page = Page::Bills;
             app.handle_key(ch('d'));
             assert!(screen(&draw(&app)).contains("Delete bill \"Spotify\"?"));
+        }
+    }
+
+    mod summary {
+        use super::*;
+
+        fn on_page() -> App {
+            let mut app = loaded();
+            app.page = Page::Summary;
+            app
+        }
+
+        fn bg_at(buffer: &Buffer, needle: &str) -> Option<Color> {
+            buffer[find(buffer, needle)].bg.into()
+        }
+
+        #[test]
+        fn is_shown_on_launch() {
+            let mut app = App::new(today());
+            app.set_data(data());
+            assert!(screen(&draw(&app)).contains("◀ November 2026 ▶"));
+        }
+
+        #[test]
+        fn has_account_start_and_end_columns() {
+            let screen = screen(&draw(&on_page()));
+            assert!(
+                screen.contains("Account") && screen.contains("Start") && screen.contains("End")
+            );
+        }
+
+        #[test]
+        fn lists_tracked_accounts_only() {
+            let screen = screen(&draw(&on_page()));
+            assert!(screen.contains("Ally Savings") && !screen.contains("Nat Grid"));
+        }
+
+        #[test]
+        fn rising_end_balance_is_green() {
+            assert_eq!(bg_at(&draw(&on_page()), "$799.18"), Some(Color::Green));
+        }
+
+        #[test]
+        fn falling_end_balance_is_red() {
+            assert_eq!(bg_at(&draw(&on_page()), "-$1,000.00"), Some(Color::Red));
+        }
+
+        #[test]
+        fn unchanged_end_balance_is_yellow() {
+            assert_eq!(change_style(Tone::Zero).bg, Some(Color::Yellow));
+        }
+
+        #[test]
+        fn total_row_sums_end_balances() {
+            assert!(screen(&draw(&on_page())).contains("-$200.82"));
+        }
+
+        #[test]
+        fn right_arrow_shows_next_month() {
+            let mut app = on_page();
+            app.handle_key(key(KeyCode::Right));
+            assert!(screen(&draw(&app)).contains("December 2026"));
+        }
+
+        #[test]
+        fn go_to_month_prompt_is_shown() {
+            let mut app = on_page();
+            app.handle_key(ch('g'));
+            assert!(screen(&draw(&app)).contains("Go to Month"));
+        }
+
+        #[test]
+        fn footer_explains_month_keys() {
+            assert!(screen(&draw(&on_page())).contains("←→ month · ↑↓ year"));
         }
     }
 
