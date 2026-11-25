@@ -1,10 +1,9 @@
 //! State of the Bills page's New/Edit form.
 
-use txn_core::{Bill, BillForm, BillId, CategoryId, messages};
+use txn_core::{Bill, BillForm, BillId, messages};
 
 use super::api::ApiRequest;
 use super::error::UiError;
-use super::format::parse_id;
 
 /// A change to one field of the bill form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +14,8 @@ pub enum BillAction {
     Amount(String),
     /// The amount field lost focus: round to two decimals.
     RoundAmount,
-    /// New category `<select>` value (empty for "Other").
+    /// New category text; blank saves as "Other" and an unknown name
+    /// creates the category on save.
     Category(String),
     /// New From account text (may be blank).
     From(String),
@@ -57,20 +57,21 @@ impl BillEditor {
             BillAction::Memo(memo) => form.memo = memo,
             BillAction::Amount(amount) => form.amount = amount,
             BillAction::RoundAmount => form.round_amount(),
-            BillAction::Category(value) => form.category_id = parse_id(&value).map(CategoryId),
+            BillAction::Category(name) => form.category = name,
             BillAction::From(name) => form.from_account = name,
             BillAction::To(name) => form.to_account = name,
         }
     }
 
-    /// The POST (new) or PUT (edit) request saving the form.
+    /// The POST (new) or PUT (edit) request saving the form. The server
+    /// saves a blank category as "Other" and creates unknown ones.
     ///
     /// # Errors
     ///
     /// [`UiError::Form`] if the form is invalid, [`UiError::Api`] if the
     /// request cannot be encoded.
-    pub fn save_request(&self, fallback_category: CategoryId) -> Result<ApiRequest, UiError> {
-        let draft = self.form.to_draft(fallback_category)?;
+    pub fn save_request(&self) -> Result<ApiRequest, UiError> {
+        let draft = self.form.to_draft()?;
         let request = match self.editing {
             Some(id) => ApiRequest::update_bill(id, &draft),
             None => ApiRequest::create_bill(&draft),

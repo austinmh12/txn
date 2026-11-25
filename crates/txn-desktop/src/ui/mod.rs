@@ -1,13 +1,13 @@
 //! gpui views. Pages hold their state in plain structs from `txn-core` and
 //! this crate, and ask the app root to change data by emitting [`PageEvent`]s.
 
-pub mod account_input;
 pub mod accounts_page;
 pub mod app;
 pub mod bills_page;
 pub mod categories_page;
 pub mod choice;
 pub mod entry_page;
+pub mod name_input;
 pub mod style;
 pub mod table;
 pub mod transaction_form;

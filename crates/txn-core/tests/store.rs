@@ -1,13 +1,13 @@
 //! Integration tests for [`txn_core::Store`] against a real Postgres.
 //!
-//! `#[sqlx::test]` creates a throwaway database per test (from `DATABASE_URL`)
-//! and applies the crate's migrations.
+//! Each test gets a throwaway, migrated database on the `DATABASE_TEST_URL`
+//! server via [`TestDb`]; the database is dropped when the test ends.
 
-#![cfg(feature = "db")]
+#![cfg(feature = "testing")]
 #![expect(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 
 use chrono::NaiveDate;
-use sqlx::PgPool;
+use txn_core::testing::TestDb;
 use txn_core::{
     BillDraft, CategoryId, Money, OTHER_CATEGORY, Store, StoreError, TransactionDraft,
     ValidationError,
@@ -17,39 +17,50 @@ fn date(d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
 }
 
-fn draft(category_id: CategoryId, from: &str, to: &str) -> TransactionDraft {
+fn draft(category: &str, from: &str, to: &str) -> TransactionDraft {
     TransactionDraft {
         date: date(24),
         memo: "Nat Grid".into(),
         amount: Money::from_cents(20_082),
-        category_id,
+        category: category.into(),
         from_account: from.into(),
         to_account: to.into(),
     }
 }
 
-fn bill(category_id: CategoryId) -> BillDraft {
+fn bill(category: &str) -> BillDraft {
     BillDraft {
         memo: "Spotify".into(),
         amount: Money::from_cents(2199),
-        category_id,
+        category: category.into(),
         from_account: Some("Empower Checking".into()),
         to_account: None,
     }
 }
 
-async fn store_with_category(pool: PgPool, name: &str) -> (Store, CategoryId) {
-    let store = Store::new(pool);
+async fn store_with_category(db: &TestDb, name: &str) -> (Store, CategoryId) {
+    let store = db.store();
     let category = store.create_category(name).await.unwrap();
     (store, category.id)
+}
+
+async fn category_names(store: &Store) -> Vec<String> {
+    store
+        .categories()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect()
 }
 
 mod categories {
     use super::*;
 
-    #[sqlx::test]
-    async fn starts_with_protected_other(pool: PgPool) {
-        let store = Store::new(pool);
+    #[tokio::test]
+    async fn starts_with_protected_other() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let names: Vec<_> = store
             .categories()
             .await
@@ -60,15 +71,17 @@ mod categories {
         assert_eq!(names, [(OTHER_CATEGORY.to_owned(), true)]);
     }
 
-    #[sqlx::test]
-    async fn other_category_is_found(pool: PgPool) {
-        let other = Store::new(pool).other_category().await.unwrap();
+    #[tokio::test]
+    async fn other_category_is_found() {
+        let db = TestDb::new().await;
+        let other = db.store().other_category().await.unwrap();
         assert_eq!(other.name, OTHER_CATEGORY);
     }
 
-    #[sqlx::test]
-    async fn lists_alphabetically_ignoring_case(pool: PgPool) {
-        let store = Store::new(pool);
+    #[tokio::test]
+    async fn lists_alphabetically_ignoring_case() {
+        let db = TestDb::new().await;
+        let store = db.store();
         for name in ["utilities", "Groceries", "Automotive"] {
             store.create_category(name).await.unwrap();
         }
@@ -82,64 +95,73 @@ mod categories {
         assert_eq!(names, ["Automotive", "Groceries", "Other", "utilities"]);
     }
 
-    #[sqlx::test]
-    async fn create_trims_name(pool: PgPool) {
-        let created = Store::new(pool).create_category("  Gas ").await.unwrap();
+    #[tokio::test]
+    async fn create_trims_name() {
+        let db = TestDb::new().await;
+        let created = db.store().create_category("  Gas ").await.unwrap();
         assert_eq!(created.name, "Gas");
     }
 
-    #[sqlx::test]
-    async fn create_rejects_blank_name(pool: PgPool) {
-        let err = Store::new(pool).create_category(" ").await.unwrap_err();
+    #[tokio::test]
+    async fn create_rejects_blank_name() {
+        let db = TestDb::new().await;
+        let err = db.store().create_category(" ").await.unwrap_err();
         assert!(
             matches!(err, StoreError::Validation(ValidationError::Blank(_))),
             "{err:?}"
         );
     }
 
-    #[sqlx::test]
-    async fn create_rejects_duplicate_ignoring_case(pool: PgPool) {
-        let store = Store::new(pool);
+    #[tokio::test]
+    async fn create_rejects_duplicate_ignoring_case() {
+        let db = TestDb::new().await;
+        let store = db.store();
         store.create_category("Gas").await.unwrap();
         let err = store.create_category("GAS").await.unwrap_err();
         assert!(matches!(err, StoreError::Duplicate { .. }), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn rename_changes_name(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Gas").await;
+    #[tokio::test]
+    async fn rename_changes_name() {
+        let db = TestDb::new().await;
+        let (store, id) = store_with_category(&db, "Gas").await;
         let renamed = store.rename_category(id, "Fuel").await.unwrap();
         assert_eq!(renamed.name, "Fuel");
     }
 
-    #[sqlx::test]
-    async fn rename_rejects_protected(pool: PgPool) {
-        let store = Store::new(pool);
+    #[tokio::test]
+    async fn rename_rejects_protected() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let other = store.other_category().await.unwrap();
         let err = store.rename_category(other.id, "Misc").await.unwrap_err();
         assert!(matches!(err, StoreError::ProtectedCategory), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn rename_missing_is_not_found(pool: PgPool) {
-        let err = Store::new(pool)
+    #[tokio::test]
+    async fn rename_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let err = db
+            .store()
             .rename_category(CategoryId(999), "X")
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn delete_rejects_protected(pool: PgPool) {
-        let store = Store::new(pool);
+    #[tokio::test]
+    async fn delete_rejects_protected() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let other = store.other_category().await.unwrap();
         let err = store.delete_category(other.id).await.unwrap_err();
         assert!(matches!(err, StoreError::ProtectedCategory), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn delete_removes_category(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Gas").await;
+    #[tokio::test]
+    async fn delete_removes_category() {
+        let db = TestDb::new().await;
+        let (store, id) = store_with_category(&db, "Gas").await;
         store.delete_category(id).await.unwrap();
         let ids: Vec<_> = store
             .categories()
@@ -151,11 +173,12 @@ mod categories {
         assert!(!ids.contains(&id));
     }
 
-    #[sqlx::test]
-    async fn delete_moves_transactions_to_other(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn delete_moves_transactions_to_other() {
+        let db = TestDb::new().await;
+        let (store, id) = store_with_category(&db, "Utilities").await;
         store
-            .create_transaction(&draft(id, "Empower Checking", "Nat Grid"))
+            .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
             .unwrap();
         store.delete_category(id).await.unwrap();
@@ -163,21 +186,23 @@ mod categories {
         assert_eq!(txns[0].category.name, OTHER_CATEGORY);
     }
 
-    #[sqlx::test]
-    async fn delete_moves_bills_to_other(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Subscription").await;
-        store.create_bill(&bill(id)).await.unwrap();
+    #[tokio::test]
+    async fn delete_moves_bills_to_other() {
+        let db = TestDb::new().await;
+        let (store, id) = store_with_category(&db, "Subscription").await;
+        store.create_bill(&bill("Subscription")).await.unwrap();
         store.delete_category(id).await.unwrap();
         let bills = store.bills().await.unwrap();
         assert_eq!(bills[0].category.name, OTHER_CATEGORY);
     }
 
-    #[sqlx::test]
-    async fn delete_reports_reassigned_transaction_count(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn delete_reports_reassigned_transaction_count() {
+        let db = TestDb::new().await;
+        let (store, id) = store_with_category(&db, "Utilities").await;
         for _ in 0..2 {
             store
-                .create_transaction(&draft(id, "Empower Checking", "Nat Grid"))
+                .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
                 .await
                 .unwrap();
         }
@@ -188,11 +213,12 @@ mod categories {
 mod transactions {
     use super::*;
 
-    #[sqlx::test]
-    async fn create_returns_saved_transaction(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn create_returns_saved_transaction() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Empower Checking", "Nat Grid"))
+            .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
             .unwrap();
         assert_eq!(
@@ -213,11 +239,12 @@ mod transactions {
         );
     }
 
-    #[sqlx::test]
-    async fn create_auto_creates_unknown_accounts(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn create_auto_creates_unknown_accounts() {
+        let db = TestDb::new().await;
+        let store = db.store();
         store
-            .create_transaction(&draft(id, "Empower Checking", "Nat Grid"))
+            .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
             .unwrap();
         let names: Vec<_> = store
@@ -230,15 +257,16 @@ mod transactions {
         assert_eq!(names, ["Empower Checking", "Nat Grid"]);
     }
 
-    #[sqlx::test]
-    async fn create_reuses_existing_account_ignoring_case(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn create_reuses_existing_account_ignoring_case() {
+        let db = TestDb::new().await;
+        let store = db.store();
         store
-            .create_transaction(&draft(id, "Empower Checking", "Nat Grid"))
+            .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
             .unwrap();
         let second = store
-            .create_transaction(&draft(id, "empower checking ", "NAT GRID"))
+            .create_transaction(&draft("Utilities", "empower checking ", "NAT GRID"))
             .await
             .unwrap();
         assert_eq!(
@@ -250,11 +278,12 @@ mod transactions {
         );
     }
 
-    #[sqlx::test]
-    async fn create_rejects_invalid_draft(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn create_rejects_invalid_draft() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let err = store
-            .create_transaction(&draft(id, "Checking", "checking"))
+            .create_transaction(&draft("Utilities", "Checking", "checking"))
             .await
             .unwrap_err();
         assert!(
@@ -263,21 +292,65 @@ mod transactions {
         );
     }
 
-    #[sqlx::test]
-    async fn create_rejects_unknown_category(pool: PgPool) {
-        let store = Store::new(pool);
-        let err = store
-            .create_transaction(&draft(CategoryId(999), "A", "B"))
+    #[tokio::test]
+    async fn create_auto_creates_unknown_category() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store
+            .create_transaction(&draft(" Car Insurance ", "A", "B"))
             .await
-            .unwrap_err();
-        assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+            .unwrap();
+        assert_eq!(
+            (saved.category.name.as_str(), category_names(&store).await),
+            (
+                "Car Insurance",
+                vec!["Car Insurance".to_owned(), OTHER_CATEGORY.to_owned()]
+            )
+        );
     }
 
-    #[sqlx::test]
-    async fn invalid_draft_creates_no_accounts(pool: PgPool) {
-        let store = Store::new(pool);
+    #[tokio::test]
+    async fn create_reuses_existing_category_ignoring_case() {
+        let db = TestDb::new().await;
+        let (store, id) = store_with_category(&db, "Groceries").await;
+        let saved = store
+            .create_transaction(&draft("GROCERIES", "A", "B"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (saved.category.id, category_names(&store).await.len()),
+            (id, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_category_saves_as_other() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store
+            .create_transaction(&draft("  ", "A", "B"))
+            .await
+            .unwrap();
+        assert!(saved.category.is_protected);
+    }
+
+    #[tokio::test]
+    async fn other_matches_ignoring_case() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store
+            .create_transaction(&draft("other", "A", "B"))
+            .await
+            .unwrap();
+        assert_eq!(saved.category.name, OTHER_CATEGORY);
+    }
+
+    #[tokio::test]
+    async fn invalid_draft_creates_no_accounts() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let _ = store
-            .create_transaction(&draft(CategoryId(999), "A", "B"))
+            .create_transaction(&draft("Utilities", "A", "a"))
             .await;
         assert_eq!(
             store.accounts().await.unwrap(),
@@ -285,13 +358,30 @@ mod transactions {
         );
     }
 
-    #[sqlx::test]
-    async fn list_is_newest_date_first(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn failed_save_creates_no_accounts_or_categories() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let _ = store
+            .update_transaction(txn_core::TransactionId(999), &draft("New", "A", "B"))
+            .await;
+        assert_eq!(
+            (
+                store.accounts().await.unwrap().len(),
+                category_names(&store).await
+            ),
+            (0, vec![OTHER_CATEGORY.to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn list_is_newest_date_first() {
+        let db = TestDb::new().await;
+        let store = db.store();
         for day in [20, 26, 22] {
             let d = TransactionDraft {
                 date: date(day),
-                ..draft(id, "A", "B")
+                ..draft("Utilities", "A", "B")
             };
             store.create_transaction(&d).await.unwrap();
         }
@@ -305,17 +395,18 @@ mod transactions {
         assert_eq!(dates, [date(26), date(22), date(20)]);
     }
 
-    #[sqlx::test]
-    async fn update_replaces_fields(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn update_replaces_fields() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "A", "B"))
+            .create_transaction(&draft("Utilities", "A", "B"))
             .await
             .unwrap();
         let changed = TransactionDraft {
             amount: Money::from_cents(500),
             memo: "Changed".into(),
-            ..draft(id, "A", "C")
+            ..draft("Utilities", "A", "C")
         };
         let updated = store.update_transaction(saved.id, &changed).await.unwrap();
         assert_eq!(
@@ -329,21 +420,23 @@ mod transactions {
         );
     }
 
-    #[sqlx::test]
-    async fn update_missing_is_not_found(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn update_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let err = store
-            .update_transaction(txn_core::TransactionId(999), &draft(id, "A", "B"))
+            .update_transaction(txn_core::TransactionId(999), &draft("Utilities", "A", "B"))
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn delete_removes_transaction(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn delete_removes_transaction() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "A", "B"))
+            .create_transaction(&draft("Utilities", "A", "B"))
             .await
             .unwrap();
         store.delete_transaction(saved.id).await.unwrap();
@@ -353,9 +446,11 @@ mod transactions {
         );
     }
 
-    #[sqlx::test]
-    async fn delete_missing_is_not_found(pool: PgPool) {
-        let err = Store::new(pool)
+    #[tokio::test]
+    async fn delete_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let err = db
+            .store()
             .delete_transaction(txn_core::TransactionId(1))
             .await
             .unwrap_err();
@@ -366,10 +461,11 @@ mod transactions {
 mod bills {
     use super::*;
 
-    #[sqlx::test]
-    async fn create_returns_saved_bill_with_optional_accounts(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Subscription").await;
-        let saved = store.create_bill(&bill(id)).await.unwrap();
+    #[tokio::test]
+    async fn create_returns_saved_bill_with_optional_accounts() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store.create_bill(&bill("Subscription")).await.unwrap();
         assert_eq!(
             (
                 saved.memo.as_str(),
@@ -386,26 +482,45 @@ mod bills {
         );
     }
 
-    #[sqlx::test]
-    async fn create_rejects_duplicate_memo(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Subscription").await;
-        store.create_bill(&bill(id)).await.unwrap();
+    #[tokio::test]
+    async fn create_auto_creates_unknown_category() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store.create_bill(&bill("Streaming")).await.unwrap();
+        assert_eq!(saved.category.name, "Streaming");
+    }
+
+    #[tokio::test]
+    async fn update_can_move_to_new_category() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store.create_bill(&bill("Streaming")).await.unwrap();
+        let updated = store.update_bill(saved.id, &bill("Music")).await.unwrap();
+        assert_eq!(updated.category.name, "Music");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_duplicate_memo() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store.create_bill(&bill("Subscription")).await.unwrap();
         let dup = BillDraft {
             memo: "SPOTIFY".into(),
-            ..bill(id)
+            ..bill("Subscription")
         };
         let err = store.create_bill(&dup).await.unwrap_err();
         assert!(matches!(err, StoreError::Duplicate { .. }), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn update_can_clear_account(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Subscription").await;
-        let saved = store.create_bill(&bill(id)).await.unwrap();
+    #[tokio::test]
+    async fn update_can_clear_account() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store.create_bill(&bill("Subscription")).await.unwrap();
         let changed = BillDraft {
             from_account: None,
             to_account: Some("Spotify".into()),
-            ..bill(id)
+            ..bill("Subscription")
         };
         let updated = store.update_bill(saved.id, &changed).await.unwrap();
         assert_eq!(
@@ -414,14 +529,15 @@ mod bills {
         );
     }
 
-    #[sqlx::test]
-    async fn list_is_alphabetical(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Subscription").await;
+    #[tokio::test]
+    async fn list_is_alphabetical() {
+        let db = TestDb::new().await;
+        let store = db.store();
         for memo in ["Youtube", "discord", "Car"] {
             store
                 .create_bill(&BillDraft {
                     memo: memo.into(),
-                    ..bill(id)
+                    ..bill("Subscription")
                 })
                 .await
                 .unwrap();
@@ -436,10 +552,11 @@ mod bills {
         assert_eq!(memos, ["Car", "discord", "Youtube"]);
     }
 
-    #[sqlx::test]
-    async fn delete_removes_bill(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Subscription").await;
-        let saved = store.create_bill(&bill(id)).await.unwrap();
+    #[tokio::test]
+    async fn delete_removes_bill() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let saved = store.create_bill(&bill("Subscription")).await.unwrap();
         store.delete_bill(saved.id).await.unwrap();
         assert_eq!(store.bills().await.unwrap(), [] as [txn_core::Bill; 0]);
     }
@@ -448,14 +565,15 @@ mod bills {
 mod snapshot {
     use super::*;
 
-    #[sqlx::test]
-    async fn loads_every_list(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Utilities").await;
+    #[tokio::test]
+    async fn loads_every_list() {
+        let db = TestDb::new().await;
+        let store = db.store();
         store
-            .create_transaction(&draft(id, "Checking", "Grid"))
+            .create_transaction(&draft("Utilities", "Checking", "Grid"))
             .await
             .unwrap();
-        store.create_bill(&bill(id)).await.unwrap();
+        store.create_bill(&bill("Utilities")).await.unwrap();
         let snap = store.snapshot().await.unwrap();
         assert_eq!(
             (
@@ -473,30 +591,34 @@ mod accounts {
     use super::*;
     use txn_core::api::AccountUpdate;
 
-    #[sqlx::test]
-    async fn account_finds_by_id(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn account_finds_by_id() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         assert_eq!(store.account(saved.to.id).await.unwrap().name, "Wegmans");
     }
 
-    #[sqlx::test]
-    async fn account_missing_is_not_found(pool: PgPool) {
-        let err = Store::new(pool)
+    #[tokio::test]
+    async fn account_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let err = db
+            .store()
             .account(txn_core::AccountId(9))
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn update_account_sets_name_and_tracked(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn update_account_sets_name_and_tracked() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let update = AccountUpdate {
@@ -510,11 +632,12 @@ mod accounts {
         );
     }
 
-    #[sqlx::test]
-    async fn update_account_with_nothing_set_is_unchanged(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn update_account_with_nothing_set_is_unchanged() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let updated = store
@@ -524,11 +647,12 @@ mod accounts {
         assert_eq!(updated, saved.to);
     }
 
-    #[sqlx::test]
-    async fn update_account_is_atomic_when_rename_fails(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn update_account_is_atomic_when_rename_fails() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let update = AccountUpdate {
@@ -539,11 +663,12 @@ mod accounts {
         assert!(store.account(saved.to.id).await.unwrap().tracked);
     }
 
-    #[sqlx::test]
-    async fn update_account_rejects_blank_name(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn update_account_rejects_blank_name() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let update = AccountUpdate {
@@ -557,11 +682,12 @@ mod accounts {
         assert!(matches!(err, StoreError::Validation(_)), "{err:?}");
     }
 
-    #[sqlx::test]
-    async fn set_tracked_updates_flag(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn set_tracked_updates_flag() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let update = AccountUpdate {
@@ -572,21 +698,23 @@ mod accounts {
         assert!(!updated.tracked);
     }
 
-    #[sqlx::test]
-    async fn new_accounts_are_tracked(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn new_accounts_are_tracked() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         assert!(saved.to.tracked);
     }
 
-    #[sqlx::test]
-    async fn rename_changes_name_on_transactions(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn rename_changes_name_on_transactions() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let update = AccountUpdate {
@@ -598,11 +726,12 @@ mod accounts {
         assert_eq!(txns[0].from.name, "Chase Credit Card");
     }
 
-    #[sqlx::test]
-    async fn rename_rejects_duplicate(pool: PgPool) {
-        let (store, id) = store_with_category(pool, "Groceries").await;
+    #[tokio::test]
+    async fn rename_rejects_duplicate() {
+        let db = TestDb::new().await;
+        let store = db.store();
         let saved = store
-            .create_transaction(&draft(id, "Card", "Wegmans"))
+            .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let update = AccountUpdate {

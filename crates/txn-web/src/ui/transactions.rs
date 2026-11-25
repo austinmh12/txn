@@ -42,11 +42,8 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
             let Some(state) = (*editing).clone() else {
                 return;
             };
-            let Some(other) = ctx.fallback_category() else {
-                return;
-            };
             let editing = editing.clone();
-            ctx.submit(state.save_request(other), move |txn: Transaction| {
+            ctx.submit(state.save_request(), move |txn: Transaction| {
                 editing.set(None);
                 state.saved_message(&txn)
             });

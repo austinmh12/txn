@@ -2,11 +2,10 @@
 //! Transactions page).
 
 use chrono::NaiveDate;
-use txn_core::{Bill, CategoryId, EntryForm, Transaction, TransactionId, messages, parse_date};
+use txn_core::{Bill, EntryForm, Transaction, TransactionId, messages, parse_date};
 
 use super::api::ApiRequest;
 use super::error::UiError;
-use super::format::parse_id;
 
 /// A change to one field of the transaction form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +18,8 @@ pub enum EntryAction {
     Amount(String),
     /// The amount field lost focus: round to two decimals.
     RoundAmount,
-    /// New category `<select>` value (empty for "Other").
+    /// New category text; blank saves as "Other" and an unknown name
+    /// creates the category on save.
     Category(String),
     /// New From account text.
     From(String),
@@ -76,21 +76,21 @@ impl EntryState {
             }
             EntryAction::Amount(amount) => form.amount = amount,
             EntryAction::RoundAmount => form.round_amount(),
-            EntryAction::Category(value) => form.category_id = parse_id(&value).map(CategoryId),
+            EntryAction::Category(name) => form.category = name,
             EntryAction::From(name) => form.from_account = name,
             EntryAction::To(name) => form.to_account = name,
         }
     }
 
-    /// The POST (new) or PUT (edit) request saving the form. A form without a
-    /// category is saved under `fallback_category` ("Other").
+    /// The POST (new) or PUT (edit) request saving the form. The server
+    /// saves a blank category as "Other" and creates unknown ones.
     ///
     /// # Errors
     ///
     /// [`UiError::Form`] if the form is invalid, [`UiError::Api`] if the
     /// request cannot be encoded.
-    pub fn save_request(&self, fallback_category: CategoryId) -> Result<ApiRequest, UiError> {
-        let draft = self.form.to_draft(fallback_category)?;
+    pub fn save_request(&self) -> Result<ApiRequest, UiError> {
+        let draft = self.form.to_draft()?;
         let request = match self.editing {
             Some(id) => ApiRequest::update_transaction(id, &draft),
             None => ApiRequest::create_transaction(&draft),

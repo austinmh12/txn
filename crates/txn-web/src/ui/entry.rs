@@ -26,11 +26,8 @@ pub fn EntryPage(props: &PageProps) -> Html {
         let state = state.clone();
         let ctx = ctx.clone();
         Callback::from(move |()| {
-            let Some(other) = ctx.fallback_category() else {
-                return;
-            };
             let state = state.clone();
-            ctx.submit(state.save_request(other), move |txn: Transaction| {
+            ctx.submit(state.save_request(), move |txn: Transaction| {
                 let mut next = (*state).clone();
                 let message = next.saved_message(&txn);
                 next.saved();

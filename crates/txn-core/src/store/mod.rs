@@ -1,7 +1,8 @@
 //! Postgres persistence (enabled by the `db` feature).
 //!
-//! [`Store`] is a cheap-to-clone handle around a connection pool. Account
-//! names on drafts are resolved case-insensitively and created on first use.
+//! [`Store`] is a cheap-to-clone handle around a connection pool. Account and
+//! category names on drafts are resolved case-insensitively and created on
+//! first use.
 
 mod error;
 mod rows;
@@ -271,12 +272,12 @@ impl Store {
         Ok(rows.into_iter().map(Bill::from).collect())
     }
 
-    /// Creates a bill, creating any new account names.
+    /// Creates a bill, creating any new account or category names.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Validation`], [`StoreError::Duplicate`] for a repeated
-    /// memo, or [`StoreError::NotFound`] for an unknown category.
+    /// [`StoreError::Validation`] or [`StoreError::Duplicate`] for a repeated
+    /// memo.
     pub async fn create_bill(&self, draft: &BillDraft) -> Result<Bill> {
         self.save_bill(None, draft).await
     }
@@ -316,6 +317,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let from = optional_account_id(&mut tx, draft.from_name()).await?;
         let to = optional_account_id(&mut tx, draft.to_name()).await?;
+        let category = category_id(&mut tx, draft.category_name()).await?;
         let sql = if id.is_some() {
             "UPDATE bills SET memo = $1, amount_cents = $2, category_id = $3,
                     from_account_id = $4, to_account_id = $5
@@ -327,7 +329,7 @@ impl Store {
         let query = sqlx::query_scalar(sql)
             .bind(memo)
             .bind(draft.amount.cents())
-            .bind(draft.category_id)
+            .bind(category)
             .bind(from)
             .bind(to);
         let query = match id {
@@ -337,7 +339,7 @@ impl Store {
         let saved: Option<BillId> = query
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| category_or(duplicate_or(e, "bill", memo), draft.category_id))?;
+            .map_err(|e| duplicate_or(e, "bill", memo))?;
         let saved = saved.ok_or(StoreError::NotFound {
             kind: "bill",
             id: id.map_or(0, |i| i.0),
@@ -368,11 +370,11 @@ impl Store {
         Ok(rows.into_iter().map(Transaction::from).collect())
     }
 
-    /// Saves a transaction, creating any new account names.
+    /// Saves a transaction, creating any new account or category names.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Validation`] or [`StoreError::NotFound`] for an unknown category.
+    /// [`StoreError::Validation`] if the draft breaks a rule.
     pub async fn create_transaction(&self, draft: &TransactionDraft) -> Result<Transaction> {
         self.save_transaction(None, draft).await
     }
@@ -420,6 +422,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let from = account_id(&mut tx, draft.from_account.trim()).await?;
         let to = account_id(&mut tx, draft.to_account.trim()).await?;
+        let category = category_id(&mut tx, draft.category_name()).await?;
         let sql = if id.is_some() {
             "UPDATE transactions SET date = $1, memo = $2, amount_cents = $3, category_id = $4,
                     from_account_id = $5, to_account_id = $6
@@ -433,17 +436,14 @@ impl Store {
             .bind(draft.date)
             .bind(draft.memo.trim())
             .bind(draft.amount.cents())
-            .bind(draft.category_id)
+            .bind(category)
             .bind(from)
             .bind(to);
         let query = match id {
             Some(id) => query.bind(id),
             None => query,
         };
-        let saved: Option<TransactionId> = query
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| category_or(e.into(), draft.category_id))?;
+        let saved: Option<TransactionId> = query.fetch_optional(&mut *tx).await?;
         let saved = saved.ok_or(StoreError::NotFound {
             kind: "transaction",
             id: id.map_or(0, |i| i.0),
@@ -480,6 +480,26 @@ async fn account_id(conn: &mut PgConnection, name: &str) -> Result<AccountId> {
     Ok(id)
 }
 
+/// Returns the id of the category called `name` (ignoring case), creating it
+/// if needed, inside the caller's transaction like [`account_id`].
+async fn category_id(conn: &mut PgConnection, name: &str) -> Result<CategoryId> {
+    let id = sqlx::query_scalar(
+        "WITH inserted AS (
+             INSERT INTO categories (name) VALUES ($1)
+             ON CONFLICT ((lower(name))) DO NOTHING
+             RETURNING id
+         )
+         SELECT id FROM inserted
+         UNION ALL
+         SELECT id FROM categories WHERE lower(name) = lower($1)
+         LIMIT 1",
+    )
+    .bind(name)
+    .fetch_one(conn)
+    .await?;
+    Ok(id)
+}
+
 async fn optional_account_id(
     conn: &mut PgConnection,
     name: Option<&str>,
@@ -498,20 +518,5 @@ fn duplicate_or(err: sqlx::Error, kind: &'static str, name: &str) -> StoreError 
             name: name.to_owned(),
         },
         _ => err.into(),
-    }
-}
-
-/// Maps a foreign-key violation to [`StoreError::NotFound`] for the category.
-/// Account ids cannot violate their keys because they are resolved in the
-/// same database transaction.
-fn category_or(err: StoreError, category_id: CategoryId) -> StoreError {
-    match &err {
-        StoreError::Database(sqlx::Error::Database(db)) if db.is_foreign_key_violation() => {
-            StoreError::NotFound {
-                kind: "category",
-                id: category_id.0,
-            }
-        }
-        _ => err,
     }
 }

@@ -54,9 +54,8 @@ impl EntryPage {
     }
 
     /// Shows freshly loaded data.
-    pub fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
-        self.form
-            .update(cx, |form, cx| form.set_data(&data, window, cx));
+    pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
+        self.form.update(cx, |form, cx| form.set_data(&data, cx));
         self.data = data;
         cx.notify();
     }

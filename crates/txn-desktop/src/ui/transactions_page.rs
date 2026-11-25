@@ -179,7 +179,7 @@ impl TransactionsPage {
         self.account
             .update(cx, |select, cx| select.set_items(accounts, window, cx));
         self.edit_form
-            .update(cx, |form, cx| form.set_data(&data, window, cx));
+            .update(cx, |form, cx| form.set_data(&data, cx));
         self.data = data;
         self.refresh_table(cx);
     }

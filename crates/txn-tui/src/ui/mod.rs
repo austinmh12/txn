@@ -84,10 +84,7 @@ fn hints(app: &App) -> &'static str {
     match app.page {
         Page::Entry => match app.entry.focus {
             Field::Date => "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save",
-            Field::Category => {
-                "Tab/Shift-Tab field · ←→ choose category · letter jump · Ctrl+S save"
-            }
-            Field::From | Field::To => {
+            Field::Category | Field::From | Field::To => {
                 "Tab/Shift-Tab field · ↑↓ suggestion · Enter accept · Ctrl+S save"
             }
             Field::Save => "Tab/Shift-Tab field · Enter save · q quit",
@@ -396,6 +393,36 @@ mod tests {
             app.entry.focus = crate::editor::Field::To;
             app.handle_key(ch('g'));
             assert!(screen(&draw(&app)).contains("› Nat Grid"));
+        }
+
+        #[test]
+        fn category_suggestions_are_listed_under_field() {
+            let mut app = loaded();
+            app.entry.focus = crate::editor::Field::Category;
+            app.handle_key(ch('g'));
+            assert!(screen(&draw(&app)).contains("› Groceries"));
+        }
+
+        #[test]
+        fn blank_category_shows_other_placeholder() {
+            assert!(screen(&draw(&loaded())).contains("Category    Other"));
+        }
+
+        #[test]
+        fn typed_category_replaces_placeholder() {
+            let mut app = loaded();
+            app.entry.focus = crate::editor::Field::Category;
+            for c in "Gas".chars() {
+                app.handle_key(ch(c));
+            }
+            assert!(screen(&draw(&app)).contains("Category    Gas"));
+        }
+
+        #[test]
+        fn category_hint_mentions_suggestions() {
+            let mut app = loaded();
+            app.entry.focus = crate::editor::Field::Category;
+            assert!(screen(&draw(&app)).contains("↑↓ suggestion"));
         }
     }
 

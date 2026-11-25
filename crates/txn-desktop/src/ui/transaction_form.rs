@@ -6,17 +6,15 @@ use chrono::NaiveDate;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{Disableable as _, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window,
+    Styled as _, Subscription, Window,
 };
-use txn_core::{Bill, CategoryId, EntryForm, Snapshot, TransactionDraft};
+use txn_core::{Bill, EntryForm, Snapshot, TransactionDraft};
 
 use crate::dates::{PICKER_DATE_FORMAT, from_civil, to_civil};
-use crate::ui::account_input::AccountInput;
-use crate::ui::choice::{Choice, category_choices};
+use crate::ui::name_input::{AccountInput, CategoryInput};
 use crate::ui::style::{field, save_hint};
 
 /// What the form reports to the page that owns it.
@@ -28,17 +26,14 @@ pub enum FormEvent {
     Invalid(String),
 }
 
-type CategorySelect = SelectState<Vec<Choice<CategoryId>>>;
-
 /// Date, Description, Amount, Category, From and To inputs plus a Save button.
 pub struct TransactionForm {
     form: EntryForm,
     bills: Vec<Bill>,
-    other_category: Option<CategoryId>,
     date: Entity<DatePickerState>,
     memo: Entity<InputState>,
     amount: Entity<InputState>,
-    category: Entity<CategorySelect>,
+    category: CategoryInput,
     from: AccountInput,
     to: AccountInput,
     _subscriptions: Vec<Subscription>,
@@ -53,7 +48,7 @@ impl TransactionForm {
             cx.new(|cx| DatePickerState::new(window, cx).date_format(PICKER_DATE_FORMAT));
         let memo = cx.new(|cx| InputState::new(window, cx).placeholder("Description"));
         let amount = cx.new(|cx| InputState::new(window, cx).placeholder("0.00"));
-        let category = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let category = CategoryInput::new("Other", window, cx);
         let from = AccountInput::new("From account", window, cx);
         let to = AccountInput::new("To account", window, cx);
 
@@ -61,7 +56,12 @@ impl TransactionForm {
             cx.subscribe_in(&date_picker, window, Self::on_date_event),
             cx.subscribe_in(&memo, window, Self::on_memo_event),
             cx.subscribe_in(&amount, window, Self::on_amount_event),
-            cx.subscribe_in(&category, window, Self::on_category_event),
+            cx.subscribe_in(&category.input, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.category = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&from.input, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.form.from_account = input.read(cx).value().to_string();
@@ -79,7 +79,6 @@ impl TransactionForm {
         let mut this = Self {
             form: EntryForm::new(date),
             bills: Vec::new(),
-            other_category: None,
             date: date_picker,
             memo,
             amount,
@@ -98,15 +97,11 @@ impl TransactionForm {
     }
 
     /// Updates the bills, categories and accounts the form offers.
-    pub fn set_data(&mut self, data: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_data(&mut self, data: &Snapshot, cx: &mut Context<Self>) {
         self.bills.clone_from(&data.bills);
-        self.other_category = data.other_category().map(|c| c.id);
-        self.from.set_accounts(&data.accounts, cx);
-        self.to.set_accounts(&data.accounts, cx);
-        let choices = category_choices(&data.categories);
-        self.category
-            .update(cx, |select, cx| select.set_items(choices, window, cx));
-        self.sync_category(window, cx);
+        self.category.set_items(&data.categories, cx);
+        self.from.set_items(&data.accounts, cx);
+        self.to.set_items(&data.accounts, cx);
     }
 
     /// Replaces every field, e.g. with [`EntryForm::from_transaction`] for editing.
@@ -125,12 +120,9 @@ impl TransactionForm {
     /// Validates the form and emits [`FormEvent::Submit`] or [`FormEvent::Invalid`].
     pub fn submit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.form.round_amount();
-        let event = match self.other_category {
-            None => FormEvent::Invalid("Data is still loading; try again".to_owned()),
-            Some(other) => match self.form.to_draft(other) {
-                Ok(draft) => FormEvent::Submit(draft),
-                Err(error) => FormEvent::Invalid(capitalize(&error.to_string())),
-            },
+        let event = match self.form.to_draft() {
+            Ok(draft) => FormEvent::Submit(draft),
+            Err(error) => FormEvent::Invalid(capitalize(&error.to_string())),
         };
         cx.emit(event);
     }
@@ -189,18 +181,6 @@ impl TransactionForm {
         }
     }
 
-    fn on_category_event(
-        &mut self,
-        _: &Entity<CategorySelect>,
-        event: &SelectEvent<Vec<Choice<CategoryId>>>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let SelectEvent::Confirm(value) = event;
-        self.form.category_id = *value;
-        cx.notify();
-    }
-
     /// Pushes memo, amount, category and accounts into their inputs.
     fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let memo = self.form.memo.clone();
@@ -211,16 +191,8 @@ impl TransactionForm {
             .update(cx, |input, cx| input.set_value(amount, window, cx));
         self.from.set_text(&self.form.from_account, window, cx);
         self.to.set_text(&self.form.to_account, window, cx);
-        self.sync_category(window, cx);
+        self.category.set_text(&self.form.category, window, cx);
         cx.notify();
-    }
-
-    fn sync_category(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.form.category_id;
-        self.category.update(cx, |select, cx| match selected {
-            Some(id) => select.set_selected_value(&id, window, cx),
-            None => select.set_selected_index(None, window, cx),
-        });
     }
 
     fn sync_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -248,12 +220,7 @@ impl Render for TransactionForm {
             .child(field("Date", DatePicker::new(&self.date)))
             .child(field("Description", Input::new(&self.memo)))
             .child(field("Amount", Input::new(&self.amount)))
-            .child(field(
-                "Category",
-                Select::new(&self.category)
-                    .placeholder(SharedString::from("Other"))
-                    .cleanable(true),
-            ))
+            .child(field("Category", self.category.element()))
             .child(field("From", self.from.element()))
             .child(field("To", self.to.element()))
             .child(
@@ -331,7 +298,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (form, cx) =
             cx.add_window_view(|window, cx| TransactionForm::new(date(2026, 11, 24), window, cx));
-        form.update_in(cx, |form, window, cx| form.set_data(&data(), window, cx));
+        form.update(cx, |form, cx| form.set_data(&data(), cx));
         cx.update(|window, _| window.activate_window());
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink = events.clone();
@@ -350,6 +317,10 @@ mod tests {
 
     fn amount(form: &TransactionForm) -> Entity<InputState> {
         form.amount.clone()
+    }
+
+    fn category_field(form: &TransactionForm) -> Entity<InputState> {
+        form.category.input.clone()
     }
 
     fn from(form: &TransactionForm) -> Entity<InputState> {
@@ -381,10 +352,17 @@ mod tests {
         }
 
         #[gpui_kit::test]
-        fn selects_the_bill_category(cx: &mut TestAppContext) {
+        fn fills_the_category_input(cx: &mut TestAppContext) {
             let mut h = mount(cx);
             h.type_into(memo, "spotify");
-            assert_eq!(h.form_state().category_id, Some(CategoryId(5)));
+            assert_eq!(h.value(category_field), "Subscription");
+        }
+
+        #[gpui_kit::test]
+        fn fills_the_form_category(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(memo, "spotify");
+            assert_eq!(h.form_state().category, "Subscription");
         }
     }
 
@@ -442,11 +420,42 @@ mod tests {
         }
     }
 
+    mod category_input {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn typing_sets_the_form_category(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(category_field, "Brand New");
+            assert_eq!(h.form_state().category, "Brand New");
+        }
+
+        #[gpui_kit::test]
+        fn choosing_a_suggestion_fills_the_input_and_form(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(category_field, "sub");
+            h.cx.simulate_keystrokes("down");
+            h.cx.simulate_keystrokes("enter");
+            h.cx.run_until_parked();
+            assert_eq!(h.form_state().category, "Subscription");
+        }
+
+        #[gpui_kit::test]
+        fn load_fills_the_category_input(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            let mut loaded = EntryForm::new(date(2026, 11, 24));
+            loaded.category = "Groceries".into();
+            h.form
+                .update_in(h.cx, |form, window, cx| form.load(loaded, window, cx));
+            assert_eq!(h.value(category_field), "Groceries");
+        }
+    }
+
     mod submit {
         use super::*;
 
         #[gpui_kit::test]
-        fn emits_draft_in_other_category_when_none_chosen(cx: &mut TestAppContext) {
+        fn emits_draft_with_blank_category_when_none_typed(cx: &mut TestAppContext) {
             let mut h = mount(cx);
             h.type_into(amount, "7.5");
             h.type_into(from, "Cash");
@@ -461,11 +470,27 @@ mod tests {
                     date: date(2026, 11, 24),
                     memo: String::new(),
                     amount: Money::from_cents(750),
-                    category_id: CategoryId(1),
+                    category: String::new(),
                     from_account: "Cash".into(),
                     to_account: "Store".into(),
                 })]
             );
+        }
+
+        #[gpui_kit::test]
+        fn emits_draft_with_the_typed_new_category(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "7.5");
+            h.type_into(category_field, " Brand New ");
+            h.type_into(from, "Cash");
+            h.type_into(to, "Store");
+            h.form
+                .update_in(h.cx, super::super::TransactionForm::submit);
+            h.cx.run_until_parked();
+            assert!(matches!(
+                h.events.borrow().as_slice(),
+                [FormEvent::Submit(draft)] if draft.category == "Brand New"
+            ));
         }
 
         #[gpui_kit::test]

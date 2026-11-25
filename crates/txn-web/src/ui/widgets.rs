@@ -1,13 +1,13 @@
 //! Pieces shared by several pages.
 
-use txn_core::{Category, CategoryId, Money, Transaction, completions, format_date};
+use txn_core::{Category, CategoryId, Money, Named, Transaction, completions, format_date};
 use yew::prelude::*;
 
-use super::{Ctx, on_input, on_select};
+use super::{Ctx, on_input};
 use crate::state::entry::{EntryAction, EntryState};
 use crate::state::format::{date_input_value, money_class};
 
-/// Most account names offered by an autocomplete list.
+/// Most names offered by an autocomplete list.
 const SUGGESTION_LIMIT: usize = 20;
 
 /// A right-aligned amount cell, red when negative and green when positive.
@@ -65,20 +65,42 @@ pub fn category_select(
     }
 }
 
-/// A free-text account input with a `<datalist>` of matching account names
-/// (leaving out a name that has been typed exactly).
-pub fn account_input(ctx: &Ctx, list_id: &str, value: &str, oninput: Callback<InputEvent>) -> Html {
+/// A free-text input with a `<datalist>` of matching names from `items`
+/// (leaving out a name that has been typed exactly). A name that does not
+/// exist yet is created by the server on save.
+fn name_input<T: Named>(
+    items: &[T],
+    list_id: &str,
+    value: &str,
+    oninput: Callback<InputEvent>,
+) -> Html {
     html! {
         <>
             <input type="text" list={list_id.to_owned()} value={value.to_owned()} {oninput}
                 autocomplete="off" />
             <datalist id={list_id.to_owned()}>
-                { for completions(&ctx.data.accounts, value, SUGGESTION_LIMIT).into_iter().map(|a| html! {
-                    <option value={a.name.clone()} />
+                { for completions(items, value, SUGGESTION_LIMIT).into_iter().map(|item| html! {
+                    <option value={item.name().to_owned()} />
                 }) }
             </datalist>
         </>
     }
+}
+
+/// A free-text account input suggesting existing account names.
+pub fn account_input(ctx: &Ctx, list_id: &str, value: &str, oninput: Callback<InputEvent>) -> Html {
+    name_input(&ctx.data.accounts, list_id, value, oninput)
+}
+
+/// A free-text category input suggesting existing category names; blank
+/// saves as "Other".
+pub fn category_input(
+    ctx: &Ctx,
+    list_id: &str,
+    value: &str,
+    oninput: Callback<InputEvent>,
+) -> Html {
+    name_input(&ctx.data.categories, list_id, value, oninput)
 }
 
 /// What is still missing before a form can be saved, shown beside its
@@ -149,8 +171,8 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
                 </tr>
                 <tr>
                     <th>{ "Category" }</th>
-                    <td>{ category_select(&props.ctx.data.categories, form.category_id, "",
-                        on_select(send, EntryAction::Category)) }</td>
+                    <td>{ category_input(&props.ctx, &format!("{}-category", props.id_prefix),
+                        &form.category, on_input(send, EntryAction::Category)) }</td>
                 </tr>
                 <tr>
                     <th>{ "From" }</th>

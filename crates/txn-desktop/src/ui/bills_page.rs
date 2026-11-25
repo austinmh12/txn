@@ -5,27 +5,23 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
+    ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use txn_core::messages::confirm_delete_bill;
-use txn_core::{Bill, BillForm, BillId, CategoryId, Snapshot};
+use txn_core::{Bill, BillForm, BillId, Snapshot};
 
 use crate::command::Command;
 use crate::grid::Align;
-use crate::ui::account_input::AccountInput;
-use crate::ui::choice::{Choice, category_choices};
+use crate::ui::name_input::{AccountInput, CategoryInput};
 use crate::ui::style::{
     empty_note, field, header_cell, money_cell, panel, save_hint, sheet_row, text_cell,
 };
 use crate::ui::{PageEvent, row_id};
-
-type CategorySelect = SelectState<Vec<Choice<CategoryId>>>;
 
 /// The Bills page view.
 pub struct BillsPage {
@@ -34,7 +30,7 @@ pub struct BillsPage {
     editing: Option<BillId>,
     memo: Entity<InputState>,
     amount: Entity<InputState>,
-    category: Entity<CategorySelect>,
+    category: CategoryInput,
     from: AccountInput,
     to: AccountInput,
     _subscriptions: Vec<Subscription>,
@@ -47,7 +43,7 @@ impl BillsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let memo = cx.new(|cx| InputState::new(window, cx).placeholder("Memo"));
         let amount = cx.new(|cx| InputState::new(window, cx).placeholder("0.00"));
-        let category = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+        let category = CategoryInput::new("Other", window, cx);
         let from = AccountInput::new("From account (optional)", window, cx);
         let to = AccountInput::new("To account (optional)", window, cx);
         let text_field = |set: fn(&mut BillForm, String)| {
@@ -67,15 +63,7 @@ impl BillsPage {
             cx.subscribe_in(&amount, window, Self::on_amount_event),
             cx.subscribe_in(&from.input, window, text_field(|f, v| f.from_account = v)),
             cx.subscribe_in(&to.input, window, text_field(|f, v| f.to_account = v)),
-            cx.subscribe_in(
-                &category,
-                window,
-                |this, _, event: &SelectEvent<Vec<Choice<CategoryId>>>, _, cx| {
-                    let SelectEvent::Confirm(value) = event;
-                    this.form.category_id = *value;
-                    cx.notify();
-                },
-            ),
+            cx.subscribe_in(&category.input, window, text_field(|f, v| f.category = v)),
         ];
         Self {
             data: Rc::default(),
@@ -92,11 +80,9 @@ impl BillsPage {
 
     /// Shows freshly loaded data.
     pub fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
-        self.from.set_accounts(&data.accounts, cx);
-        self.to.set_accounts(&data.accounts, cx);
-        let choices = category_choices(&data.categories);
-        self.category
-            .update(cx, |select, cx| select.set_items(choices, window, cx));
+        self.category.set_items(&data.categories, cx);
+        self.from.set_items(&data.accounts, cx);
+        self.to.set_items(&data.accounts, cx);
         if let Some(id) = self.editing
             && !data.bills.iter().any(|b| b.id == id)
         {
@@ -149,11 +135,7 @@ impl BillsPage {
     /// Validates the form and asks the app to create or update the bill.
     pub fn save(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.form.round_amount();
-        let Some(other) = self.data.other_category().map(|c| c.id) else {
-            cx.emit(PageEvent::Error("Data is still loading; try again".into()));
-            return;
-        };
-        match self.form.to_draft(other) {
+        match self.form.to_draft() {
             Ok(draft) => cx.emit(PageEvent::Run(match self.editing {
                 Some(id) => Command::UpdateBill(id, draft),
                 None => Command::CreateBill(draft),
@@ -223,11 +205,7 @@ impl BillsPage {
             .update(cx, |input, cx| input.set_value(amount, window, cx));
         self.from.set_text(&self.form.from_account, window, cx);
         self.to.set_text(&self.form.to_account, window, cx);
-        let selected = self.form.category_id;
-        self.category.update(cx, |select, cx| match selected {
-            Some(id) => select.set_selected_value(&id, window, cx),
-            None => select.set_selected_index(None, window, cx),
-        });
+        self.category.set_text(&self.form.category, window, cx);
         cx.notify();
     }
 
@@ -313,12 +291,7 @@ impl BillsPage {
                 .p_2()
                 .child(field("Memo", Input::new(&self.memo)))
                 .child(field("Amount", Input::new(&self.amount)))
-                .child(field(
-                    "Category",
-                    Select::new(&self.category)
-                        .placeholder(SharedString::from("Other"))
-                        .cleanable(true),
-                ))
+                .child(field("Category", self.category.element()))
                 .child(field("From", self.from.element()))
                 .child(field("To", self.to.element()))
                 .child(
@@ -447,7 +420,47 @@ mod tests {
         cx.run_until_parked();
         assert!(matches!(
             events.borrow().as_slice(),
-            [PageEvent::Run(Command::CreateBill(draft))] if draft.category_id == CategoryId(1)
+            [PageEvent::Run(Command::CreateBill(draft))] if draft.category_name() == "Other"
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn edit_loads_the_category_into_its_input(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| page.edit(BillId(7), window, cx));
+        let category = page.read_with(cx, |page, cx| {
+            page.category.input.read(cx).value().to_string()
+        });
+        assert_eq!(category, "Subscription");
+    }
+
+    #[gpui_kit::test]
+    fn typing_a_category_sets_the_form(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        let input = page.read_with(cx, |page, _| page.category.input.clone());
+        input.update_in(cx, |input, window, cx| {
+            input.replace_all("Brand New", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            page.read_with(cx, |page, _| page.form.category.clone()),
+            "Brand New"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn save_keeps_a_typed_new_category(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.form.memo = "Rent".into();
+            page.form.amount = "1500".into();
+            page.form.category = "Housing".into();
+            page.save(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::CreateBill(draft))] if draft.category == "Housing"
         ));
     }
 
@@ -460,7 +473,7 @@ mod tests {
         });
         let command = Command::UpdateBill(
             BillId(7),
-            page.read_with(cx, |page, _| page.form.to_draft(CategoryId(1)).unwrap()),
+            page.read_with(cx, |page, _| page.form.to_draft().unwrap()),
         );
         page.update_in(cx, |page, window, cx| {
             page.command_succeeded(&command, window, cx);

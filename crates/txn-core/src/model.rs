@@ -111,7 +111,7 @@ pub struct Bill {
 
 /// Data needed to create or replace a [`Transaction`].
 ///
-/// Account names that do not exist yet are created on save.
+/// Account and category names that do not exist yet are created on save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransactionDraft {
     /// Day the transaction applies to.
@@ -120,8 +120,9 @@ pub struct TransactionDraft {
     pub memo: String,
     /// Must be positive.
     pub amount: Money,
-    /// Existing category id.
-    pub category_id: CategoryId,
+    /// Category name; blank means [`OTHER_CATEGORY`].
+    #[serde(default)]
+    pub category: String,
     /// Source account name; must not be blank.
     pub from_account: String,
     /// Destination account name; must not be blank or equal to `from_account`.
@@ -129,14 +130,17 @@ pub struct TransactionDraft {
 }
 
 /// Data needed to create or replace a [`Bill`].
+///
+/// Account and category names that do not exist yet are created on save.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BillDraft {
     /// Memo that triggers the bill; must not be blank.
     pub memo: String,
     /// Must be positive.
     pub amount: Money,
-    /// Existing category id.
-    pub category_id: CategoryId,
+    /// Category name; blank means [`OTHER_CATEGORY`].
+    #[serde(default)]
+    pub category: String,
     /// Optional source account name.
     pub from_account: Option<String>,
     /// Optional destination account name.
@@ -187,6 +191,16 @@ fn optional_name(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
 }
 
+/// Trimmed category name, or [`OTHER_CATEGORY`] when blank.
+fn category_or_other(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        OTHER_CATEGORY
+    } else {
+        trimmed
+    }
+}
+
 impl TransactionDraft {
     /// Checks the draft can be saved.
     ///
@@ -205,6 +219,12 @@ impl TransactionDraft {
             return Err(ValidationError::SameAccount);
         }
         Ok(())
+    }
+
+    /// Trimmed category name, or [`OTHER_CATEGORY`] when blank.
+    #[must_use]
+    pub fn category_name(&self) -> &str {
+        category_or_other(&self.category)
     }
 }
 
@@ -227,6 +247,12 @@ impl BillDraft {
             return Err(ValidationError::SameAccount);
         }
         Ok(())
+    }
+
+    /// Trimmed category name, or [`OTHER_CATEGORY`] when blank.
+    #[must_use]
+    pub fn category_name(&self) -> &str {
+        category_or_other(&self.category)
     }
 
     /// Trimmed source account name, or `None` when unset or blank.
@@ -298,7 +324,7 @@ mod tests {
             date: date(2026, 11, 24),
             memo: "Nat Grid".into(),
             amount: Money::from_cents(20_082),
-            category_id: CategoryId(1),
+            category: "Utilities".into(),
             from_account: "Empower Checking".into(),
             to_account: "Nat Grid".into(),
         }
@@ -308,7 +334,7 @@ mod tests {
         BillDraft {
             memo: "Spotify".into(),
             amount: Money::from_cents(2199),
-            category_id: CategoryId(1),
+            category: "Subscription".into(),
             from_account: Some("Empower Checking".into()),
             to_account: None,
         }
@@ -392,6 +418,32 @@ mod tests {
         }
 
         #[test]
+        fn category_name_is_trimmed() {
+            let draft = TransactionDraft {
+                category: "  Gas ".into(),
+                ..txn_draft()
+            };
+            assert_eq!(draft.category_name(), "Gas");
+        }
+
+        #[test]
+        fn blank_category_means_other() {
+            let draft = TransactionDraft {
+                category: " ".into(),
+                ..txn_draft()
+            };
+            assert_eq!(draft.category_name(), OTHER_CATEGORY);
+        }
+
+        #[test]
+        fn category_defaults_to_blank_when_missing_from_json() {
+            let json = r#"{"date":"2026-11-24","memo":"","amount":100,
+                "from_account":"A","to_account":"B"}"#;
+            let draft: TransactionDraft = serde_json::from_str(json).unwrap();
+            assert_eq!(draft.category_name(), OTHER_CATEGORY);
+        }
+
+        #[test]
         fn rejects_same_account_ignoring_case() {
             let draft = TransactionDraft {
                 to_account: "empower checking".into(),
@@ -434,6 +486,15 @@ mod tests {
                 ..bill_draft()
             };
             assert_eq!(draft.validate(), Err(ValidationError::SameAccount));
+        }
+
+        #[test]
+        fn blank_category_means_other() {
+            let draft = BillDraft {
+                category: String::new(),
+                ..bill_draft()
+            };
+            assert_eq!(draft.category_name(), OTHER_CATEGORY);
         }
 
         #[test]

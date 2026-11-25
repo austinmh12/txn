@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
-use txn_core::Snapshot;
+use txn_core::{OTHER_CATEGORY, Snapshot};
 
 use crate::editor::{Field, FormEditor};
 use crate::ui::panel;
@@ -42,15 +42,16 @@ pub fn render_form(
             lines.push(save_button(hint.is_none(), focused));
             continue;
         }
-        let value = editor.value(field, data);
-        let value = if focused && field == Field::Category {
-            format!("◀ {value} ▶")
-        } else {
-            value.to_owned()
-        };
+        let value = editor.value(field);
         if focused && field.is_text() {
-            cursor = Some((LABEL_WIDTH + Span::raw(value.as_str()).width(), lines.len()));
+            cursor = Some((LABEL_WIDTH + Span::raw(value).width(), lines.len()));
         }
+        // A blank category saves as "Other", so show that as a placeholder.
+        let value = if field == Field::Category && value.trim().is_empty() {
+            Span::styled(OTHER_CATEGORY, Style::new().fg(Color::DarkGray))
+        } else {
+            Span::raw(value)
+        };
         let (marker, label_style) = if focused {
             (
                 "▸ ",
@@ -61,10 +62,10 @@ pub fn render_form(
         };
         lines.push(Line::from(vec![
             Span::styled(format!("{marker}{:<12}", field.label()), label_style),
-            Span::raw(value),
+            value,
         ]));
         if focused {
-            lines.extend(suggestions.iter().enumerate().map(|(i, account)| {
+            lines.extend(suggestions.iter().enumerate().map(|(i, name)| {
                 let style = if i == editor.highlighted() {
                     Style::new().add_modifier(Modifier::REVERSED)
                 } else {
@@ -72,7 +73,7 @@ pub fn render_form(
                 };
                 Line::from(vec![
                     Span::raw(" ".repeat(LABEL_WIDTH)),
-                    Span::styled(format!("› {}", account.name), style),
+                    Span::styled(format!("› {name}"), style),
                 ])
             }));
         }

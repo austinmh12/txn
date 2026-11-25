@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use chrono::NaiveDate;
 use serde::de::DeserializeOwned;
-use txn_core::{CategoryId, Snapshot};
+use txn_core::Snapshot;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
@@ -44,17 +44,6 @@ pub struct PageProps {
 }
 
 impl Ctx {
-    /// Id of the "Other" category that forms without a category save under.
-    /// Reports an error and returns `None` until categories have loaded.
-    pub fn fallback_category(&self) -> Option<CategoryId> {
-        let id = self.data.other_category().map(|category| category.id);
-        if id.is_none() {
-            self.notify
-                .emit(Status::error(&"categories have not loaded yet"));
-        }
-        id
-    }
-
     /// Sends `request` and, on success, reports `on_success(response)` and
     /// reloads; any failure is reported in the status line.
     pub fn submit<T, F>(&self, request: Result<ApiRequest, UiError>, on_success: F)

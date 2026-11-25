@@ -22,7 +22,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+txn-core = { workspace = true, features = ["testing"] }
 serde_json.workspace = true
+# Only for constructing `sqlx::Error` values in error.rs unit tests.
 sqlx.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

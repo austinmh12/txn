@@ -3,8 +3,8 @@
 use txn_core::{Account, Bill, messages};
 use yew::prelude::*;
 
-use super::widgets::{account_input, amount_cell, category_select, save_hint};
-use super::{PageProps, confirm, on_input, on_select};
+use super::widgets::{account_input, amount_cell, category_input, save_hint};
+use super::{PageProps, confirm, on_input};
 use crate::state::api::ApiRequest;
 use crate::state::bills::{BillAction, BillEditor};
 
@@ -31,12 +31,9 @@ pub fn BillsPage(props: &PageProps) -> Html {
         let ctx = ctx.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
-            let Some(other) = ctx.fallback_category() else {
-                return;
-            };
             let saved_from = (*editor).clone();
             let editor = editor.clone();
-            ctx.submit(saved_from.save_request(other), move |bill: Bill| {
+            ctx.submit(saved_from.save_request(), move |bill: Bill| {
                 editor.set(BillEditor::default());
                 saved_from.saved_message(&bill)
             });
@@ -112,8 +109,8 @@ pub fn BillsPage(props: &PageProps) -> Html {
                     </tr>
                     <tr>
                         <th>{ "Category" }</th>
-                        <td>{ category_select(&ctx.data.categories, form.category_id, "",
-                            on_select(&send, BillAction::Category)) }</td>
+                        <td>{ category_input(ctx, "bill-category", &form.category,
+                            on_input(&send, BillAction::Category)) }</td>
                     </tr>
                     <tr>
                         <th>{ "From" }</th>

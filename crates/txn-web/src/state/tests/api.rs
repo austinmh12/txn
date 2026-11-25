@@ -10,7 +10,7 @@ fn txn_draft() -> TransactionDraft {
         date: date(2026, 11, 24),
         memo: "Nat Grid".into(),
         amount: Money::from_cents(20_082),
-        category_id: CategoryId(1),
+        category: "Utilities".into(),
         from_account: "Empower Checking".into(),
         to_account: "Nat Grid".into(),
     }
@@ -20,7 +20,7 @@ fn bill_draft() -> BillDraft {
     BillDraft {
         memo: "Spotify".into(),
         amount: Money::from_cents(2199),
-        category_id: CategoryId(1),
+        category: "Subscription".into(),
         from_account: Some("Empower Checking".into()),
         to_account: None,
     }
@@ -129,7 +129,7 @@ mod bills {
                 json!({
                     "memo": "Spotify",
                     "amount": 2199,
-                    "category_id": 1,
+                    "category": "Subscription",
                     "from_account": "Empower Checking",
                     "to_account": null,
                 })
@@ -166,7 +166,7 @@ mod transactions {
                     "date": "2026-11-24",
                     "memo": "Nat Grid",
                     "amount": 20082,
-                    "category_id": 1,
+                    "category": "Utilities",
                     "from_account": "Empower Checking",
                     "to_account": "Nat Grid",
                 })

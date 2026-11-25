@@ -1,10 +1,8 @@
-use txn_core::{CategoryId, EntryForm, FormError, TransactionId};
+use txn_core::{EntryForm, FormError, TransactionId};
 
 use super::*;
 use crate::state::api::Method;
 use crate::state::tests::fixtures::{body_json, checking, date, grid, spotify, txn};
-
-const OTHER: CategoryId = CategoryId(1);
 
 fn today() -> chrono::NaiveDate {
     date(2026, 11, 24)
@@ -92,18 +90,17 @@ mod apply {
     }
 
     #[test]
-    fn category_selects_id() {
+    fn category_sets_text_as_typed() {
         let mut state = filled();
-        state.apply(EntryAction::Category("5".into()), &[]);
-        assert_eq!(state.form.category_id, Some(CategoryId(5)));
+        state.apply(EntryAction::Category("Groc".into()), &[]);
+        assert_eq!(state.form.category, "Groc");
     }
 
     #[test]
-    fn empty_category_means_other() {
-        let mut state = filled();
-        state.apply(EntryAction::Category("5".into()), &[]);
-        state.apply(EntryAction::Category(String::new()), &[]);
-        assert_eq!(state.form.category_id, None);
+    fn memo_matching_bill_auto_fills_category_name() {
+        let mut state = EntryState::new(today());
+        state.apply(EntryAction::Memo("Spotify".into()), &[spotify()]);
+        assert_eq!(state.form.category, spotify().category.name);
     }
 
     #[test]
@@ -121,21 +118,47 @@ mod save_request {
     use super::*;
 
     #[test]
-    fn new_entry_posts_with_fallback_category() {
-        let request = filled().save_request(OTHER).unwrap();
+    fn new_entry_posts_to_transactions() {
+        let request = filled().save_request().unwrap();
         assert_eq!(
-            (
-                request.method,
-                request.path.as_str(),
-                body_json(request.body.as_deref())["category_id"].clone()
-            ),
-            (Method::Post, "/api/transactions", serde_json::json!(1))
+            (request.method, request.path.as_str()),
+            (Method::Post, "/api/transactions")
+        );
+    }
+
+    #[test]
+    fn blank_category_is_sent_blank_for_the_server_to_save_as_other() {
+        let request = filled().save_request().unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref())["category"],
+            serde_json::json!("")
+        );
+    }
+
+    #[test]
+    fn sends_new_category_name_trimmed() {
+        let mut state = filled();
+        state.apply(EntryAction::Category("  Groceries ".into()), &[]);
+        let request = state.save_request().unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref())["category"],
+            serde_json::json!("Groceries")
+        );
+    }
+
+    #[test]
+    fn editing_sends_existing_category_name() {
+        let t = txn(9, today(), "Gas", 4000, &checking(), &grid());
+        let request = EntryState::editing(&t).save_request().unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref())["category"],
+            serde_json::json!(t.category.name)
         );
     }
 
     #[test]
     fn new_entry_sends_rounded_amount() {
-        let request = filled().save_request(OTHER).unwrap();
+        let request = filled().save_request().unwrap();
         assert_eq!(
             body_json(request.body.as_deref())["amount"],
             serde_json::json!(20_082)
@@ -145,7 +168,7 @@ mod save_request {
     #[test]
     fn editing_puts_to_transaction() {
         let t = txn(9, today(), "Gas", 4000, &checking(), &grid());
-        let request = EntryState::editing(&t).save_request(OTHER).unwrap();
+        let request = EntryState::editing(&t).save_request().unwrap();
         assert_eq!(
             (request.method, request.path.as_str()),
             (Method::Put, "/api/transactions/9")
@@ -157,7 +180,7 @@ mod save_request {
         let mut state = filled();
         state.apply(EntryAction::To("empower checking".into()), &[]);
         assert!(matches!(
-            state.save_request(OTHER),
+            state.save_request(),
             Err(UiError::Form(FormError::Validation(_)))
         ));
     }

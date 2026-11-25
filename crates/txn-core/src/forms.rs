@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 
 use crate::matching::find_by_name;
 use crate::model::{
-    Account, Bill, BillDraft, BillId, CategoryId, Transaction, TransactionDraft, ValidationError,
+    Account, Bill, BillDraft, BillId, Transaction, TransactionDraft, ValidationError,
 };
 use crate::money::{Money, ParseMoneyError};
 
@@ -89,8 +89,9 @@ pub struct EntryForm {
     pub memo: String,
     /// Raw amount text as typed.
     pub amount: String,
-    /// Selected category; `None` saves as the fallback category.
-    pub category_id: Option<CategoryId>,
+    /// Category name as typed; blank saves as "Other", and an unknown name
+    /// creates the category on save.
+    pub category: String,
     /// Source account name as typed.
     pub from_account: String,
     /// Destination account name as typed.
@@ -106,7 +107,7 @@ impl EntryForm {
             date,
             memo: String::new(),
             amount: String::new(),
-            category_id: None,
+            category: String::new(),
             from_account: String::new(),
             to_account: String::new(),
             applied_bill: None,
@@ -120,7 +121,7 @@ impl EntryForm {
             date: txn.date,
             memo: txn.memo.clone(),
             amount: txn.amount.to_input_string(),
-            category_id: Some(txn.category.id),
+            category: txn.category.name.clone(),
             from_account: txn.from.name.clone(),
             to_account: txn.to.name.clone(),
             applied_bill: None,
@@ -187,7 +188,7 @@ impl EntryForm {
     pub fn apply_bill(&mut self, bill: &Bill) {
         self.memo.clone_from(&bill.memo);
         self.amount = bill.amount.to_input_string();
-        self.category_id = Some(bill.category.id);
+        self.category.clone_from(&bill.category.name);
         if let Some(from) = &bill.from {
             self.from_account.clone_from(&from.name);
         }
@@ -208,19 +209,18 @@ impl EntryForm {
         *self = Self::new(self.date);
     }
 
-    /// Builds a validated draft. `fallback_category` is used when no category
-    /// is selected (normally the "Other" category).
+    /// Builds a validated draft. A blank category saves as "Other".
     ///
     /// # Errors
     ///
     /// [`FormError::Amount`] if the amount does not parse, or
     /// [`FormError::Validation`] if the draft breaks a rule.
-    pub fn to_draft(&self, fallback_category: CategoryId) -> Result<TransactionDraft, FormError> {
+    pub fn to_draft(&self) -> Result<TransactionDraft, FormError> {
         let draft = TransactionDraft {
             date: self.date,
             memo: self.memo.trim().to_owned(),
             amount: Money::parse(&self.amount)?,
-            category_id: self.category_id.unwrap_or(fallback_category),
+            category: self.category.trim().to_owned(),
             from_account: self.from_account.trim().to_owned(),
             to_account: self.to_account.trim().to_owned(),
         };
@@ -236,8 +236,9 @@ pub struct BillForm {
     pub memo: String,
     /// Raw amount text as typed.
     pub amount: String,
-    /// Selected category; `None` saves as the fallback category.
-    pub category_id: Option<CategoryId>,
+    /// Category name as typed; blank saves as "Other", and an unknown name
+    /// creates the category on save.
+    pub category: String,
     /// Optional source account name.
     pub from_account: String,
     /// Optional destination account name.
@@ -252,7 +253,7 @@ impl BillForm {
         Self {
             memo: bill.memo.clone(),
             amount: bill.amount.to_input_string(),
-            category_id: Some(bill.category.id),
+            category: bill.category.name.clone(),
             from_account: name(bill.from.as_ref()),
             to_account: name(bill.to.as_ref()),
         }
@@ -291,13 +292,14 @@ impl BillForm {
         save_hint(&self.missing_fields())
     }
 
-    /// Builds a validated draft; blank account names become `None`.
+    /// Builds a validated draft; blank account names become `None` and a
+    /// blank category saves as "Other".
     ///
     /// # Errors
     ///
     /// [`FormError::Amount`] if the amount does not parse, or
     /// [`FormError::Validation`] if the draft breaks a rule.
-    pub fn to_draft(&self, fallback_category: CategoryId) -> Result<BillDraft, FormError> {
+    pub fn to_draft(&self) -> Result<BillDraft, FormError> {
         let optional = |name: &str| {
             Some(name.trim())
                 .filter(|n| !n.is_empty())
@@ -306,7 +308,7 @@ impl BillForm {
         let draft = BillDraft {
             memo: self.memo.trim().to_owned(),
             amount: Money::parse(&self.amount)?,
-            category_id: self.category_id.unwrap_or(fallback_category),
+            category: self.category.trim().to_owned(),
             from_account: optional(&self.from_account),
             to_account: optional(&self.to_account),
         };
@@ -325,8 +327,6 @@ fn round_amount_text(text: &mut String) {
 mod tests {
     use super::*;
     use crate::model::fixtures::{account, category, date, transaction};
-
-    const OTHER: CategoryId = CategoryId(1);
 
     fn spotify() -> Bill {
         Bill {
@@ -369,14 +369,14 @@ mod tests {
                 (
                     form.memo,
                     form.amount,
-                    form.category_id,
+                    form.category,
                     form.from_account,
                     form.to_account
                 ),
                 (
                     String::new(),
                     String::new(),
-                    None,
+                    String::new(),
                     String::new(),
                     String::new()
                 )
@@ -512,7 +512,7 @@ mod tests {
 
         #[test]
         fn copies_category() {
-            assert_eq!(applied(&spotify()).category_id, Some(CategoryId(5)));
+            assert_eq!(applied(&spotify()).category, "Subscription");
         }
 
         #[test]
@@ -577,7 +577,7 @@ mod tests {
         fn resets_everything_but_the_date() {
             let mut form = filled_entry();
             form.memo = "Nat Grid".into();
-            form.category_id = Some(CategoryId(3));
+            form.category = "Utilities".into();
             form.clear();
             assert_eq!(form, EntryForm::new(date(2026, 11, 24)));
         }
@@ -610,7 +610,7 @@ mod tests {
                 form,
                 EntryForm {
                     memo: "Nat Grid".into(),
-                    category_id: Some(CategoryId(1)),
+                    category: "Other".into(),
                     ..filled_entry()
                 }
             );
@@ -625,18 +625,18 @@ mod tests {
             let form = EntryForm {
                 memo: " Nat Grid ".into(),
                 amount: "200.817".into(),
-                category_id: Some(CategoryId(4)),
+                category: " Utilities ".into(),
                 from_account: " Empower Checking".into(),
                 to_account: "Nat Grid ".into(),
                 ..EntryForm::new(date(2026, 11, 24))
             };
             assert_eq!(
-                form.to_draft(OTHER),
+                form.to_draft(),
                 Ok(TransactionDraft {
                     date: date(2026, 11, 24),
                     memo: "Nat Grid".into(),
                     amount: Money::from_cents(20_082),
-                    category_id: CategoryId(4),
+                    category: "Utilities".into(),
                     from_account: "Empower Checking".into(),
                     to_account: "Nat Grid".into(),
                 })
@@ -644,9 +644,18 @@ mod tests {
         }
 
         #[test]
-        fn uses_fallback_category_when_none_selected() {
-            let draft = filled_entry().to_draft(OTHER).unwrap();
-            assert_eq!(draft.category_id, OTHER);
+        fn blank_category_saves_as_other() {
+            let draft = filled_entry().to_draft().unwrap();
+            assert_eq!(draft.category_name(), crate::OTHER_CATEGORY);
+        }
+
+        #[test]
+        fn keeps_unknown_category_name_for_auto_create() {
+            let form = EntryForm {
+                category: "Brand New".into(),
+                ..filled_entry()
+            };
+            assert_eq!(form.to_draft().unwrap().category, "Brand New");
         }
 
         #[test]
@@ -655,7 +664,7 @@ mod tests {
                 amount: "ten".into(),
                 ..filled_entry()
             };
-            assert!(matches!(form.to_draft(OTHER), Err(FormError::Amount(_))));
+            assert!(matches!(form.to_draft(), Err(FormError::Amount(_))));
         }
 
         #[test]
@@ -665,7 +674,7 @@ mod tests {
                 ..filled_entry()
             };
             assert_eq!(
-                form.to_draft(OTHER),
+                form.to_draft(),
                 Err(FormError::Validation(ValidationError::SameAccount))
             );
         }
@@ -675,7 +684,7 @@ mod tests {
         BillForm {
             memo: "Spotify".into(),
             amount: "21.99".into(),
-            category_id: Some(CategoryId(5)),
+            category: "Subscription".into(),
             from_account: "Empower Checking".into(),
             to_account: String::new(),
         }
@@ -752,7 +761,7 @@ mod tests {
 
         #[test]
         fn blank_account_becomes_none() {
-            let draft = filled_bill().to_draft(OTHER).unwrap();
+            let draft = filled_bill().to_draft().unwrap();
             assert_eq!(draft.to_account, None);
         }
 
@@ -760,15 +769,15 @@ mod tests {
         fn builds_trimmed_draft() {
             let form = BillForm {
                 memo: "  Spotify ".into(),
-                category_id: None,
+                category: String::new(),
                 ..filled_bill()
             };
             assert_eq!(
-                form.to_draft(OTHER),
+                form.to_draft(),
                 Ok(BillDraft {
                     memo: "Spotify".into(),
                     amount: Money::from_cents(2199),
-                    category_id: OTHER,
+                    category: String::new(),
                     from_account: Some("Empower Checking".into()),
                     to_account: None,
                 })

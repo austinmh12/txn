@@ -14,6 +14,7 @@
 //! - [`dates`]: date parsing and display.
 //! - [`api`]: JSON bodies shared by the API server and web client.
 //! - `store` (feature `db`): Postgres persistence via sqlx.
+//! - `testing` (feature `testing`): throwaway databases on `DATABASE_TEST_URL`.
 //!
 //! Without the `db` feature the crate has no native dependencies and compiles
 //! to `wasm32-unknown-unknown` for the web UI.
@@ -30,6 +31,8 @@ pub mod snapshot;
 #[cfg(feature = "db")]
 pub mod store;
 pub mod table;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use balances::{BalanceRow, BalanceSheet};
 pub use dates::{format_date, parse_date};

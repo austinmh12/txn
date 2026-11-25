@@ -241,7 +241,7 @@ fn page_shortcut(key: &KeyEvent) -> Option<Page> {
 
 #[cfg(test)]
 mod tests {
-    use txn_core::{BillDraft, CategoryId, Money};
+    use txn_core::{BillDraft, Money};
 
     use super::*;
     use crate::command::Outcome;
@@ -529,12 +529,27 @@ mod tests {
             let draft = BillDraft {
                 memo: "Netflix".into(),
                 amount: Money::from_cents(1549),
-                category_id: CategoryId(1),
+                category: String::new(),
                 from_account: None,
                 to_account: None,
             };
             app.complete(&Command::CreateBill(draft), Ok(completion()));
             assert_eq!(app.bills.editor, None);
+        }
+
+        #[test]
+        fn saved_transaction_refreshes_categories() {
+            let mut app = loaded();
+            let mut fresh = data();
+            fresh.categories.push(category(4, "Brand New"));
+            app.complete(
+                &draft_command(),
+                Ok(Completion {
+                    data: fresh,
+                    outcome: Outcome::Reloaded,
+                }),
+            );
+            assert!(app.data.categories.iter().any(|c| c.name == "Brand New"));
         }
 
         #[test]

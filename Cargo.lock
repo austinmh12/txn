@@ -8860,11 +8860,13 @@ name = "txn-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dotenvy",
  "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "txn-core",
 ]
 
 [[package]]

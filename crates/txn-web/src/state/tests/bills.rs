@@ -1,11 +1,9 @@
 use serde_json::json;
-use txn_core::{BillForm, CategoryId};
+use txn_core::BillForm;
 
 use super::*;
 use crate::state::api::Method;
 use crate::state::tests::fixtures::{body_json, spotify};
-
-const OTHER: CategoryId = CategoryId(1);
 
 fn filled() -> BillEditor {
     let mut editor = BillEditor::default();
@@ -47,10 +45,10 @@ mod apply {
     }
 
     #[test]
-    fn category_selects_id() {
+    fn category_sets_text_as_typed() {
         let mut editor = filled();
-        editor.apply(BillAction::Category("5".into()));
-        assert_eq!(editor.form.category_id, Some(CategoryId(5)));
+        editor.apply(BillAction::Category("Stream".into()));
+        assert_eq!(editor.form.category, "Stream");
     }
 
     #[test]
@@ -73,7 +71,7 @@ mod save_request {
 
     #[test]
     fn new_bill_posts_draft() {
-        let request = filled().save_request(OTHER).unwrap();
+        let request = filled().save_request().unwrap();
         assert_eq!(
             (
                 request.method,
@@ -86,7 +84,7 @@ mod save_request {
                 json!({
                     "memo": "Netflix",
                     "amount": 1550,
-                    "category_id": 1,
+                    "category": "",
                     "from_account": null,
                     "to_account": null,
                 })
@@ -95,8 +93,19 @@ mod save_request {
     }
 
     #[test]
+    fn sends_new_category_name_trimmed() {
+        let mut editor = filled();
+        editor.apply(BillAction::Category(" Streaming  ".into()));
+        let request = editor.save_request().unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref())["category"],
+            json!("Streaming")
+        );
+    }
+
+    #[test]
     fn edited_bill_puts_to_bill() {
-        let request = BillEditor::edit(&spotify()).save_request(OTHER).unwrap();
+        let request = BillEditor::edit(&spotify()).save_request().unwrap();
         assert_eq!(
             (request.method, request.path.as_str()),
             (Method::Put, "/api/bills/7")
@@ -107,7 +116,7 @@ mod save_request {
     fn blank_memo_is_error() {
         let mut editor = filled();
         editor.apply(BillAction::Memo(" ".into()));
-        assert!(editor.save_request(OTHER).is_err());
+        assert!(editor.save_request().is_err());
     }
 }
 

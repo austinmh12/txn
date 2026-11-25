@@ -7,10 +7,10 @@
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use txn_core::{Account, Bill, BillForm, BillId, EntryForm, Snapshot, Transaction, TransactionId};
+use txn_core::{Bill, BillForm, BillId, EntryForm, Snapshot, Transaction, TransactionId};
 
 use crate::command::Command;
-use crate::fields::{account_suggestions, category_label, handle_account_key, handle_category_key};
+use crate::fields::{handle_autocomplete_key, name_suggestions};
 use crate::reaction::Reaction;
 use crate::text::{DateInput, edit_text};
 
@@ -23,7 +23,7 @@ pub enum Field {
     Memo,
     /// Dollar amount.
     Amount,
-    /// Category selector.
+    /// Category name with autocomplete; blank saves as "Other".
     Category,
     /// Source account.
     From,
@@ -51,7 +51,7 @@ impl Field {
     pub const fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Date | Self::Memo | Self::Amount | Self::From | Self::To
+            Self::Date | Self::Memo | Self::Amount | Self::Category | Self::From | Self::To
         )
     }
 }
@@ -77,8 +77,6 @@ pub const BILL_FIELDS: [Field; 6] = [
     Field::Save,
 ];
 
-const NOT_LOADED: &str = "Categories are not loaded yet";
-
 /// State and behaviour common to the transaction and bill forms.
 pub trait FormEditor {
     /// Panel title, e.g. "New Transaction".
@@ -87,10 +85,10 @@ pub trait FormEditor {
     fn fields(&self) -> &'static [Field];
     /// The focused field.
     fn focus(&self) -> Field;
-    /// Index of the highlighted account suggestion.
+    /// Index of the highlighted suggestion.
     fn highlighted(&self) -> usize;
     /// Text shown for `field`.
-    fn value<'a>(&'a self, field: Field, data: &'a Snapshot) -> &'a str;
+    fn value(&self, field: Field) -> &str;
     /// Why the Save button is disabled, e.g. "Fill in amount to save";
     /// `None` when the form can be saved.
     fn save_hint(&self) -> Option<String>;
@@ -103,13 +101,14 @@ pub trait FormEditor {
     /// Handles a key aimed at the focused field. Returns `true` if consumed.
     fn handle_field_key(&mut self, key: &KeyEvent, data: &Snapshot) -> bool;
     /// Validates the form and returns the save command or an error.
-    fn submit(&mut self, data: &Snapshot) -> Reaction;
+    fn submit(&mut self) -> Reaction;
 
-    /// Account suggestions for the focused From/To field.
-    fn suggestions<'a>(&self, data: &'a Snapshot) -> Vec<&'a Account> {
+    /// Name suggestions for the focused Category, From or To field.
+    fn suggestions<'a>(&self, data: &'a Snapshot) -> Vec<&'a str> {
         match self.focus() {
+            Field::Category => name_suggestions(&data.categories, self.value(Field::Category)),
             field @ (Field::From | Field::To) => {
-                account_suggestions(&data.accounts, self.value(field, data))
+                name_suggestions(&data.accounts, self.value(field))
             }
             _ => Vec::new(),
         }
@@ -128,14 +127,14 @@ pub trait FormEditor {
     /// Esc cancels, Enter elsewhere moves to the next field.
     fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-            return self.submit(data);
+            return self.submit();
         }
         match key.code {
             KeyCode::Tab => return self.move_focus(true),
             KeyCode::BackTab => return self.move_focus(false),
             KeyCode::Esc => return Reaction::Cancel,
             KeyCode::Enter | KeyCode::Char(' ') if self.focus() == Field::Save => {
-                return self.submit(data);
+                return self.submit();
             }
             _ => {}
         }
@@ -171,7 +170,7 @@ pub struct EntryEditor {
     pub date_input: DateInput,
     /// Focused field.
     pub focus: Field,
-    /// Highlighted account suggestion.
+    /// Highlighted suggestion.
     pub highlighted: usize,
     /// The transaction being edited, or `None` for a new one.
     pub editing: Option<TransactionId>,
@@ -231,12 +230,12 @@ impl FormEditor for EntryEditor {
         self.highlighted
     }
 
-    fn value<'a>(&'a self, field: Field, data: &'a Snapshot) -> &'a str {
+    fn value(&self, field: Field) -> &str {
         match field {
             Field::Date => self.date_input.text(),
             Field::Memo => &self.form.memo,
             Field::Amount => &self.form.amount,
-            Field::Category => category_label(self.form.category_id, &data.categories),
+            Field::Category => &self.form.category,
             Field::From => &self.form.from_account,
             Field::To => &self.form.to_account,
             Field::Save => "Save",
@@ -272,16 +271,19 @@ impl FormEditor for EntryEditor {
                 consumed
             }
             Field::Amount => edit_text(&mut self.form.amount, key),
-            Field::Category => {
-                handle_category_key(&mut self.form.category_id, &data.categories, key)
-            }
-            Field::From => handle_account_key(
+            Field::Category => handle_autocomplete_key(
+                &mut self.form.category,
+                &mut self.highlighted,
+                &data.categories,
+                key,
+            ),
+            Field::From => handle_autocomplete_key(
                 &mut self.form.from_account,
                 &mut self.highlighted,
                 &data.accounts,
                 key,
             ),
-            Field::To => handle_account_key(
+            Field::To => handle_autocomplete_key(
                 &mut self.form.to_account,
                 &mut self.highlighted,
                 &data.accounts,
@@ -291,7 +293,7 @@ impl FormEditor for EntryEditor {
         }
     }
 
-    fn submit(&mut self, data: &Snapshot) -> Reaction {
+    fn submit(&mut self) -> Reaction {
         if let Err(message) = self.date_input.commit(&mut self.form.date) {
             return Reaction::Error(message);
         }
@@ -299,10 +301,7 @@ impl FormEditor for EntryEditor {
         if let Some(hint) = self.form.save_hint() {
             return Reaction::Error(hint);
         }
-        let Some(other) = data.other_category().map(|c| c.id) else {
-            return Reaction::Error(NOT_LOADED.into());
-        };
-        match self.form.to_draft(other) {
+        match self.form.to_draft() {
             Ok(draft) => Reaction::Run(match self.editing {
                 Some(id) => Command::UpdateTransaction(id, draft),
                 None => Command::CreateTransaction(draft),
@@ -319,7 +318,7 @@ pub struct BillEditor {
     pub form: BillForm,
     /// Focused field.
     pub focus: Field,
-    /// Highlighted account suggestion.
+    /// Highlighted suggestion.
     pub highlighted: usize,
     /// The bill being edited, or `None` for a new one.
     pub editing: Option<BillId>,
@@ -367,12 +366,12 @@ impl FormEditor for BillEditor {
         self.highlighted
     }
 
-    fn value<'a>(&'a self, field: Field, data: &'a Snapshot) -> &'a str {
+    fn value(&self, field: Field) -> &str {
         match field {
             Field::Date => "",
             Field::Memo => &self.form.memo,
             Field::Amount => &self.form.amount,
-            Field::Category => category_label(self.form.category_id, &data.categories),
+            Field::Category => &self.form.category,
             Field::From => &self.form.from_account,
             Field::To => &self.form.to_account,
             Field::Save => "Save",
@@ -395,16 +394,19 @@ impl FormEditor for BillEditor {
         match self.focus {
             Field::Memo => edit_text(&mut self.form.memo, key),
             Field::Amount => edit_text(&mut self.form.amount, key),
-            Field::Category => {
-                handle_category_key(&mut self.form.category_id, &data.categories, key)
-            }
-            Field::From => handle_account_key(
+            Field::Category => handle_autocomplete_key(
+                &mut self.form.category,
+                &mut self.highlighted,
+                &data.categories,
+                key,
+            ),
+            Field::From => handle_autocomplete_key(
                 &mut self.form.from_account,
                 &mut self.highlighted,
                 &data.accounts,
                 key,
             ),
-            Field::To => handle_account_key(
+            Field::To => handle_autocomplete_key(
                 &mut self.form.to_account,
                 &mut self.highlighted,
                 &data.accounts,
@@ -414,15 +416,12 @@ impl FormEditor for BillEditor {
         }
     }
 
-    fn submit(&mut self, data: &Snapshot) -> Reaction {
+    fn submit(&mut self) -> Reaction {
         self.form.round_amount();
         if let Some(hint) = self.form.save_hint() {
             return Reaction::Error(hint);
         }
-        let Some(other) = data.other_category().map(|c| c.id) else {
-            return Reaction::Error(NOT_LOADED.into());
-        };
-        match self.form.to_draft(other) {
+        match self.form.to_draft() {
             Ok(draft) => Reaction::Run(match self.editing {
                 Some(id) => Command::UpdateBill(id, draft),
                 None => Command::CreateBill(draft),
@@ -434,7 +433,7 @@ impl FormEditor for BillEditor {
 
 #[cfg(test)]
 mod tests {
-    use txn_core::{BillDraft, CategoryId, Money, TransactionDraft};
+    use txn_core::{BillDraft, Money, TransactionDraft};
 
     use super::*;
     use crate::test_support::{ch, ctrl, data, date, key, today};
@@ -583,11 +582,59 @@ mod tests {
         }
 
         #[test]
-        fn right_on_category_selects_first_category() {
+        fn typing_bill_memo_fills_category_text() {
+            let mut editor = EntryEditor::new(today());
+            type_text(&mut editor, "spotify");
+            assert_eq!(editor.form.category, "Subscription");
+        }
+
+        #[test]
+        fn typing_on_category_edits_text() {
             let mut editor = EntryEditor::new(today());
             editor.focus = Field::Category;
-            press(&mut editor, KeyCode::Right);
-            assert_eq!(editor.form.category_id, Some(CategoryId(2)));
+            type_text(&mut editor, "Gas");
+            assert_eq!(editor.form.category, "Gas");
+        }
+
+        #[test]
+        fn enter_on_category_accepts_suggestion() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::Category;
+            type_text(&mut editor, "gro");
+            press(&mut editor, KeyCode::Enter);
+            assert_eq!(editor.form.category, "Groceries");
+        }
+
+        #[test]
+        fn enter_on_unknown_category_moves_to_from() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::Category;
+            type_text(&mut editor, "Brand New");
+            press(&mut editor, KeyCode::Enter);
+            assert_eq!(editor.focus, Field::From);
+        }
+
+        #[test]
+        fn tab_on_category_keeps_typed_text() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::Category;
+            type_text(&mut editor, "gro");
+            press(&mut editor, KeyCode::Tab);
+            assert_eq!(editor.form.category, "gro");
+        }
+
+        #[test]
+        fn suggestions_list_matches_for_category_field() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::Category;
+            type_text(&mut editor, "sub");
+            assert_eq!(editor.suggestions(&data()), vec!["Subscription"]);
+        }
+
+        #[test]
+        fn editing_transaction_fills_category_text() {
+            let editor = EntryEditor::edit(&data().transactions[1]);
+            assert_eq!(editor.form.category, "Groceries");
         }
 
         #[test]
@@ -614,13 +661,7 @@ mod tests {
             let mut editor = EntryEditor::new(today());
             editor.focus = Field::To;
             type_text(&mut editor, "grid");
-            let data = data();
-            let names: Vec<&str> = editor
-                .suggestions(&data)
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect();
-            assert_eq!(names, vec!["Nat Grid"]);
+            assert_eq!(editor.suggestions(&data()), vec!["Nat Grid"]);
         }
     }
 
@@ -646,11 +687,22 @@ mod tests {
                     date: today(),
                     memo: "Groceries".into(),
                     amount: Money::from_cents(4550),
-                    category_id: CategoryId(1),
+                    category: String::new(),
                     from_account: "Empower Checking".into(),
                     to_account: "Stop & Shop".into(),
                 }))
             );
+        }
+
+        #[test]
+        fn new_category_name_is_saved_in_draft() {
+            let mut editor = filled_entry();
+            editor.focus = Field::Category;
+            type_text(&mut editor, " Brand New ");
+            assert!(matches!(
+                editor.handle_key(&ctrl('s'), &data()),
+                Reaction::Run(Command::CreateTransaction(draft)) if draft.category == "Brand New"
+            ));
         }
 
         #[test]
@@ -670,15 +722,6 @@ mod tests {
             assert_eq!(
                 editor.handle_key(&ctrl('s'), &data()),
                 Reaction::Error("from and to must be different accounts".into())
-            );
-        }
-
-        #[test]
-        fn without_loaded_categories_reports_error() {
-            let mut editor = filled_entry();
-            assert_eq!(
-                editor.handle_key(&ctrl('s'), &Snapshot::default()),
-                Reaction::Error(NOT_LOADED.into())
             );
         }
     }
@@ -728,10 +771,40 @@ mod tests {
                 Reaction::Run(Command::CreateBill(BillDraft {
                     memo: "Netflix".into(),
                     amount: Money::from_cents(1549),
-                    category_id: CategoryId(1),
+                    category: String::new(),
                     from_account: None,
                     to_account: None,
                 }))
+            );
+        }
+
+        #[test]
+        fn typed_category_is_saved_in_bill_draft() {
+            let mut editor = BillEditor::new();
+            type_text(&mut editor, "Netflix");
+            editor.form.amount = "15.49".into();
+            editor.focus = Field::Category;
+            type_text(&mut editor, "Streaming");
+            assert!(matches!(
+                editor.handle_key(&ctrl('s'), &data()),
+                Reaction::Run(Command::CreateBill(draft)) if draft.category == "Streaming"
+            ));
+        }
+
+        #[test]
+        fn enter_on_bill_category_accepts_suggestion() {
+            let mut editor = BillEditor::new();
+            editor.focus = Field::Category;
+            type_text(&mut editor, "sub");
+            press(&mut editor, KeyCode::Enter);
+            assert_eq!(editor.form.category, "Subscription");
+        }
+
+        #[test]
+        fn editing_bill_fills_category_text() {
+            assert_eq!(
+                BillEditor::edit(&data().bills[0]).form.category,
+                "Subscription"
             );
         }
 

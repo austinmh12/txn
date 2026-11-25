@@ -12,11 +12,14 @@ A transaction budgeting app with one shared core and three interfaces: terminal,
 
 ## Setup
 
-Put the database URL in `.env` at the repo root (migrations run automatically on connect):
+Put the database URLs in `.env` at the repo root (migrations run automatically on connect):
 
 ```
 DATABASE_URL=postgres://postgres:postgres@localhost:5432/transactions
+DATABASE_TEST_URL=postgres://postgres:postgres@localhost:5432/transactionsTest
 ```
+
+`DATABASE_URL` holds your real data. Tests only use `DATABASE_TEST_URL`.
 
 ## Run
 
@@ -30,7 +33,9 @@ cargo run -p txn-server              # …then open http://127.0.0.1:3000
 
 ## Test and lint
 
-DB tests create throwaway databases from `DATABASE_URL`, so export it first.
+DB tests create a throwaway `txn_test_*` database per test on the `DATABASE_TEST_URL`
+server (`txn_core::testing::TestDb`) and drop it afterwards. They never touch `DATABASE_URL`, and
+refuse to run if both URLs name the same database.
 
 ```sh
 cargo test                            # core, server, tui (default members)
@@ -42,7 +47,7 @@ cargo clippy -p txn-web --target wasm32-unknown-unknown -- -D warnings
 
 ## Behaviour notes
 
-- Save needs a positive amount and both From and To. Unknown account names are created on save, matched ignoring case.
+- Save needs a positive amount and both From and To. Unknown account and category names are created on save, matched ignoring case. A blank category saves as "Other".
 - Typing a memo that matches a bill fills in the bill's amount, category and accounts.
 - "Other" is built in and can't be renamed or deleted. Deleting a category moves its transactions and bills to "Other".
 - Accounts marked untracked (e.g. payees) are left out of the balance totals.
