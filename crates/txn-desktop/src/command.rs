@@ -4,6 +4,7 @@
 //! every interface reports changes identically.
 
 use txn_core::api::AccountUpdate;
+use txn_core::import::ImportBatch;
 use txn_core::messages;
 use txn_core::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Store, StoreError,
@@ -57,6 +58,13 @@ pub enum Command {
         /// New name.
         name: String,
     },
+    /// Save the transactions of a CSV import.
+    ImportTransactions {
+        /// What to save.
+        batch: ImportBatch,
+        /// Rows left out because they already exist, for the status message.
+        duplicates: usize,
+    },
 }
 
 /// What a successful [`Command`] saved.
@@ -99,6 +107,13 @@ pub enum Outcome {
     },
     /// An account's tracked flag changed.
     AccountTrackingChanged(Account),
+    /// A CSV import saved `imported` transactions and left out `duplicates`.
+    Imported {
+        /// Transactions saved.
+        imported: usize,
+        /// Rows left out as duplicates.
+        duplicates: usize,
+    },
 }
 
 impl Outcome {
@@ -122,6 +137,10 @@ impl Outcome {
                 messages::account_renamed(old_name, account)
             }
             Self::AccountTrackingChanged(account) => messages::account_tracking_changed(account),
+            Self::Imported {
+                imported,
+                duplicates,
+            } => messages::import_finished(*imported, *duplicates),
         }
     }
 }
@@ -180,6 +199,10 @@ impl Command {
                     old_name,
                 }
             }
+            Self::ImportTransactions { batch, duplicates } => Outcome::Imported {
+                imported: store.import_transactions(&batch).await?,
+                duplicates,
+            },
         })
     }
 }
@@ -188,6 +211,18 @@ impl Command {
 mod tests {
     use super::*;
     use crate::fixtures::{account, category, date, spotify_bill, txn};
+
+    #[test]
+    fn import_message_counts_saved_and_skipped_rows() {
+        let outcome = Outcome::Imported {
+            imported: 3,
+            duplicates: 1,
+        };
+        assert_eq!(
+            outcome.message(),
+            "Imported 3 transactions, skipped 1 duplicate"
+        );
+    }
 
     fn nat_grid() -> Transaction {
         let mut saved = txn(

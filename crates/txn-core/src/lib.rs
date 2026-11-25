@@ -15,6 +15,7 @@
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`dates`]: date parsing and display.
+//! - [`import`]: reading CSV exports and filling in their missing accounts.
 //! - [`api`]: JSON bodies shared by the API server and web client.
 //! - `store` (feature `db`): Postgres persistence via sqlx.
 //! - `testing` (feature `testing`): throwaway databases on `DATABASE_TEST_URL`.
@@ -28,6 +29,7 @@ pub mod chart;
 pub mod dates;
 pub mod details;
 pub mod forms;
+pub mod import;
 pub mod matching;
 pub mod messages;
 pub mod model;

@@ -19,6 +19,7 @@ rust-version = "1.94"
 [workspace.dependencies]
 txn-core = { path = "crates/txn-core", default-features = false }
 anyhow = "1"
+csv = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 dotenvy = "0.15"
 serde = { version = "1", features = ["derive"] }

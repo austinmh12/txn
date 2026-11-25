@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 use txn_core::api::{AccountUpdate, ErrorResponse, NameRequest};
+use txn_core::import::ImportBatch;
 use txn_core::{AccountId, BillDraft, BillId, CategoryId, TransactionDraft, TransactionId};
 
 /// Path prefix of every API route.
@@ -174,6 +175,15 @@ impl ApiRequest {
         draft: &TransactionDraft,
     ) -> Result<Self, ApiError> {
         Self::with_json(Method::Put, &format!("/transactions/{id}"), draft)
+    }
+
+    /// `POST /api/transactions/import`
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn import_transactions(batch: &ImportBatch) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/transactions/import", batch)
     }
 
     /// `DELETE /api/transactions/{id}`

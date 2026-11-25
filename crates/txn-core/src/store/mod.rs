@@ -13,6 +13,7 @@ use sqlx::{PgConnection, PgPool};
 pub use self::error::StoreError;
 use self::rows::{BillRow, TransactionRow, bill_select, transaction_select};
 use crate::api::AccountUpdate;
+use crate::import::ImportBatch;
 use crate::model::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Transaction,
     TransactionDraft, TransactionId, require_name,
@@ -411,6 +412,51 @@ impl Store {
             });
         }
         Ok(())
+    }
+
+    /// Saves every transaction of an import in one database transaction:
+    /// either all are saved or none. New names in
+    /// [`ImportBatch::untracked_accounts`] are created untracked; other new
+    /// account and category names are created as usual.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] if any draft breaks a rule (nothing is
+    /// saved), or [`StoreError::Database`].
+    pub async fn import_transactions(&self, batch: &ImportBatch) -> Result<usize> {
+        for draft in &batch.transactions {
+            draft.validate()?;
+        }
+        let mut tx = self.pool.begin().await?;
+        for name in &batch.untracked_accounts {
+            sqlx::query(
+                "INSERT INTO accounts (name, tracked) VALUES ($1, FALSE)
+                 ON CONFLICT ((lower(name))) DO NOTHING",
+            )
+            .bind(name.trim())
+            .execute(&mut *tx)
+            .await?;
+        }
+        for draft in &batch.transactions {
+            let from = account_id(&mut tx, draft.from_account.trim()).await?;
+            let to = account_id(&mut tx, draft.to_account.trim()).await?;
+            let category = category_id(&mut tx, draft.category_name()).await?;
+            sqlx::query(
+                "INSERT INTO transactions
+                     (date, memo, amount_cents, category_id, from_account_id, to_account_id)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(draft.date)
+            .bind(draft.memo.trim())
+            .bind(draft.amount.cents())
+            .bind(category)
+            .bind(from)
+            .bind(to)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(batch.transactions.len())
     }
 
     async fn save_transaction(

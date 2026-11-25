@@ -745,3 +745,104 @@ mod accounts {
         assert!(matches!(err, StoreError::Duplicate { .. }), "{err:?}");
     }
 }
+
+mod import {
+    use txn_core::import::ImportBatch;
+
+    use super::*;
+
+    fn batch() -> ImportBatch {
+        ImportBatch {
+            transactions: vec![
+                draft("Coffee", "Checking", "Starbucks"),
+                draft("", "Employer", "Checking"),
+            ],
+            untracked_accounts: vec!["Starbucks".into()],
+        }
+    }
+
+    async fn tracked(store: &Store, name: &str) -> Option<bool> {
+        store
+            .accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == name)
+            .map(|a| a.tracked)
+    }
+
+    #[tokio::test]
+    async fn saves_every_transaction() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        assert_eq!(store.import_transactions(&batch()).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn saved_transactions_are_listed() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store.import_transactions(&batch()).await.unwrap();
+        assert_eq!(store.transactions().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn creates_listed_new_accounts_untracked() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store.import_transactions(&batch()).await.unwrap();
+        assert_eq!(tracked(&store, "Starbucks").await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn creates_other_new_accounts_tracked() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store.import_transactions(&batch()).await.unwrap();
+        assert_eq!(tracked(&store, "Employer").await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn leaves_existing_accounts_tracking_alone() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store
+            .create_transaction(&draft("Coffee", "Checking", "Starbucks"))
+            .await
+            .unwrap();
+        store.import_transactions(&batch()).await.unwrap();
+        assert_eq!(tracked(&store, "Starbucks").await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn creates_new_categories() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store.import_transactions(&batch()).await.unwrap();
+        let names: Vec<String> = store
+            .categories()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert!(names.contains(&"Coffee".to_owned()), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn invalid_row_saves_nothing() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let mut bad = batch();
+        bad.transactions.push(draft("", "Checking", "checking"));
+        let err = store.import_transactions(&bad).await.unwrap_err();
+        assert_eq!(
+            (
+                matches!(err, StoreError::Validation(ValidationError::SameAccount)),
+                store.transactions().await.unwrap().len(),
+                store.accounts().await.unwrap().len()
+            ),
+            (true, 0, 0)
+        );
+    }
+}

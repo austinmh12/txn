@@ -1,4 +1,4 @@
-//! The window's root view: tab navigation, the seven pages and the status bar.
+//! The window's root view: tab navigation, the eight pages and the status bar.
 //! It runs the pages' commands against the database and reloads afterwards.
 
 use std::rc::Rc;
@@ -19,6 +19,7 @@ use crate::ui::bills_page::BillsPage;
 use crate::ui::categories_page::CategoriesPage;
 use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
+use crate::ui::import_page::ImportPage;
 use crate::ui::summary_page::SummaryPage;
 use crate::ui::transactions_page::TransactionsPage;
 
@@ -40,11 +41,13 @@ pub enum Page {
     Accounts,
     /// The full, filterable transactions table.
     Transactions,
+    /// CSV import.
+    Import,
 }
 
 impl Page {
     /// Every page in tab order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
@@ -52,6 +55,7 @@ impl Page {
         Self::Categories,
         Self::Accounts,
         Self::Transactions,
+        Self::Import,
     ];
 
     /// Tab label.
@@ -64,6 +68,7 @@ impl Page {
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
+            Self::Import => "Import",
         }
     }
 }
@@ -91,6 +96,7 @@ pub struct TxnApp {
     categories: Entity<CategoriesPage>,
     accounts: Entity<AccountsPage>,
     transactions: Entity<TransactionsPage>,
+    import: Entity<ImportPage>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,6 +110,7 @@ impl TxnApp {
         let categories = cx.new(|cx| CategoriesPage::new(window, cx));
         let accounts = cx.new(|cx| AccountsPage::new(window, cx));
         let transactions = cx.new(|cx| TransactionsPage::new(window, cx));
+        let import = cx.new(|cx| ImportPage::new(window, cx));
         let subscriptions = vec![
             subscribe_page(&summary, window, cx),
             subscribe_page(&entry, window, cx),
@@ -111,6 +118,7 @@ impl TxnApp {
             subscribe_page(&categories, window, cx),
             subscribe_page(&accounts, window, cx),
             subscribe_page(&transactions, window, cx),
+            subscribe_page(&import, window, cx),
         ];
         let mut this = Self {
             backend,
@@ -123,6 +131,7 @@ impl TxnApp {
             categories,
             accounts,
             transactions,
+            import,
             _subscriptions: subscriptions,
         };
         this.reload(window, cx);
@@ -165,6 +174,8 @@ impl TxnApp {
         self.accounts
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.transactions
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.import
             .update(cx, |page, cx| page.set_data(data, window, cx));
         cx.notify();
     }
@@ -215,6 +226,8 @@ impl TxnApp {
             .update(cx, |page, cx| page.command_succeeded(command, window, cx));
         self.transactions
             .update(cx, |page, cx| page.command_succeeded(command, window, cx));
+        self.import
+            .update(cx, |page, cx| page.command_succeeded(command, window, cx));
     }
 
     fn active_page(&self) -> AnyElement {
@@ -226,6 +239,7 @@ impl TxnApp {
             Page::Categories => self.categories.clone().into_any_element(),
             Page::Accounts => self.accounts.clone().into_any_element(),
             Page::Transactions => self.transactions.clone().into_any_element(),
+            Page::Import => self.import.clone().into_any_element(),
         }
     }
 
@@ -309,7 +323,8 @@ mod tests {
                     "Bills",
                     "Categories",
                     "Accounts",
-                    "Transactions"
+                    "Transactions",
+                    "Import"
                 ]
             );
         }

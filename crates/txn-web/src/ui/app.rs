@@ -13,6 +13,7 @@ use super::bills::BillsPage;
 use super::categories::CategoriesPage;
 use super::details::DetailsPage;
 use super::entry::EntryPage;
+use super::import::ImportPage;
 use super::summary::SummaryPage;
 use super::transactions::TransactionsPage;
 use crate::http;
@@ -76,6 +77,7 @@ pub fn App() -> Html {
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },
         Page::Transactions => html! { <TransactionsPage ctx={ctx} /> },
+        Page::Import => html! { <ImportPage ctx={ctx} /> },
     };
     html! {
         <>

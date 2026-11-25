@@ -62,6 +62,19 @@ pub async fn execute(request: &ApiRequest) -> Result<(), ApiError> {
     send(request).await.map(drop)
 }
 
+/// Reads a file the user chose as text.
+///
+/// # Errors
+///
+/// A description of why the browser could not read it.
+pub async fn read_text(file: &web_sys::File) -> Result<String, String> {
+    let text = wasm_bindgen_futures::JsFuture::from(file.text())
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    text.as_string()
+        .ok_or_else(|| "the file is not text".to_owned())
+}
+
 /// Loads categories, accounts, bills and transactions in one request.
 ///
 /// # Errors

@@ -12,7 +12,8 @@ fn navigation_order_matches_shared_layout() {
             "Bills",
             "Categories",
             "Accounts",
-            "Transactions"
+            "Transactions",
+            "Import"
         ]
     );
 }

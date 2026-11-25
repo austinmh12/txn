@@ -6,6 +6,7 @@ mod categories;
 mod details;
 mod entry;
 mod form;
+mod import;
 mod summary;
 mod transactions;
 
@@ -19,6 +20,7 @@ use txn_core::{Money, Tone, Transaction, format_date};
 
 use crate::app::{App, Page};
 use crate::editor::Field;
+use crate::pages::import::ImportFocus;
 use crate::pages::month_picker;
 use crate::pages::transactions::TxnFocus;
 
@@ -54,6 +56,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         Page::Categories => categories::render(app, frame, body),
         Page::Accounts => accounts::render(app, frame, body),
         Page::Transactions => transactions::render(app, frame, body),
+        Page::Import => import::render(app, frame, body),
     }
 
     let status_line = match &app.status {
@@ -69,7 +72,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     frame.render_widget(Paragraph::new(status_line), status);
 
-    let hints = format!("F1-F7/Alt+1-7 pages · {}", hints(app));
+    let hints = format!("F1-F8/Alt+1-8 pages · {}", hints(app));
     frame.render_widget(
         Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
         footer,
@@ -123,6 +126,18 @@ fn hints(app: &App) -> &'static str {
             "Tab/Shift-Tab filter · ←→ choose · type to filter · Esc/Enter back to table"
         }
         Page::Transactions => "↑↓ row · ←→ column · s sort · / filter · e edit · d delete · q quit",
+        Page::Import => match app.import.focus {
+            ImportFocus::Path => "Type a file path · Enter load · Tab next · Ctrl+C quit",
+            ImportFocus::Default => {
+                "Default account · ↑↓ suggestion · Enter accept · Tab next · Esc close file"
+            }
+            ImportFocus::Answer => {
+                "Enter use account · Ctrl+K skip (use description) · Ctrl+A skip all · Tab next"
+            }
+            ImportFocus::Import => {
+                "Enter/Ctrl+S import · ↑↓ scroll preview · Tab back · Esc close file"
+            }
+        },
     }
 }
 
@@ -267,7 +282,7 @@ mod tests {
 
     use super::*;
     use crate::app::{Page, Status};
-    use crate::test_support::{ch, data, key, today};
+    use crate::test_support::{ch, ctrl, data, key, today};
     use ratatui::crossterm::event::KeyCode;
 
     /// Loaded data, on the Entry page where most render tests start.
@@ -330,7 +345,7 @@ mod tests {
 
         #[test]
         fn footer_shows_page_shortcuts() {
-            assert!(screen(&draw(&loaded())).contains("F1-F7"));
+            assert!(screen(&draw(&loaded())).contains("F1-F8"));
         }
 
         #[test]
@@ -555,7 +570,91 @@ mod tests {
 
         #[test]
         fn footer_shows_seven_pages() {
-            assert!(screen(&draw(&on_page())).contains("F1-F7"));
+            assert!(screen(&draw(&on_page())).contains("F1-F8"));
+        }
+    }
+
+    mod import {
+        use super::*;
+
+        const BANK: &str = "Date,Description,Amount
+11/3/2026,STARBUCKS,-5.40
+11/4/2026,PAYROLL,1500
+";
+
+        fn on_page() -> App {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app
+        }
+
+        fn with_file() -> App {
+            let mut app = on_page();
+            app.import.load_text(BANK);
+            app
+        }
+
+        #[test]
+        fn asks_for_a_file_path() {
+            let mut app = on_page();
+            app.handle_key(ch('x'));
+            assert!(
+                screen(&draw(&app)).contains("CSV file    x"),
+                "{}",
+                screen(&draw(&app))
+            );
+        }
+
+        #[test]
+        fn problems_are_shown_in_red() {
+            let mut app = on_page();
+            app.import.load_text(
+                "Date,Amount
+11/3/2026,1
+",
+            );
+            assert_eq!(fg_at(&draw(&app), "The file is missing"), Some(Color::Red));
+        }
+
+        #[test]
+        fn preview_lists_rows_with_missing_accounts_marked() {
+            let screen = screen(&draw(&with_file()));
+            assert!(
+                screen.contains("STARBUCKS") && screen.contains(" ? "),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn shows_the_current_question() {
+            assert!(
+                screen(&draw(&with_file()))
+                    .contains("Row 2 (11/3/2026 · STARBUCKS · -$5.40) has no From account")
+            );
+        }
+
+        #[test]
+        fn counts_accounts_still_needed() {
+            assert!(screen(&draw(&with_file())).contains("4 accounts still needed"));
+        }
+
+        #[test]
+        fn import_button_appears_once_everything_is_answered() {
+            let mut app = with_file();
+            app.handle_key(ctrl('a'));
+            assert!(screen(&draw(&app)).contains("[ Import 2 transactions ]"));
+        }
+
+        #[test]
+        fn footer_explains_skip_keys() {
+            let mut app = with_file();
+            app.import.focus = crate::pages::import::ImportFocus::Answer;
+            assert!(screen(&draw(&app)).contains("Ctrl+K skip"));
+        }
+
+        #[test]
+        fn footer_shows_eight_pages() {
+            assert!(screen(&draw(&on_page())).contains("F1-F8"));
         }
     }
 

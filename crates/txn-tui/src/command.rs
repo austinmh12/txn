@@ -5,6 +5,7 @@
 //! [`App::complete`](crate::app::App::complete).
 
 use txn_core::api::AccountUpdate;
+use txn_core::import::ImportBatch;
 use txn_core::{
     Account, AccountId, Bill, BillDraft, BillId, Category, Snapshot, Store, StoreError,
     Transaction, TransactionDraft, TransactionId, messages,
@@ -42,6 +43,14 @@ pub enum Command {
     SetAccountTracked(AccountId, bool),
     /// Rename an account to the given name.
     RenameAccount(Account, String),
+    /// Save the transactions of a CSV import; `duplicates` rows were left
+    /// out because they already exist.
+    ImportTransactions {
+        /// What to save.
+        batch: ImportBatch,
+        /// Rows left out as duplicates, for the status message.
+        duplicates: usize,
+    },
 }
 
 /// What a successfully executed [`Command`] did, used for the status line.
@@ -86,6 +95,13 @@ pub enum Outcome {
     },
     /// An account was marked tracked or untracked.
     AccountTrackingChanged(Account),
+    /// A CSV import saved `imported` transactions and left out `duplicates`.
+    Imported {
+        /// Transactions saved.
+        imported: usize,
+        /// Rows left out as duplicates.
+        duplicates: usize,
+    },
 }
 
 impl Outcome {
@@ -110,6 +126,10 @@ impl Outcome {
                 messages::account_renamed(old_name, account)
             }
             Self::AccountTrackingChanged(account) => messages::account_tracking_changed(account),
+            Self::Imported {
+                imported,
+                duplicates,
+            } => messages::import_finished(*imported, *duplicates),
         };
         Some(text)
     }
@@ -180,6 +200,10 @@ pub async fn execute(store: &Store, command: &Command) -> Result<Completion, Sto
                 account: store.update_account(old.id, &update).await?,
             }
         }
+        Command::ImportTransactions { batch, duplicates } => Outcome::Imported {
+            imported: store.import_transactions(batch).await?,
+            duplicates: *duplicates,
+        },
     };
     Ok(Completion {
         data: store.snapshot().await?,

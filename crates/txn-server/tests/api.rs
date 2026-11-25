@@ -879,3 +879,82 @@ mod request_errors {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
+
+mod import {
+    use super::*;
+
+    fn batch() -> Value {
+        json!({
+            "transactions": [txn_body("Utilities"), txn_body("Groceries")],
+            "untracked_accounts": ["Nat Grid"],
+        })
+    }
+
+    #[tokio::test]
+    async fn import_reports_saved_count() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/transactions/import",
+            Some(batch()),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CREATED, json!({ "imported": 2 }))
+        );
+    }
+
+    #[tokio::test]
+    async fn imported_transactions_are_listed() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        send(
+            &app,
+            Method::POST,
+            "/api/transactions/import",
+            Some(batch()),
+        )
+        .await;
+        let listed = get(&app, "/api/transactions").await;
+        assert_eq!(listed.as_array().map(Vec::len), Some(2));
+    }
+
+    #[tokio::test]
+    async fn untracked_accounts_are_created_untracked() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        send(
+            &app,
+            Method::POST,
+            "/api/transactions/import",
+            Some(batch()),
+        )
+        .await;
+        let accounts = get(&app, "/api/accounts").await;
+        let grid = accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "Nat Grid")
+            .cloned();
+        assert_eq!(grid.map(|a| a["tracked"].clone()), Some(json!(false)));
+    }
+
+    #[tokio::test]
+    async fn invalid_row_is_unprocessable_and_saves_nothing() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        let mut bad = txn_body("Utilities");
+        bad["to_account"] = json!("empower checking");
+        let body = json!({ "transactions": [txn_body("Utilities"), bad] });
+        let (status, _) = send(&app, Method::POST, "/api/transactions/import", Some(body)).await;
+        let listed = get(&app, "/api/transactions").await;
+        assert_eq!(
+            (status, listed.as_array().map(Vec::len)),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(0))
+        );
+    }
+}

@@ -10,6 +10,7 @@
 //! | `GET /accounts`, `PATCH /accounts/{id}` | [`AccountUpdate`] | `Account` |
 //! | `GET/POST /bills`, `PUT/DELETE /bills/{id}` | `BillDraft` | `Bill` |
 //! | `GET/POST /transactions`, `PUT/DELETE /transactions/{id}` | `TransactionDraft` | `Transaction` |
+//! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
 //!
 //! Errors use [`ErrorResponse`].
 
@@ -38,6 +39,13 @@ pub struct AccountUpdate {
     /// New tracked flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked: Option<bool>,
+}
+
+/// Response to importing transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportResponse {
+    /// Transactions saved.
+    pub imported: usize,
 }
 
 /// Body of every error response.

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use axum::Router;
 use axum::http::HeaderValue;
-use axum::routing::{get, patch, put};
+use axum::routing::{get, patch, post, put};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use txn_core::Store;
@@ -41,6 +41,7 @@ pub fn router(store: Store) -> Router {
             "/transactions",
             get(routes::list_transactions).post(routes::create_transaction),
         )
+        .route("/transactions/import", post(routes::import_transactions))
         .route(
             "/transactions/{id}",
             put(routes::update_transaction).delete(routes::delete_transaction),

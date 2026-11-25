@@ -10,6 +10,7 @@ use crate::pages::accounts::AccountsPage;
 use crate::pages::bills::BillsPage;
 use crate::pages::categories::CategoriesPage;
 use crate::pages::details::DetailsPage;
+use crate::pages::import::ImportPage;
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
@@ -32,11 +33,13 @@ pub enum Page {
     Accounts,
     /// Filterable, sortable transaction table.
     Transactions,
+    /// CSV import.
+    Import,
 }
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
@@ -44,6 +47,7 @@ impl Page {
         Self::Categories,
         Self::Accounts,
         Self::Transactions,
+        Self::Import,
     ];
 
     /// Navigation title.
@@ -56,6 +60,7 @@ impl Page {
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
+            Self::Import => "Import",
         }
     }
 
@@ -121,6 +126,8 @@ pub struct App {
     pub accounts: AccountsPage,
     /// Transactions page.
     pub transactions: TransactionsPage,
+    /// Import page.
+    pub import: ImportPage,
 }
 
 impl App {
@@ -141,6 +148,7 @@ impl App {
             categories: CategoriesPage::default(),
             accounts: AccountsPage::default(),
             transactions: TransactionsPage::default(),
+            import: ImportPage::default(),
         }
     }
 
@@ -157,7 +165,7 @@ impl App {
 
     /// Handles a key press and returns a command for the event loop, if any.
     ///
-    /// Ctrl+C always quits; F1–F7 / Alt+1–7 switch pages; `q` quits when
+    /// Ctrl+C always quits; F1–F8 / Alt+1–8 switch pages; `q` quits when
     /// the key is not used by the page (e.g. not typing in a field).
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         if key.kind == KeyEventKind::Release {
@@ -185,6 +193,7 @@ impl App {
             Page::Categories => self.categories.handle_key(&key, &self.data),
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
+            Page::Import => self.import.handle_key(&key, &self.data),
         };
         match reaction {
             Reaction::Ignored if key.code == KeyCode::Char('q') && key.modifiers.is_empty() => {
@@ -236,6 +245,7 @@ impl App {
                 self.categories.prompt = None;
             }
             Command::RenameAccount(..) => self.accounts.prompt = None,
+            Command::ImportTransactions { .. } => self.import.imported(),
             Command::Quit
             | Command::Reload
             | Command::DeleteTransaction(_)
@@ -246,7 +256,7 @@ impl App {
     }
 }
 
-/// The page selected by F1–F7 or Alt+1–7.
+/// The page selected by F1–F8 or Alt+1–8.
 fn page_shortcut(key: &KeyEvent) -> Option<Page> {
     let index = match key.code {
         KeyCode::F(n) => usize::from(n).checked_sub(1)?,
@@ -325,10 +335,25 @@ mod tests {
         }
 
         #[test]
-        fn f8_does_nothing() {
+        fn f8_opens_import() {
             let mut app = loaded();
             app.handle_key(key(KeyCode::F(8)));
+            assert_eq!(app.page, Page::Import);
+        }
+
+        #[test]
+        fn f9_does_nothing() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(9)));
             assert_eq!(app.page, Page::Entry);
+        }
+
+        #[test]
+        fn q_on_import_page_is_typed_into_the_path() {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app.handle_key(ch('q'));
+            assert_eq!(app.import.path, "q");
         }
 
         #[test]
@@ -606,6 +631,54 @@ mod tests {
             let command = app.handle_key(ctrl('s')).unwrap();
             app.complete(&command, Ok(completion()));
             assert_eq!(app.transactions.editor, None);
+        }
+
+        #[test]
+        fn finished_import_clears_the_file_and_reports_counts() {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app.import.load_text(
+                "Date,Description,Amount
+11/3/2026,A,-1
+",
+            );
+            let command = Command::ImportTransactions {
+                batch: txn_core::import::ImportBatch::default(),
+                duplicates: 2,
+            };
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: data(),
+                    outcome: Outcome::Imported {
+                        imported: 5,
+                        duplicates: 2,
+                    },
+                }),
+            );
+            assert_eq!(
+                (app.import.session.is_none(), app.status.map(|s| s.text)),
+                (
+                    true,
+                    Some("Imported 5 transactions, skipped 2 duplicates".into())
+                )
+            );
+        }
+
+        #[test]
+        fn failed_import_keeps_the_file() {
+            let mut app = loaded();
+            app.import.load_text(
+                "Date,Description,Amount
+11/3/2026,A,-1
+",
+            );
+            let command = Command::ImportTransactions {
+                batch: txn_core::import::ImportBatch::default(),
+                duplicates: 0,
+            };
+            app.complete(&command, Err("boom".into()));
+            assert!(app.import.session.is_some());
         }
 
         #[test]

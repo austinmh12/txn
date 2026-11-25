@@ -24,6 +24,18 @@ pub fn describe_transaction(txn: &Transaction) -> String {
     }
 }
 
+/// Status after an import: `"Imported 42 transactions"`, plus
+/// `", skipped 3 duplicates"` when rows matched existing transactions.
+#[must_use]
+pub fn import_finished(imported: usize, duplicates: usize) -> String {
+    let imported = format!("Imported {}", plural(imported, "transaction"));
+    if duplicates == 0 {
+        imported
+    } else {
+        format!("{imported}, skipped {}", plural(duplicates, "duplicate"))
+    }
+}
+
 /// Status after creating a transaction.
 #[must_use]
 pub fn transaction_created(txn: &Transaction) -> String {
@@ -141,6 +153,19 @@ pub fn account_tracking_changed(account: &Account) -> String {
 mod tests {
     use super::*;
     use crate::model::fixtures::{account, category, date, transaction};
+
+    #[test]
+    fn import_finished_counts_transactions() {
+        assert_eq!(import_finished(1, 0), "Imported 1 transaction");
+    }
+
+    #[test]
+    fn import_finished_mentions_skipped_duplicates() {
+        assert_eq!(
+            import_finished(42, 3),
+            "Imported 42 transactions, skipped 3 duplicates"
+        );
+    }
 
     fn txn(memo: &str) -> Transaction {
         transaction(

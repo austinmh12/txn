@@ -10,6 +10,7 @@ pub mod details;
 pub mod entry;
 pub mod error;
 pub mod format;
+pub mod import;
 pub mod month;
 pub mod pages;
 pub mod rename;

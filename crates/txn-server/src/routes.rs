@@ -3,7 +3,8 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use txn_core::api::{AccountUpdate, DeleteCategoryResponse, NameRequest};
+use txn_core::api::{AccountUpdate, DeleteCategoryResponse, ImportResponse, NameRequest};
+use txn_core::import::ImportBatch;
 use txn_core::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Snapshot, Store,
     Transaction, TransactionDraft, TransactionId,
@@ -108,6 +109,14 @@ pub async fn create_transaction(
 ) -> ApiResult<Created<Transaction>> {
     let txn = store.create_transaction(&draft).await?;
     Ok((StatusCode::CREATED, Json(txn)))
+}
+
+pub async fn import_transactions(
+    State(store): State<Store>,
+    ApiJson(batch): ApiJson<ImportBatch>,
+) -> ApiResult<Created<ImportResponse>> {
+    let imported = store.import_transactions(&batch).await?;
+    Ok((StatusCode::CREATED, Json(ImportResponse { imported })))
 }
 
 pub async fn update_transaction(

@@ -18,11 +18,13 @@ pub enum Page {
     Accounts,
     /// Filterable, sortable list of every transaction.
     Transactions,
+    /// CSV import.
+    Import,
 }
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
@@ -30,6 +32,7 @@ impl Page {
         Self::Categories,
         Self::Accounts,
         Self::Transactions,
+        Self::Import,
     ];
 
     /// Navigation label.
@@ -42,6 +45,7 @@ impl Page {
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
+            Self::Import => "Import",
         }
     }
 }

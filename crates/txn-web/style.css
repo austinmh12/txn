@@ -553,3 +553,92 @@ td.year-total {
   font-weight: bold;
   background: var(--header);
 }
+
+/* ---- import ----------------------------------------------------------- */
+
+.import {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.import-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 10px;
+}
+
+.import-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.import-row label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: bold;
+}
+
+.import .note {
+  color: var(--muted);
+}
+
+label.file-button {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #fff;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+
+label.file-button input {
+  display: none;
+}
+
+form.question {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--flat);
+  border-radius: 4px;
+}
+
+.question-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+p.all-filled {
+  margin: 0;
+  color: #187a3d;
+}
+
+ul.problems {
+  margin: 0;
+  padding: 8px 12px 8px 28px;
+  color: var(--danger);
+  background: #fce8e6;
+  border-radius: 4px;
+}
+
+td.missing {
+  background: var(--flat);
+  font-weight: bold;
+  text-align: center;
+}
+
+td.missing.asked {
+  outline: 2px solid #e39b00;
+  outline-offset: -2px;
+}
+
+td.from-memo {
+  font-style: italic;
+  color: var(--muted);
+}
