@@ -11,6 +11,7 @@ use super::Ctx;
 use super::accounts::AccountsPage;
 use super::bills::BillsPage;
 use super::categories::CategoriesPage;
+use super::details::DetailsPage;
 use super::entry::EntryPage;
 use super::summary::SummaryPage;
 use super::transactions::TransactionsPage;
@@ -69,6 +70,7 @@ pub fn App() -> Html {
     };
     let body = match *page {
         Page::Summary => html! { <SummaryPage ctx={ctx} /> },
+        Page::Details => html! { <DetailsPage ctx={ctx} /> },
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
         Page::Bills => html! { <BillsPage ctx={ctx} /> },
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },

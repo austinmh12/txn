@@ -6,6 +6,8 @@ pub enum Page {
     /// Start and end balances of a chosen month; shown on load.
     #[default]
     Summary,
+    /// Income and debit per category for a month, its year and all time.
+    Details,
     /// New-transaction form with balances and today's/upcoming transactions.
     Entry,
     /// Recurring bill templates.
@@ -20,8 +22,9 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Summary,
+        Self::Details,
         Self::Entry,
         Self::Bills,
         Self::Categories,
@@ -33,6 +36,7 @@ impl Page {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
+            Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Bills => "Bills",
             Self::Categories => "Categories",

@@ -3,6 +3,7 @@
 mod accounts;
 mod bills;
 mod categories;
+mod details;
 mod entry;
 mod form;
 mod summary;
@@ -18,6 +19,7 @@ use txn_core::{Money, Tone, Transaction, format_date};
 
 use crate::app::{App, Page};
 use crate::editor::Field;
+use crate::pages::month_picker;
 use crate::pages::transactions::TxnFocus;
 
 /// Highlight of the selected table row.
@@ -46,6 +48,7 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     match app.page {
         Page::Summary => summary::render(app, frame, body),
+        Page::Details => details::render(app, frame, body),
         Page::Entry => entry::render(app, frame, body),
         Page::Bills => bills::render(app, frame, body),
         Page::Categories => categories::render(app, frame, body),
@@ -66,7 +69,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     frame.render_widget(Paragraph::new(status_line), status);
 
-    let hints = format!("F1-F6/Alt+1-6 pages · {}", hints(app));
+    let hints = format!("F1-F7/Alt+1-7 pages · {}", hints(app));
     frame.render_widget(
         Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
         footer,
@@ -77,6 +80,18 @@ pub fn render(app: &App, frame: &mut Frame) {
     }
 }
 
+/// Footer hint of the Summary page.
+const SUMMARY_HINT: &str = concat!(
+    "←→ month · [ ] year · t this month · g go to month",
+    " · ↑↓ account · Space chart · a largest · q quit"
+);
+
+/// Footer hint of the Details page.
+const DETAILS_HINT: &str = concat!(
+    "←→ month · [ ] year · t this month · g go to month",
+    " · Tab month/year · ↑↓ scroll · q quit"
+);
+
 /// Context-sensitive key hints for the footer.
 fn hints(app: &App) -> &'static str {
     const FORM: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Esc cancel";
@@ -85,10 +100,10 @@ fn hints(app: &App) -> &'static str {
         return "y/Enter yes · n/Esc no";
     }
     match app.page {
-        Page::Summary if app.summary.prompt.is_some() => "Enter go · Esc cancel",
-        Page::Summary => {
-            "←→ month · [ ] year · t this month · g go to month · ↑↓ account · Space chart · a largest · q quit"
-        }
+        Page::Summary if app.summary.picker.prompt.is_some() => month_picker::PROMPT_HINT,
+        Page::Summary => SUMMARY_HINT,
+        Page::Details if app.details.picker.prompt.is_some() => month_picker::PROMPT_HINT,
+        Page::Details => DETAILS_HINT,
         Page::Entry => match app.entry.focus {
             Field::Date => "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save",
             Field::Category | Field::From | Field::To => {
@@ -315,7 +330,7 @@ mod tests {
 
         #[test]
         fn footer_shows_page_shortcuts() {
-            assert!(screen(&draw(&loaded())).contains("F1-F6"));
+            assert!(screen(&draw(&loaded())).contains("F1-F7"));
         }
 
         #[test]
@@ -453,6 +468,94 @@ mod tests {
             app.handle_key(key(KeyCode::Down));
             app.handle_key(ch(' '));
             assert!(screen(&draw(&app)).contains("No accounts charted"));
+        }
+    }
+
+    mod details {
+        use super::*;
+
+        fn on_page() -> App {
+            let mut app = loaded();
+            app.page = Page::Details;
+            app
+        }
+
+        #[test]
+        fn month_view_is_titled_with_month() {
+            assert!(screen(&draw(&on_page())).contains("Month to Date · November 2026"));
+        }
+
+        #[test]
+        fn month_view_has_period_columns() {
+            let screen = screen(&draw(&on_page()));
+            assert!(
+                screen.contains("YTD") && screen.contains("All Time"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn month_view_lists_category_amounts() {
+            let screen = screen(&draw(&on_page()));
+            assert!(
+                screen.contains("Groceries")
+                    && screen.contains("$200.82")
+                    && screen.contains("$1,000.00"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn all_time_leaves_out_future_transactions() {
+            // The $500 rent on 12/1 is after "today" (11/24).
+            assert!(!screen(&draw(&on_page())).contains("$700.82"));
+        }
+
+        #[test]
+        fn month_view_draws_share_bar_in_debit_colour() {
+            let [r, g, b] = rgb_bytes(txn_core::details::DEBIT_COLOR);
+            assert_eq!(fg_at(&draw(&on_page()), "█"), Some(Color::Rgb(r, g, b)));
+        }
+
+        #[test]
+        fn shows_all_three_sections() {
+            let screen = screen(&draw(&on_page()));
+            assert!(
+                screen.contains("Income")
+                    && screen.contains("Debit")
+                    && screen.contains("Transfers"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn tab_shows_year_view() {
+            let mut app = on_page();
+            app.handle_key(key(KeyCode::Tab));
+            let screen = screen(&draw(&app));
+            assert!(
+                screen.contains("Year to Date · 2026")
+                    && screen.contains("Jan")
+                    && screen.contains("Dec"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn year_view_shows_month_amounts_without_dollar_signs() {
+            let mut app = on_page();
+            app.handle_key(key(KeyCode::Tab));
+            assert!(screen(&draw(&app)).contains(" 1,000.00"));
+        }
+
+        #[test]
+        fn footer_explains_view_switch() {
+            assert!(screen(&draw(&on_page())).contains("Tab month/year"));
+        }
+
+        #[test]
+        fn footer_shows_seven_pages() {
+            assert!(screen(&draw(&on_page())).contains("F1-F7"));
         }
     }
 

@@ -9,6 +9,7 @@ use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::accounts::AccountsPage;
 use crate::pages::bills::BillsPage;
 use crate::pages::categories::CategoriesPage;
+use crate::pages::details::DetailsPage;
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
@@ -19,6 +20,8 @@ pub enum Page {
     /// Start and end balances of a chosen month; shown on launch.
     #[default]
     Summary,
+    /// Income and debit per category for a month, its year and all time.
+    Details,
     /// New transaction form, balances and today's/upcoming transactions.
     Entry,
     /// Recurring bill templates.
@@ -33,8 +36,9 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Summary,
+        Self::Details,
         Self::Entry,
         Self::Bills,
         Self::Categories,
@@ -46,6 +50,7 @@ impl Page {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
+            Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Bills => "Bills",
             Self::Categories => "Categories",
@@ -102,6 +107,8 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// Summary page.
     pub summary: SummaryPage,
+    /// Details page.
+    pub details: DetailsPage,
     /// Entry page form.
     pub entry: EntryEditor,
     /// Tracked-account balances at the end of today, for the Entry page.
@@ -127,6 +134,7 @@ impl App {
             status: None,
             confirm: None,
             summary: SummaryPage::new(today),
+            details: DetailsPage::new(today),
             entry: EntryEditor::new(today),
             balances: Snapshot::default().balances_on(today),
             bills: BillsPage::default(),
@@ -149,7 +157,7 @@ impl App {
 
     /// Handles a key press and returns a command for the event loop, if any.
     ///
-    /// Ctrl+C always quits; F1–F6 / Alt+1–6 switch pages; `q` quits when
+    /// Ctrl+C always quits; F1–F7 / Alt+1–7 switch pages; `q` quits when
     /// the key is not used by the page (e.g. not typing in a field).
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         if key.kind == KeyEventKind::Release {
@@ -167,6 +175,7 @@ impl App {
         }
         let reaction = match self.page {
             Page::Summary => self.summary.handle_key(&key, &self.data, self.today),
+            Page::Details => self.details.handle_key(&key, &self.data, self.today),
             Page::Entry => match self.entry.handle_key(&key, &self.data) {
                 // There is nothing to close on the Entry page.
                 Reaction::Cancel => Reaction::Handled,
@@ -237,7 +246,7 @@ impl App {
     }
 }
 
-/// The page selected by F1–F6 or Alt+1–6.
+/// The page selected by F1–F7 or Alt+1–7.
 fn page_shortcut(key: &KeyEvent) -> Option<Page> {
     let index = match key.code {
         KeyCode::F(n) => usize::from(n).checked_sub(1)?,
@@ -295,23 +304,30 @@ mod tests {
         }
 
         #[test]
-        fn f3_opens_bills() {
+        fn f2_opens_details() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(3)));
+            app.handle_key(key(KeyCode::F(2)));
+            assert_eq!(app.page, Page::Details);
+        }
+
+        #[test]
+        fn f4_opens_bills() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(4)));
             assert_eq!(app.page, Page::Bills);
         }
 
         #[test]
-        fn alt_6_opens_transactions() {
+        fn alt_7_opens_transactions() {
             let mut app = loaded();
-            app.handle_key(alt('6'));
+            app.handle_key(alt('7'));
             assert_eq!(app.page, Page::Transactions);
         }
 
         #[test]
-        fn f7_does_nothing() {
+        fn f8_does_nothing() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(7)));
+            app.handle_key(key(KeyCode::F(8)));
             assert_eq!(app.page, Page::Entry);
         }
 
@@ -320,7 +336,28 @@ mod tests {
             let mut app = loaded();
             app.page = Page::Summary;
             app.handle_key(key(KeyCode::Left));
-            assert_eq!(app.summary.month.number(), 10);
+            assert_eq!(app.summary.picker.month.number(), 10);
+        }
+
+        #[test]
+        fn details_has_its_own_month() {
+            let mut app = loaded();
+            app.page = Page::Details;
+            app.handle_key(key(KeyCode::Left));
+            assert_eq!(
+                (
+                    app.details.picker.month.number(),
+                    app.summary.picker.month.number()
+                ),
+                (10, 11)
+            );
+        }
+
+        #[test]
+        fn q_quits_from_details_page() {
+            let mut app = loaded();
+            app.page = Page::Details;
+            assert_eq!(app.handle_key(ch('q')), Some(Command::Quit));
         }
 
         #[test]

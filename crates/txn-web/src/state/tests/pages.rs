@@ -7,6 +7,7 @@ fn navigation_order_matches_shared_layout() {
         labels,
         [
             "Summary",
+            "Details",
             "Entry",
             "Bills",
             "Categories",

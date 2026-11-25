@@ -5,7 +5,8 @@ use txn_core::chart::{Axis, ChartSeries};
 use txn_core::{MonthSummary, Movement};
 use yew::prelude::*;
 
-use super::{PageProps, input_value};
+use super::PageProps;
+use super::month_picker::MonthPicker;
 use crate::state::chart::{BOTTOM, ChartGeometry, HEIGHT, LEFT, RIGHT, TOP, WIDTH};
 use crate::state::format::{change_class, series_hex};
 use crate::state::status::Status;
@@ -59,14 +60,8 @@ pub fn SummaryPage(props: &PageProps) -> Html {
 
     html! {
         <div class="summary">
-            <div class="month-picker">
-                <button title="Previous month" onclick={click(SummaryAction::Previous)}>{ "◀" }</button>
-                <input type="month" aria-label="Month" placeholder="YYYY-MM"
-                    value={state.month.input_value()}
-                    onchange={send.reform(|event: Event| SummaryAction::Pick(input_value(&event)))} />
-                <button title="Next month" onclick={click(SummaryAction::Next)}>{ "▶" }</button>
-                <button onclick={click(SummaryAction::ThisMonth(ctx.today))}>{ "This month" }</button>
-            </div>
+            <MonthPicker month={state.month} today={ctx.today}
+                on_action={send.reform(SummaryAction::Month)} />
             <div class="summary-grid">
                 <section class="panel">
                     <h2>{ format!("Accounts · {}", summary.month) }</h2>

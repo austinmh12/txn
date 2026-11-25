@@ -11,6 +11,7 @@
 //! - [`balances`]: running per-day account balances.
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
+//! - [`details`]: income and debit per category by month, year and all time (Details page).
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`dates`]: date parsing and display.
@@ -25,6 +26,7 @@ pub mod api;
 pub mod balances;
 pub mod chart;
 pub mod dates;
+pub mod details;
 pub mod forms;
 pub mod matching;
 pub mod messages;

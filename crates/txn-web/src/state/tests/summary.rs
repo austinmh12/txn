@@ -2,6 +2,7 @@ use txn_core::AccountId;
 use txn_core::chart::ChartFull;
 
 use super::*;
+use crate::state::month::MonthAction;
 use crate::state::tests::fixtures::{data, date};
 
 fn month(year: i32, number: u32) -> Month {
@@ -30,31 +31,11 @@ fn starts_on_this_month() {
 }
 
 #[test]
-fn previous_shows_month_before() {
-    assert_eq!(after(SummaryAction::Previous), month(2026, 10));
-}
-
-#[test]
-fn next_shows_month_after() {
-    assert_eq!(after(SummaryAction::Next), month(2026, 12));
-}
-
-#[test]
-fn picked_month_input_value_is_shown() {
-    assert_eq!(after(SummaryAction::Pick("2024-02".into())), month(2024, 2));
-}
-
-#[test]
-fn unreadable_pick_keeps_month() {
-    assert_eq!(after(SummaryAction::Pick(String::new())), month(2026, 11));
-}
-
-#[test]
-fn this_month_returns_to_today() {
-    let mut state = SummaryState::new(date(2026, 11, 25));
-    let _ = state.apply(SummaryAction::Previous, &data());
-    let _ = state.apply(SummaryAction::ThisMonth(date(2026, 11, 25)), &data());
-    assert_eq!(state.month, month(2026, 11));
+fn month_action_changes_month() {
+    assert_eq!(
+        after(SummaryAction::Month(MonthAction::Previous)),
+        month(2026, 10)
+    );
 }
 
 #[test]

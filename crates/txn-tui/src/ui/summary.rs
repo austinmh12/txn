@@ -12,6 +12,7 @@ use txn_core::chart::{self, ChartSeries};
 use txn_core::{Money, MonthSummary, Movement};
 
 use crate::app::App;
+use crate::pages::month_picker;
 use crate::ui::{SELECTED, change_style, header_row, panel, render_prompt, series_color};
 
 const SWATCH_WIDTH: u16 = 1;
@@ -21,7 +22,7 @@ const MONEY_WIDTH: u16 = 14;
 /// Draws the Summary page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let page = &app.summary;
-    let summary = app.data.month_summary(page.month);
+    let summary = app.data.month_summary(page.picker.month);
     let series = page.chart.series(&summary);
 
     let [picker_area, body] =
@@ -29,7 +30,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let picker = Line::from(vec![
         Span::raw(" "),
         Span::styled(
-            format!("◀ {} ▶", page.month),
+            format!("◀ {} ▶", page.picker.month),
             Style::new().add_modifier(Modifier::BOLD),
         ),
     ]);
@@ -48,8 +49,8 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     render_table(app, &summary, &series, frame, table_area);
     render_chart(&summary, &series, frame, chart_area);
 
-    if let Some(prompt) = &page.prompt {
-        render_prompt(frame, area, "Go to Month (M/YYYY)", &prompt.text);
+    if let Some(prompt) = &page.picker.prompt {
+        render_prompt(frame, area, month_picker::PROMPT_TITLE, &prompt.text);
     }
 }
 
@@ -85,7 +86,7 @@ fn render_table(
     )
     .header(header_row(["", "Account", "Start", "End"]))
     .row_highlight_style(SELECTED)
-    .block(panel("Accounts", page.prompt.is_none()));
+    .block(panel("Accounts", page.picker.prompt.is_none()));
     // Row 0 is Total; the highlighted account is one below its line index.
     let selected = (!summary.lines.is_empty()).then_some(page.row + 1);
     let mut state = TableState::default().with_selected(selected);

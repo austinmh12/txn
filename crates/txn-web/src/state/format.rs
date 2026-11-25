@@ -26,10 +26,12 @@ pub fn change_class(tone: Tone) -> &'static str {
 
 /// CSS colour of chart series `slot` on the light page, e.g. `#2a78d6`.
 pub fn series_hex(slot: usize) -> String {
-    format!(
-        "#{:06x}",
-        SERIES_COLORS_LIGHT[slot % SERIES_COLORS_LIGHT.len()]
-    )
+    rgb_hex(SERIES_COLORS_LIGHT[slot % SERIES_COLORS_LIGHT.len()])
+}
+
+/// A `0xRRGGBB` colour as CSS, e.g. `#57bb8a`.
+pub fn rgb_hex(color: u32) -> String {
+    format!("#{color:06x}")
 }
 
 /// A date as the value of an `<input type="date">`, e.g. `2026-11-24`.

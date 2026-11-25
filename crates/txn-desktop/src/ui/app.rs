@@ -1,4 +1,4 @@
-//! The window's root view: tab navigation, the six pages and the status bar.
+//! The window's root view: tab navigation, the seven pages and the status bar.
 //! It runs the pages' commands against the database and reloads afterwards.
 
 use std::rc::Rc;
@@ -17,6 +17,7 @@ use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
 use crate::ui::bills_page::BillsPage;
 use crate::ui::categories_page::CategoriesPage;
+use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::summary_page::SummaryPage;
 use crate::ui::transactions_page::TransactionsPage;
@@ -27,6 +28,8 @@ pub enum Page {
     /// Start and end balances of a chosen month; shown when the window opens.
     #[default]
     Summary,
+    /// Income and debit per category for a month, its year and all time.
+    Details,
     /// New transaction form, balances, today's and upcoming transactions.
     Entry,
     /// Recurring bill templates.
@@ -41,8 +44,9 @@ pub enum Page {
 
 impl Page {
     /// Every page in tab order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Summary,
+        Self::Details,
         Self::Entry,
         Self::Bills,
         Self::Categories,
@@ -54,6 +58,7 @@ impl Page {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
+            Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Bills => "Bills",
             Self::Categories => "Categories",
@@ -80,6 +85,7 @@ pub struct TxnApp {
     page: Page,
     status: Status,
     summary: Entity<SummaryPage>,
+    details: Entity<DetailsPage>,
     entry: Entity<EntryPage>,
     bills: Entity<BillsPage>,
     categories: Entity<CategoriesPage>,
@@ -92,6 +98,7 @@ impl TxnApp {
     /// Creates the pages and starts loading data.
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
+        let details = cx.new(|cx| DetailsPage::new(window, cx));
         let entry = cx.new(|cx| EntryPage::new(window, cx));
         let bills = cx.new(|cx| BillsPage::new(window, cx));
         let categories = cx.new(|cx| CategoriesPage::new(window, cx));
@@ -110,6 +117,7 @@ impl TxnApp {
             page: Page::default(),
             status: Status::Info("Loading…".to_owned()),
             summary,
+            details,
             entry,
             bills,
             categories,
@@ -145,6 +153,8 @@ impl TxnApp {
 
     fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
         self.summary
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.details
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.entry
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
@@ -210,6 +220,7 @@ impl TxnApp {
     fn active_page(&self) -> AnyElement {
         match self.page {
             Page::Summary => self.summary.clone().into_any_element(),
+            Page::Details => self.details.clone().into_any_element(),
             Page::Entry => self.entry.clone().into_any_element(),
             Page::Bills => self.bills.clone().into_any_element(),
             Page::Categories => self.categories.clone().into_any_element(),
@@ -293,6 +304,7 @@ mod tests {
                 labels,
                 [
                     "Summary",
+                    "Details",
                     "Entry",
                     "Bills",
                     "Categories",

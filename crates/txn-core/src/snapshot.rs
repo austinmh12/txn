@@ -5,6 +5,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::balances::BalanceSheet;
+use crate::details::Details;
 use crate::model::{Account, Bill, Category, CategoryId, Transaction};
 use crate::money::Money;
 use crate::summary::{Month, MonthSummary};
@@ -95,6 +96,13 @@ impl Snapshot {
     #[must_use]
     pub fn month_summary(&self, month: Month) -> MonthSummary {
         MonthSummary::build(&self.accounts, &self.transactions, month)
+    }
+
+    /// Income, debit and transfers per category for `month`, its year and
+    /// all time up to `today` (Details page).
+    #[must_use]
+    pub fn details(&self, month: Month, today: NaiveDate) -> Details {
+        Details::build(&self.transactions, month, today)
     }
 }
 
@@ -224,6 +232,13 @@ mod tests {
     fn month_summary_covers_tracked_accounts_for_the_month() {
         let summary = snapshot().month_summary(Month::containing(date(2026, 11, 1)));
         assert_eq!(summary.lines[0].movement.end, Money::from_cents(-1_500));
+    }
+
+    #[test]
+    fn details_total_the_month_by_category() {
+        // Every fixture transaction is Checking -> Grid, both tracked: a transfer.
+        let details = snapshot().details(Month::containing(date(2026, 11, 1)), date(2026, 11, 26));
+        assert_eq!(details.transfers.total.month, Money::from_cents(1_500));
     }
 
     #[test]

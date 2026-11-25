@@ -513,3 +513,43 @@ label.toggle {
     align-items: stretch;
   }
 }
+
+/* ---- details ---------------------------------------------------------- */
+
+.details {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.details .month-picker {
+  margin-bottom: 0;
+}
+
+.month-to-date {
+  max-width: 820px;
+}
+
+table.sheet tr.section th {
+  background: #d9d9d9;
+}
+
+td.bar-cell,
+th.bar-cell {
+  width: 35%;
+}
+
+td.bar-cell .bar {
+  display: block;
+  height: 12px;
+  border-radius: 0 2px 2px 0;
+}
+
+.year-grid {
+  overflow-x: auto;
+}
+
+td.year-total {
+  font-weight: bold;
+  background: var(--header);
+}
