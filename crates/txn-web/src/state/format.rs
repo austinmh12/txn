@@ -1,6 +1,7 @@
 //! Display formatting and parsing of form control values.
 
 use chrono::NaiveDate;
+use txn_core::chart::SERIES_COLORS_LIGHT;
 use txn_core::{Money, Tone};
 
 /// CSS class colouring an amount by its [`Tone`]: `"neg"` (red), `"pos"`
@@ -21,6 +22,14 @@ pub fn change_class(tone: Tone) -> &'static str {
         Tone::Negative => "neg",
         Tone::Zero => "flat",
     }
+}
+
+/// CSS colour of chart series `slot` on the light page, e.g. `#2a78d6`.
+pub fn series_hex(slot: usize) -> String {
+    format!(
+        "#{:06x}",
+        SERIES_COLORS_LIGHT[slot % SERIES_COLORS_LIGHT.len()]
+    )
 }
 
 /// A date as the value of an `<input type="date">`, e.g. `2026-11-24`.

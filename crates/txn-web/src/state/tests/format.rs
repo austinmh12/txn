@@ -65,3 +65,17 @@ mod change_class {
         assert_eq!(change_class(Tone::Zero), "flat");
     }
 }
+
+mod series_hex {
+    use super::*;
+
+    #[test]
+    fn first_slot_is_palette_blue() {
+        assert_eq!(series_hex(0), "#2a78d6");
+    }
+
+    #[test]
+    fn pads_leading_zeros() {
+        assert_eq!(series_hex(5), "#008300");
+    }
+}

@@ -98,6 +98,7 @@ impl TxnApp {
         let accounts = cx.new(|cx| AccountsPage::new(window, cx));
         let transactions = cx.new(|cx| TransactionsPage::new(window, cx));
         let subscriptions = vec![
+            subscribe_page(&summary, window, cx),
             subscribe_page(&entry, window, cx),
             subscribe_page(&bills, window, cx),
             subscribe_page(&categories, window, cx),

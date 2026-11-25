@@ -141,6 +141,7 @@ impl App {
         self.data = data;
         self.balances = self.data.balances_on(self.today);
         self.accounts.rebuild(&self.data, self.today);
+        self.summary.clamp(&self.data);
         self.bills.clamp(self.data.bills.len());
         self.categories.clamp(self.data.categories.len());
         self.transactions.clamp(&self.data);
@@ -165,7 +166,7 @@ impl App {
             return None;
         }
         let reaction = match self.page {
-            Page::Summary => self.summary.handle_key(&key, self.today),
+            Page::Summary => self.summary.handle_key(&key, &self.data, self.today),
             Page::Entry => match self.entry.handle_key(&key, &self.data) {
                 // There is nothing to close on the Entry page.
                 Reaction::Cancel => Reaction::Handled,

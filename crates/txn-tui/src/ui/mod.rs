@@ -13,6 +13,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap};
+use txn_core::chart::SERIES_COLORS_DARK;
 use txn_core::{Money, Tone, Transaction, format_date};
 
 use crate::app::{App, Page};
@@ -85,7 +86,9 @@ fn hints(app: &App) -> &'static str {
     }
     match app.page {
         Page::Summary if app.summary.prompt.is_some() => "Enter go · Esc cancel",
-        Page::Summary => "←→ month · ↑↓ year · t this month · g go to month · q quit",
+        Page::Summary => {
+            "←→ month · [ ] year · t this month · g go to month · ↑↓ account · Space chart · a largest · q quit"
+        }
         Page::Entry => match app.entry.focus {
             Field::Date => "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save",
             Field::Category | Field::From | Field::To => {
@@ -135,6 +138,18 @@ pub fn change_style(tone: Tone) -> Style {
         Tone::Zero => Color::Yellow,
     };
     Style::new().bg(bg).fg(Color::Black)
+}
+
+/// The `[r, g, b]` bytes of a `0xRRGGBB` colour.
+pub const fn rgb_bytes(hex: u32) -> [u8; 3] {
+    let [_, r, g, b] = hex.to_be_bytes();
+    [r, g, b]
+}
+
+/// Colour of chart series `slot`: the palette stepped for dark terminals.
+pub fn series_color(slot: usize) -> Color {
+    let [r, g, b] = rgb_bytes(SERIES_COLORS_DARK[slot % SERIES_COLORS_DARK.len()]);
+    Color::Rgb(r, g, b)
 }
 
 /// A right-aligned, coloured amount cell.
@@ -327,6 +342,8 @@ mod tests {
     }
 
     mod summary {
+        use txn_core::chart::SERIES_COLORS_DARK;
+
         use super::*;
 
         fn on_page() -> App {
@@ -396,7 +413,46 @@ mod tests {
 
         #[test]
         fn footer_explains_month_keys() {
-            assert!(screen(&draw(&on_page())).contains("←→ month · ↑↓ year"));
+            assert!(screen(&draw(&on_page())).contains("←→ month · [ ] year"));
+        }
+
+        #[test]
+        fn footer_explains_chart_keys() {
+            assert!(screen(&draw(&on_page())).contains("Space chart"));
+        }
+
+        #[test]
+        fn chart_is_titled_with_month() {
+            assert!(screen(&draw(&on_page())).contains("Balances · November 2026"));
+        }
+
+        #[test]
+        fn chart_legend_names_plotted_accounts() {
+            let screen = screen(&draw(&on_page()));
+            assert_eq!(screen.matches("Empower Checking").count(), 2, "{screen}");
+        }
+
+        #[test]
+        fn charted_account_swatch_uses_its_series_colour() {
+            let [r, g, b] = rgb_bytes(SERIES_COLORS_DARK[0]);
+            assert_eq!(fg_at(&draw(&on_page()), "●"), Some(Color::Rgb(r, g, b)));
+        }
+
+        #[test]
+        fn hidden_account_shows_hollow_swatch() {
+            let mut app = on_page();
+            app.handle_key(ch(' '));
+            let screen = screen(&draw(&app));
+            assert!(screen.contains("○ Ally Savings"), "{screen}");
+        }
+
+        #[test]
+        fn empty_chart_explains_how_to_add_accounts() {
+            let mut app = on_page();
+            app.handle_key(ch(' '));
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(ch(' '));
+            assert!(screen(&draw(&app)).contains("No accounts charted"));
         }
     }
 

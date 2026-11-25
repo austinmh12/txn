@@ -1,13 +1,14 @@
 //! Month summary: each tracked account's balance at the start and end of a
 //! month, for the Summary page.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::RangeInclusive;
 
 use chrono::{Datelike, Months, NaiveDate};
 
-use crate::balances::{BalanceRow, BalanceSheet};
-use crate::model::{Account, Transaction};
+use crate::balances::BalanceRow;
+use crate::model::{Account, AccountId, Transaction};
 use crate::money::{Money, Tone};
 
 /// A calendar month of a particular year, e.g. November 2026.
@@ -183,6 +184,9 @@ pub struct MonthSummary {
     pub lines: Vec<SummaryLine>,
     /// Sum of all lines.
     pub total: Movement,
+    /// End-of-day balances for every day of the month, oldest first; each
+    /// row's balances are in the same order as [`MonthSummary::lines`].
+    pub days: Vec<BalanceRow>,
 }
 
 impl MonthSummary {
@@ -192,37 +196,60 @@ impl MonthSummary {
     /// shows projected balances.
     #[must_use]
     pub fn build(accounts: &[Account], transactions: &[Transaction], month: Month) -> Self {
-        let end = BalanceSheet::on_date(accounts, transactions, month.last_day(), false);
-        let start = month
-            .first_day()
-            .pred_opt()
-            .map(|day| BalanceSheet::on_date(accounts, transactions, day, false));
-        let end_row = end.rows.first();
-        let start_row = start.as_ref().and_then(|s| s.rows.first());
-        let balance = |row: Option<&BalanceRow>, i: usize| {
-            row.and_then(|r| r.balances.get(i))
-                .copied()
-                .unwrap_or_default()
+        let columns: Vec<&Account> = accounts.iter().filter(|a| a.tracked).collect();
+        let column_of: HashMap<AccountId, usize> =
+            columns.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
+        let (first, last) = (month.first_day(), month.last_day());
+
+        let mut running = vec![Money::ZERO; columns.len()];
+        let apply = |running: &mut [Money], txn: &Transaction| {
+            if let Some(&i) = column_of.get(&txn.from.id) {
+                running[i] -= txn.amount;
+            }
+            if let Some(&i) = column_of.get(&txn.to.id) {
+                running[i] += txn.amount;
+            }
         };
-        let lines = end
-            .accounts
+        let mut in_month = Vec::new();
+        for txn in transactions {
+            if txn.date < first {
+                apply(&mut running, txn);
+            } else if txn.date <= last {
+                in_month.push(txn);
+            }
+        }
+        in_month.sort_by_key(|t| t.date);
+
+        let start = running.clone();
+        let mut pending = in_month.into_iter().peekable();
+        let mut days = Vec::new();
+        for date in first.iter_days().take_while(|d| *d <= last) {
+            while let Some(txn) = pending.next_if(|t| t.date == date) {
+                apply(&mut running, txn);
+            }
+            days.push(BalanceRow {
+                date,
+                balances: running.clone(),
+                total: running.iter().copied().sum(),
+            });
+        }
+
+        let lines = columns
             .iter()
-            .enumerate()
-            .map(|(i, account)| SummaryLine {
-                account: account.clone(),
-                movement: Movement {
-                    start: balance(start_row, i),
-                    end: balance(end_row, i),
-                },
+            .zip(start.iter().zip(&running))
+            .map(|(account, (&start, &end))| SummaryLine {
+                account: (*account).clone(),
+                movement: Movement { start, end },
             })
             .collect();
         Self {
             month,
             lines,
             total: Movement {
-                start: start_row.map(|r| r.total).unwrap_or_default(),
-                end: end_row.map(|r| r.total).unwrap_or_default(),
+                start: start.iter().copied().sum(),
+                end: running.iter().copied().sum(),
             },
+            days,
         }
     }
 }
@@ -446,6 +473,43 @@ mod tests {
         #[test]
         fn remembers_its_month() {
             assert_eq!(november().month, month(2026, 11));
+        }
+
+        #[test]
+        fn has_one_day_per_day_of_month_oldest_first() {
+            let days: Vec<NaiveDate> = november().days.iter().map(|d| d.date).collect();
+            let expected: Vec<NaiveDate> = (1..=30).map(|d| date(2026, 11, d)).collect();
+            assert_eq!(days, expected);
+        }
+
+        #[test]
+        fn first_day_includes_its_own_transactions() {
+            let summary = november();
+            let first: Vec<i64> = summary.days[0].balances.iter().map(|m| m.cents()).collect();
+            assert_eq!(first, [100_000, -2_000]);
+        }
+
+        #[test]
+        fn days_carry_balance_forward() {
+            let summary = november();
+            let mid: Vec<i64> = summary.days[14]
+                .balances
+                .iter()
+                .map(|m| m.cents())
+                .collect();
+            assert_eq!(mid, [100_000, -2_000]);
+        }
+
+        #[test]
+        fn last_day_matches_end_balances() {
+            let summary = november();
+            let ends: Vec<Money> = summary.lines.iter().map(|l| l.movement.end).collect();
+            assert_eq!(summary.days.last().map(|d| d.balances.clone()), Some(ends));
+        }
+
+        #[test]
+        fn day_total_sums_tracked_accounts() {
+            assert_eq!(november().days[29].total, Money::from_cents(95_000));
         }
     }
 

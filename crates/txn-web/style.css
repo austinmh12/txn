@@ -206,8 +206,153 @@ th.money {
 
 /* ---- summary ---------------------------------------------------------- */
 
-.summary {
-  max-width: 520px;
+.summary-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.summary-grid > .panel:first-child {
+  flex: 0 0 auto;
+}
+
+.chart-panel {
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.chart-panel h2 {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+button.link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-weight: normal;
+  padding: 0;
+}
+
+td.chart-toggle {
+  text-align: center;
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid;
+  flex-shrink: 0;
+}
+
+button.swatch-toggle {
+  border: none;
+  background: none;
+  padding: 2px 6px;
+  cursor: pointer;
+  line-height: 0;
+}
+
+button.swatch-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  border-radius: 4px;
+}
+
+.balance-chart {
+  padding: 8px;
+}
+
+.balance-chart .legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  list-style: none;
+  margin: 0 0 6px;
+  padding: 0;
+}
+
+.balance-chart .legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.balance-chart .plot {
+  position: relative;
+}
+
+.balance-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.balance-chart .tick line {
+  stroke: #e3e3e3;
+  stroke-width: 1;
+}
+
+.balance-chart text.tick,
+.balance-chart .tick text {
+  fill: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.balance-chart rect.hit {
+  fill: transparent;
+}
+
+.balance-chart .crosshair line {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+
+.balance-chart .crosshair .dot {
+  stroke: #fff;
+  stroke-width: 2;
+}
+
+.chart-tooltip {
+  position: absolute;
+  top: 8px;
+  pointer-events: none;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+  padding: 6px 8px;
+  white-space: nowrap;
+  z-index: 2;
+}
+
+.chart-tooltip .title {
+  font-weight: bold;
+  margin-bottom: 4px;
+}
+
+.chart-tooltip .row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.chart-tooltip .value {
+  margin-left: auto;
+  padding-left: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.empty-chart {
+  color: var(--muted);
+  font-style: italic;
+  padding: 8px;
 }
 
 .month-picker {
