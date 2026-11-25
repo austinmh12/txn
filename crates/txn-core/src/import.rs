@@ -21,6 +21,12 @@ use crate::messages::plural;
 use crate::model::{Transaction, TransactionDraft, ValidationError, names_match};
 use crate::money::Money;
 
+/// Lowercase words marking descriptions that say nothing about the purchase
+/// (`PayPal` debits and transfers to `PayPal` look the same whatever they
+/// paid for). An account answer only carries over to another row with such a
+/// description when the amount matches too.
+pub const MATCH_AMOUNT_TOO: &[&str] = &["paypal"];
+
 /// Columns a file must have, by their display names.
 pub const REQUIRED_COLUMNS: [&str; 3] = ["Date", "Description", "Amount"];
 
@@ -415,17 +421,48 @@ impl ImportSession {
         } else {
             &row.memo
         };
-        format!(
+        let question = format!(
             "Row {} ({} · {} · {}) has no {} account",
             row.line,
             format_date(row.date),
             memo,
             row.amount,
             side.label()
-        )
+        );
+        let others = self
+            .alike(index)
+            .filter(|&i| i != index && self.account(i, side) == Filled::Missing)
+            .count();
+        if others == 0 {
+            question
+        } else {
+            format!(
+                "{question}; the answer also fills {} like it",
+                plural(others, "more row")
+            )
+        }
     }
 
-    /// Records the user's answer for row `index`'s `side`.
+    /// Rows with the same (non-blank) description as row `index`, ignoring
+    /// case and surrounding spaces; includes `index` itself. Descriptions
+    /// containing one of [`MATCH_AMOUNT_TOO`] must also have the same amount.
+    fn alike(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let row = &self.rows[index];
+        let memo = row.memo.trim();
+        let lower = memo.to_lowercase();
+        let by_amount = MATCH_AMOUNT_TOO.iter().any(|word| lower.contains(word));
+        (0..self.rows.len()).filter(move |&i| {
+            let other = &self.rows[i];
+            i == index
+                || (!memo.is_empty()
+                    && names_match(&other.memo, memo)
+                    && (!by_amount || other.amount == row.amount))
+        })
+    }
+
+    /// Records the user's answer for row `index`'s `side`, and for the same
+    /// side of every other row with the same description that has no answer
+    /// yet.
     ///
     /// # Errors
     ///
@@ -446,6 +483,13 @@ impl ImportSession {
             }
             Answer::Memo => Answer::Memo,
         };
+        let others: Vec<usize> = self
+            .alike(index)
+            .filter(|&i| i != index && self.answers[i][side.index()].is_none())
+            .collect();
+        for i in others {
+            self.answers[i][side.index()] = Some(answer.clone());
+        }
         self.answers[index][side.index()] = Some(answer);
         Ok(())
     }
@@ -675,6 +719,167 @@ mod tests {
         #[test]
         fn empty_file_is_empty() {
             assert_eq!(parse_csv(""), Err(ImportError::Empty));
+        }
+    }
+
+    mod matching_descriptions {
+        use super::*;
+
+        /// Three grid bills (one in other case and spacing), a coffee, and two
+        /// rows without a description.
+        const BILLS: &str = "Date,Description,Amount\n\
+            11/3/2026,NGRID36 BILL PAYMENT - NGRID36WEB,-120.00\n\
+            11/4/2026,Coffee,-5.00\n\
+            12/3/2026, ngrid36 bill payment - ngrid36web ,-130.00\n\
+            1/3/2027,NGRID36 BILL PAYMENT - NGRID36WEB,-125.00\n\
+            1/4/2027,,-1.00\n\
+            1/5/2027,,-2.00\n";
+
+        fn bills() -> ImportSession {
+            let mut s = session(BILLS);
+            s.set_default_account("Checking");
+            s
+        }
+
+        #[test]
+        fn typed_answer_fills_every_row_with_the_same_description() {
+            let mut s = bills();
+            s.answer(0, Side::To, Answer::Account("National Grid".into()))
+                .unwrap();
+            let filled = [2, 3].map(|i| s.account(i, Side::To));
+            assert_eq!(
+                filled,
+                [
+                    Filled::Typed("National Grid".into()),
+                    Filled::Typed("National Grid".into())
+                ]
+            );
+        }
+
+        #[test]
+        fn other_descriptions_are_still_asked_about() {
+            let mut s = bills();
+            s.answer(0, Side::To, Answer::Account("National Grid".into()))
+                .unwrap();
+            assert_eq!(s.next_question(), Some((1, Side::To)));
+        }
+
+        #[test]
+        fn skip_fills_every_row_with_the_same_description() {
+            let mut s = bills();
+            s.answer(0, Side::To, Answer::Memo).unwrap();
+            assert_eq!(
+                s.account(3, Side::To),
+                Filled::Memo("NGRID36 BILL PAYMENT - NGRID36WEB".into())
+            );
+        }
+
+        #[test]
+        fn only_the_answered_side_is_filled() {
+            let mut s = session(BILLS);
+            s.answer(0, Side::To, Answer::Account("National Grid".into()))
+                .unwrap();
+            assert_eq!(s.account(2, Side::From), Filled::Missing);
+        }
+
+        #[test]
+        fn answering_the_other_side_fills_it_too() {
+            let mut s = session(BILLS);
+            s.answer(0, Side::From, Answer::Account("Checking".into()))
+                .unwrap();
+            s.answer(0, Side::To, Answer::Account("National Grid".into()))
+                .unwrap();
+            let both = [Side::From, Side::To].map(|side| s.account(3, side));
+            assert_eq!(
+                both,
+                [
+                    Filled::Typed("Checking".into()),
+                    Filled::Typed("National Grid".into())
+                ]
+            );
+        }
+
+        #[test]
+        fn earlier_answers_for_matching_rows_are_kept() {
+            let mut s = bills();
+            s.answer(3, Side::To, Answer::Account("Grid (old)".into()))
+                .unwrap();
+            s.answer(0, Side::To, Answer::Account("National Grid".into()))
+                .unwrap();
+            assert_eq!(s.account(3, Side::To), Filled::Typed("Grid (old)".into()));
+        }
+
+        #[test]
+        fn blank_descriptions_are_not_matched() {
+            let mut s = bills();
+            s.answer(4, Side::To, Answer::Account("Cash".into()))
+                .unwrap();
+            assert_eq!(s.account(5, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn question_says_how_many_other_rows_it_fills() {
+            assert_eq!(
+                bills().question(0, Side::To),
+                "Row 2 (11/3/2026 · NGRID36 BILL PAYMENT - NGRID36WEB · -$120.00) \
+                 has no To account; the answer also fills 2 more rows like it"
+            );
+        }
+
+        /// `PayPal` debits only differ by amount.
+        const PAYPAL: &str = "Date,Description,Amount\n\
+            11/3/2026,PAYPAL *INST XFER,-15.99\n\
+            11/9/2026,PAYPAL *INST XFER,-42.10\n\
+            12/3/2026,paypal *inst xfer,-15.99\n\
+            12/5/2026,Transfer to PayPal,-20.00\n\
+            12/6/2026,Transfer to PayPal,-35.00\n";
+
+        fn paypal() -> ImportSession {
+            let mut s = session(PAYPAL);
+            s.set_default_account("Checking");
+            s.answer(0, Side::To, Answer::Account("Spotify".into()))
+                .unwrap();
+            s
+        }
+
+        #[test]
+        fn paypal_answer_fills_rows_with_the_same_amount() {
+            assert_eq!(
+                paypal().account(2, Side::To),
+                Filled::Typed("Spotify".into())
+            );
+        }
+
+        #[test]
+        fn paypal_answer_skips_rows_with_another_amount() {
+            assert_eq!(paypal().account(1, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn transfers_to_paypal_also_need_the_same_amount() {
+            let mut s = paypal();
+            s.answer(3, Side::To, Answer::Account("Gift".into()))
+                .unwrap();
+            assert_eq!(s.account(4, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn paypal_question_counts_only_same_amount_rows() {
+            let mut s = session(PAYPAL);
+            s.set_default_account("Checking");
+            assert_eq!(
+                s.question(0, Side::To),
+                "Row 2 (11/3/2026 · PAYPAL *INST XFER · -$15.99) has no To account; \
+                 the answer also fills 1 more row like it"
+            );
+        }
+
+        #[test]
+        fn question_for_a_single_row_has_no_note() {
+            assert_eq!(
+                bills().question(1, Side::To),
+                "Row 3 (11/4/2026 · Coffee · -$5.00) has no To account"
+            );
         }
     }
 
