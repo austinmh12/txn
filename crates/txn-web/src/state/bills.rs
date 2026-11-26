@@ -1,6 +1,6 @@
 //! State of the Bills page's New/Edit form.
 
-use txn_core::{Bill, BillForm, BillId, messages};
+use txn_core::{Bill, BillColumn, BillForm, BillId, BillView, messages};
 
 use super::api::ApiRequest;
 use super::error::UiError;
@@ -86,6 +86,15 @@ impl BillEditor {
         } else {
             messages::bill_created(bill)
         }
+    }
+}
+
+/// Header text for `column`, with ▲/▼ on the sorted column.
+pub fn bill_header(view: BillView, column: BillColumn) -> String {
+    if view.sort == column {
+        format!("{} {}", column.label(), view.direction.indicator())
+    } else {
+        column.label().to_owned()
     }
 }
 

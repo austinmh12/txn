@@ -16,6 +16,9 @@ const LABEL_WIDTH: usize = 14;
 /// Columns the Save button and its hint are indented by.
 const BUTTON_INDENT: u16 = 2;
 
+/// Columns a field's note is indented by.
+const NOTE_INDENT: usize = 4;
+
 /// Rows reserved under the Save button for its (wrapped) hint.
 pub const SAVE_HINT_ROWS: usize = 2;
 
@@ -47,10 +50,15 @@ pub fn render_form(
             cursor = Some((LABEL_WIDTH + Span::raw(value).width(), lines.len()));
         }
         // A blank category saves as "Other", so show that as a placeholder.
-        let value = if field == Field::Category && value.trim().is_empty() {
-            Span::styled(OTHER_CATEGORY, Style::new().fg(Color::DarkGray))
+        let placeholder = if field == Field::Category {
+            Some(OTHER_CATEGORY.to_owned())
         } else {
-            Span::raw(value)
+            editor.placeholder(field)
+        };
+        let grey = Style::new().fg(Color::DarkGray);
+        let value = match placeholder {
+            Some(text) if value.trim().is_empty() => Span::styled(text, grey),
+            _ => Span::raw(value),
         };
         let (marker, label_style) = if focused {
             (
@@ -60,10 +68,28 @@ pub fn render_form(
         } else {
             ("  ", Style::new().fg(Color::Gray))
         };
-        lines.push(Line::from(vec![
+        let mut spans = vec![
             Span::styled(format!("{marker}{:<12}", field.label()), label_style),
             value,
-        ]));
+        ];
+        if let Some(suffix) = editor.suffix(field) {
+            spans.push(Span::styled(suffix, grey));
+        }
+        lines.push(Line::from(spans));
+        if let Some((note, problem)) = editor.note_after(field) {
+            let style = if problem {
+                Style::new().fg(Color::Red)
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            let width = usize::from(inner.width).saturating_sub(NOTE_INDENT).max(10);
+            lines.extend(wrap_words(&note, width).into_iter().map(|part| {
+                Line::from(vec![
+                    Span::raw(" ".repeat(NOTE_INDENT)),
+                    Span::styled(part, style),
+                ])
+            }));
+        }
         if focused {
             lines.extend(suggestions.iter().enumerate().map(|(i, name)| {
                 let style = if i == editor.highlighted() {
@@ -118,4 +144,38 @@ fn save_button(enabled: bool, focused: bool) -> Line<'static> {
     }
     let indent = " ".repeat(usize::from(BUTTON_INDENT));
     Line::from(vec![Span::raw(indent), Span::styled("[ Save ]", style)])
+}
+
+/// `text` split into lines of at most `width` columns at spaces (a longer
+/// word gets a line of its own).
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_words_breaks_at_spaces() {
+        assert_eq!(
+            wrap_words("Saves 4 transactions: 12/10/2026 to 12/31/2026", 24),
+            ["Saves 4 transactions:", "12/10/2026 to 12/31/2026"]
+        );
+    }
+
+    #[test]
+    fn wrap_words_keeps_a_long_word_whole() {
+        assert_eq!(wrap_words("abcdef gh", 3), ["abcdef", "gh"]);
+    }
 }

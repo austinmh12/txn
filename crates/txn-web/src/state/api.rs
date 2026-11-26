@@ -2,7 +2,9 @@
 //! checked in host tests. [`crate::http`] sends them from the browser.
 
 use serde::Serialize;
-use txn_core::api::{AccountUpdate, ErrorResponse, NameRequest};
+use txn_core::accounts::{RenameAccounts, TrackAll};
+use txn_core::api::{AccountUpdate, ErrorResponse, MergeRequest, NameRequest};
+use txn_core::bulk::{BulkEdit, UpdateWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{AccountId, BillDraft, BillId, CategoryId, TransactionDraft, TransactionId};
 
@@ -133,6 +135,37 @@ impl ApiRequest {
         Self::with_json(Method::Patch, &format!("/accounts/{id}"), update)
     }
 
+    /// `PATCH /api/accounts`: track or untrack several accounts.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn track_accounts(change: &TrackAll) -> Result<Self, ApiError> {
+        Self::with_json(Method::Patch, "/accounts", change)
+    }
+
+    /// `POST /api/accounts/rename`: rename (and merge) the listed accounts.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn rename_accounts(body: &RenameAccounts) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/accounts/rename", body)
+    }
+
+    /// `POST /api/accounts/{id}/merge`: merge account `id` into `into`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn merge_account(id: AccountId, into: AccountId) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Post,
+            &format!("/accounts/{id}/merge"),
+            &MergeRequest { into },
+        )
+    }
+
     /// `POST /api/bills`
     ///
     /// # Errors
@@ -165,6 +198,24 @@ impl ApiRequest {
         Self::with_json(Method::Post, "/transactions", draft)
     }
 
+    /// `POST /api/transactions/batch`: a repeating entry's transactions.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn create_transactions(drafts: &[TransactionDraft]) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/transactions/batch", drafts)
+    }
+
+    /// `PUT /api/transactions/bulk`: copy `bulk`'s fields onto its transactions.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn bulk_edit(bulk: &BulkEdit) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, "/transactions/bulk", bulk)
+    }
+
     /// `PUT /api/transactions/{id}`
     ///
     /// # Errors
@@ -175,6 +226,18 @@ impl ApiRequest {
         draft: &TransactionDraft,
     ) -> Result<Self, ApiError> {
         Self::with_json(Method::Put, &format!("/transactions/{id}"), draft)
+    }
+
+    /// `PUT /api/transactions/{id}/matching`
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn update_transaction_with_matching(
+        id: TransactionId,
+        body: &UpdateWithMatching,
+    ) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/transactions/{id}/matching"), body)
     }
 
     /// `POST /api/transactions/import`

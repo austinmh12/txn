@@ -35,4 +35,6 @@ pub enum PageEvent {
     Run(Command),
     /// Show an error in the status bar without touching the database.
     Error(String),
+    /// Show a success message in the status bar without touching the database.
+    Notice(String),
 }

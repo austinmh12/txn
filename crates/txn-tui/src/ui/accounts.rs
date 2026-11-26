@@ -11,7 +11,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 use txn_core::format_date;
 
 use crate::app::App;
-use crate::ui::{SELECTED, money_cell, panel, render_prompt};
+use crate::ui::{RenameKind, SELECTED, money_cell, panel, render_prompt, render_rename};
 
 const DATE_WIDTH: u16 = 10;
 const MONEY_WIDTH: u16 = 14;
@@ -22,23 +22,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     let page = &app.accounts;
     let sheet = &page.sheet;
-
-    let check = if page.show_untracked { "[x]" } else { "[ ]" };
-    let mut top = vec![Span::raw(format!(" {check} Show untracked accounts (u)"))];
-    if let Some(account) = page.selected_account() {
-        let state = if account.tracked {
-            "tracked"
-        } else {
-            "untracked"
-        };
-        top.push(Span::raw("    Selected: "));
-        top.push(Span::styled(
-            account.name.as_str(),
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
-        top.push(Span::raw(format!(" ({state})")));
-    }
-    frame.render_widget(Paragraph::new(Line::from(top)), top_area);
+    render_top_line(app, frame, top_area);
 
     // Show as many account columns as fit, scrolled so the selected one is visible.
     let spare = grid_area
@@ -102,6 +86,64 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(prompt) = &page.prompt {
         render_prompt(frame, area, "Rename Account", &prompt.text);
     }
+    if let (Some(dialog), Some(rename)) = (&page.rename, page.account_rename()) {
+        let preview = (!rename.pattern.trim().is_empty()).then(|| {
+            rename
+                .preview(&app.data.accounts, &app.data.transactions, &app.data.bills)
+                .map(|preview| preview.note())
+                .map_err(|error| txn_core::messages::capitalise(&error.to_string()))
+        });
+        render_rename(frame, area, RenameKind::Accounts, dialog, preview);
+    }
+}
+
+/// The untracked toggle, name filter, Track all hint and selected account.
+fn render_top_line(app: &App, frame: &mut Frame, top_area: Rect) {
+    let page = &app.accounts;
+    let check = if page.show_untracked { "[x]" } else { "[ ]" };
+    let mut top = vec![Span::raw(format!(" {check} Show untracked (u)   "))];
+    let filter_style = if page.filter.editing {
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Color::Gray)
+    };
+    top.push(Span::styled("Filter (/): ", filter_style));
+    top.push(Span::styled(
+        if page.filter.text.is_empty() {
+            "        ".to_owned()
+        } else {
+            page.filter.text.clone()
+        },
+        Style::new().add_modifier(Modifier::UNDERLINED),
+    ));
+    if page.filter.editing {
+        let x: usize = top.iter().map(Span::width).sum::<usize>()
+            - if page.filter.text.is_empty() { 8 } else { 0 };
+        if let Ok(x) = u16::try_from(x) {
+            frame.set_cursor_position((top_area.x + x, top_area.y));
+        }
+    }
+    if let Some(change) = page.track_all(&app.data) {
+        top.push(Span::raw(format!(
+            "   T: {} ({})",
+            change.label(),
+            change.ids.len()
+        )));
+    }
+    if let Some(account) = page.selected_account() {
+        let state = if account.tracked {
+            "tracked"
+        } else {
+            "untracked"
+        };
+        top.push(Span::raw("    Selected: "));
+        top.push(Span::styled(
+            account.name.as_str(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ));
+        top.push(Span::raw(format!(" ({state})")));
+    }
+    frame.render_widget(Paragraph::new(Line::from(top)), top_area);
 }
 
 /// `name` cut to `width` characters, ending in "…" when shortened.

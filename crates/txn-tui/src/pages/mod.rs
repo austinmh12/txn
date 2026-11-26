@@ -6,10 +6,41 @@ pub mod categories;
 pub mod details;
 pub mod import;
 pub mod month_picker;
+pub mod rename;
 pub mod summary;
 pub mod transactions;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+use crate::text::{edit_text, is_plain};
+
+/// A list's name filter: `/` starts typing, Enter or Esc stops.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListFilter {
+    /// Text names must contain (ignoring case).
+    pub text: String,
+    /// Whether keys go to the filter.
+    pub editing: bool,
+}
+
+impl ListFilter {
+    /// Handles `/` (start typing) and, while typing, edits and Enter/Esc.
+    /// Returns `true` if the key was used.
+    pub fn handle_key(&mut self, key: &KeyEvent) -> bool {
+        if self.editing {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                self.editing = false;
+                return true;
+            }
+            return edit_text(&mut self.text, key);
+        }
+        if key.code == KeyCode::Char('/') && is_plain(key) {
+            self.editing = true;
+            return true;
+        }
+        false
+    }
+}
 
 /// Moves a table selection for Up/Down/Home/End/PageUp/PageDown. Returns
 /// `false` for other keys.
@@ -34,6 +65,41 @@ pub const PAGE: usize = 10;
 mod tests {
     use super::*;
     use crate::test_support::{ch, key};
+
+    mod list_filter {
+        use super::*;
+
+        #[test]
+        fn slash_starts_typing() {
+            let mut filter = ListFilter::default();
+            filter.handle_key(&ch('/'));
+            assert!(filter.editing);
+        }
+
+        #[test]
+        fn typing_edits_the_text() {
+            let mut filter = ListFilter::default();
+            for c in "/gas".chars() {
+                filter.handle_key(&ch(c));
+            }
+            assert_eq!(filter.text, "gas");
+        }
+
+        #[test]
+        fn esc_stops_typing_and_keeps_the_text() {
+            let mut filter = ListFilter::default();
+            for c in "/g".chars() {
+                filter.handle_key(&ch(c));
+            }
+            filter.handle_key(&key(KeyCode::Esc));
+            assert_eq!((filter.editing, filter.text.as_str()), (false, "g"));
+        }
+
+        #[test]
+        fn other_keys_are_ignored_when_not_typing() {
+            assert!(!ListFilter::default().handle_key(&ch('x')));
+        }
+    }
 
     mod move_selection {
         use super::*;

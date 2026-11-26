@@ -2,7 +2,7 @@
 //! every interface.
 
 use crate::dates::format_date;
-use crate::model::{Account, Bill, Category, OTHER_CATEGORY, Transaction};
+use crate::model::{Account, Bill, Category, OTHER_CATEGORY, Transaction, TransactionDraft};
 use crate::snapshot::CategoryUsage;
 
 /// `"1 transaction"`, `"3 transactions"`.
@@ -10,6 +10,17 @@ use crate::snapshot::CategoryUsage;
 pub fn plural(count: usize, noun: &str) -> String {
     let suffix = if count == 1 { "" } else { "s" };
     format!("{count} {noun}{suffix}")
+}
+
+/// `text` with its first letter in upper case, for showing an error
+/// message on its own.
+#[must_use]
+pub fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// Short description: `"Spotify" ($21.99)`, or `"Checking → Grid" ($5.00)`
@@ -42,10 +53,46 @@ pub fn transaction_created(txn: &Transaction) -> String {
     format!("Saved transaction {}", describe_transaction(txn))
 }
 
+/// Status after saving a repeating transaction as `drafts` (in date
+/// order): `Saved 4 transactions "Spotify" ($21.99) from 12/10/2026 to
+/// 12/31/2026`.
+#[must_use]
+pub fn transactions_created(drafts: &[TransactionDraft]) -> String {
+    let (Some(first), Some(last)) = (drafts.first(), drafts.last()) else {
+        return "Saved no transactions".to_owned();
+    };
+    let memo = first.memo.trim();
+    let what = if memo.is_empty() {
+        format!("\"{} → {}\"", first.from_account, first.to_account)
+    } else {
+        format!("\"{memo}\"")
+    };
+    format!(
+        "Saved {} {what} ({}) from {} to {}",
+        plural(drafts.len(), "transaction"),
+        first.amount,
+        format_date(first.date),
+        format_date(last.date)
+    )
+}
+
 /// Status after editing a transaction.
 #[must_use]
 pub fn transaction_updated(txn: &Transaction) -> String {
     format!("Updated transaction {}", describe_transaction(txn))
+}
+
+/// Status after editing a transaction and copying the edit to `matching`
+/// others: `Updated transaction "Nat Grid" ($200.82) and 3 matching
+/// transactions`.
+#[must_use]
+pub fn transactions_updated(txn: &Transaction, matching: u64) -> String {
+    let updated = transaction_updated(txn);
+    if matching == 0 {
+        return updated;
+    }
+    let count = usize::try_from(matching).unwrap_or(usize::MAX);
+    format!("{updated} and {}", plural(count, "matching transaction"))
 }
 
 /// Status after deleting a transaction.
@@ -153,6 +200,43 @@ pub fn account_tracking_changed(account: &Account) -> String {
 mod tests {
     use super::*;
     use crate::model::fixtures::{account, category, date, transaction};
+
+    #[test]
+    fn transactions_updated_counts_matches() {
+        assert_eq!(
+            transactions_updated(&txn("Spotify"), 3),
+            "Updated transaction \"Spotify\" ($21.99) and 3 matching transactions"
+        );
+    }
+
+    #[test]
+    fn transactions_updated_without_matches_is_a_plain_update() {
+        assert_eq!(
+            transactions_updated(&txn("Spotify"), 0),
+            transaction_updated(&txn("Spotify"))
+        );
+    }
+
+    #[test]
+    fn transactions_created_names_count_and_range() {
+        let draft = |day| TransactionDraft {
+            date: date(2026, 12, day),
+            memo: "Spotify".into(),
+            amount: crate::Money::from_cents(2199),
+            category: String::new(),
+            from_account: "Checking".into(),
+            to_account: "Spotify".into(),
+        };
+        assert_eq!(
+            transactions_created(&[draft(10), draft(17), draft(24)]),
+            "Saved 3 transactions \"Spotify\" ($21.99) from 12/10/2026 to 12/24/2026"
+        );
+    }
+
+    #[test]
+    fn capitalise_upper_cases_the_first_letter() {
+        assert_eq!(capitalise("the end"), "The end");
+    }
 
     #[test]
     fn import_finished_counts_transactions() {

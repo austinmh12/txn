@@ -846,3 +846,508 @@ mod import {
         );
     }
 }
+
+mod bulk_edit {
+    use txn_core::bulk::BulkEdit;
+    use txn_core::{Transaction, TransactionId};
+
+    use super::*;
+
+    /// Three "Nat Grid" bills paid from Checking, plus a coffee.
+    async fn saved(store: &Store) -> Vec<Transaction> {
+        let mut out = Vec::new();
+        for (memo, from) in [
+            ("Nat Grid", "Checking"),
+            ("Nat Grid", "Checking"),
+            ("Nat Grid", "Card"),
+            ("Coffee", "Checking"),
+        ] {
+            let mut d = draft("Other", from, "NGRID36");
+            d.memo = memo.into();
+            out.push(store.create_transaction(&d).await.unwrap());
+        }
+        out
+    }
+
+    fn edit_of(txn: &Transaction) -> TransactionDraft {
+        TransactionDraft {
+            date: txn.date,
+            memo: txn.memo.clone(),
+            amount: txn.amount,
+            category: "Utilities".into(),
+            from_account: txn.from.name.clone(),
+            to_account: "National Grid".into(),
+        }
+    }
+
+    fn bulk(ids: &[TransactionId]) -> BulkEdit {
+        BulkEdit {
+            ids: ids.to_vec(),
+            category: Some("Utilities".into()),
+            to_account: Some("National Grid".into()),
+            ..BulkEdit::default()
+        }
+    }
+
+    async fn by_id(store: &Store, id: TransactionId) -> Transaction {
+        store
+            .transactions()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn updates_the_edited_transaction_and_reports_matches() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let txns = saved(&store).await;
+        let (updated, matching) = store
+            .update_transaction_with_matching(
+                txns[0].id,
+                &edit_of(&txns[0]),
+                &bulk(&[txns[1].id, txns[2].id]),
+            )
+            .await
+            .unwrap();
+        assert_eq!((updated.to.name.as_str(), matching), ("National Grid", 2));
+    }
+
+    #[tokio::test]
+    async fn copies_only_the_given_fields() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let txns = saved(&store).await;
+        store
+            .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &bulk(&[txns[2].id]))
+            .await
+            .unwrap();
+        let card_bill = by_id(&store, txns[2].id).await;
+        assert_eq!(
+            (
+                card_bill.category.name.as_str(),
+                card_bill.from.name.as_str(),
+                card_bill.to.name.as_str(),
+                card_bill.amount
+            ),
+            ("Utilities", "Card", "National Grid", txns[2].amount)
+        );
+    }
+
+    #[tokio::test]
+    async fn leaves_other_transactions_alone() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let txns = saved(&store).await;
+        store
+            .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &bulk(&[txns[1].id]))
+            .await
+            .unwrap();
+        assert_eq!(by_id(&store, txns[3].id).await.to.name, "NGRID36");
+    }
+
+    #[tokio::test]
+    async fn copies_a_new_description() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let txns = saved(&store).await;
+        let mut draft = edit_of(&txns[0]);
+        draft.memo = "National Grid".into();
+        let edit = BulkEdit {
+            ids: vec![txns[1].id],
+            memo: Some("National Grid".into()),
+            ..BulkEdit::default()
+        };
+        store
+            .update_transaction_with_matching(txns[0].id, &draft, &edit)
+            .await
+            .unwrap();
+        assert_eq!(by_id(&store, txns[1].id).await.memo, "National Grid");
+    }
+
+    #[tokio::test]
+    async fn failure_saves_nothing() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let txns = saved(&store).await;
+        // Copying From = NGRID36 onto a bill paid to NGRID36 breaks the
+        // different-accounts rule, so the whole edit is rolled back.
+        let edit = BulkEdit {
+            ids: vec![txns[1].id],
+            from_account: Some("NGRID36".into()),
+            ..BulkEdit::default()
+        };
+        let result = store
+            .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &edit)
+            .await;
+        assert_eq!(
+            (
+                result.is_err(),
+                by_id(&store, txns[0].id).await.to.name.as_str()
+            ),
+            (true, "NGRID36")
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_transaction_is_not_found() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let txns = saved(&store).await;
+        let err = store
+            .update_transaction_with_matching(TransactionId(999), &edit_of(&txns[0]), &bulk(&[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    }
+}
+
+mod create_many {
+    use super::*;
+
+    fn weekly(days: &[u32]) -> Vec<TransactionDraft> {
+        days.iter()
+            .map(|day| TransactionDraft {
+                date: date(*day),
+                ..draft("Utilities", "Checking", "Grid")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn saves_every_draft() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let created = store
+            .create_transactions(&weekly(&[3, 10, 17]))
+            .await
+            .unwrap();
+        let dates: Vec<NaiveDate> = store
+            .transactions()
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.date)
+            .collect();
+        assert_eq!((created, dates), (3, vec![date(17), date(10), date(3)]));
+    }
+
+    #[tokio::test]
+    async fn invalid_draft_saves_nothing() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let mut drafts = weekly(&[3, 10]);
+        drafts[1].to_account = "checking".into();
+        let result = store.create_transactions(&drafts).await;
+        assert_eq!(
+            (result.is_err(), store.transactions().await.unwrap().len()),
+            (true, 0)
+        );
+    }
+}
+
+mod bulk_rename {
+    use txn_core::bulk::BulkEdit;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn changes_only_the_listed_descriptions() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let mut ids = Vec::new();
+        for memo in ["AMAZON MKTP", "Amazon.com", "Coffee"] {
+            let mut d = draft("Other", "Checking", "Shop");
+            d.memo = memo.into();
+            ids.push(store.create_transaction(&d).await.unwrap().id);
+        }
+        let changed = store
+            .bulk_edit(&BulkEdit {
+                ids: ids[..2].to_vec(),
+                memo: Some("Amazon".into()),
+                ..BulkEdit::default()
+            })
+            .await
+            .unwrap();
+        let mut memos: Vec<String> = store
+            .transactions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.memo)
+            .collect();
+        memos.sort();
+        assert_eq!(
+            (changed, memos),
+            (2, vec!["Amazon".into(), "Amazon".into(), "Coffee".into()])
+        );
+    }
+}
+
+mod account_tools {
+    use txn_core::{Account, AccountId, BillDraft};
+
+    use super::*;
+
+    async fn account(store: &Store, name: &str) -> Option<Account> {
+        store
+            .accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == name)
+    }
+
+    async fn id(store: &Store, name: &str) -> AccountId {
+        account(store, name).await.unwrap().id
+    }
+
+    #[tokio::test]
+    async fn set_accounts_tracked_changes_only_listed_accounts() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store
+            .create_transaction(&draft("", "A", "B"))
+            .await
+            .unwrap();
+        store
+            .create_transaction(&draft("", "C", "B"))
+            .await
+            .unwrap();
+        let ids = [id(&store, "A").await, id(&store, "B").await];
+        let changed = store.set_accounts_tracked(&ids, false).await.unwrap();
+        let tracked = [
+            account(&store, "A").await.unwrap().tracked,
+            account(&store, "B").await.unwrap().tracked,
+            account(&store, "C").await.unwrap().tracked,
+        ];
+        assert_eq!((changed, tracked), (2, [false, false, true]));
+    }
+
+    #[tokio::test]
+    async fn set_accounts_tracked_counts_only_real_changes() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        store
+            .create_transaction(&draft("", "A", "B"))
+            .await
+            .unwrap();
+        let ids = [id(&store, "A").await];
+        assert_eq!(store.set_accounts_tracked(&ids, true).await.unwrap(), 0);
+    }
+
+    /// "Ally 2" → Grid, Grid → "Ally 2", "Ally" → "Ally 2", plus a bill
+    /// from "Ally 2" to "Ally" and one from "Ally 2" to Grid.
+    async fn merging(store: &Store) -> (AccountId, AccountId) {
+        for (from, to) in [("Ally 2", "Grid"), ("Grid", "Ally 2"), ("Ally", "Ally 2")] {
+            store
+                .create_transaction(&draft("", from, to))
+                .await
+                .unwrap();
+        }
+        for (memo, to) in [("Move", "Ally"), ("Grid", "Grid")] {
+            store
+                .create_bill(&BillDraft {
+                    memo: memo.into(),
+                    from_account: Some("Ally 2".into()),
+                    to_account: Some(to.into()),
+                    ..bill("")
+                })
+                .await
+                .unwrap();
+        }
+        (id(store, "Ally 2").await, id(store, "Ally").await)
+    }
+
+    #[tokio::test]
+    async fn merge_moves_transactions_and_deletes_the_old_account() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (from, into) = merging(&store).await;
+        let merge = store.merge_accounts(from, into).await.unwrap();
+        let pairs: Vec<(String, String)> = store
+            .transactions()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.from.name, t.to.name))
+            .collect();
+        assert_eq!(
+            (
+                merge.account.name.as_str(),
+                merge.moved,
+                merge.deleted,
+                account(&store, "Ally 2").await,
+                pairs.len()
+            ),
+            ("Ally", 2, 1, None, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_points_bills_at_the_remaining_account() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (from, into) = merging(&store).await;
+        store.merge_accounts(from, into).await.unwrap();
+        let bills: Vec<(String, Option<String>, Option<String>)> = store
+            .bills()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.memo, b.from.map(|a| a.name), b.to.map(|a| a.name)))
+            .collect();
+        assert_eq!(
+            bills,
+            [
+                ("Grid".into(), Some("Ally".into()), Some("Grid".into())),
+                ("Move".into(), None, Some("Ally".into())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_into_itself_is_refused() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (from, _) = merging(&store).await;
+        let err = store.merge_accounts(from, from).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::Validation(ValidationError::SameAccount)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_missing_account_is_not_found() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (from, _) = merging(&store).await;
+        let err = store
+            .merge_accounts(from, AccountId(999))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    }
+}
+
+mod rename_accounts {
+    use txn_core::{Account, AccountId};
+
+    use super::*;
+
+    async fn id(store: &Store, name: &str) -> AccountId {
+        store
+            .accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap()
+            .id
+    }
+
+    async fn names(store: &Store) -> Vec<String> {
+        store
+            .accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a: Account| a.name)
+            .collect()
+    }
+
+    /// Checking pays "AMAZON MKTP" and "Amazon.com"; one transfer between
+    /// the two Amazon accounts.
+    async fn shops(store: &Store) -> (AccountId, AccountId) {
+        for (from, to) in [
+            ("Checking", "AMAZON MKTP"),
+            ("Checking", "Amazon.com"),
+            ("AMAZON MKTP", "Amazon.com"),
+        ] {
+            store
+                .create_transaction(&draft("", from, to))
+                .await
+                .unwrap();
+        }
+        (
+            id(store, "AMAZON MKTP").await,
+            id(store, "Amazon.com").await,
+        )
+    }
+
+    #[tokio::test]
+    async fn merges_matches_into_the_first_with_the_new_name() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (mktp, com) = shops(&store).await;
+        let result = store.rename_accounts(&[mktp, com], "Amazon").await.unwrap();
+        assert_eq!(
+            (
+                result.account.id,
+                result.account.name.as_str(),
+                result.merged,
+                result.moved,
+                result.deleted,
+                names(&store).await
+            ),
+            (
+                mktp,
+                "Amazon",
+                1,
+                1,
+                1,
+                vec!["Amazon".into(), "Checking".into()]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn merges_into_an_existing_account_with_the_name() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (mktp, com) = shops(&store).await;
+        let checking = id(&store, "Checking").await;
+        let result = store
+            .rename_accounts(&[mktp, com], "checking")
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                result.account.id,
+                result.account.name.as_str(),
+                names(&store).await
+            ),
+            (checking, "checking", vec!["checking".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn single_account_is_renamed() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (mktp, _) = shops(&store).await;
+        let result = store.rename_accounts(&[mktp], "Amazon").await.unwrap();
+        assert_eq!((result.merged, result.account.name.as_str()), (0, "Amazon"));
+    }
+
+    #[tokio::test]
+    async fn missing_account_changes_nothing() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let (mktp, _) = shops(&store).await;
+        let err = store
+            .rename_accounts(&[mktp, AccountId(999)], "Amazon")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (
+                matches!(err, StoreError::NotFound { .. }),
+                names(&store).await.len()
+            ),
+            (true, 3)
+        );
+    }
+}

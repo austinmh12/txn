@@ -101,3 +101,134 @@ mod header_label {
         assert_eq!(header_label(&view, SortColumn::Date), "Date ▲");
     }
 }
+
+mod apply_to_matching {
+    use txn_core::Snapshot;
+    use txn_core::bulk::{BulkEdit, UpdateWithMatching};
+
+    use super::*;
+    use crate::state::api::Method;
+    use crate::state::entry::{EntryAction, EntryState};
+    use crate::state::tests::fixtures::{checking, data, grid, txn};
+
+    /// The fixture data plus a second "Nat Grid" bill (id 9).
+    fn twin_data() -> Snapshot {
+        let mut data = data();
+        data.transactions.push(txn(
+            9,
+            date(2026, 10, 24),
+            "Nat Grid",
+            19_000,
+            &checking(),
+            &grid(),
+        ));
+        data
+    }
+
+    /// Editing the 11/24 "Nat Grid" bill (id 2).
+    fn editing_grid(data: &Snapshot) -> EntryState {
+        let original = data.transactions.iter().find(|t| t.id.0 == 2).unwrap();
+        EntryState::editing(original)
+    }
+
+    #[test]
+    fn label_counts_matching_transactions() {
+        let data = twin_data();
+        assert_eq!(
+            apply_label(&editing_grid(&data), &data),
+            Some("Also apply to 1 other transaction with this description".into())
+        );
+    }
+
+    #[test]
+    fn no_label_without_matches() {
+        let data = data();
+        assert_eq!(apply_label(&editing_grid(&data), &data), None);
+    }
+
+    #[test]
+    fn request_puts_the_edit_and_the_copied_fields() {
+        let data = twin_data();
+        let mut state = editing_grid(&data);
+        state.apply(EntryAction::To("National Grid".into()), &data.bills);
+        let request = save_with_matching_request(&state, &data).unwrap().unwrap();
+        let body: UpdateWithMatching =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (request.method, request.path.as_str(), body.bulk),
+            (
+                Method::Put,
+                "/api/transactions/2/matching",
+                BulkEdit {
+                    ids: vec![txn_core::TransactionId(9)],
+                    to_account: Some("National Grid".into()),
+                    ..BulkEdit::default()
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn no_request_when_nothing_copyable_changed() {
+        let data = twin_data();
+        let state = editing_grid(&data);
+        assert!(save_with_matching_request(&state, &data).is_none());
+    }
+}
+
+mod rename_descriptions {
+    use txn_core::bulk::DescriptionRename;
+
+    use super::*;
+    use crate::state::tests::fixtures::{body_json, data};
+
+    fn rename(pattern: &str, description: &str) -> DescriptionRename {
+        let mut rename = DescriptionRename::default();
+        apply_rename(&mut rename, RenameAction::Pattern(pattern.into()));
+        apply_rename(&mut rename, RenameAction::Description(description.into()));
+        rename
+    }
+
+    #[test]
+    fn note_lists_what_matches() {
+        assert_eq!(
+            rename_note(&rename("^(gas|rent)$", "x"), &data()),
+            Some(Ok("Matches 2 transactions: \"Gas\", \"Rent\"".into()))
+        );
+    }
+
+    #[test]
+    fn no_note_without_a_pattern() {
+        assert_eq!(rename_note(&rename(" ", "x"), &data()), None);
+    }
+
+    #[test]
+    fn note_explains_a_bad_pattern() {
+        assert!(matches!(
+            rename_note(&rename("(", "x"), &data()),
+            Some(Err(message)) if message.starts_with("The pattern is not valid")
+        ));
+    }
+
+    #[test]
+    fn request_puts_the_matching_ids_and_asks_first() {
+        let (request, question) = rename_request(&rename("gas|rent", "Bills"), &data()).unwrap();
+        let request = request.unwrap();
+        assert_eq!(
+            (body_json(request.body.as_deref()), question),
+            (
+                serde_json::json!({ "ids": [3, 4], "memo": "Bills" }),
+                "Change the description of 2 transactions matching \"gas|rent\" to \"Bills\"?"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn request_without_matches_is_refused() {
+        assert_eq!(
+            rename_request(&rename("zzz", "x"), &data()).map(|(_, q)| q),
+            Err("No description matches the pattern".into())
+        );
+    }
+}

@@ -10,16 +10,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 use txn_core::messages::confirm_delete_bill;
-use txn_core::{Bill, BillForm, BillId, Snapshot};
+use txn_core::{Bill, BillColumn, BillForm, BillId, BillView, Snapshot};
 
 use crate::command::Command;
 use crate::grid::Align;
 use crate::ui::name_input::{AccountInput, CategoryInput};
 use crate::ui::style::{
-    empty_note, field, header_cell, money_cell, panel, save_hint, sheet_row, text_cell,
+    empty_note, field, header_cell, money_cell, panel, save_hint, sheet_row, sort_header, text_cell,
 };
 use crate::ui::{PageEvent, row_id};
 
@@ -28,6 +29,7 @@ pub struct BillsPage {
     data: Rc<Snapshot>,
     form: BillForm,
     editing: Option<BillId>,
+    view: BillView,
     memo: Entity<InputState>,
     amount: Entity<InputState>,
     category: CategoryInput,
@@ -69,6 +71,7 @@ impl BillsPage {
             data: Rc::default(),
             form: BillForm::default(),
             editing: None,
+            view: BillView::default(),
             memo,
             amount,
             category,
@@ -107,6 +110,22 @@ impl BillsPage {
         if reset {
             self.new_bill(window, cx);
         }
+    }
+
+    /// Sorts by `column`, or reverses the order when it already is.
+    pub fn toggle_sort(&mut self, column: BillColumn, cx: &mut Context<Self>) {
+        self.view.toggle_sort(column);
+        cx.notify();
+    }
+
+    /// Memos of the bills in display order.
+    #[cfg(test)]
+    pub fn memos(&self) -> Vec<String> {
+        self.view
+            .apply(&self.data.bills)
+            .iter()
+            .map(|b| b.memo.clone())
+            .collect()
     }
 
     /// The bill being edited, if any.
@@ -210,20 +229,34 @@ impl BillsPage {
     }
 
     fn render_table(&self, cx: &mut Context<Self>) -> Div {
-        let header = sheet_row(cx)
-            .child(header_cell("Memo", None, Align::Left))
-            .child(header_cell("Amount", Some(100.), Align::Right))
-            .child(header_cell("Category", Some(130.), Align::Left))
-            .child(header_cell("From", Some(160.), Align::Left))
-            .child(header_cell("To", Some(160.), Align::Left))
-            .child(header_cell("", Some(130.), Align::Left));
+        let widths = [None, Some(100.), Some(130.), Some(160.), Some(160.)];
+        let mut header = sheet_row(cx);
+        for (column, width) in BillColumn::ALL.into_iter().zip(widths) {
+            let arrow = (self.view.sort == column).then(|| self.view.direction.indicator());
+            let align = if column == BillColumn::Amount {
+                Align::Right
+            } else {
+                Align::Left
+            };
+            header = header.child(
+                sort_header(
+                    row_id("sort-bills", column.label()),
+                    column.label(),
+                    arrow,
+                    width,
+                    align,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(column, cx))),
+            );
+        }
+        let header = header.child(header_cell("", Some(130.), Align::Left));
         let name = |account: Option<&txn_core::Account>| {
             account.map(|a| a.name.clone()).unwrap_or_default()
         };
         let rows: Vec<Div> = self
-            .data
-            .bills
-            .iter()
+            .view
+            .apply(&self.data.bills)
+            .into_iter()
             .map(|bill| {
                 let id = bill.id;
                 let selected = self.editing == Some(id);
@@ -492,6 +525,54 @@ mod tests {
             events.borrow().as_slice(),
             [PageEvent::Run(Command::DeleteBill(spotify_bill()))]
         );
+    }
+
+    mod sorting {
+        use super::*;
+
+        fn with_amazon(page: &Entity<BillsPage>, cx: &mut VisualTestContext) {
+            page.update_in(cx, |page, window, cx| {
+                let mut amazon = spotify_bill();
+                amazon.id = BillId(8);
+                amazon.memo = "amazon".into();
+                amazon.amount = Money::from_cents(99_999);
+                let mut data = (*data()).clone();
+                data.bills.push(amazon);
+                page.set_data(Rc::new(data), window, cx);
+            });
+        }
+
+        #[gpui_kit::test]
+        fn bills_start_sorted_by_memo(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            with_amazon(&page, cx);
+            assert_eq!(
+                page.read_with(cx, |page, _| page.memos()),
+                ["amazon", "Spotify"]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn clicking_memo_again_reverses(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            with_amazon(&page, cx);
+            page.update_in(cx, |page, _, cx| page.toggle_sort(BillColumn::Memo, cx));
+            assert_eq!(
+                page.read_with(cx, |page, _| page.memos()),
+                ["Spotify", "amazon"]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn clicking_amount_sorts_by_amount(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            with_amazon(&page, cx);
+            page.update_in(cx, |page, _, cx| page.toggle_sort(BillColumn::Amount, cx));
+            assert_eq!(
+                page.read_with(cx, |page, _| page.memos()),
+                ["Spotify", "amazon"]
+            );
+        }
     }
 
     #[gpui_kit::test]

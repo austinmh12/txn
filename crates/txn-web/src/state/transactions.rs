@@ -1,7 +1,16 @@
-//! Filter bar and sortable headers of the Transactions page.
+//! Filter bar, sortable headers and "apply to matching" edits of the
+//! Transactions page.
 
-use txn_core::{AccountId, CategoryId, SortColumn, TransactionFilter, TransactionView, parse_date};
+use txn_core::bulk::{self, BulkEdit, DescriptionRename, UpdateWithMatching};
+use txn_core::messages::capitalise;
+use txn_core::{
+    AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionFilter, TransactionView,
+    parse_date,
+};
 
+use super::api::ApiRequest;
+use super::entry::EntryState;
+use super::error::UiError;
 use super::format::parse_id;
 
 /// A change from the filter bar or a header click.
@@ -44,6 +53,86 @@ pub fn header_label(view: &TransactionView, column: SortColumn) -> String {
     } else {
         column.label().to_owned()
     }
+}
+
+/// The "Also apply to N other transactions…" label while editing; `None`
+/// when no other transaction matches the one being edited.
+pub fn apply_label(state: &EntryState, data: &Snapshot) -> Option<String> {
+    let original = editing_transaction(state, data)?;
+    bulk::apply_label(&data.transactions, original)
+}
+
+/// The request saving the edit and copying its changed description,
+/// category and accounts to matching transactions. `None` when not editing,
+/// nothing matches or no copyable field changed (then save normally).
+pub fn save_with_matching_request(
+    state: &EntryState,
+    data: &Snapshot,
+) -> Option<Result<ApiRequest, UiError>> {
+    let original = editing_transaction(state, data)?;
+    let draft = match state.form.to_draft() {
+        Ok(draft) => draft,
+        Err(error) => return Some(Err(error.into())),
+    };
+    let bulk = BulkEdit::plan(original, &draft, &data.transactions)?;
+    let body = UpdateWithMatching { draft, bulk };
+    Some(ApiRequest::update_transaction_with_matching(original.id, &body).map_err(UiError::from))
+}
+
+/// A change to the description rename panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameAction {
+    /// New pattern text.
+    Pattern(String),
+    /// New description text.
+    Description(String),
+}
+
+/// Applies a rename panel change.
+pub fn apply_rename(rename: &mut DescriptionRename, action: RenameAction) {
+    match action {
+        RenameAction::Pattern(text) => rename.pattern = text,
+        RenameAction::Description(text) => rename.description = text,
+    }
+}
+
+/// The preview under the rename panel: what matches (`Ok`) or why the
+/// rename can't run (`Err`); `None` until a pattern is typed.
+pub fn rename_note(rename: &DescriptionRename, data: &Snapshot) -> Option<Result<String, String>> {
+    if rename.pattern.trim().is_empty() {
+        return None;
+    }
+    Some(
+        rename
+            .preview(&data.transactions)
+            .map(|preview| preview.note())
+            .map_err(|error| capitalise(&error.to_string())),
+    )
+}
+
+/// The request renaming every matching description, with the confirmation
+/// question to ask first.
+///
+/// # Errors
+///
+/// Why the rename can't run, for the status line.
+pub fn rename_request(
+    rename: &DescriptionRename,
+    data: &Snapshot,
+) -> Result<(Result<ApiRequest, UiError>, String), String> {
+    let plan = rename
+        .plan(&data.transactions)
+        .map_err(|error| capitalise(&error.to_string()))?;
+    let question = rename.confirm(&plan);
+    Ok((
+        ApiRequest::bulk_edit(&plan).map_err(UiError::from),
+        question,
+    ))
+}
+
+fn editing_transaction<'a>(state: &EntryState, data: &'a Snapshot) -> Option<&'a Transaction> {
+    let id = state.editing?;
+    data.transactions.iter().find(|t| t.id == id)
 }
 
 #[cfg(test)]

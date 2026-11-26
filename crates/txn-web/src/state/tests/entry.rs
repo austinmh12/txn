@@ -227,3 +227,95 @@ mod saved_message {
         );
     }
 }
+
+mod repeating {
+    use txn_core::schedule::Interval;
+
+    use super::*;
+
+    fn weekly() -> EntryState {
+        let mut state = filled();
+        state.apply(EntryAction::Date("2026-12-10".into()), &[]);
+        state.apply(EntryAction::Repeat("Week".into()), &[]);
+        state
+    }
+
+    #[test]
+    fn repeat_select_sets_the_interval() {
+        assert_eq!(weekly().form.repeat, Some(Interval::Week));
+    }
+
+    #[test]
+    fn blank_repeat_turns_it_off() {
+        let mut state = weekly();
+        state.apply(EntryAction::Repeat(String::new()), &[]);
+        assert_eq!(state.form.repeat, None);
+    }
+
+    #[test]
+    fn repeating_save_posts_a_batch() {
+        let Ok(EntrySubmit::Repeating { request, message }) = weekly().submit_request() else {
+            panic!("not a batch");
+        };
+        assert_eq!(
+            (request.method, request.path.as_str(), message.as_str()),
+            (
+                Method::Post,
+                "/api/transactions/batch",
+                "Saved 4 transactions \"Nat Grid\" ($200.82) from 12/10/2026 to 12/31/2026"
+            )
+        );
+    }
+
+    #[test]
+    fn until_limits_the_dates() {
+        let mut state = weekly();
+        state.apply(EntryAction::Until("2026-12-17".into()), &[]);
+        let Ok(EntrySubmit::Repeating { request, .. }) = state.submit_request() else {
+            panic!("not a batch");
+        };
+        assert_eq!(
+            body_json(request.body.as_deref()).as_array().map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn single_save_posts_one_transaction() {
+        assert!(matches!(
+            filled().submit_request(),
+            Ok(EntrySubmit::One(request)) if request.path == "/api/transactions"
+        ));
+    }
+
+    #[test]
+    fn bad_period_is_a_form_error() {
+        let mut state = weekly();
+        state.apply(EntryAction::Every("0".into()), &[]);
+        assert!(matches!(
+            state.submit_request(),
+            Err(UiError::Form(FormError::Schedule(_)))
+        ));
+    }
+}
+
+mod balance_check {
+    use txn_core::BalanceCheck;
+
+    use super::*;
+
+    #[test]
+    fn actions_fill_and_round_the_check() {
+        let mut check = BalanceCheck::default();
+        apply_check(&mut check, CheckAction::Account("Checking".into()));
+        apply_check(&mut check, CheckAction::Amount("12.345".into()));
+        apply_check(&mut check, CheckAction::RoundAmount);
+        assert_eq!(
+            check,
+            BalanceCheck {
+                account: "Checking".into(),
+                amount: "12.35".into()
+            }
+        );
+    }
+}

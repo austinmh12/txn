@@ -15,6 +15,7 @@ testing = ["db", "dep:dotenvy", "tokio/sync", "tokio/rt"]
 [dependencies]
 chrono.workspace = true
 csv.workspace = true
+regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 sqlx = { workspace = true, optional = true }

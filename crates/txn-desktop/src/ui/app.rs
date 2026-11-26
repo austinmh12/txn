@@ -187,6 +187,10 @@ impl TxnApp {
                 self.status = Status::Error(message.clone());
                 cx.notify();
             }
+            PageEvent::Notice(message) => {
+                self.status = Status::Success(message.clone());
+                cx.notify();
+            }
         }
     }
 

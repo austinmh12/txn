@@ -144,3 +144,129 @@ fn imported_clears_the_file() {
     state.apply(ImportAction::Imported).unwrap();
     assert_eq!((state.session, state.file_name), (None, None));
 }
+
+mod editing_rows {
+    use super::*;
+
+    fn editing_first() -> ImportState {
+        let mut state = loaded();
+        state
+            .apply(ImportAction::SetDefault("Checking".into()))
+            .unwrap();
+        state.apply(ImportAction::EditRow(0)).unwrap();
+        state
+    }
+
+    #[test]
+    fn edit_row_loads_its_values() {
+        let state = editing_first();
+        assert_eq!(
+            state.editing_row.map(|(i, form)| (i, form.from)),
+            Some((0, "Checking".into()))
+        );
+    }
+
+    #[test]
+    fn saving_a_typed_account_fills_the_row() {
+        let mut state = editing_first();
+        state
+            .apply(ImportAction::RowField(RowField::To, "Starbucks".into()))
+            .unwrap();
+        state.apply(ImportAction::SaveRow).unwrap();
+        assert_eq!(
+            (
+                state.editing_row.is_none(),
+                state.session.map(|s| s.account(0, Side::To))
+            ),
+            (true, Some(Filled::File("Starbucks".into())))
+        );
+    }
+
+    #[test]
+    fn bad_date_is_an_error_and_editing_continues() {
+        let mut state = editing_first();
+        state
+            .apply(ImportAction::RowField(RowField::Date, "soon".into()))
+            .unwrap();
+        assert_eq!(
+            (
+                state.apply(ImportAction::SaveRow),
+                state.editing_row.is_some()
+            ),
+            (Err("Row 2: \"soon\" is not a date".into()), true)
+        );
+    }
+
+    #[test]
+    fn cancel_keeps_the_row() {
+        let mut state = editing_first();
+        state
+            .apply(ImportAction::RowField(RowField::Memo, "Changed".into()))
+            .unwrap();
+        state.apply(ImportAction::CancelRow).unwrap();
+        assert_eq!(
+            state.session.map(|s| s.rows()[0].memo.clone()),
+            Some("STARBUCKS".into())
+        );
+    }
+}
+
+mod renaming_rows {
+    use super::*;
+
+    const SHOPS: &str = "Date,Description,Amount\n\
+        11/3/2026,AMAZON MKTP US,-5\n\
+        11/4/2026,Amazon.com,-6\n\
+        11/5/2026,Coffee,-7\n";
+
+    fn typed(pattern: &str) -> ImportState {
+        let mut state = ImportState::default();
+        load(&mut state, SHOPS);
+        for action in [
+            ImportAction::ToggleRename,
+            ImportAction::RenamePattern(pattern.into()),
+            ImportAction::RenameDescription("Amazon".into()),
+        ] {
+            state.apply(action).unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn note_previews_matching_rows() {
+        assert_eq!(
+            typed("amazon.*").rename_note(),
+            Some(Ok(
+                "Matches 2 rows: \"AMAZON MKTP US\", \"Amazon.com\"".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn renaming_changes_rows_and_closes_the_panel() {
+        let mut state = typed("amazon.*");
+        let message = state.rename_rows();
+        let memos: Vec<String> = state
+            .session
+            .as_ref()
+            .map(|s| s.rows().iter().map(|r| r.memo.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            (message, memos, state.renaming),
+            (
+                Ok("Changed the description of 2 rows to \"Amazon\"".into()),
+                vec!["Amazon".into(), "Amazon".into(), "Coffee".into()],
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn no_match_keeps_the_panel_open() {
+        let mut state = typed("netflix");
+        assert_eq!(
+            (state.rename_rows(), state.renaming.is_some()),
+            (Err("No description matches the pattern".into()), true)
+        );
+    }
+}

@@ -216,3 +216,72 @@ mod from_response {
         assert_eq!(error.to_string(), "request failed with status 500");
     }
 }
+
+mod new_routes {
+    use txn_core::accounts::TrackAll;
+    use txn_core::bulk::BulkEdit;
+    use txn_core::{AccountId, TransactionId};
+
+    use super::*;
+
+    #[test]
+    fn track_accounts_patches_the_collection() {
+        let request = ApiRequest::track_accounts(&TrackAll {
+            ids: vec![AccountId(2)],
+            tracked: false,
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                request.method,
+                request.path.as_str(),
+                request.body.as_deref()
+            ),
+            (
+                Method::Patch,
+                "/api/accounts",
+                Some(r#"{"ids":[2],"tracked":false}"#)
+            )
+        );
+    }
+
+    #[test]
+    fn merge_posts_the_remaining_account() {
+        let request = ApiRequest::merge_account(AccountId(2), AccountId(1)).unwrap();
+        assert_eq!(
+            (
+                request.method,
+                request.path.as_str(),
+                request.body.as_deref()
+            ),
+            (Method::Post, "/api/accounts/2/merge", Some(r#"{"into":1}"#))
+        );
+    }
+
+    #[test]
+    fn bulk_edit_puts_the_edit() {
+        let request = ApiRequest::bulk_edit(&BulkEdit {
+            ids: vec![TransactionId(3)],
+            memo: Some("Amazon".into()),
+            ..BulkEdit::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (request.method, request.path.as_str()),
+            (Method::Put, "/api/transactions/bulk")
+        );
+    }
+
+    #[test]
+    fn create_transactions_posts_a_batch() {
+        let request = ApiRequest::create_transactions(&[]).unwrap();
+        assert_eq!(
+            (
+                request.method,
+                request.path.as_str(),
+                request.body.as_deref()
+            ),
+            (Method::Post, "/api/transactions/batch", Some("[]"))
+        );
+    }
+}

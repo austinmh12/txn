@@ -1,9 +1,10 @@
 //! Pieces shared by several pages.
 
+use txn_core::schedule::{Interval, end_of_year};
 use txn_core::{Category, CategoryId, Money, Named, Transaction, completions, format_date};
 use yew::prelude::*;
 
-use super::{Ctx, on_input};
+use super::{Ctx, on_input, on_select};
 use crate::state::entry::{EntryAction, EntryState};
 use crate::state::format::{date_input_value, money_class};
 
@@ -128,6 +129,60 @@ pub struct TransactionFormProps {
     pub on_cancel: Option<Callback<()>>,
     /// Makes the autocomplete list ids unique on the page.
     pub id_prefix: AttrValue,
+    /// Offers the Repeat, Every and Until fields (new entries only).
+    #[prop_or_default]
+    pub repeatable: bool,
+}
+
+/// Repeat, Every and Until rows plus a note saying what Save creates.
+fn repeat_rows(state: &EntryState, send: &Callback<EntryAction>) -> Html {
+    let form = &state.form;
+    let options = std::iter::once(("", "Never"))
+        .chain(Interval::ALL.map(|i| (i.label(), i.label())))
+        .map(|(value, label)| {
+            let selected = form.repeat.map_or("", Interval::label) == value;
+            html! { <option value={value} {selected}>{ label }</option> }
+        });
+    let detail = form.repeat.map(|interval| {
+        let unit = interval.label().to_lowercase();
+        let plural = if form.repeat_every.trim() == "1" { "" } else { "s" };
+        html! {
+            <>
+                <tr>
+                    <th>{ "Every" }</th>
+                    <td class="every">
+                        <input type="number" min="1" value={form.repeat_every.clone()}
+                            oninput={on_input(send, EntryAction::Every)} />
+                        <span>{ format!("{unit}{plural}") }</span>
+                    </td>
+                </tr>
+                <tr>
+                    <th>{ "Until" }</th>
+                    <td>
+                        <input type="date" value={form.repeat_until.clone()}
+                            oninput={on_input(send, EntryAction::Until)} />
+                        <small class="note">
+                            { format!(" blank = end of year ({})", format_date(end_of_year(form.date))) }
+                        </small>
+                    </td>
+                </tr>
+            </>
+        }
+    });
+    let summary = form.repeat_note().map(|result| match result {
+        Ok(text) => html! { <tr><td colspan="2" class="repeat-note">{ text }</td></tr> },
+        Err(text) => html! { <tr><td colspan="2" class="repeat-note error">{ text }</td></tr> },
+    });
+    html! {
+        <>
+            <tr>
+                <th>{ "Repeat" }</th>
+                <td><select onchange={on_select(send, EntryAction::Repeat)}>{ for options }</select></td>
+            </tr>
+            { for detail }
+            { for summary }
+        </>
+    }
 }
 
 /// The New/Edit Transaction form used on the Entry and Transactions pages.
@@ -184,6 +239,9 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
                     <td>{ account_input(&props.ctx, &format!("{}-to", props.id_prefix),
                         &form.to_account, on_input(send, EntryAction::To)) }</td>
                 </tr>
+                if props.repeatable {
+                    { repeat_rows(&props.state, send) }
+                }
             </table>
             <div class="buttons">
                 <button type="submit" class="primary" disabled={!can_save}>{ "Save" }</button>

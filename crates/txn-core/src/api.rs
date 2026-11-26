@@ -8,13 +8,21 @@
 //! | `GET/POST /categories`, `PUT /categories/{id}` | [`NameRequest`] | `Category` |
 //! | `DELETE /categories/{id}` | | [`DeleteCategoryResponse`] |
 //! | `GET /accounts`, `PATCH /accounts/{id}` | [`AccountUpdate`] | `Account` |
+//! | `PATCH /accounts` | [`TrackAll`](crate::accounts::TrackAll) | [`TrackedResponse`] |
+//! | `POST /accounts/rename` | [`RenameAccounts`](crate::accounts::RenameAccounts) | [`AccountsRenamed`](crate::accounts::AccountsRenamed) |
+//! | `POST /accounts/{id}/merge` | [`MergeRequest`] | [`AccountMerge`](crate::accounts::AccountMerge) |
 //! | `GET/POST /bills`, `PUT/DELETE /bills/{id}` | `BillDraft` | `Bill` |
 //! | `GET/POST /transactions`, `PUT/DELETE /transactions/{id}` | `TransactionDraft` | `Transaction` |
+//! | `POST /transactions/batch` | `Vec<TransactionDraft>` | [`CreatedResponse`] |
+//! | `PUT /transactions/bulk` | [`BulkEdit`](crate::bulk::BulkEdit) | [`BulkEdited`](crate::bulk::BulkEdited) |
+//! | `PUT /transactions/{id}/matching` | [`UpdateWithMatching`](crate::bulk::UpdateWithMatching) | [`UpdatedWithMatching`](crate::bulk::UpdatedWithMatching) |
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
 //!
 //! Errors use [`ErrorResponse`].
 
 use serde::{Deserialize, Serialize};
+
+use crate::model::AccountId;
 
 /// Body for creating or renaming a category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +47,27 @@ pub struct AccountUpdate {
     /// New tracked flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked: Option<bool>,
+}
+
+/// Body for merging an account into another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeRequest {
+    /// The account that remains.
+    pub into: AccountId,
+}
+
+/// Response to Track All / Untrack All.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedResponse {
+    /// Accounts changed.
+    pub changed: u64,
+}
+
+/// Response to saving several transactions at once (a repeating entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedResponse {
+    /// Transactions saved.
+    pub created: usize,
 }
 
 /// Response to importing transactions.

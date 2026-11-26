@@ -3,7 +3,12 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use txn_core::api::{AccountUpdate, DeleteCategoryResponse, ImportResponse, NameRequest};
+use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
+use txn_core::api::{
+    AccountUpdate, CreatedResponse, DeleteCategoryResponse, ImportResponse, MergeRequest,
+    NameRequest, TrackedResponse,
+};
+use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Snapshot, Store,
@@ -127,6 +132,20 @@ pub async fn update_transaction(
     Ok(Json(store.update_transaction(id, &draft).await?))
 }
 
+pub async fn update_transaction_with_matching(
+    State(store): State<Store>,
+    ApiPath(id): ApiPath<TransactionId>,
+    ApiJson(body): ApiJson<UpdateWithMatching>,
+) -> ApiResult<Json<UpdatedWithMatching>> {
+    let (transaction, matching) = store
+        .update_transaction_with_matching(id, &body.draft, &body.bulk)
+        .await?;
+    Ok(Json(UpdatedWithMatching {
+        transaction,
+        matching,
+    }))
+}
+
 pub async fn delete_transaction(
     State(store): State<Store>,
     ApiPath(id): ApiPath<TransactionId>,
@@ -149,4 +168,47 @@ pub async fn method_not_allowed() -> ApiError {
         status: StatusCode::METHOD_NOT_ALLOWED,
         message: "method not allowed for this API route".to_owned(),
     }
+}
+
+// ---- accounts: track all and merge -----------------------------------------
+
+pub async fn track_accounts(
+    State(store): State<Store>,
+    ApiJson(body): ApiJson<TrackAll>,
+) -> ApiResult<Json<TrackedResponse>> {
+    let changed = store.set_accounts_tracked(&body.ids, body.tracked).await?;
+    Ok(Json(TrackedResponse { changed }))
+}
+
+pub async fn merge_account(
+    State(store): State<Store>,
+    ApiPath(id): ApiPath<AccountId>,
+    ApiJson(body): ApiJson<MergeRequest>,
+) -> ApiResult<Json<AccountMerge>> {
+    Ok(Json(store.merge_accounts(id, body.into).await?))
+}
+
+// ---- transactions: repeating entries and bulk edits ------------------------
+
+pub async fn create_transactions(
+    State(store): State<Store>,
+    ApiJson(drafts): ApiJson<Vec<TransactionDraft>>,
+) -> ApiResult<Created<CreatedResponse>> {
+    let created = store.create_transactions(&drafts).await?;
+    Ok((StatusCode::CREATED, Json(CreatedResponse { created })))
+}
+
+pub async fn bulk_edit_transactions(
+    State(store): State<Store>,
+    ApiJson(bulk): ApiJson<BulkEdit>,
+) -> ApiResult<Json<BulkEdited>> {
+    let changed = store.bulk_edit(&bulk).await?;
+    Ok(Json(BulkEdited { changed }))
+}
+
+pub async fn rename_accounts(
+    State(store): State<Store>,
+    ApiJson(body): ApiJson<RenameAccounts>,
+) -> ApiResult<Json<AccountsRenamed>> {
+    Ok(Json(store.rename_accounts(&body.ids, &body.name).await?))
 }

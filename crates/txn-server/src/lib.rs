@@ -30,8 +30,13 @@ pub fn router(store: Store) -> Router {
             "/categories/{id}",
             put(routes::rename_category).delete(routes::delete_category),
         )
-        .route("/accounts", get(routes::list_accounts))
+        .route(
+            "/accounts",
+            get(routes::list_accounts).patch(routes::track_accounts),
+        )
         .route("/accounts/{id}", patch(routes::update_account))
+        .route("/accounts/rename", post(routes::rename_accounts))
+        .route("/accounts/{id}/merge", post(routes::merge_account))
         .route("/bills", get(routes::list_bills).post(routes::create_bill))
         .route(
             "/bills/{id}",
@@ -42,6 +47,12 @@ pub fn router(store: Store) -> Router {
             get(routes::list_transactions).post(routes::create_transaction),
         )
         .route("/transactions/import", post(routes::import_transactions))
+        .route("/transactions/batch", post(routes::create_transactions))
+        .route("/transactions/bulk", put(routes::bulk_edit_transactions))
+        .route(
+            "/transactions/{id}/matching",
+            put(routes::update_transaction_with_matching),
+        )
         .route(
             "/transactions/{id}",
             put(routes::update_transaction).delete(routes::delete_transaction),

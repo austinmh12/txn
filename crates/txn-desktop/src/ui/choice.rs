@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 
 use gpui_kit::SharedString;
 use gpui_kit::component::select::SelectItem;
+use txn_core::schedule::Interval;
 use txn_core::{Account, AccountId, Category, CategoryId, MONTH_NAMES};
 
 /// A dropdown entry: the value it selects and the text shown.
@@ -49,6 +50,19 @@ pub fn account_choices(accounts: &[Account]) -> Vec<Choice<AccountId>> {
         .collect()
 }
 
+/// "Never" then each repeat interval, for the Entry form's Repeat field.
+pub fn repeat_choices() -> Vec<Choice<Option<Interval>>> {
+    std::iter::once(Choice {
+        value: None,
+        title: "Never".into(),
+    })
+    .chain(Interval::ALL.map(|interval| Choice {
+        value: Some(interval),
+        title: interval.label().into(),
+    }))
+    .collect()
+}
+
 /// January to December, valued by month number (1 = January).
 pub fn month_choices() -> Vec<Choice<u32>> {
     (1..)
@@ -86,6 +100,15 @@ mod tests {
     fn account_choices_select_account_ids() {
         let choices = account_choices(&[account(3, "Chase", true)]);
         assert_eq!(choices[0].value, AccountId(3));
+    }
+
+    #[test]
+    fn repeat_choices_start_with_never() {
+        let titles: Vec<String> = repeat_choices()
+            .iter()
+            .map(|c| c.title.to_string())
+            .collect();
+        assert_eq!(titles, ["Never", "Day", "Week", "Month", "Year"]);
     }
 
     #[test]

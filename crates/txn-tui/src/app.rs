@@ -159,7 +159,7 @@ impl App {
         self.accounts.rebuild(&self.data, self.today);
         self.summary.clamp(&self.data);
         self.bills.clamp(self.data.bills.len());
-        self.categories.clamp(self.data.categories.len());
+        self.categories.clamp(&self.data);
         self.transactions.clamp(&self.data);
     }
 
@@ -209,6 +209,10 @@ impl App {
                 self.status = Some(Status::error(message));
                 None
             }
+            Reaction::Notice(message) => {
+                self.status = Some(Status::info(message));
+                None
+            }
         }
     }
 
@@ -238,20 +242,27 @@ impl App {
             self.status = Some(Status::info(message));
         }
         match command {
-            Command::CreateTransaction(_) => self.entry.reset_after_save(),
-            Command::UpdateTransaction(..) => self.transactions.editor = None,
+            Command::CreateTransaction(_) | Command::CreateTransactions(_) => {
+                self.entry.reset_after_save();
+            }
+            Command::RenameDescriptions { .. } => self.transactions.rename = None,
+            Command::UpdateTransaction(..) | Command::UpdateTransactionWithMatching { .. } => {
+                self.transactions.editor = None;
+            }
             Command::CreateBill(_) | Command::UpdateBill(..) => self.bills.editor = None,
             Command::CreateCategory(_) | Command::RenameCategory(..) => {
                 self.categories.prompt = None;
             }
-            Command::RenameAccount(..) => self.accounts.prompt = None,
+            Command::RenameAccount(..) | Command::MergeAccounts(..) => self.accounts.prompt = None,
+            Command::RenameAccounts(_) => self.accounts.rename = None,
             Command::ImportTransactions { .. } => self.import.imported(),
             Command::Quit
             | Command::Reload
             | Command::DeleteTransaction(_)
             | Command::DeleteBill(_)
             | Command::DeleteCategory(_)
-            | Command::SetAccountTracked(..) => {}
+            | Command::SetAccountTracked(..)
+            | Command::SetAccountsTracked(_) => {}
         }
     }
 }

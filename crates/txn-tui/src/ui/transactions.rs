@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Row, TableState};
+use ratatui::widgets::{Block, Clear, Paragraph, Row, TableState, Wrap};
 use txn_core::{SortColumn, total};
 
 use crate::app::App;
@@ -12,7 +12,7 @@ use crate::fields::SUGGESTION_LIMIT;
 use crate::pages::transactions::{TransactionsPage, TxnFocus};
 use crate::text::parse_date;
 use crate::ui::form::{SAVE_HINT_ROWS, render_form};
-use crate::ui::{panel, popup, transaction_table};
+use crate::ui::{RenameKind, panel, popup, render_rename, transaction_table};
 
 /// Draws the Transactions page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -35,11 +35,54 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     frame.render_stateful_widget(table, table_area, &mut state);
 
     if let Some(editor) = &page.editor {
-        let height = u16::try_from(editor_height(SUGGESTION_LIMIT)).unwrap_or(u16::MAX);
+        let label = page.apply_label(&app.data);
+        let extra = if label.is_some() { BULK_ROWS } else { 0 };
+        let height = u16::try_from(editor_height(SUGGESTION_LIMIT)).unwrap_or(u16::MAX) + extra;
         let dialog = popup(area, 64, height);
         frame.render_widget(Clear, dialog);
-        render_form(frame, dialog, editor, &app.data, true);
+        let [form_area, bulk_area] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(extra)]).areas(dialog);
+        render_form(frame, form_area, editor, &app.data, true);
+        if let Some(label) = label {
+            render_apply_to_matching(page.apply_to_matching, &label, frame, bulk_area);
+        }
     }
+    if let Some(dialog) = &page.rename {
+        let preview = (!dialog.rename.pattern.trim().is_empty()).then(|| {
+            dialog
+                .rename
+                .preview(&app.data.transactions)
+                .map(|preview| preview.note())
+                .map_err(|error| txn_core::messages::capitalise(&error.to_string()))
+        });
+        render_rename(frame, area, RenameKind::Descriptions, dialog, preview);
+    }
+}
+
+/// Rows under the edit dialog for the "apply to matching" option.
+const BULK_ROWS: u16 = 5;
+
+/// `[x] Also apply to N other transactions…` with what it copies.
+fn render_apply_to_matching(ticked: bool, label: &str, frame: &mut Frame, area: Rect) {
+    let check = if ticked { "[x]" } else { "[ ]" };
+    let style = if ticked {
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
+    let lines = vec![
+        Line::from(Span::styled(format!("{check} {label}"), style)),
+        Line::from(Span::styled(
+            "    Ctrl+B · copies description, category and account changes",
+            Style::new().fg(Color::DarkGray),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().border_style(Style::new().fg(Color::Cyan))),
+        area,
+    );
 }
 
 /// Rows needed by the edit dialog: 7 fields, a spacer, the save hint,
@@ -91,13 +134,13 @@ fn render_filters(app: &App, frame: &mut Frame, area: Rect) {
     let mut cursor_x = None;
     for focus in TxnFocus::FILTERS {
         let (value, valid) = match focus {
-            TxnFocus::Text | TxnFocus::Table => (filter.text.as_str(), true),
+            TxnFocus::Text | TxnFocus::Table => (filter.text.as_str(), filter.text_is_pattern()),
             TxnFocus::Category => (category, true),
             TxnFocus::Account => (account, true),
             TxnFocus::DateFrom => (page.date_from.as_str(), date_ok(&page.date_from)),
             TxnFocus::DateTo => (page.date_to.as_str(), date_ok(&page.date_to)),
         };
-        let focused = page.focus == focus && page.editor.is_none();
+        let focused = page.focus == focus && page.editor.is_none() && page.rename.is_none();
         let label_style = if focused {
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
         } else {

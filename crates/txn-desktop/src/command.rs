@@ -3,7 +3,9 @@
 //! Status lines are worded by [`txn_core::messages`] from the saved entity, so
 //! every interface reports changes identically.
 
+use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::AccountUpdate;
+use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::messages;
 use txn_core::{
@@ -19,8 +21,27 @@ use txn_core::{
 pub enum Command {
     /// Save a new transaction.
     CreateTransaction(TransactionDraft),
+    /// Save a repeating transaction: one draft per date.
+    CreateTransactions(Vec<TransactionDraft>),
+    /// Give every transaction matching a pattern a new description.
+    RenameDescriptions {
+        /// The pattern and new description, for the status message.
+        rename: DescriptionRename,
+        /// The transactions to change (boxed to keep commands small).
+        bulk: Box<BulkEdit>,
+    },
     /// Replace an existing transaction.
     UpdateTransaction(TransactionId, TransactionDraft),
+    /// Replace a transaction and copy the edit to transactions with the same
+    /// description.
+    UpdateTransactionWithMatching {
+        /// The edited transaction.
+        id: TransactionId,
+        /// Its new values.
+        draft: TransactionDraft,
+        /// What to copy to the matches (boxed to keep commands small).
+        bulk: Box<BulkEdit>,
+    },
     /// Delete a transaction.
     DeleteTransaction(Transaction),
     /// Save a new bill.
@@ -58,6 +79,17 @@ pub enum Command {
         /// New name.
         name: String,
     },
+    /// Merge account `from` into `into` (a rename to an existing name).
+    MergeAccounts {
+        /// The account that disappears.
+        from: Account,
+        /// The account that remains.
+        into: Account,
+    },
+    /// Track or untrack several accounts at once.
+    SetAccountsTracked(TrackAll),
+    /// Rename the accounts matching a pattern, merging them into one.
+    RenameAccounts(RenameAccounts),
     /// Save the transactions of a CSV import.
     ImportTransactions {
         /// What to save.
@@ -72,8 +104,24 @@ pub enum Command {
 pub enum Outcome {
     /// A transaction was created.
     TransactionCreated(Transaction),
+    /// A repeating transaction was saved as these drafts.
+    TransactionsCreated(Vec<TransactionDraft>),
+    /// `changed` transactions got `description`.
+    DescriptionsRenamed {
+        /// Transactions changed.
+        changed: u64,
+        /// Their new description.
+        description: String,
+    },
     /// A transaction was updated.
     TransactionUpdated(Transaction),
+    /// A transaction was updated and the edit copied to `matching` others.
+    TransactionsUpdated {
+        /// The edited transaction.
+        transaction: Transaction,
+        /// How many matching transactions changed.
+        matching: u64,
+    },
     /// A transaction was deleted.
     TransactionDeleted(Transaction),
     /// A bill was created.
@@ -107,6 +155,22 @@ pub enum Outcome {
     },
     /// An account's tracked flag changed.
     AccountTrackingChanged(Account),
+    /// `changed` accounts were marked `tracked`.
+    AccountsTracked {
+        /// Accounts changed.
+        changed: u64,
+        /// Their new flag.
+        tracked: bool,
+    },
+    /// Accounts were renamed by pattern.
+    AccountsRenamed(AccountsRenamed),
+    /// The account called `old_name` was merged into another.
+    AccountsMerged {
+        /// Name of the merged (deleted) account.
+        old_name: String,
+        /// What the merge did.
+        merge: AccountMerge,
+    },
     /// A CSV import saved `imported` transactions and left out `duplicates`.
     Imported {
         /// Transactions saved.
@@ -121,7 +185,16 @@ impl Outcome {
     pub fn message(&self) -> String {
         match self {
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
+            Self::TransactionsCreated(drafts) => messages::transactions_created(drafts),
+            Self::DescriptionsRenamed {
+                changed,
+                description,
+            } => bulk::descriptions_renamed(*changed, description),
             Self::TransactionUpdated(txn) => messages::transaction_updated(txn),
+            Self::TransactionsUpdated {
+                transaction,
+                matching,
+            } => messages::transactions_updated(transaction, *matching),
             Self::TransactionDeleted(txn) => messages::transaction_deleted(txn),
             Self::BillCreated(bill) => messages::bill_created(bill),
             Self::BillUpdated(bill) => messages::bill_updated(bill),
@@ -137,6 +210,12 @@ impl Outcome {
                 messages::account_renamed(old_name, account)
             }
             Self::AccountTrackingChanged(account) => messages::account_tracking_changed(account),
+            Self::AccountsTracked { changed, tracked } => accounts::tracking_changed(
+                usize::try_from(*changed).unwrap_or(usize::MAX),
+                *tracked,
+            ),
+            Self::AccountsMerged { old_name, merge } => accounts::merged(old_name, merge),
+            Self::AccountsRenamed(result) => accounts::accounts_renamed(result),
             Self::Imported {
                 imported,
                 duplicates,
@@ -158,6 +237,23 @@ impl Command {
             }
             Self::UpdateTransaction(id, draft) => {
                 Outcome::TransactionUpdated(store.update_transaction(id, &draft).await?)
+            }
+            Self::CreateTransactions(drafts) => {
+                store.create_transactions(&drafts).await?;
+                Outcome::TransactionsCreated(drafts)
+            }
+            Self::RenameDescriptions { rename, bulk } => Outcome::DescriptionsRenamed {
+                changed: store.bulk_edit(&bulk).await?,
+                description: rename.description.trim().to_owned(),
+            },
+            Self::UpdateTransactionWithMatching { id, draft, bulk } => {
+                let (transaction, matching) = store
+                    .update_transaction_with_matching(id, &draft, &bulk)
+                    .await?;
+                Outcome::TransactionsUpdated {
+                    transaction,
+                    matching,
+                }
             }
             Self::DeleteTransaction(txn) => {
                 store.delete_transaction(txn.id).await?;
@@ -199,6 +295,19 @@ impl Command {
                     old_name,
                 }
             }
+            Self::MergeAccounts { from, into } => Outcome::AccountsMerged {
+                merge: store.merge_accounts(from.id, into.id).await?,
+                old_name: from.name,
+            },
+            Self::RenameAccounts(body) => {
+                Outcome::AccountsRenamed(store.rename_accounts(&body.ids, &body.name).await?)
+            }
+            Self::SetAccountsTracked(change) => Outcome::AccountsTracked {
+                changed: store
+                    .set_accounts_tracked(&change.ids, change.tracked)
+                    .await?,
+                tracked: change.tracked,
+            },
             Self::ImportTransactions { batch, duplicates } => Outcome::Imported {
                 imported: store.import_transactions(&batch).await?,
                 duplicates,
@@ -301,6 +410,34 @@ mod tests {
             assert_eq!(
                 outcome.message(),
                 "Renamed account \"Chase\" to \"Chase Card\""
+            );
+        }
+
+        #[test]
+        fn accounts_merged_names_both() {
+            let outcome = Outcome::AccountsMerged {
+                old_name: "Ally 2".into(),
+                merge: AccountMerge {
+                    account: account(1, "Ally", true),
+                    moved: 2,
+                    deleted: 0,
+                },
+            };
+            assert_eq!(
+                outcome.message(),
+                "Merged \"Ally 2\" into \"Ally\"; 2 transactions moved"
+            );
+        }
+
+        #[test]
+        fn descriptions_renamed_counts_them() {
+            let outcome = Outcome::DescriptionsRenamed {
+                changed: 3,
+                description: "Amazon".into(),
+            };
+            assert_eq!(
+                outcome.message(),
+                "Changed the description of 3 transactions to \"Amazon\""
             );
         }
 

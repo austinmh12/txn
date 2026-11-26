@@ -6,23 +6,26 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::{
-    App, Context, Div, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
-use txn_core::import::{Answer, Filled, ImportError, ImportSession, Side, parse_csv};
+use gpui_kit::{
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
+    div, prelude::FluentBuilder as _, px, rgb,
+};
+use txn_core::bulk::{DescriptionRename, rows_renamed};
+use txn_core::import::{Answer, Filled, ImportError, ImportSession, RowForm, Side, parse_csv};
 use txn_core::messages::plural;
 use txn_core::{Snapshot, format_date};
 
 use crate::command::Command;
 use crate::grid::Align;
-use crate::ui::PageEvent;
-use crate::ui::name_input::AccountInput;
+use crate::ui::name_input::{AccountInput, CategoryInput};
 use crate::ui::style::{SHEET_TEXT, empty_note, field, header_cell, panel, sheet_row, text_cell};
+use crate::ui::{PageEvent, row_id};
 
 /// Highlight of a missing account in the preview.
 const MISSING_BG: u32 = 0x00fc_e8b2;
@@ -35,7 +38,63 @@ pub struct ImportPage {
     problems: Vec<String>,
     default_account: AccountInput,
     answer: AccountInput,
+    /// Index of the row in the edit dialog.
+    editing_row: Option<usize>,
+    row_inputs: RowInputs,
+    /// Pattern and new description of the rename dialog.
+    rename: DescriptionRename,
+    rename_pattern: Entity<InputState>,
+    rename_description: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The inputs of the row edit dialog.
+struct RowInputs {
+    date: Entity<InputState>,
+    memo: Entity<InputState>,
+    amount: Entity<InputState>,
+    category: CategoryInput,
+    from: AccountInput,
+    to: AccountInput,
+}
+
+impl RowInputs {
+    fn new(window: &mut Window, cx: &mut Context<ImportPage>) -> Self {
+        Self {
+            date: cx.new(|cx| InputState::new(window, cx).placeholder("M/D/YYYY")),
+            memo: cx.new(|cx| InputState::new(window, cx).placeholder("Description")),
+            amount: cx.new(|cx| InputState::new(window, cx).placeholder("-0.00")),
+            category: CategoryInput::new("Other", window, cx),
+            from: AccountInput::new("Ask during import", window, cx),
+            to: AccountInput::new("Ask during import", window, cx),
+        }
+    }
+
+    fn load(&self, form: &RowForm, window: &mut Window, cx: &mut Context<ImportPage>) {
+        for (input, text) in [
+            (&self.date, &form.date),
+            (&self.memo, &form.memo),
+            (&self.amount, &form.amount),
+        ] {
+            let text = text.clone();
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        self.category.set_text(&form.category, window, cx);
+        self.from.set_text(&form.from, window, cx);
+        self.to.set_text(&form.to, window, cx);
+    }
+
+    fn read(&self, cx: &App) -> RowForm {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        RowForm {
+            date: text(&self.date),
+            memo: text(&self.memo),
+            amount: text(&self.amount),
+            category: text(&self.category.input),
+            from: text(&self.from.input),
+            to: text(&self.to.input),
+        }
+    }
 }
 
 impl EventEmitter<PageEvent> for ImportPage {}
@@ -45,7 +104,30 @@ impl ImportPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let default_account = AccountInput::new("None", window, cx);
         let answer = AccountInput::new("Type an account", window, cx);
+        let rename_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon.*"));
+        let rename_description =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon"));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &rename_pattern,
+                window,
+                |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.rename.pattern = input.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &rename_description,
+                window,
+                |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.rename.description = input.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &default_account.input,
                 window,
@@ -66,6 +148,7 @@ impl ImportPage {
                 },
             ),
         ];
+        let row_inputs = RowInputs::new(window, cx);
         Self {
             data: Rc::default(),
             file_name: None,
@@ -73,7 +156,180 @@ impl ImportPage {
             problems: Vec::new(),
             default_account,
             answer,
+            editing_row: None,
+            row_inputs,
+            rename: DescriptionRename::default(),
+            rename_pattern,
+            rename_description,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Opens the dialog that renames every row description matching a pattern.
+    pub fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pattern = self.rename_pattern.clone();
+        let description = self.rename_description.clone();
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let state = page.upgrade().map(|entity| {
+                let page = entity.read(cx);
+                let session = page.session.as_ref();
+                let preview = session
+                    .filter(|_| !page.rename.pattern.trim().is_empty())
+                    .map(|s| {
+                        s.rename_preview(&page.rename)
+                            .map(|p| p.note_for("row"))
+                            .map_err(|e| capitalise(&e.to_string()))
+                    });
+                (
+                    preview,
+                    session.and_then(|s| s.rename_preview(&page.rename).ok()),
+                )
+            });
+            let (preview, counts) = state.unwrap_or((None, None));
+            let note = match preview {
+                None => div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("The whole description must match, ignoring case."),
+                Some(Ok(text)) => div().text_xs().child(text),
+                Some(Err(text)) => div().text_xs().text_color(cx.theme().danger).child(text),
+            };
+            let changes = counts.map_or(0, |c| c.changes);
+            let page = page.clone();
+            dialog.title("Rename Descriptions").w(px(440.)).child(
+                v_flex()
+                    .gap_2()
+                    .child(field("Pattern (regular expression)", Input::new(&pattern)))
+                    .child(field("New description", Input::new(&description)))
+                    .child(note)
+                    .child(
+                        Button::new("rename-rows")
+                            .primary()
+                            .label(if changes == 0 {
+                                "Change descriptions".to_owned()
+                            } else {
+                                format!("Change {}", plural(changes, "row"))
+                            })
+                            .disabled(changes == 0)
+                            .on_click(move |_, window, cx| {
+                                let renamed =
+                                    page.update(cx, ImportPage::rename_rows).unwrap_or(false);
+                                if renamed {
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                    ),
+            )
+        });
+    }
+
+    /// Gives every row matching the rename pattern its new description;
+    /// `true` when rows changed, otherwise reports why.
+    pub fn rename_rows(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        let event = match session.rename_memos(&self.rename) {
+            Ok(changed) => PageEvent::Notice(rows_renamed(changed, &self.rename.description)),
+            Err(error) => PageEvent::Error(capitalise(&error.to_string())),
+        };
+        let renamed = matches!(event, PageEvent::Notice(_));
+        cx.emit(event);
+        cx.notify();
+        renamed
+    }
+
+    /// Fills the row edit inputs with row `index`.
+    pub fn load_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self
+            .session
+            .as_ref()
+            .filter(|s| index < s.rows().len())
+            .map(|s| s.row_form(index))
+        else {
+            return;
+        };
+        self.editing_row = Some(index);
+        self.row_inputs.load(&form, window, cx);
+    }
+
+    /// Opens the dialog editing row `index` before it is imported.
+    pub fn edit_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_row(index, window, cx);
+        let Some(line) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.rows().get(index))
+            .map(|row| row.line)
+        else {
+            return;
+        };
+        let inputs = [
+            ("Date", self.row_inputs.date.clone()),
+            ("Description", self.row_inputs.memo.clone()),
+            (
+                "Amount (negative leaves the default account)",
+                self.row_inputs.amount.clone(),
+            ),
+        ];
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(names) = page.upgrade().map(|entity| {
+                let inputs = &entity.read(cx).row_inputs;
+                [
+                    inputs.category.element(),
+                    inputs.from.element(),
+                    inputs.to.element(),
+                ]
+            }) else {
+                return dialog;
+            };
+            let [category, from, to] = names;
+            let page = page.clone();
+            dialog.title(format!("Edit Row {line}")).w(px(400.)).child(
+                v_flex()
+                    .gap_2()
+                    .children(
+                        inputs
+                            .iter()
+                            .map(|(label, input)| field(label, Input::new(input))),
+                    )
+                    .child(field("Category", category))
+                    .child(field("From (blank = ask)", from))
+                    .child(field("To (blank = ask)", to))
+                    .child(
+                        Button::new("save-row")
+                            .label("Save row")
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                let saved = page.update(cx, ImportPage::save_row).unwrap_or(false);
+                                if saved {
+                                    window.close_dialog(cx);
+                                }
+                            }),
+                    ),
+            )
+        });
+    }
+
+    /// Saves the edit dialog's values into its row; `true` when accepted.
+    pub fn save_row(&mut self, cx: &mut Context<Self>) -> bool {
+        let form = self.row_inputs.read(cx);
+        let (Some(index), Some(session)) = (self.editing_row, &mut self.session) else {
+            return false;
+        };
+        match session.edit_row(index, &form) {
+            Ok(()) => {
+                self.editing_row = None;
+                self.problems.clear();
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                cx.emit(PageEvent::Error(error.to_string()));
+                false
+            }
         }
     }
 
@@ -81,6 +337,9 @@ impl ImportPage {
     pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
         self.default_account.set_items(&data.accounts, cx);
         self.answer.set_items(&data.accounts, cx);
+        self.row_inputs.category.set_items(&data.categories, cx);
+        self.row_inputs.from.set_items(&data.accounts, cx);
+        self.row_inputs.to.set_items(&data.accounts, cx);
         self.data = data;
         cx.notify();
     }
@@ -297,6 +556,11 @@ impl ImportPage {
                 .gap_3()
                 .items_center()
                 .child(
+                    Button::new("open-rename-rows")
+                        .label("Rename descriptions…")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_rename(window, cx))),
+                )
+                .child(
                     Button::new("import")
                         .label(format!(
                             "Import {}",
@@ -355,8 +619,9 @@ fn account_cell(filled: Filled, asked: bool) -> Div {
     }
 }
 
-/// Line | Date | Description | Amount | Category | From | To for every row.
-fn preview(session: &ImportSession, cx: &App) -> Div {
+/// Line | Date | Description | Amount | Category | From | To for every
+/// row, each with an Edit button.
+fn preview(session: &ImportSession, cx: &mut Context<ImportPage>) -> Div {
     let question = session.next_question();
     let header = sheet_row(cx)
         .child(header_cell("Line", Some(55.), Align::Right))
@@ -365,24 +630,40 @@ fn preview(session: &ImportSession, cx: &App) -> Div {
         .child(header_cell("Amount", Some(110.), Align::Right))
         .child(header_cell("Category", Some(130.), Align::Left))
         .child(header_cell("From", None, Align::Left))
-        .child(header_cell("To", None, Align::Left));
-    let rows = session.rows().iter().enumerate().map(|(index, row)| {
-        let asked = |side| question == Some((index, side));
-        sheet_row(cx)
-            .child(text_cell(row.line.to_string(), Some(55.), Align::Right))
-            .child(text_cell(format_date(row.date), Some(95.), Align::Left))
-            .child(text_cell(row.memo.clone(), None, Align::Left))
-            .child(text_cell(row.amount.to_string(), Some(110.), Align::Right))
-            .child(text_cell(row.category.clone(), Some(130.), Align::Left))
-            .child(account_cell(
-                session.account(index, Side::From),
-                asked(Side::From),
-            ))
-            .child(account_cell(
-                session.account(index, Side::To),
-                asked(Side::To),
-            ))
-    });
+        .child(header_cell("To", None, Align::Left))
+        .child(header_cell("", Some(60.), Align::Left));
+    let rows: Vec<Div> = session
+        .rows()
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let asked = |side| question == Some((index, side));
+            sheet_row(cx)
+                .child(text_cell(row.line.to_string(), Some(55.), Align::Right))
+                .child(text_cell(format_date(row.date), Some(95.), Align::Left))
+                .child(text_cell(row.memo.clone(), None, Align::Left))
+                .child(text_cell(row.amount.to_string(), Some(110.), Align::Right))
+                .child(text_cell(row.category.clone(), Some(130.), Align::Left))
+                .child(account_cell(
+                    session.account(index, Side::From),
+                    asked(Side::From),
+                ))
+                .child(account_cell(
+                    session.account(index, Side::To),
+                    asked(Side::To),
+                ))
+                .child(
+                    h_flex().w(px(60.)).px_1().child(
+                        Button::new(row_id("edit-row", index))
+                            .label("Edit")
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_row(index, window, cx);
+                            })),
+                    ),
+                )
+        })
+        .collect();
     v_flex().flex_1().min_h_0().child(header).child(
         div()
             .id("import-preview")
@@ -579,6 +860,123 @@ mod tests {
             events.borrow().as_slice(),
             [PageEvent::Error("4 rows still need an account".into())]
         );
+    }
+
+    mod renaming_rows {
+        use super::*;
+
+        const SHOPS: &str = "Date,Description,Amount\n\
+            11/3/2026,AMAZON MKTP US,-5\n\
+            11/4/2026,Amazon.com,-6\n\
+            11/5/2026,Coffee,-7\n";
+
+        fn renamed(page: &Entity<ImportPage>, cx: &mut VisualTestContext, pattern: &str) -> bool {
+            let pattern = pattern.to_owned();
+            page.update_in(cx, |page, window, cx| {
+                page.rename_pattern
+                    .update(cx, |input, cx| input.replace_all(pattern, window, cx));
+                page.rename_description
+                    .update(cx, |input, cx| input.replace_all("Amazon", window, cx));
+            });
+            cx.run_until_parked();
+            let ok = page.update_in(cx, |page, _, cx| page.rename_rows(cx));
+            cx.run_until_parked();
+            ok
+        }
+
+        #[gpui_kit::test]
+        fn renames_matching_rows_and_reports_it(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            load(&page, cx, SHOPS);
+            let ok = renamed(&page, cx, "amazon.*");
+            let memos: Vec<String> = page.read_with(cx, |page, _| {
+                page.session()
+                    .map(|s| s.rows().iter().map(|r| r.memo.clone()).collect())
+                    .unwrap_or_default()
+            });
+            assert_eq!(
+                (ok, memos, events.borrow().last().cloned()),
+                (
+                    true,
+                    vec!["Amazon".into(), "Amazon".into(), "Coffee".into()],
+                    Some(PageEvent::Notice(
+                        "Changed the description of 2 rows to \"Amazon\"".into()
+                    ))
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn no_match_is_reported(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            load(&page, cx, SHOPS);
+            let ok = renamed(&page, cx, "netflix");
+            assert_eq!(
+                (ok, events.borrow().last().cloned()),
+                (
+                    false,
+                    Some(PageEvent::Error(
+                        "No description matches the pattern".into()
+                    ))
+                )
+            );
+        }
+    }
+
+    mod editing_rows {
+        use super::*;
+
+        fn edit_first_row(
+            page: &Entity<ImportPage>,
+            cx: &mut VisualTestContext,
+            change: fn(&mut RowForm),
+        ) -> bool {
+            page.update_in(cx, |page, window, cx| {
+                page.set_default_account("Checking", cx);
+                page.load_row(0, window, cx);
+                let mut form = page.row_inputs.read(cx);
+                change(&mut form);
+                page.row_inputs.load(&form, window, cx);
+                page.save_row(cx)
+            })
+        }
+
+        #[gpui_kit::test]
+        fn load_row_fills_the_inputs(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            load(&page, cx, BANK);
+            page.update_in(cx, |page, window, cx| page.load_row(1, window, cx));
+            let form = page.read_with(cx, |page, cx| page.row_inputs.read(cx));
+            assert_eq!(form.memo, "PAYROLL");
+        }
+
+        #[gpui_kit::test]
+        fn saving_a_typed_to_account_fills_the_row(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            load(&page, cx, BANK);
+            let saved = edit_first_row(&page, cx, |form| form.to = "Starbucks".into());
+            let filled =
+                page.read_with(cx, |page, _| page.session().map(|s| s.account(0, Side::To)));
+            assert_eq!(
+                (saved, filled),
+                (true, Some(Filled::File("Starbucks".into())))
+            );
+        }
+
+        #[gpui_kit::test]
+        fn bad_amount_is_reported_and_row_kept(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            load(&page, cx, BANK);
+            let saved = edit_first_row(&page, cx, |form| form.amount = "abc".into());
+            cx.run_until_parked();
+            assert_eq!(
+                (saved, events.borrow().as_slice()),
+                (
+                    false,
+                    [PageEvent::Error("Row 2: \"abc\" is not an amount".into())].as_slice()
+                )
+            );
+        }
     }
 
     #[gpui_kit::test]

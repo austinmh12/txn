@@ -12,11 +12,13 @@ use sqlx::{PgConnection, PgPool};
 
 pub use self::error::StoreError;
 use self::rows::{BillRow, TransactionRow, bill_select, transaction_select};
+use crate::accounts::{AccountMerge, AccountsRenamed};
 use crate::api::AccountUpdate;
+use crate::bulk::BulkEdit;
 use crate::import::ImportBatch;
 use crate::model::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Transaction,
-    TransactionDraft, TransactionId, require_name,
+    TransactionDraft, TransactionId, ValidationError, require_name,
 };
 use crate::snapshot::Snapshot;
 
@@ -238,6 +240,99 @@ impl Store {
         })
     }
 
+    /// Marks every account in `ids` tracked or untracked. Returns how many
+    /// accounts changed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn set_accounts_tracked(&self, ids: &[AccountId], tracked: bool) -> Result<u64> {
+        let ids: Vec<i64> = ids.iter().map(|id| id.0).collect();
+        let changed =
+            sqlx::query("UPDATE accounts SET tracked = $2 WHERE id = ANY($1) AND tracked <> $2")
+                .bind(&ids)
+                .bind(tracked)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        Ok(changed)
+    }
+
+    /// Merges account `from` into `into` in one database transaction:
+    /// transactions and bills move to `into`, transactions between the two
+    /// are deleted (they would go from `into` to itself), a bill between the
+    /// two loses its `from` side, and `from` is deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] if either account is missing,
+    /// [`StoreError::Validation`] when merging an account into itself, or
+    /// [`StoreError::Database`].
+    pub async fn merge_accounts(&self, from: AccountId, into: AccountId) -> Result<AccountMerge> {
+        if from == into {
+            return Err(ValidationError::SameAccount.into());
+        }
+        self.account(from).await?;
+        let account = self.account(into).await?;
+        let mut tx = self.pool.begin().await?;
+        let (moved, deleted) = merge_into(&mut tx, from, into).await?;
+        tx.commit().await?;
+        Ok(AccountMerge {
+            account,
+            moved,
+            deleted,
+        })
+    }
+
+    /// Renames the accounts in `ids` to `name` in one database transaction.
+    /// They become one account: the account already called `name` (ignoring
+    /// case) if there is one, otherwise the first in `ids`; the others are
+    /// merged into it as by [`Store::merge_accounts`].
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] for a blank name or no ids,
+    /// [`StoreError::NotFound`] if an account is missing, or
+    /// [`StoreError::Database`].
+    pub async fn rename_accounts(&self, ids: &[AccountId], name: &str) -> Result<AccountsRenamed> {
+        let name = require_name(name, "name")?;
+        let Some(&first) = ids.first() else {
+            return Err(ValidationError::Blank("accounts".to_owned()).into());
+        };
+        for &id in ids {
+            self.account(id).await?;
+        }
+        let mut tx = self.pool.begin().await?;
+        let existing: Option<AccountId> =
+            sqlx::query_scalar("SELECT id FROM accounts WHERE lower(name) = lower($1)")
+                .bind(name)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let target = existing.unwrap_or(first);
+        let (mut merged, mut moved, mut deleted) = (0, 0, 0);
+        for &id in ids.iter().filter(|id| **id != target) {
+            let (m, d) = merge_into(&mut tx, id, target).await?;
+            merged += 1;
+            moved += m;
+            deleted += d;
+        }
+        let account: Account = sqlx::query_as(
+            "UPDATE accounts SET name = $2 WHERE id = $1 RETURNING id, name, tracked",
+        )
+        .bind(target)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| duplicate_or(e, "account", name))?;
+        tx.commit().await?;
+        Ok(AccountsRenamed {
+            account,
+            merged,
+            moved,
+            deleted,
+        })
+    }
+
     /// Loads categories, accounts, bills and transactions in one go.
     ///
     /// # Errors
@@ -438,25 +533,76 @@ impl Store {
             .await?;
         }
         for draft in &batch.transactions {
-            let from = account_id(&mut tx, draft.from_account.trim()).await?;
-            let to = account_id(&mut tx, draft.to_account.trim()).await?;
-            let category = category_id(&mut tx, draft.category_name()).await?;
-            sqlx::query(
-                "INSERT INTO transactions
-                     (date, memo, amount_cents, category_id, from_account_id, to_account_id)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(draft.date)
-            .bind(draft.memo.trim())
-            .bind(draft.amount.cents())
-            .bind(category)
-            .bind(from)
-            .bind(to)
-            .execute(&mut *tx)
-            .await?;
+            write_transaction(&mut tx, None, draft).await?;
         }
         tx.commit().await?;
         Ok(batch.transactions.len())
+    }
+
+    /// Saves several new transactions (a repeating entry) in one database
+    /// transaction: either all are saved or none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] if any draft breaks a rule (nothing is
+    /// saved), or [`StoreError::Database`].
+    pub async fn create_transactions(&self, drafts: &[TransactionDraft]) -> Result<usize> {
+        for draft in drafts {
+            draft.validate()?;
+        }
+        let mut tx = self.pool.begin().await?;
+        for draft in drafts {
+            write_transaction(&mut tx, None, draft).await?;
+        }
+        tx.commit().await?;
+        Ok(drafts.len())
+    }
+
+    /// Copies `bulk`'s set fields onto the transactions it lists, all in one
+    /// database transaction. Returns how many changed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] if a copied account would leave a
+    /// transaction with the same From and To, or [`StoreError::Database`].
+    pub async fn bulk_edit(&self, bulk: &BulkEdit) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let changed = write_bulk_edit(&mut tx, bulk).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    /// Replaces a transaction's fields and copies `bulk`'s fields onto the
+    /// transactions it lists, all in one database transaction: if anything
+    /// fails, nothing changes.
+    ///
+    /// Returns the updated transaction and how many others were changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::update_transaction`], plus [`StoreError::Validation`] if a
+    /// copied account would leave a transaction with the same From and To.
+    pub async fn update_transaction_with_matching(
+        &self,
+        id: TransactionId,
+        draft: &TransactionDraft,
+        bulk: &BulkEdit,
+    ) -> Result<(Transaction, u64)> {
+        draft.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let saved = write_transaction(&mut tx, Some(id), draft).await?;
+        let matching = write_bulk_edit(&mut tx, bulk).await?;
+        tx.commit().await?;
+        Ok((self.transaction(saved).await?, matching))
+    }
+
+    async fn transaction(&self, id: TransactionId) -> Result<Transaction> {
+        let row: TransactionRow =
+            sqlx::query_as(concat!(transaction_select!(), " WHERE t.id = $1"))
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(row.into())
     }
 
     async fn save_transaction(
@@ -466,43 +612,154 @@ impl Store {
     ) -> Result<Transaction> {
         draft.validate()?;
         let mut tx = self.pool.begin().await?;
-        let from = account_id(&mut tx, draft.from_account.trim()).await?;
-        let to = account_id(&mut tx, draft.to_account.trim()).await?;
-        let category = category_id(&mut tx, draft.category_name()).await?;
-        let sql = if id.is_some() {
-            "UPDATE transactions SET date = $1, memo = $2, amount_cents = $3, category_id = $4,
-                    from_account_id = $5, to_account_id = $6
-             WHERE id = $7 RETURNING id"
-        } else {
-            "INSERT INTO transactions
-                 (date, memo, amount_cents, category_id, from_account_id, to_account_id)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
-        };
-        let query = sqlx::query_scalar(sql)
-            .bind(draft.date)
-            .bind(draft.memo.trim())
-            .bind(draft.amount.cents())
-            .bind(category)
-            .bind(from)
-            .bind(to);
-        let query = match id {
-            Some(id) => query.bind(id),
-            None => query,
-        };
-        let saved: Option<TransactionId> = query.fetch_optional(&mut *tx).await?;
-        let saved = saved.ok_or(StoreError::NotFound {
-            kind: "transaction",
-            id: id.map_or(0, |i| i.0),
-        })?;
+        let saved = write_transaction(&mut tx, id, draft).await?;
         tx.commit().await?;
-
-        let row: TransactionRow =
-            sqlx::query_as(concat!(transaction_select!(), " WHERE t.id = $1"))
-                .bind(saved)
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(row.into())
+        self.transaction(saved).await
     }
+}
+
+/// Moves account `from`'s transactions and bills to `into` and deletes
+/// `from`, inside the caller's database transaction. Transactions between
+/// the two are deleted; a bill between the two loses its `from` side.
+/// Returns how many transactions moved and how many were deleted.
+async fn merge_into(
+    conn: &mut PgConnection,
+    from: AccountId,
+    into: AccountId,
+) -> Result<(u64, u64)> {
+    let deleted = sqlx::query(
+        "DELETE FROM transactions
+             WHERE (from_account_id = $1 AND to_account_id = $2)
+                OR (from_account_id = $2 AND to_account_id = $1)",
+    )
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    let moved = sqlx::query(
+        "UPDATE transactions SET
+                 from_account_id = CASE WHEN from_account_id = $1 THEN $2 ELSE from_account_id END,
+                 to_account_id = CASE WHEN to_account_id = $1 THEN $2 ELSE to_account_id END
+             WHERE from_account_id = $1 OR to_account_id = $1",
+    )
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "UPDATE bills SET
+                 from_account_id = CASE
+                     WHEN from_account_id = $1 AND to_account_id = $2 THEN NULL
+                     WHEN from_account_id = $1 THEN $2
+                     ELSE from_account_id END,
+                 to_account_id = CASE
+                     WHEN to_account_id = $1 AND from_account_id = $2 THEN NULL
+                     WHEN to_account_id = $1 THEN $2
+                     ELSE to_account_id END
+             WHERE from_account_id = $1 OR to_account_id = $1",
+    )
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM accounts WHERE id = $1")
+        .bind(from)
+        .execute(&mut *conn)
+        .await?;
+    Ok((moved, deleted))
+}
+
+/// Copies `bulk`'s set fields onto its transactions inside the caller's
+/// database transaction, creating new account and category names. Returns
+/// how many transactions changed.
+async fn write_bulk_edit(conn: &mut PgConnection, bulk: &BulkEdit) -> Result<u64> {
+    if bulk.ids.is_empty() {
+        return Ok(0);
+    }
+    let from = match bulk.from_account.as_deref() {
+        Some(name) => Some(account_id(conn, require_name(name, "from account")?).await?),
+        None => None,
+    };
+    let to = match bulk.to_account.as_deref() {
+        Some(name) => Some(account_id(conn, require_name(name, "to account")?).await?),
+        None => None,
+    };
+    let category = match bulk.category.as_deref() {
+        Some(name) => Some(category_id(conn, name.trim()).await?),
+        None => None,
+    };
+    let ids: Vec<i64> = bulk.ids.iter().map(|id| id.0).collect();
+    let same_account: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM transactions
+             WHERE id = ANY($1)
+               AND COALESCE($2, from_account_id) = COALESCE($3, to_account_id)
+         )",
+    )
+    .bind(&ids)
+    .bind(from)
+    .bind(to)
+    .fetch_one(&mut *conn)
+    .await?;
+    if same_account {
+        return Err(ValidationError::SameAccount.into());
+    }
+    let changed = sqlx::query(
+        "UPDATE transactions SET
+             memo = COALESCE($2, memo),
+             category_id = COALESCE($3, category_id),
+             from_account_id = COALESCE($4, from_account_id),
+             to_account_id = COALESCE($5, to_account_id)
+         WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .bind(bulk.memo.as_deref().map(str::trim))
+    .bind(category)
+    .bind(from)
+    .bind(to)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(changed)
+}
+
+/// Inserts (`id` is `None`) or replaces a transaction inside the caller's
+/// database transaction, creating new account and category names.
+async fn write_transaction(
+    conn: &mut PgConnection,
+    id: Option<TransactionId>,
+    draft: &TransactionDraft,
+) -> Result<TransactionId> {
+    let from = account_id(&mut *conn, draft.from_account.trim()).await?;
+    let to = account_id(&mut *conn, draft.to_account.trim()).await?;
+    let category = category_id(&mut *conn, draft.category_name()).await?;
+    let sql = if id.is_some() {
+        "UPDATE transactions SET date = $1, memo = $2, amount_cents = $3, category_id = $4,
+                from_account_id = $5, to_account_id = $6
+         WHERE id = $7 RETURNING id"
+    } else {
+        "INSERT INTO transactions
+             (date, memo, amount_cents, category_id, from_account_id, to_account_id)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
+    };
+    let query = sqlx::query_scalar(sql)
+        .bind(draft.date)
+        .bind(draft.memo.trim())
+        .bind(draft.amount.cents())
+        .bind(category)
+        .bind(from)
+        .bind(to);
+    let query = match id {
+        Some(id) => query.bind(id),
+        None => query,
+    };
+    let saved: Option<TransactionId> = query.fetch_optional(&mut *conn).await?;
+    saved.ok_or(StoreError::NotFound {
+        kind: "transaction",
+        id: id.map_or(0, |i| i.0),
+    })
 }
 
 /// Returns the id of the account called `name` (ignoring case), creating it

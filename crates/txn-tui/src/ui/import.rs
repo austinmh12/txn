@@ -12,8 +12,8 @@ use txn_core::messages::plural;
 
 use crate::app::App;
 use crate::fields::name_suggestions;
-use crate::pages::import::{ImportFocus, ImportPage};
-use crate::ui::{header_row, panel};
+use crate::pages::import::{ImportFocus, ImportPage, RowEditor, RowField};
+use crate::ui::{RenameKind, SELECTED, header_row, panel, popup, render_rename};
 
 /// Columns taken by the focus marker and a field label.
 const LABEL_WIDTH: u16 = 14;
@@ -39,6 +39,89 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     render_problems(page, frame, problem_area);
     if let Some(session) = &page.session {
         render_preview(page, session, frame, preview_area);
+    }
+    if let Some(editor) = &page.row_editor {
+        render_row_editor(app, editor, frame, area);
+    }
+    if let (Some(dialog), Some(session)) = (&page.rename, &page.session) {
+        let preview = (!dialog.rename.pattern.trim().is_empty()).then(|| {
+            session
+                .rename_preview(&dialog.rename)
+                .map(|preview| preview.note_for("row"))
+                .map_err(|error| txn_core::messages::capitalise(&error.to_string()))
+        });
+        render_rename(frame, area, RenameKind::Descriptions, dialog, preview);
+    }
+}
+
+/// Columns taken by the focus marker and a label in the row editor.
+const ROW_LABEL: usize = 15;
+
+/// The dialog editing one row before import.
+fn render_row_editor(app: &App, editor: &RowEditor, frame: &mut Frame, area: Rect) {
+    let line = app
+        .import
+        .session
+        .as_ref()
+        .and_then(|s| s.rows().get(editor.index))
+        .map_or(0, |row| row.line);
+    let dialog = popup(area, 64, 16);
+    frame.render_widget(ratatui::widgets::Clear, dialog);
+    let block = panel(&format!("Edit Row {line}"), true);
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    for field in RowField::ALL {
+        let value = editor.value(field);
+        let focused = editor.focus == field;
+        if focused {
+            cursor = Some((ROW_LABEL + Span::raw(value).width(), lines.len()));
+        }
+        let style = if focused {
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Gray)
+        };
+        let marker = if focused { "▸ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker}{:<13}", field.label()), style),
+            Span::raw(value.to_owned()),
+        ]));
+        if focused {
+            let suggestions = match field {
+                RowField::Category => name_suggestions(&app.data.categories, value),
+                RowField::From | RowField::To => name_suggestions(&app.data.accounts, value),
+                _ => Vec::new(),
+            };
+            for (i, name) in suggestions.iter().enumerate() {
+                let style = if i == editor.suggestion {
+                    Style::new().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::new().fg(Color::Cyan)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(" ".repeat(ROW_LABEL)),
+                    Span::styled(format!("› {name}"), style),
+                ]));
+            }
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "  Negative amounts leave the default account. Blank accounts are asked again.",
+        Style::new().fg(Color::DarkGray),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if let Some((x, y)) = cursor {
+        let (x, y) = (
+            u16::try_from(x).unwrap_or(u16::MAX),
+            u16::try_from(y).unwrap_or(u16::MAX),
+        );
+        if x < inner.width && y < inner.height {
+            frame.set_cursor_position((inner.x + x, inner.y + y));
+        }
     }
 }
 
@@ -255,10 +338,21 @@ fn render_preview(page: &ImportPage, session: &ImportSession, frame: &mut Frame,
         "From",
         "To",
     ]))
+    .row_highlight_style(SELECTED)
     .block(panel(
-        &format!("Preview · {}", plural(session.rows().len(), "row")),
-        false,
+        &format!(
+            "Preview · {} · Tab here, ↑↓ pick, Enter edit",
+            plural(session.rows().len(), "row")
+        ),
+        page.focus == ImportFocus::Rows,
     ));
+    if page.focus == ImportFocus::Rows {
+        let mut state = TableState::default()
+            .with_offset(page.scroll.min(page.selected))
+            .with_selected(Some(page.selected));
+        frame.render_stateful_widget(table, area, &mut state);
+        return;
+    }
     // Keep the row being asked about in view.
     let offset = question.map_or(page.scroll, |(index, _)| {
         let visible = usize::from(area.height.saturating_sub(3)).max(1);

@@ -6,22 +6,29 @@ use chrono::NaiveDate;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable as _, v_flex};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window,
+    Styled as _, Subscription, Window, div, px,
 };
-use txn_core::{Bill, EntryForm, Snapshot, TransactionDraft};
+use txn_core::schedule::{Interval, end_of_year};
+use txn_core::{Bill, EntryForm, EntrySave, Snapshot, TransactionDraft, format_date};
 
 use crate::dates::{PICKER_DATE_FORMAT, from_civil, to_civil};
+use crate::ui::choice::{Choice, repeat_choices};
 use crate::ui::name_input::{AccountInput, CategoryInput};
 use crate::ui::style::{field, save_hint};
+
+type RepeatSelect = SelectState<Vec<Choice<Option<Interval>>>>;
 
 /// What the form reports to the page that owns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormEvent {
     /// Save was pressed and the values form a valid draft.
     Submit(TransactionDraft),
+    /// Save was pressed on a repeating entry: one draft per date.
+    SubmitMany(Vec<TransactionDraft>),
     /// Save was pressed but the values were rejected; the message says why.
     Invalid(String),
 }
@@ -36,6 +43,10 @@ pub struct TransactionForm {
     category: CategoryInput,
     from: AccountInput,
     to: AccountInput,
+    repeatable: bool,
+    repeat: Entity<RepeatSelect>,
+    every: Entity<InputState>,
+    until: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -51,8 +62,39 @@ impl TransactionForm {
         let category = CategoryInput::new("Other", window, cx);
         let from = AccountInput::new("From account", window, cx);
         let to = AccountInput::new("To account", window, cx);
+        let repeat = cx.new(|cx| {
+            SelectState::new(
+                repeat_choices(),
+                Some(gpui_kit::component::IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        let every = cx.new(|cx| InputState::new(window, cx).default_value("1"));
+        let until = cx.new(|cx| InputState::new(window, cx).placeholder("End of year"));
 
         let subscriptions = vec![
+            cx.subscribe_in(
+                &repeat,
+                window,
+                |this, _, event: &SelectEvent<Vec<Choice<Option<Interval>>>>, _, cx| {
+                    let SelectEvent::Confirm(choice) = event;
+                    this.form.repeat = choice.flatten();
+                    cx.notify();
+                },
+            ),
+            cx.subscribe_in(&every, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.repeat_every = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&until, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form.repeat_until = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&date_picker, window, Self::on_date_event),
             cx.subscribe_in(&memo, window, Self::on_memo_event),
             cx.subscribe_in(&amount, window, Self::on_amount_event),
@@ -85,10 +127,21 @@ impl TransactionForm {
             category,
             from,
             to,
+            repeatable: false,
+            repeat,
+            every,
+            until,
             _subscriptions: subscriptions,
         };
         this.sync_date(window, cx);
         this
+    }
+
+    /// Offers the Repeat, Every and Until fields (new entries only).
+    #[must_use]
+    pub fn repeatable(mut self) -> Self {
+        self.repeatable = true;
+        self
     }
 
     /// The current field values.
@@ -120,8 +173,14 @@ impl TransactionForm {
     /// Validates the form and emits [`FormEvent::Submit`] or [`FormEvent::Invalid`].
     pub fn submit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.form.round_amount();
-        let event = match self.form.to_draft() {
-            Ok(draft) => FormEvent::Submit(draft),
+        let saved = if self.repeatable {
+            self.form.to_save()
+        } else {
+            self.form.to_draft().map(EntrySave::One)
+        };
+        let event = match saved {
+            Ok(EntrySave::One(draft)) => FormEvent::Submit(draft),
+            Ok(EntrySave::Repeating(drafts)) => FormEvent::SubmitMany(drafts),
             Err(error) => FormEvent::Invalid(capitalize(&error.to_string())),
         };
         cx.emit(event);
@@ -192,7 +251,63 @@ impl TransactionForm {
         self.from.set_text(&self.form.from_account, window, cx);
         self.to.set_text(&self.form.to_account, window, cx);
         self.category.set_text(&self.form.category, window, cx);
+        let repeat = self.form.repeat;
+        self.repeat.update(cx, |select, cx| {
+            select.set_selected_value(&repeat, window, cx);
+        });
+        let every = self.form.repeat_every.clone();
+        let until = self.form.repeat_until.clone();
+        self.every
+            .update(cx, |input, cx| input.set_value(every, window, cx));
+        self.until
+            .update(cx, |input, cx| input.set_value(until, window, cx));
         cx.notify();
+    }
+
+    /// Repeat, Every and Until fields plus the note saying what Save creates.
+    fn render_repeat(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut section = v_flex()
+            .gap_2()
+            .child(field("Repeat", Select::new(&self.repeat).small()));
+        if let Some(interval) = self.form.repeat {
+            let unit = interval.label().to_lowercase();
+            let plural = if self.form.repeat_every.trim() == "1" {
+                ""
+            } else {
+                "s"
+            };
+            let until_hint = format!(
+                "Until (blank = {})",
+                format_date(end_of_year(self.form.date))
+            );
+            section = section
+                .child(field(
+                    "Every",
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(80.)).child(Input::new(&self.every).small()))
+                        .child(div().text_sm().child(format!("{unit}{plural}"))),
+                ))
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .child(until_hint),
+                        )
+                        .child(Input::new(&self.until).small()),
+                );
+        }
+        if let Some(note) = self.form.repeat_note() {
+            let (text, color) = match note {
+                Ok(text) => (text, cx.theme().muted_foreground),
+                Err(text) => (text, cx.theme().danger),
+            };
+            section = section.child(div().text_xs().text_color(color).child(text));
+        }
+        section
     }
 
     fn sync_date(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -223,6 +338,7 @@ impl Render for TransactionForm {
             .child(field("Category", self.category.element()))
             .child(field("From", self.from.element()))
             .child(field("To", self.to.element()))
+            .children(self.repeatable.then(|| self.render_repeat(cx)))
             .child(
                 Button::new("save-transaction")
                     .primary()
@@ -508,6 +624,85 @@ mod tests {
                     "From and to must be different accounts".into()
                 )]
             );
+        }
+    }
+
+    mod repeating {
+        use super::*;
+
+        fn mount_repeatable(cx: &mut TestAppContext) -> Harness<'_> {
+            cx.update(gpui_kit::init);
+            let (form, cx) = cx.add_window_view(|window, cx| {
+                TransactionForm::new(date(2026, 12, 10), window, cx).repeatable()
+            });
+            form.update(cx, |form, cx| form.set_data(&data(), cx));
+            cx.update(|window, _| window.activate_window());
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&form, move |_, event: &FormEvent, _| {
+                    sink.borrow_mut().push(event.clone());
+                })
+                .detach();
+            });
+            Harness { form, events, cx }
+        }
+
+        fn every(form: &TransactionForm) -> Entity<InputState> {
+            form.every.clone()
+        }
+
+        fn weekly(h: &mut Harness<'_>) {
+            h.type_into(amount, "5");
+            h.type_into(from, "Cash");
+            h.type_into(to, "Store");
+            h.form.update_in(h.cx, |form, window, cx| {
+                let mut loaded = form.form().clone();
+                loaded.repeat = Some(Interval::Week);
+                form.load(loaded, window, cx);
+            });
+        }
+
+        #[gpui_kit::test]
+        fn weekly_submit_emits_a_draft_per_week(cx: &mut TestAppContext) {
+            let mut h = mount_repeatable(cx);
+            weekly(&mut h);
+            h.form
+                .update_in(h.cx, super::super::TransactionForm::submit);
+            h.cx.run_until_parked();
+            assert!(matches!(
+                h.events.borrow().as_slice(),
+                [FormEvent::SubmitMany(drafts)] if drafts.len() == 4
+            ));
+        }
+
+        #[gpui_kit::test]
+        fn typing_every_updates_the_form(cx: &mut TestAppContext) {
+            let mut h = mount_repeatable(cx);
+            weekly(&mut h);
+            h.type_into(every, "2");
+            assert_eq!(h.form_state().repeat_every, "12");
+        }
+
+        #[gpui_kit::test]
+        fn clear_turns_repeat_off(cx: &mut TestAppContext) {
+            let mut h = mount_repeatable(cx);
+            weekly(&mut h);
+            h.form.update_in(h.cx, super::super::TransactionForm::clear);
+            assert_eq!(h.form_state().repeat, None);
+        }
+
+        #[gpui_kit::test]
+        fn edit_form_ignores_repeat(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            weekly(&mut h);
+            h.form
+                .update_in(h.cx, super::super::TransactionForm::submit);
+            h.cx.run_until_parked();
+            assert!(matches!(
+                h.events.borrow().as_slice(),
+                [FormEvent::Submit(_)]
+            ));
         }
     }
 

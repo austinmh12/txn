@@ -21,8 +21,9 @@ use txn_core::{Money, Tone, Transaction, format_date};
 use crate::app::{App, Page};
 use crate::editor::Field;
 use crate::pages::import::ImportFocus;
-use crate::pages::month_picker;
+use crate::pages::rename::{RenameDialog, RenameField};
 use crate::pages::transactions::TxnFocus;
+use crate::pages::{ListFilter, month_picker};
 
 /// Highlight of the selected table row.
 pub const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
@@ -98,7 +99,9 @@ const DETAILS_HINT: &str = concat!(
 /// Context-sensitive key hints for the footer.
 fn hints(app: &App) -> &'static str {
     const FORM: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Esc cancel";
+    const FORM_WITH_MATCHING: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Ctrl+B apply to matching · Esc cancel";
     const PROMPT: &str = "Enter save · Esc cancel";
+    const FILTERING: &str = "Type to filter by name · Enter/Esc done";
     if app.confirm.is_some() {
         return "y/Enter yes · n/Esc no";
     }
@@ -109,33 +112,60 @@ fn hints(app: &App) -> &'static str {
         Page::Details => DETAILS_HINT,
         Page::Entry => match app.entry.focus {
             Field::Date => "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save",
-            Field::Category | Field::From | Field::To => {
+            Field::Category | Field::From | Field::To | Field::CheckAccount => {
                 "Tab/Shift-Tab field · ↑↓ suggestion · Enter accept · Ctrl+S save"
             }
+            Field::Repeat => "←→/Space Never · Day · Week · Month · Year · Tab next · Ctrl+S save",
+            Field::Until => "Last date M/D/YYYY, blank = end of year · Tab next · Ctrl+S save",
             Field::Save => "Tab/Shift-Tab field · Enter save · q quit",
-            Field::Memo | Field::Amount => "Tab/Shift-Tab field · Enter next · Ctrl+S save",
+            Field::Memo | Field::Amount | Field::Every | Field::CheckAmount => {
+                "Tab/Shift-Tab field · Enter next · Ctrl+S save"
+            }
         },
         Page::Bills if app.bills.editor.is_some() => FORM,
-        Page::Bills => "↑↓ select · n new · e edit · d delete · q quit",
+        Page::Bills => "↑↓ select · ←→ column · s sort · n new · e edit · d delete · q quit",
         Page::Categories if app.categories.prompt.is_some() => PROMPT,
-        Page::Categories => "↑↓ select · n new · r rename · d delete · q quit",
+        Page::Categories if app.categories.filter.editing => FILTERING,
+        Page::Categories => "↑↓ select · / filter · n new · r rename · d delete · q quit",
         Page::Accounts if app.accounts.prompt.is_some() => PROMPT,
-        Page::Accounts => "↑↓ day · ←→ account · t track/untrack · r rename · u untracked · q quit",
+        Page::Accounts if app.accounts.filter.editing => FILTERING,
+        Page::Accounts if app.accounts.rename.is_some() => {
+            "Tab switch field · Enter next/rename · Esc cancel"
+        }
+        Page::Accounts => {
+            "↑↓ day · ←→ account · / filter · t track · T track all · r rename · R rename by pattern · u untracked · q quit"
+        }
+        Page::Transactions if app.transactions.rename.is_some() => {
+            "Tab switch field · Enter next/confirm · Esc cancel"
+        }
+        Page::Transactions
+            if app.transactions.editor.is_some()
+                && app.transactions.apply_label(&app.data).is_some() =>
+        {
+            FORM_WITH_MATCHING
+        }
         Page::Transactions if app.transactions.editor.is_some() => FORM,
         Page::Transactions if app.transactions.focus != TxnFocus::Table => {
             "Tab/Shift-Tab filter · ←→ choose · type to filter · Esc/Enter back to table"
         }
-        Page::Transactions => "↑↓ row · ←→ column · s sort · / filter · e edit · d delete · q quit",
+        Page::Transactions => {
+            "↑↓ row · ←→ column · s sort · / filter (regex) · e edit · R rename by pattern · d delete · q quit"
+        }
         Page::Import => match app.import.focus {
             ImportFocus::Path => "Type a file path · Enter load · Tab next · Ctrl+C quit",
             ImportFocus::Default => {
-                "Default account · ↑↓ suggestion · Enter accept · Tab next · Esc close file"
+                "Default account · ↑↓ suggestion · Enter accept · Tab next · Ctrl+R rename descriptions · Esc close file"
             }
             ImportFocus::Answer => {
                 "Enter use account · Ctrl+K skip (use description) · Ctrl+A skip all · Tab next"
             }
+            _ if app.import.rename.is_some() => "Tab switch field · Enter next/rename · Esc cancel",
+            ImportFocus::Rows if app.import.row_editor.is_some() => {
+                "Tab/Shift-Tab field · ↑↓ suggestion · Enter next · Ctrl+S save row · Esc cancel"
+            }
+            ImportFocus::Rows => "↑↓ pick a row · Enter/e edit it · Tab next · Esc close file",
             ImportFocus::Import => {
-                "Enter/Ctrl+S import · ↑↓ scroll preview · Tab back · Esc close file"
+                "Enter/Ctrl+S import · Ctrl+R rename descriptions · ↑↓ scroll preview · Tab back · Esc close file"
             }
         },
     }
@@ -255,8 +285,137 @@ pub fn render_prompt(frame: &mut Frame, area: Rect, title: &str, text: &str) {
     }
 }
 
+/// Columns taken by the focus marker and a label in the rename dialog.
+const RENAME_LABEL: usize = 18;
+
+/// What a rename dialog renames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameKind {
+    /// Transaction or import-row descriptions.
+    Descriptions,
+    /// Account names.
+    Accounts,
+}
+
+impl RenameKind {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Descriptions => "Rename Descriptions",
+            Self::Accounts => "Rename Accounts",
+        }
+    }
+
+    const fn new_label(self) -> &'static str {
+        match self {
+            Self::Descriptions => "New description",
+            Self::Accounts => "New name",
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Descriptions => {
+                "  The whole description must match the regular expression (ignoring case)."
+            }
+            Self::Accounts => {
+                "  The whole name must match (ignoring case); matches merge into one account."
+            }
+        }
+    }
+}
+
+/// A rename dialog: pattern, new text and `preview` (what matches, or why
+/// the rename can't run; `None` before a pattern).
+pub fn render_rename(
+    frame: &mut Frame,
+    area: Rect,
+    kind: RenameKind,
+    dialog: &RenameDialog,
+    preview: Option<Result<String, String>>,
+) {
+    let popup_area = popup(area, 80, 10);
+    frame.render_widget(Clear, popup_area);
+    let block = panel(kind.title(), true);
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    for (field, label, value) in [
+        (RenameField::Pattern, "Pattern", &dialog.rename.pattern),
+        (
+            RenameField::Description,
+            kind.new_label(),
+            &dialog.rename.description,
+        ),
+    ] {
+        let focused = dialog.focus == field;
+        if focused {
+            cursor = Some((
+                RENAME_LABEL + Span::raw(value.as_str()).width(),
+                lines.len(),
+            ));
+        }
+        let style = if focused {
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Gray)
+        };
+        let marker = if focused { "▸ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker}{label:<16}"), style),
+            Span::raw(value.clone()),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        kind.hint(),
+        Style::new().fg(Color::DarkGray),
+    )));
+    lines.push(Line::default());
+    lines.push(Line::from(match preview {
+        None => Span::styled(
+            "  e.g. Amazon.* matches every description starting with Amazon",
+            Style::new().fg(Color::DarkGray),
+        ),
+        Some(Ok(note)) => Span::styled(format!("  {note}"), Style::new().fg(Color::Green)),
+        Some(Err(problem)) => Span::styled(format!("  {problem}"), Style::new().fg(Color::Red)),
+    }));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if let Some((x, y)) = cursor {
+        let (x, y) = (
+            u16::try_from(x).unwrap_or(u16::MAX),
+            u16::try_from(y).unwrap_or(u16::MAX),
+        );
+        if x < inner.width && y < inner.height {
+            frame.set_cursor_position((inner.x + x, inner.y + y));
+        }
+    }
+}
+
+/// A list's name filter box; shows the cursor while typing.
+pub fn render_filter(frame: &mut Frame, area: Rect, filter: &ListFilter) {
+    let block = panel("Filter (/)", filter.editing);
+    let inner = block.inner(area);
+    let text = if filter.text.is_empty() && !filter.editing {
+        Span::styled(
+            "press / to filter by name",
+            Style::new().fg(Color::DarkGray),
+        )
+    } else {
+        Span::raw(filter.text.as_str())
+    };
+    frame.render_widget(Paragraph::new(Line::from(text)).block(block), area);
+    let x = u16::try_from(Span::raw(filter.text.as_str()).width()).unwrap_or(u16::MAX);
+    if filter.editing && x < inner.width {
+        frame.set_cursor_position((inner.x + x, inner.y));
+    }
+}
+
 fn render_confirm(frame: &mut Frame, area: Rect, message: &str) {
-    let dialog = popup(area, 70, 6);
+    // Room for the message wrapped at the dialog's inner width, a blank
+    // line, the hint and the borders.
+    let wrapped = Span::raw(message).width() / 66 + 1;
+    let dialog = popup(area, 70, u16::try_from(wrapped + 4).unwrap_or(u16::MAX));
     frame.render_widget(Clear, dialog);
     let lines = vec![
         Line::from(message),
@@ -574,6 +733,70 @@ mod tests {
         }
     }
 
+    mod account_rename {
+        use super::*;
+
+        #[test]
+        fn dialog_previews_matching_accounts() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            app.handle_key(ch('R'));
+            for c in ".*a.*".chars() {
+                app.handle_key(ch(c));
+            }
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Rename Accounts") && text.contains("they become one account"),
+                "{text}"
+            );
+        }
+    }
+
+    mod import_rename {
+        use super::*;
+
+        #[test]
+        fn dialog_previews_matching_rows() {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app.import.load_text(
+                "Date,Description,Amount
+11/3/2026,AMAZON MKTP,-5
+11/4/2026,Coffee,-1
+",
+            );
+            app.handle_key(ctrl('r'));
+            for c in "amazon.*".chars() {
+                app.handle_key(ch(c));
+            }
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Rename Descriptions")
+                    && text.contains("Matches 1 row: \"AMAZON MKTP\""),
+                "{text}"
+            );
+        }
+    }
+
+    mod import_row_editor {
+        use super::*;
+
+        #[test]
+        fn edit_dialog_shows_the_row() {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app.import
+                .load_text("Date,Description,Amount\n11/3/2026,STARBUCKS,-5.40\n");
+            app.import.focus = crate::pages::import::ImportFocus::Rows;
+            app.handle_key(key(KeyCode::Enter));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Edit Row 2") && text.contains("-5.40"),
+                "{text}"
+            );
+        }
+    }
+
     mod import {
         use super::*;
 
@@ -655,6 +878,73 @@ mod tests {
         #[test]
         fn footer_shows_eight_pages() {
             assert!(screen(&draw(&on_page())).contains("F1-F8"));
+        }
+    }
+
+    mod new_entry_parts {
+        use super::*;
+        use txn_core::schedule::Interval;
+
+        #[test]
+        fn form_has_a_repeat_field() {
+            assert!(screen(&draw(&loaded())).contains("Repeat      Never"));
+        }
+
+        #[test]
+        fn repeating_form_shows_every_until_and_the_note() {
+            let mut app = loaded();
+            app.entry.form.repeat = Some(Interval::Week);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("1 week")
+                    && text.contains("end of year (12/31/2026)")
+                    && text.contains("Saves 6 transactions:"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn check_panel_asks_for_an_account() {
+            assert!(screen(&draw(&loaded())).contains("Check Balance"));
+        }
+
+        #[test]
+        fn check_panel_shows_the_difference() {
+            let mut app = loaded();
+            app.entry.check.account = "Empower Checking".into();
+            app.entry.check.amount = "800".into();
+            let text = screen(&draw(&app));
+            assert!(text.contains("Diff     +$0.82"), "{text}");
+        }
+    }
+
+    mod rename_dialog {
+        use super::*;
+
+        #[test]
+        fn shows_the_preview_of_matches() {
+            let mut app = loaded();
+            app.page = Page::Transactions;
+            app.handle_key(ch('R'));
+            for c in "nat.*".chars() {
+                app.handle_key(ch(c));
+            }
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Rename Descriptions")
+                    && text.contains("Matches 1 transaction: \"Nat Grid\""),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn shows_a_bad_pattern() {
+            let mut app = loaded();
+            app.page = Page::Transactions;
+            app.handle_key(ch('R'));
+            app.handle_key(ch('('));
+            let text = screen(&draw(&app));
+            assert!(text.contains("The pattern is not valid"), "{text}");
         }
     }
 
@@ -807,6 +1097,27 @@ mod tests {
         use super::*;
 
         #[test]
+        fn filter_box_is_shown() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            assert!(screen(&draw(&app)).contains("press / to filter by name"));
+        }
+
+        #[test]
+        fn filtering_hides_other_categories() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            for c in "/sub".chars() {
+                app.handle_key(ch(c));
+            }
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Categories (1)") && !text.contains("Groceries"),
+                "{text}"
+            );
+        }
+
+        #[test]
         fn other_is_marked_locked() {
             let mut app = loaded();
             app.page = Page::Categories;
@@ -843,7 +1154,7 @@ mod tests {
         fn untracked_toggle_is_shown_off() {
             let mut app = loaded();
             app.page = Page::Accounts;
-            assert!(screen(&draw(&app)).contains("[ ] Show untracked accounts"));
+            assert!(screen(&draw(&app)).contains("[ ] Show untracked"));
         }
 
         #[test]
@@ -851,7 +1162,28 @@ mod tests {
             let mut app = loaded();
             app.page = Page::Accounts;
             app.handle_key(ch('u'));
-            assert!(screen(&draw(&app)).contains("[x] Show untracked accounts"));
+            assert!(screen(&draw(&app)).contains("[x] Show untracked"));
+        }
+
+        #[test]
+        fn track_all_hint_counts_accounts() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            assert!(
+                screen(&draw(&app)).contains("T: Track all (1)"),
+                "{}",
+                screen(&draw(&app))
+            );
+        }
+
+        #[test]
+        fn filter_text_is_shown() {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            for c in "/ally".chars() {
+                app.handle_key(ch(c));
+            }
+            assert!(screen(&draw(&app)).contains("Filter (/): ally"));
         }
 
         #[test]
@@ -924,6 +1256,51 @@ mod tests {
                 app.handle_key(key(KeyCode::Backspace));
             }
             assert!(screen(&draw(&app)).contains("Fill in amount to save"));
+        }
+
+        /// On the Transactions page with a second "Rent", editing the first.
+        fn editing_twin_rent() -> App {
+            let mut data = data();
+            data.transactions.push(crate::test_support::transaction(
+                4,
+                crate::test_support::date(2026, 11, 1),
+                "Rent",
+                50_000,
+                &crate::test_support::account(1, "Empower Checking", true),
+                &crate::test_support::account(3, "Nat Grid", false),
+            ));
+            let mut app = App::new(today());
+            app.set_data(data);
+            app.page = Page::Transactions;
+            app.handle_key(ch('e'));
+            app
+        }
+
+        #[test]
+        fn edit_dialog_offers_to_apply_to_matching() {
+            assert!(
+                screen(&draw(&editing_twin_rent()))
+                    .contains("[ ] Also apply to 1 other transaction with this description")
+            );
+        }
+
+        #[test]
+        fn ctrl_b_ticks_apply_to_matching() {
+            let mut app = editing_twin_rent();
+            app.handle_key(ctrl('b'));
+            assert!(screen(&draw(&app)).contains("[x] Also apply to 1 other transaction"));
+        }
+
+        #[test]
+        fn no_offer_without_matching_transactions() {
+            let mut app = on_page();
+            app.handle_key(ch('e'));
+            assert!(!screen(&draw(&app)).contains("Also apply"));
+        }
+
+        #[test]
+        fn footer_explains_ctrl_b_when_matches_exist() {
+            assert!(screen(&draw(&editing_twin_rent())).contains("Ctrl+B apply to matching"));
         }
 
         #[test]

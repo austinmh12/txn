@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
@@ -10,12 +11,13 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 
-use txn_core::{Money, Snapshot, Transaction, format_date, total};
+use txn_core::{BalanceCheck, Money, Snapshot, Transaction, format_date, total};
 
 use crate::command::Command;
 use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::PageEvent;
+use crate::ui::name_input::AccountInput;
 use crate::ui::style::{
     empty_note, header_cell, money_cell, panel, panel_with_total, sheet_row, text_cell,
 };
@@ -25,6 +27,9 @@ use crate::ui::transaction_form::{FormEvent, TransactionForm};
 pub struct EntryPage {
     data: Rc<Snapshot>,
     form: Entity<TransactionForm>,
+    check: BalanceCheck,
+    check_account: AccountInput,
+    check_amount: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -33,12 +38,41 @@ impl EventEmitter<PageEvent> for EntryPage {}
 impl EntryPage {
     /// Creates the page with an empty form dated today.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let form = cx.new(|cx| TransactionForm::new(today(), window, cx));
+        let form = cx.new(|cx| TransactionForm::new(today(), window, cx).repeatable());
+        let check_account = AccountInput::new("Account", window, cx);
+        let check_amount = cx.new(|cx| InputState::new(window, cx).placeholder("Balance"));
         let subscriptions = vec![
+            cx.subscribe_in(&check_account.input, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.check.account = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(
+                &check_amount,
+                window,
+                |this, input, event, window, cx| match event {
+                    InputEvent::Change => {
+                        this.check.amount = input.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        this.check.round_amount();
+                        if input.read(cx).value() != this.check.amount.as_str() {
+                            let text = this.check.amount.clone();
+                            input.update(cx, |input, cx| input.set_value(text, window, cx));
+                        }
+                    }
+                    InputEvent::PressEnter { .. } | InputEvent::Focus => {}
+                },
+            ),
             cx.subscribe(&form, |_, _, event: &FormEvent, cx| {
                 cx.emit(match event {
                     FormEvent::Submit(draft) => {
                         PageEvent::Run(Command::CreateTransaction(draft.clone()))
+                    }
+                    FormEvent::SubmitMany(drafts) => {
+                        PageEvent::Run(Command::CreateTransactions(drafts.clone()))
                     }
                     FormEvent::Invalid(message) => PageEvent::Error(message.clone()),
                 });
@@ -49,13 +83,58 @@ impl EntryPage {
         Self {
             data: Rc::default(),
             form,
+            check: BalanceCheck::default(),
+            check_account,
+            check_amount,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The balance check as typed.
+    #[cfg(test)]
+    pub fn check(&self) -> &BalanceCheck {
+        &self.check
+    }
+
+    /// The account picker and amount of the balance check, and how the
+    /// amount compares with the account's balance on the form's date.
+    fn render_check(&self, cx: &App) -> Div {
+        let date = self.form.read(cx).form().date;
+        let result = self
+            .check
+            .compare(&self.data.accounts, &self.data.transactions, date);
+        let muted = cx.theme().muted_foreground;
+        let mut body = v_flex()
+            .gap_2()
+            .p_2()
+            .child(self.check_account.element())
+            .child(Input::new(&self.check_amount));
+        body = match result {
+            Some(found) => body
+                .child(
+                    sheet_row(cx)
+                        .child(text_cell("Balance", None, Align::Left))
+                        .child(money_cell(found.balance, Some(120.), true)),
+                )
+                .child(
+                    sheet_row(cx)
+                        .font_weight(FontWeight::BOLD)
+                        .child(text_cell("Difference", None, Align::Left))
+                        .child(money_cell(found.difference, Some(120.), true)),
+                )
+                .child(div().text_xs().text_color(muted).child(found.note())),
+            None => body.child(div().text_xs().text_color(muted).child(format!(
+                "Pick an account and type its balance to compare with {}.",
+                format_date(date)
+            ))),
+        };
+        panel("Check Balance", cx).child(body)
     }
 
     /// Shows freshly loaded data.
     pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
         self.form.update(cx, |form, cx| form.set_data(&data, cx));
+        self.check_account.set_items(&data.accounts, cx);
         self.data = data;
         cx.notify();
     }
@@ -67,7 +146,10 @@ impl EntryPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(command, Command::CreateTransaction(_)) {
+        if matches!(
+            command,
+            Command::CreateTransaction(_) | Command::CreateTransactions(_)
+        ) {
             self.form.update(cx, |form, cx| form.clear(window, cx));
         }
     }
@@ -161,7 +243,13 @@ impl Render for EntryPage {
                     .w(px(300.))
                     .child(self.form.clone()),
             )
-            .child(self.render_balances(cx))
+            .child(
+                v_flex()
+                    .w(px(300.))
+                    .gap_3()
+                    .child(self.render_balances(cx))
+                    .child(self.render_check(cx)),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -185,5 +273,65 @@ impl Render for EntryPage {
                             .child(transaction_list("upcoming-list", &later, cx)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use txn_core::BalanceComparison;
+
+    use super::*;
+    use crate::fixtures::{account, txn};
+
+    fn mount(cx: &mut TestAppContext) -> (Entity<EntryPage>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let (page, cx) = cx.add_window_view(EntryPage::new);
+        let checking = account(1, "Checking", true);
+        let employer = account(2, "Employer", false);
+        let data = Rc::new(Snapshot {
+            transactions: vec![txn(1, today(), 10_000, &employer, &checking)],
+            accounts: vec![checking, employer],
+            ..Snapshot::default()
+        });
+        page.update_in(cx, |page, window, cx| page.set_data(data, window, cx));
+        (page, cx)
+    }
+
+    fn type_check(page: &Entity<EntryPage>, cx: &mut VisualTestContext, name: &str, amount: &str) {
+        let (name, amount) = (name.to_owned(), amount.to_owned());
+        page.update_in(cx, |page, window, cx| {
+            page.check_account
+                .input
+                .update(cx, |input, cx| input.replace_all(name, window, cx));
+            page.check_amount
+                .update(cx, |input, cx| input.replace_all(amount, window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    fn compared(page: &Entity<EntryPage>, cx: &mut VisualTestContext) -> Option<BalanceComparison> {
+        page.read_with(cx, |page, cx| {
+            let date = page.form.read(cx).form().date;
+            page.check()
+                .compare(&page.data.accounts, &page.data.transactions, date)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn typed_check_compares_with_the_balance(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        type_check(&page, cx, "checking", "125");
+        assert_eq!(
+            compared(&page, cx).map(|c| c.difference),
+            Some(Money::from_cents(2_500))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn unknown_account_compares_nothing(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        type_check(&page, cx, "nowhere", "125");
+        assert_eq!(compared(&page, cx), None);
     }
 }

@@ -10,10 +10,10 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
 
-use super::widgets::account_input;
-use super::{PageProps, on_input};
+use super::widgets::{account_input, category_input};
+use super::{Ctx, PageProps, on_input};
 use crate::http;
-use crate::state::import::{ImportAction, ImportState};
+use crate::state::import::{ImportAction, ImportState, RowField};
 use crate::state::status::Status;
 
 /// The Import page.
@@ -55,6 +55,45 @@ pub fn ImportPage(props: &PageProps) -> Html {
             });
         })
     };
+    let on_rename = {
+        let state = state.clone();
+        let notify = ctx.notify.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let mut next = (*state).clone();
+            match next.rename_rows() {
+                Ok(message) => notify.emit(Status::success(message)),
+                Err(message) => notify.emit(Status::error(&message)),
+            }
+            state.set(next);
+        })
+    };
+    let rename_panel = state.renaming.as_ref().map(|rename| {
+        let note = match state.rename_note() {
+            None => html! { <p class="note">{ "The whole description must match, ignoring case." }</p> },
+            Some(Ok(text)) => html! { <p class="note">{ text }</p> },
+            Some(Err(text)) => html! { <p class="note error">{ text }</p> },
+        };
+        html! {
+            <form class="panel rename-panel" onsubmit={on_rename.clone()}>
+                <h2>{ "Rename Descriptions" }</h2>
+                <div class="rename-row">
+                    <label>
+                        <span>{ "Pattern (regular expression)" }</span>
+                        <input type="text" placeholder="e.g. Amazon.*" value={rename.pattern.clone()}
+                            oninput={on_input(&send, ImportAction::RenamePattern)} />
+                    </label>
+                    <label>
+                        <span>{ "New description" }</span>
+                        <input type="text" placeholder="e.g. Amazon" value={rename.description.clone()}
+                            oninput={on_input(&send, ImportAction::RenameDescription)} />
+                    </label>
+                    <button type="submit" class="primary">{ "Change descriptions" }</button>
+                </div>
+                { note }
+            </form>
+        }
+    });
     let on_answer = send.reform(|event: SubmitEvent| {
         event.prevent_default();
         ImportAction::UseAnswer
@@ -117,6 +156,7 @@ pub fn ImportPage(props: &PageProps) -> Html {
                     <p class="all-filled">{ "Every row has both accounts." }</p>
                 }) }
                 <div class="import-row">
+                    <button onclick={click(ImportAction::ToggleRename)}>{ "Rename descriptions…" }</button>
                     <button class="primary" disabled={missing > 0} onclick={on_import}>
                         { format!("Import {}", plural(session.rows().len(), "transaction")) }
                     </button>
@@ -148,13 +188,58 @@ pub fn ImportPage(props: &PageProps) -> Html {
                     { for state.problems.iter().map(|problem| html! { <li>{ problem.clone() }</li> }) }
                 </ul>
             }
-            { for state.session.as_ref().map(preview) }
+            { for rename_panel }
+            { for row_editor(ctx, &state, &send) }
+            { for state.session.as_ref().map(|session| preview(session, &send)) }
         </div>
     }
 }
 
-/// Line | Date | Description | Amount | Category | From | To for every row.
-fn preview(session: &ImportSession) -> Html {
+/// The form editing one row before import, while a row is being edited.
+fn row_editor(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -> Option<Html> {
+    let (index, form) = state.editing_row.as_ref()?;
+    let line = state.session.as_ref()?.rows().get(*index)?.line;
+    let field = |field: RowField| {
+        send.reform(move |event: InputEvent| {
+            ImportAction::RowField(field, super::input_value(&event))
+        })
+    };
+    let onsubmit = send.reform(|event: SubmitEvent| {
+        event.prevent_default();
+        ImportAction::SaveRow
+    });
+    let cancel = send.reform(|_: MouseEvent| ImportAction::CancelRow);
+    Some(html! {
+        <form class="panel row-editor" {onsubmit}>
+            <h2>{ format!("Edit Row {line}") }</h2>
+            <table class="form">
+                <tr><th>{ "Date" }</th>
+                    <td><input type="text" value={form.date.clone()} oninput={field(RowField::Date)} /></td></tr>
+                <tr><th>{ "Description" }</th>
+                    <td><input type="text" value={form.memo.clone()} oninput={field(RowField::Memo)} /></td></tr>
+                <tr><th>{ "Amount" }</th>
+                    <td><input type="text" class="money" value={form.amount.clone()}
+                        oninput={field(RowField::Amount)} />
+                        <small class="note">{ " negative leaves the default account" }</small></td></tr>
+                <tr><th>{ "Category" }</th>
+                    <td>{ category_input(ctx, "row-category", &form.category, field(RowField::Category)) }</td></tr>
+                <tr><th>{ "From" }</th>
+                    <td>{ account_input(ctx, "row-from", &form.from, field(RowField::From)) }</td></tr>
+                <tr><th>{ "To" }</th>
+                    <td>{ account_input(ctx, "row-to", &form.to, field(RowField::To)) }</td></tr>
+            </table>
+            <div class="buttons">
+                <button type="submit" class="primary">{ "Save row" }</button>
+                <button type="button" onclick={cancel}>{ "Cancel" }</button>
+                <span class="hint">{ "Blank accounts are asked about again." }</span>
+            </div>
+        </form>
+    })
+}
+
+/// Line | Date | Description | Amount | Category | From | To for every
+/// row, each with an Edit button.
+fn preview(session: &ImportSession, send: &Callback<ImportAction>) -> Html {
     let question = session.next_question();
     let account = |index: usize, side: Side| {
         let asked = question == Some((index, side));
@@ -180,6 +265,7 @@ fn preview(session: &ImportSession) -> Html {
                     <th>{ "Category" }</th>
                     <th>{ "From" }</th>
                     <th>{ "To" }</th>
+                    <th></th>
                 </tr>
                 { for session.rows().iter().enumerate().map(|(index, row)| html! {
                     <tr>
@@ -190,6 +276,11 @@ fn preview(session: &ImportSession) -> Html {
                         <td>{ row.category.clone() }</td>
                         { account(index, Side::From) }
                         { account(index, Side::To) }
+                        <td class="actions">
+                            <button onclick={send.reform(move |_: MouseEvent| ImportAction::EditRow(index))}>
+                                { "Edit" }
+                            </button>
+                        </td>
                     </tr>
                 }) }
             </table>

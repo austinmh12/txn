@@ -1,7 +1,7 @@
 //! Categories page: list, add, rename and delete ("Other" is locked).
 
 use txn_core::api::DeleteCategoryResponse;
-use txn_core::{Category, messages};
+use txn_core::{Category, filter_by_name, messages};
 use yew::prelude::*;
 
 use super::{PageProps, confirm, input_value};
@@ -13,6 +13,11 @@ use crate::state::categories::{CategoryEditor, delete_prompt};
 pub fn CategoriesPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
     let editor = use_state(CategoryEditor::default);
+    let filter = use_state(String::new);
+    let on_filter = {
+        let filter = filter.clone();
+        Callback::from(move |event: InputEvent| filter.set(input_value(&event)))
+    };
 
     let update = |change: fn(&mut CategoryEditor, String)| {
         let editor = editor.clone();
@@ -140,9 +145,11 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
                     oninput={on_new_name} />
                 <button type="submit" class="primary" disabled={!editor.can_create()}>{ "Add" }</button>
             </form>
+            <input type="search" class="list-filter" placeholder="Filter categories"
+                value={(*filter).clone()} oninput={on_filter} />
             <table class="sheet">
                 <tr><th>{ "Name" }</th><th></th></tr>
-                { for ctx.data.categories.iter().map(row) }
+                { for filter_by_name(&ctx.data.categories, &filter).into_iter().map(row) }
             </table>
         </section>
     }

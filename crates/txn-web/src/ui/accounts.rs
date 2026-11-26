@@ -1,11 +1,15 @@
 //! Accounts page: account list (tracked/rename) and the per-day balance grid.
 
+use txn_core::accounts::{self, AccountMerge, AccountsRenamed};
+use txn_core::api::TrackedResponse;
 use txn_core::{Account, BalanceSheet, format_date, messages};
 use yew::prelude::*;
 
 use super::widgets::money_cell;
-use super::{PageProps, input_checked, input_value};
-use crate::state::accounts::{AccountsState, toggle_tracked_request};
+use super::{PageProps, confirm, input_checked, input_value, on_input};
+use crate::state::accounts::{AccountsState, PatternAction, RenamePlan, toggle_tracked_request};
+use crate::state::api::ApiRequest;
+use crate::state::status::Status;
 
 /// The Accounts page.
 #[component]
@@ -37,22 +41,123 @@ pub fn AccountsPage(props: &PageProps) -> Html {
             state.set(next);
         })
     };
+    let on_filter = {
+        let state = state.clone();
+        Callback::from(move |event: InputEvent| {
+            let mut next = (*state).clone();
+            next.filter = input_value(&event);
+            state.set(next);
+        })
+    };
+    let on_pattern = {
+        let state = state.clone();
+        Callback::from(move |action: PatternAction| {
+            let mut next = (*state).clone();
+            next.apply_pattern(action);
+            state.set(next);
+        })
+    };
+    let on_pattern_submit = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            match state.pattern_request(&ctx.data) {
+                Ok((request, question)) => {
+                    if !confirm(&question) {
+                        return;
+                    }
+                    let state = state.clone();
+                    ctx.submit(request, move |result: AccountsRenamed| {
+                        let mut next = (*state).clone();
+                        next.pattern_rename = None;
+                        state.set(next);
+                        accounts::accounts_renamed(&result)
+                    });
+                }
+                Err(message) => ctx.notify.emit(Status::error(&message)),
+            }
+        })
+    };
+    let pattern_panel = state.pattern_rename.as_ref().map(|rename| {
+        let note = match state.pattern_note(&ctx.data) {
+            None => html! {
+                <p class="note">{ "The whole name must match, ignoring case. Matches merge into one account." }</p>
+            },
+            Some(Ok(text)) => html! { <p class="note">{ text }</p> },
+            Some(Err(text)) => html! { <p class="note error">{ text }</p> },
+        };
+        html! {
+            <form class="rename-panel" onsubmit={on_pattern_submit.clone()}>
+                <div class="rename-row">
+                    <label>
+                        <span>{ "Pattern (regular expression)" }</span>
+                        <input type="text" placeholder="e.g. Amazon.*" value={rename.pattern.clone()}
+                            oninput={on_input(&on_pattern, PatternAction::Pattern)} />
+                    </label>
+                    <label>
+                        <span>{ "New name" }</span>
+                        <input type="text" placeholder="e.g. Amazon" value={rename.name.clone()}
+                            oninput={on_input(&on_pattern, PatternAction::Name)} />
+                    </label>
+                    <button type="submit" class="primary">{ "Rename" }</button>
+                </div>
+                { note }
+            </form>
+        }
+    });
+    let on_track_all = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |_: MouseEvent| {
+            let Some(change) = state.track_all(&ctx.data.accounts) else {
+                return;
+            };
+            let tracked = change.tracked;
+            ctx.submit(
+                ApiRequest::track_accounts(&change).map_err(Into::into),
+                move |response: TrackedResponse| {
+                    accounts::tracking_changed(
+                        usize::try_from(response.changed).unwrap_or(usize::MAX),
+                        tracked,
+                    )
+                },
+            );
+        })
+    };
     let on_rename = {
         let state = state.clone();
         let ctx = ctx.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
-            let (Some(rename), Some(request)) = (state.renaming.clone(), state.rename_request())
+            let (Some(rename), Some(plan)) = (state.renaming.clone(), state.rename_plan(&ctx.data))
             else {
                 return;
             };
             let state = state.clone();
-            ctx.submit(request, move |account: Account| {
+            let done = move || {
                 let mut next = (*state).clone();
                 next.cancel_rename();
                 state.set(next);
-                messages::account_renamed(&rename.original, &account)
-            });
+            };
+            match plan {
+                RenamePlan::Rename(request) => ctx.submit(request, move |account: Account| {
+                    done();
+                    messages::account_renamed(&rename.original, &account)
+                }),
+                RenamePlan::Merge {
+                    request,
+                    question,
+                    old_name,
+                } => {
+                    if confirm(&question) {
+                        ctx.submit(request, move |merge: AccountMerge| {
+                            done();
+                            accounts::merged(&old_name, &merge)
+                        });
+                    }
+                }
+            }
         })
     };
     let cancel_rename = {
@@ -114,8 +219,11 @@ pub fn AccountsPage(props: &PageProps) -> Html {
         }
     };
 
+    let shown = state.filtered(&ctx.data.accounts);
+    let shown_accounts: Vec<Account> = shown.iter().map(|a| (*a).clone()).collect();
+    let track_all = state.track_all(&ctx.data.accounts);
     let sheet = BalanceSheet::build(
-        &ctx.data.accounts,
+        &shown_accounts,
         &ctx.data.transactions,
         ctx.today,
         state.show_untracked,
@@ -124,13 +232,29 @@ pub fn AccountsPage(props: &PageProps) -> Html {
         <div class="split">
             <section class="panel">
                 <h2>{ "Accounts" }</h2>
+                <div class="list-tools">
+                    <input type="search" class="list-filter" placeholder="Filter accounts"
+                        value={state.filter.clone()} oninput={on_filter} />
+                    <button onclick={on_pattern.reform(|_: MouseEvent| PatternAction::Toggle)}>
+                        { "Rename…" }
+                    </button>
+                    if let Some(change) = &track_all {
+                        <button onclick={on_track_all}>
+                            { format!("{} ({})", change.label(), change.ids.len()) }
+                        </button>
+                    }
+                </div>
+                { for pattern_panel }
                 <table class="sheet">
                     <tr><th>{ "Tracked" }</th><th>{ "Name" }</th><th></th></tr>
-                    { for ctx.data.accounts.iter().map(account_row) }
+                    { for shown.iter().copied().map(account_row) }
                     if ctx.data.accounts.is_empty() {
                         <tr><td colspan="3" class="empty">{ "Accounts appear when first used" }</td></tr>
+                    } else if shown.is_empty() {
+                        <tr><td colspan="3" class="empty">{ "No matching accounts" }</td></tr>
                     }
                 </table>
+                <p class="note">{ "Renaming an account to another account's name merges them." }</p>
             </section>
             <section class="panel grow scroll">
                 <h2>

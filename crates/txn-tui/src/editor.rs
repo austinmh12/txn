@@ -7,7 +7,11 @@
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use txn_core::{Bill, BillForm, BillId, EntryForm, Snapshot, Transaction, TransactionId};
+use txn_core::schedule::{Interval, end_of_year};
+use txn_core::{
+    BalanceCheck, Bill, BillForm, BillId, EntryForm, EntrySave, Snapshot, Transaction,
+    TransactionId, format_date,
+};
 
 use crate::command::Command;
 use crate::fields::{handle_autocomplete_key, name_suggestions};
@@ -29,8 +33,18 @@ pub enum Field {
     From,
     /// Destination account.
     To,
+    /// How a new entry repeats: Never, Day, Week, Month or Year.
+    Repeat,
+    /// Repeat period: how many days/weeks/months/years apart.
+    Every,
+    /// Last repeat date; blank means the end of the year.
+    Until,
     /// The Save button.
     Save,
+    /// Account of the Entry page's balance check.
+    CheckAccount,
+    /// Expected balance of the balance check.
+    CheckAmount,
 }
 
 impl Field {
@@ -39,24 +53,25 @@ impl Field {
         match self {
             Self::Date => "Date",
             Self::Memo => "Description",
-            Self::Amount => "Amount",
+            Self::Amount | Self::CheckAmount => "Amount",
             Self::Category => "Category",
             Self::From => "From",
             Self::To => "To",
+            Self::Repeat => "Repeat",
+            Self::Every => "Every",
+            Self::Until => "Until",
             Self::Save => "Save",
+            Self::CheckAccount => "Account",
         }
     }
 
     /// Whether the field is free text with a cursor.
     pub const fn is_text(self) -> bool {
-        matches!(
-            self,
-            Self::Date | Self::Memo | Self::Amount | Self::Category | Self::From | Self::To
-        )
+        !matches!(self, Self::Repeat | Self::Save)
     }
 }
 
-/// Fields of the transaction form, in Tab order.
+/// Fields of the transaction edit form, in Tab order.
 pub const ENTRY_FIELDS: [Field; 7] = [
     Field::Date,
     Field::Memo,
@@ -65,6 +80,44 @@ pub const ENTRY_FIELDS: [Field; 7] = [
     Field::From,
     Field::To,
     Field::Save,
+];
+
+/// Fields of a new entry that is saved once.
+pub const NEW_ENTRY_FIELDS: [Field; 8] = [
+    Field::Date,
+    Field::Memo,
+    Field::Amount,
+    Field::Category,
+    Field::From,
+    Field::To,
+    Field::Repeat,
+    Field::Save,
+];
+
+/// Fields of a new entry that repeats.
+pub const REPEAT_ENTRY_FIELDS: [Field; 10] = [
+    Field::Date,
+    Field::Memo,
+    Field::Amount,
+    Field::Category,
+    Field::From,
+    Field::To,
+    Field::Repeat,
+    Field::Every,
+    Field::Until,
+    Field::Save,
+];
+
+/// Fields of the Entry page's balance check, after the form in Tab order.
+pub const CHECK_FIELDS: [Field; 2] = [Field::CheckAccount, Field::CheckAmount];
+
+/// Choices of the Repeat field, in the order ←/→ cycle through them.
+const REPEAT_CHOICES: [Option<Interval>; 5] = [
+    None,
+    Some(Interval::Day),
+    Some(Interval::Week),
+    Some(Interval::Month),
+    Some(Interval::Year),
 ];
 
 /// Fields of the bill form, in Tab order.
@@ -81,8 +134,25 @@ pub const BILL_FIELDS: [Field; 6] = [
 pub trait FormEditor {
     /// Panel title, e.g. "New Transaction".
     fn title(&self) -> &'static str;
-    /// Fields in Tab order.
+    /// Fields of the form panel, in order.
     fn fields(&self) -> &'static [Field];
+    /// Every focusable field in Tab order; the form's fields unless the
+    /// editor has more outside its panel.
+    fn focus_order(&self) -> Vec<Field> {
+        self.fields().to_vec()
+    }
+    /// Grey text shown in place of a blank `field`.
+    fn placeholder(&self, _field: Field) -> Option<String> {
+        None
+    }
+    /// Grey text shown after `field`'s value, e.g. the repeat unit.
+    fn suffix(&self, _field: Field) -> Option<String> {
+        None
+    }
+    /// A note under `field` and whether it reports a problem.
+    fn note_after(&self, _field: Field) -> Option<(String, bool)> {
+        None
+    }
     /// The focused field.
     fn focus(&self) -> Field;
     /// Index of the highlighted suggestion.
@@ -107,7 +177,7 @@ pub trait FormEditor {
     fn suggestions<'a>(&self, data: &'a Snapshot) -> Vec<&'a str> {
         match self.focus() {
             Field::Category => name_suggestions(&data.categories, self.value(Field::Category)),
-            field @ (Field::From | Field::To) => {
+            field @ (Field::From | Field::To | Field::CheckAccount) => {
                 name_suggestions(&data.accounts, self.value(field))
             }
             _ => Vec::new(),
@@ -116,7 +186,7 @@ pub trait FormEditor {
 
     /// Moves to the next (`forward`) or previous field, wrapping around.
     fn move_focus(&mut self, forward: bool) -> Reaction {
-        let next = step(self.fields(), self.focus(), forward);
+        let next = step(&self.focus_order(), self.focus(), forward);
         match self.set_focus(next) {
             Ok(()) => Reaction::Handled,
             Err(message) => Reaction::Error(message),
@@ -174,6 +244,8 @@ pub struct EntryEditor {
     pub highlighted: usize,
     /// The transaction being edited, or `None` for a new one.
     pub editing: Option<TransactionId>,
+    /// The Entry page's balance check (unused when editing).
+    pub check: BalanceCheck,
 }
 
 impl EntryEditor {
@@ -185,6 +257,7 @@ impl EntryEditor {
             focus: Field::Memo,
             highlighted: 0,
             editing: None,
+            check: BalanceCheck::default(),
         }
     }
 
@@ -193,10 +266,24 @@ impl EntryEditor {
         Self {
             form: EntryForm::from_transaction(txn),
             date_input: DateInput::new(txn.date),
-            focus: Field::Memo,
-            highlighted: 0,
             editing: Some(txn.id),
+            ..Self::new(txn.date)
         }
+    }
+
+    /// Steps the Repeat field through Never, Day, Week, Month and Year.
+    fn cycle_repeat(&mut self, forward: bool) {
+        let len = REPEAT_CHOICES.len();
+        let at = REPEAT_CHOICES
+            .iter()
+            .position(|c| *c == self.form.repeat)
+            .unwrap_or(0);
+        let next = if forward {
+            (at + 1) % len
+        } else {
+            (at + len - 1) % len
+        };
+        self.form.repeat = REPEAT_CHOICES[next];
     }
 
     /// Clears the form after a successful save, keeping the date, and
@@ -219,7 +306,19 @@ impl FormEditor for EntryEditor {
     }
 
     fn fields(&self) -> &'static [Field] {
-        &ENTRY_FIELDS
+        match (self.editing, self.form.repeat) {
+            (Some(_), _) => &ENTRY_FIELDS,
+            (None, None) => &NEW_ENTRY_FIELDS,
+            (None, Some(_)) => &REPEAT_ENTRY_FIELDS,
+        }
+    }
+
+    fn focus_order(&self) -> Vec<Field> {
+        let mut order = self.fields().to_vec();
+        if self.editing.is_none() {
+            order.extend(CHECK_FIELDS);
+        }
+        order
     }
 
     fn focus(&self) -> Field {
@@ -238,7 +337,48 @@ impl FormEditor for EntryEditor {
             Field::Category => &self.form.category,
             Field::From => &self.form.from_account,
             Field::To => &self.form.to_account,
+            Field::Repeat => self.form.repeat.map_or("Never", Interval::label),
+            Field::Every => &self.form.repeat_every,
+            Field::Until => &self.form.repeat_until,
             Field::Save => "Save",
+            Field::CheckAccount => &self.check.account,
+            Field::CheckAmount => &self.check.amount,
+        }
+    }
+
+    fn placeholder(&self, field: Field) -> Option<String> {
+        match field {
+            Field::Until => Some(format!(
+                "end of year ({})",
+                format_date(end_of_year(self.form.date))
+            )),
+            _ => None,
+        }
+    }
+
+    fn suffix(&self, field: Field) -> Option<String> {
+        match field {
+            Field::Repeat if self.focus == Field::Repeat => Some("  ◂ ▸".to_owned()),
+            Field::Every => self.form.repeat.map(|interval| {
+                let unit = interval.label().to_lowercase();
+                let plural = if self.form.repeat_every.trim() == "1" {
+                    ""
+                } else {
+                    "s"
+                };
+                format!(" {unit}{plural}")
+            }),
+            _ => None,
+        }
+    }
+
+    fn note_after(&self, field: Field) -> Option<(String, bool)> {
+        if field != Field::Until {
+            return None;
+        }
+        match self.form.repeat_note()? {
+            Ok(note) => Some((note, false)),
+            Err(problem) => Some((problem, true)),
         }
     }
 
@@ -253,6 +393,10 @@ impl FormEditor for EntryEditor {
             Field::Date => self.date_input.commit(&mut self.form.date),
             Field::Amount => {
                 self.form.round_amount();
+                Ok(())
+            }
+            Field::CheckAmount => {
+                self.check.round_amount();
                 Ok(())
             }
             _ => Ok(()),
@@ -289,6 +433,30 @@ impl FormEditor for EntryEditor {
                 &data.accounts,
                 key,
             ),
+            Field::Repeat => match key.code {
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    self.cycle_repeat(true);
+                    true
+                }
+                KeyCode::Left => {
+                    self.cycle_repeat(false);
+                    true
+                }
+                KeyCode::Backspace | KeyCode::Delete => {
+                    self.form.repeat = None;
+                    true
+                }
+                _ => false,
+            },
+            Field::Every => edit_text(&mut self.form.repeat_every, key),
+            Field::Until => edit_text(&mut self.form.repeat_until, key),
+            Field::CheckAccount => handle_autocomplete_key(
+                &mut self.check.account,
+                &mut self.highlighted,
+                &data.accounts,
+                key,
+            ),
+            Field::CheckAmount => edit_text(&mut self.check.amount, key),
             Field::Save => false,
         }
     }
@@ -301,13 +469,15 @@ impl FormEditor for EntryEditor {
         if let Some(hint) = self.form.save_hint() {
             return Reaction::Error(hint);
         }
-        match self.form.to_draft() {
-            Ok(draft) => Reaction::Run(match self.editing {
-                Some(id) => Command::UpdateTransaction(id, draft),
-                None => Command::CreateTransaction(draft),
-            }),
-            Err(err) => Reaction::Error(err.to_string()),
-        }
+        let save = match self.form.to_save() {
+            Ok(save) => save,
+            Err(err) => return Reaction::Error(err.to_string()),
+        };
+        Reaction::Run(match (self.editing, save) {
+            (Some(id), EntrySave::One(draft)) => Command::UpdateTransaction(id, draft),
+            (None, EntrySave::One(draft)) => Command::CreateTransaction(draft),
+            (_, EntrySave::Repeating(drafts)) => Command::CreateTransactions(drafts),
+        })
     }
 }
 
@@ -368,13 +538,18 @@ impl FormEditor for BillEditor {
 
     fn value(&self, field: Field) -> &str {
         match field {
-            Field::Date => "",
             Field::Memo => &self.form.memo,
             Field::Amount => &self.form.amount,
             Field::Category => &self.form.category,
             Field::From => &self.form.from_account,
             Field::To => &self.form.to_account,
             Field::Save => "Save",
+            Field::Date
+            | Field::Repeat
+            | Field::Every
+            | Field::Until
+            | Field::CheckAccount
+            | Field::CheckAmount => "",
         }
     }
 
@@ -412,7 +587,13 @@ impl FormEditor for BillEditor {
                 &data.accounts,
                 key,
             ),
-            Field::Date | Field::Save => false,
+            Field::Date
+            | Field::Save
+            | Field::Repeat
+            | Field::Every
+            | Field::Until
+            | Field::CheckAccount
+            | Field::CheckAmount => false,
         }
     }
 
@@ -475,19 +656,41 @@ mod tests {
         }
 
         #[test]
-        fn tab_from_save_wraps_to_date() {
+        fn tab_from_save_moves_to_the_balance_check() {
             let mut editor = EntryEditor::new(today());
             editor.focus = Field::Save;
+            press(&mut editor, KeyCode::Tab);
+            assert_eq!(editor.focus, Field::CheckAccount);
+        }
+
+        #[test]
+        fn tab_from_check_amount_wraps_to_date() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::CheckAmount;
             press(&mut editor, KeyCode::Tab);
             assert_eq!(editor.focus, Field::Date);
         }
 
         #[test]
-        fn back_tab_from_date_wraps_to_save() {
+        fn back_tab_from_date_wraps_to_check_amount() {
             let mut editor = EntryEditor::new(today());
             editor.focus = Field::Date;
             press(&mut editor, KeyCode::BackTab);
-            assert_eq!(editor.focus, Field::Save);
+            assert_eq!(editor.focus, Field::CheckAmount);
+        }
+
+        #[test]
+        fn edit_dialog_has_no_repeat_or_check_fields() {
+            let editor = EntryEditor::edit(&data().transactions[1]);
+            assert_eq!(editor.focus_order(), ENTRY_FIELDS);
+        }
+
+        #[test]
+        fn tab_from_to_goes_to_repeat() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::To;
+            press(&mut editor, KeyCode::Tab);
+            assert_eq!(editor.focus, Field::Repeat);
         }
 
         #[test]
@@ -723,6 +926,130 @@ mod tests {
                 editor.handle_key(&ctrl('s'), &data()),
                 Reaction::Error("from and to must be different accounts".into())
             );
+        }
+    }
+
+    mod entry_repeat {
+        use super::*;
+
+        fn on_repeat() -> EntryEditor {
+            let mut editor = filled_entry();
+            editor.focus = Field::Repeat;
+            editor
+        }
+
+        #[test]
+        fn right_on_repeat_chooses_day() {
+            let mut editor = on_repeat();
+            press(&mut editor, KeyCode::Right);
+            assert_eq!(editor.form.repeat, Some(Interval::Day));
+        }
+
+        #[test]
+        fn left_on_repeat_wraps_to_year() {
+            let mut editor = on_repeat();
+            press(&mut editor, KeyCode::Left);
+            assert_eq!(editor.form.repeat, Some(Interval::Year));
+        }
+
+        #[test]
+        fn repeating_shows_every_and_until() {
+            let mut editor = on_repeat();
+            press(&mut editor, KeyCode::Right);
+            press(&mut editor, KeyCode::Tab);
+            assert_eq!(editor.focus, Field::Every);
+        }
+
+        #[test]
+        fn weekly_save_creates_one_transaction_per_week() {
+            let mut editor = on_repeat();
+            editor.form.date = date(2026, 12, 10);
+            editor.date_input.reset(editor.form.date);
+            editor.form.repeat = Some(Interval::Week);
+            let Reaction::Run(Command::CreateTransactions(drafts)) =
+                editor.handle_key(&ctrl('s'), &data())
+            else {
+                panic!("not a repeating save");
+            };
+            assert_eq!(drafts.len(), 4);
+        }
+
+        #[test]
+        fn bad_period_is_an_error() {
+            let mut editor = on_repeat();
+            editor.form.repeat = Some(Interval::Week);
+            editor.form.repeat_every = "0".into();
+            assert_eq!(
+                editor.handle_key(&ctrl('s'), &data()),
+                Reaction::Error("repeat every must be a whole number of at least 1".into())
+            );
+        }
+
+        #[test]
+        fn note_after_until_counts_the_transactions() {
+            let mut editor = on_repeat();
+            editor.form.date = date(2026, 12, 10);
+            editor.form.repeat = Some(Interval::Week);
+            assert_eq!(
+                editor.note_after(Field::Until),
+                Some((
+                    "Saves 4 transactions: 12/10/2026 to 12/31/2026".into(),
+                    false
+                ))
+            );
+        }
+
+        #[test]
+        fn every_suffix_names_the_unit() {
+            let mut editor = on_repeat();
+            editor.form.repeat = Some(Interval::Month);
+            editor.form.repeat_every = "3".into();
+            assert_eq!(editor.suffix(Field::Every), Some(" months".into()));
+        }
+
+        #[test]
+        fn until_placeholder_names_the_end_of_the_year() {
+            assert_eq!(
+                filled_entry().placeholder(Field::Until),
+                Some("end of year (12/31/2026)".into())
+            );
+        }
+
+        #[test]
+        fn saving_turns_repeat_off() {
+            let mut editor = on_repeat();
+            editor.form.repeat = Some(Interval::Week);
+            editor.reset_after_save();
+            assert_eq!(editor.form.repeat, None);
+        }
+    }
+
+    mod balance_check {
+        use super::*;
+
+        #[test]
+        fn typing_on_check_account_suggests_accounts() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::CheckAccount;
+            type_text(&mut editor, "emp");
+            assert_eq!(editor.suggestions(&data()), vec!["Empower Checking"]);
+        }
+
+        #[test]
+        fn leaving_check_amount_rounds_it() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::CheckAmount;
+            type_text(&mut editor, "12.345");
+            press(&mut editor, KeyCode::Tab);
+            assert_eq!(editor.check.amount, "12.35");
+        }
+
+        #[test]
+        fn saving_keeps_the_check() {
+            let mut editor = filled_entry();
+            editor.check.account = "Empower Checking".into();
+            editor.reset_after_save();
+            assert_eq!(editor.check.account, "Empower Checking");
         }
     }
 

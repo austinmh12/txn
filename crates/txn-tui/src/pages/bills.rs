@@ -1,7 +1,7 @@
 //! Bills page: list of bills with a create/edit form.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::{Snapshot, messages};
+use txn_core::{Bill, BillColumn, BillView, Snapshot, messages};
 
 use crate::command::Command;
 use crate::editor::{BillEditor, FormEditor};
@@ -16,11 +16,26 @@ pub struct BillsPage {
     pub selected: usize,
     /// Open create/edit form, if any.
     pub editor: Option<BillEditor>,
+    /// Sort order; memo ascending by default.
+    pub view: BillView,
+    /// Index into [`BillColumn::ALL`] of the header chosen with ←/→.
+    pub sort_cursor: usize,
 }
 
 impl BillsPage {
-    /// Handles a key: arrows move, `n` adds, `e`/Enter edits, `d`/Delete
-    /// deletes; while the form is open keys go to the form.
+    /// The bills in display order.
+    pub fn rows<'a>(&self, data: &'a Snapshot) -> Vec<&'a Bill> {
+        self.view.apply(&data.bills)
+    }
+
+    /// The column under the header cursor.
+    pub fn cursor_column(&self) -> BillColumn {
+        BillColumn::ALL[self.sort_cursor % BillColumn::ALL.len()]
+    }
+
+    /// Handles a key: arrows move, ←/→ pick a header and `s` sorts by it,
+    /// `n` adds, `e`/Enter edits, `d`/Delete deletes; while the form is open
+    /// keys go to the form.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
         if let Some(editor) = &mut self.editor {
             let reaction = editor.handle_key(key, data);
@@ -36,8 +51,16 @@ impl BillsPage {
         if !is_plain(key) {
             return Reaction::Ignored;
         }
-        let selected = data.bills.get(self.selected);
+        let rows = self.rows(data);
+        let selected = rows.get(self.selected).copied();
+        let columns = BillColumn::ALL.len();
         match key.code {
+            KeyCode::Left => self.sort_cursor = (self.sort_cursor + columns - 1) % columns,
+            KeyCode::Right => self.sort_cursor = (self.sort_cursor + 1) % columns,
+            KeyCode::Char('s') => {
+                let column = self.cursor_column();
+                self.view.toggle_sort(column);
+            }
             KeyCode::Char('n') => self.editor = Some(BillEditor::new()),
             KeyCode::Char('e') | KeyCode::Enter => {
                 if let Some(bill) = selected {
@@ -69,6 +92,58 @@ mod tests {
 
     use super::*;
     use crate::test_support::{ch, ctrl, data, key, spotify};
+
+    mod sorting {
+        use txn_core::{Money, SortDirection};
+
+        use super::*;
+
+        /// The fixture's Spotify bill plus an "Amazon" bill.
+        fn two_bills() -> Snapshot {
+            let mut data = data();
+            let mut amazon = spotify();
+            amazon.id = BillId(8);
+            amazon.memo = "Amazon".into();
+            amazon.amount = Money::from_cents(99_999);
+            data.bills.push(amazon);
+            data
+        }
+
+        fn memos(page: &BillsPage, data: &Snapshot) -> Vec<String> {
+            page.rows(data).iter().map(|b| b.memo.clone()).collect()
+        }
+
+        #[test]
+        fn rows_default_to_memo_ascending() {
+            let data = two_bills();
+            assert_eq!(memos(&BillsPage::default(), &data), ["Amazon", "Spotify"]);
+        }
+
+        #[test]
+        fn s_on_memo_flips_to_descending() {
+            let data = two_bills();
+            let mut page = BillsPage::default();
+            page.handle_key(&ch('s'), &data);
+            assert_eq!(page.view.direction, SortDirection::Descending);
+        }
+
+        #[test]
+        fn right_then_s_sorts_by_amount() {
+            let data = two_bills();
+            let mut page = BillsPage::default();
+            page.handle_key(&key(KeyCode::Right), &data);
+            page.handle_key(&ch('s'), &data);
+            assert_eq!(memos(&page, &data), ["Spotify", "Amazon"]);
+        }
+
+        #[test]
+        fn edit_uses_the_sorted_row() {
+            let data = two_bills();
+            let mut page = BillsPage::default();
+            page.handle_key(&ch('e'), &data);
+            assert_eq!(page.editor.and_then(|e| e.editing), Some(BillId(8)));
+        }
+    }
 
     mod handle_key {
         use super::*;

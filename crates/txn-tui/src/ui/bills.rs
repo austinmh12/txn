@@ -2,13 +2,15 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use txn_core::BillColumn;
 
 use crate::app::App;
+use crate::pages::bills::BillsPage;
 use crate::ui::form::render_form;
-use crate::ui::{SELECTED, header_row, money_cell, panel};
+use crate::ui::{SELECTED, money_cell, panel};
 
 /// Draws the Bills page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -16,7 +18,8 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(46)]).areas(area);
     let page = &app.bills;
 
-    let rows = app.data.bills.iter().map(|bill| {
+    let bills = page.rows(&app.data);
+    let rows = bills.iter().map(|bill| {
         let name = |account: Option<&txn_core::Account>| {
             account.map(|a| a.name.clone()).unwrap_or_default()
         };
@@ -39,7 +42,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             Constraint::Fill(1),
         ],
     )
-    .header(header_row(["Memo", "Amount", "Category", "From", "To"]))
+    .header(header(page, active))
     .row_highlight_style(if active { SELECTED } else { Style::new() })
     .block(panel(&format!("Bills ({})", app.data.bills.len()), active));
     let mut state =
@@ -50,6 +53,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         render_form(frame, form_area, editor, &app.data, true);
     } else {
         let help = Paragraph::new(vec![
+            Line::from("←/→ s  sort by a column"),
             Line::from("n      new bill"),
             Line::from("e      edit selected bill"),
             Line::from("d      delete selected bill"),
@@ -60,4 +64,30 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         .block(panel("Bill", false));
         frame.render_widget(help, form_area);
     }
+}
+
+/// Column headers with the sort arrow; the column under the ←/→ cursor is
+/// underlined.
+fn header(page: &BillsPage, active: bool) -> Row<'static> {
+    let cursor = page.cursor_column();
+    Row::new(BillColumn::ALL.map(|column| {
+        let mut label = column.label().to_owned();
+        if column == page.view.sort {
+            label.push(' ');
+            label.push_str(page.view.direction.indicator());
+        }
+        let mut style = Style::new().add_modifier(Modifier::BOLD);
+        if column == cursor {
+            style = style.add_modifier(Modifier::UNDERLINED);
+            if active {
+                style = style.fg(Color::Yellow);
+            }
+        }
+        let line = Line::from(Span::styled(label, style));
+        if column == BillColumn::Amount {
+            line.right_aligned()
+        } else {
+            line
+        }
+    }))
 }

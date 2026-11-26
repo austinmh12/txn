@@ -137,6 +137,25 @@ impl BalanceSheet {
     }
 }
 
+/// The balance of account `id` at the end of `date`: money in minus money
+/// out over every transaction up to that day.
+#[must_use]
+pub fn balance_on(transactions: &[Transaction], id: AccountId, date: NaiveDate) -> Money {
+    transactions
+        .iter()
+        .filter(|t| t.date <= date)
+        .map(|t| {
+            if t.to.id == id {
+                t.amount
+            } else if t.from.id == id {
+                -t.amount
+            } else {
+                Money::ZERO
+            }
+        })
+        .sum()
+}
+
 fn tracked_total(columns: &[Account], balances: &[Money]) -> Money {
     columns
         .iter()

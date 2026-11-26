@@ -958,3 +958,168 @@ mod import {
         );
     }
 }
+
+mod bulk_edit {
+    use super::*;
+
+    #[tokio::test]
+    async fn updates_the_transaction_and_its_matches() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        let first = create_transaction(&app, "Utilities").await;
+        let second = create_transaction(&app, "Utilities").await;
+        let mut draft = txn_body("Utilities");
+        draft["to_account"] = json!("National Grid");
+        let body = json!({
+            "draft": draft,
+            "bulk": { "ids": [second["id"]], "to_account": "National Grid" },
+        });
+        let uri = format!("/api/transactions/{}/matching", first["id"]);
+        let (status, response) = send(&app, Method::PUT, &uri, Some(body)).await;
+        assert_eq!(
+            (
+                status,
+                response["matching"].clone(),
+                response["transaction"]["to"]["name"].clone()
+            ),
+            (StatusCode::OK, json!(1), json!("National Grid"))
+        );
+    }
+
+    #[tokio::test]
+    async fn same_account_is_unprocessable() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        let first = create_transaction(&app, "Utilities").await;
+        let second = create_transaction(&app, "Utilities").await;
+        let body = json!({
+            "draft": txn_body("Utilities"),
+            "bulk": { "ids": [second["id"]], "from_account": "Nat Grid" },
+        });
+        let uri = format!("/api/transactions/{}/matching", first["id"]);
+        let (status, _) = send(&app, Method::PUT, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
+
+mod new_routes {
+    use super::*;
+
+    async fn account_id(app: &Router, name: &str) -> Value {
+        get(app, "/api/accounts")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .map(|a| a["id"].clone())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_creates_every_transaction() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        let mut second = txn_body("Utilities");
+        second["date"] = json!("2026-12-24");
+        let body = json!([txn_body("Utilities"), second]);
+        let (status, response) =
+            send(&app, Method::POST, "/api/transactions/batch", Some(body)).await;
+        let listed = get(&app, "/api/transactions").await;
+        assert_eq!(
+            (status, response, listed.as_array().unwrap().len()),
+            (StatusCode::CREATED, json!({ "created": 2 }), 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_changes_descriptions() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        let txn = create_transaction(&app, "Utilities").await;
+        let body = json!({ "ids": [txn["id"]], "memo": "National Grid" });
+        let (status, response) =
+            send(&app, Method::PUT, "/api/transactions/bulk", Some(body)).await;
+        let listed = get(&app, "/api/transactions").await;
+        assert_eq!(
+            (status, response, listed[0]["memo"].clone()),
+            (
+                StatusCode::OK,
+                json!({ "changed": 1 }),
+                json!("National Grid")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_accounts_tracks_listed_accounts() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        create_transaction(&app, "Utilities").await;
+        let id = account_id(&app, "Nat Grid").await;
+        let body = json!({ "ids": [id], "tracked": false });
+        let (status, response) = send(&app, Method::PATCH, "/api/accounts", Some(body)).await;
+        assert_eq!(
+            (status, response),
+            (StatusCode::OK, json!({ "changed": 1 }))
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_moves_transactions_into_the_other_account() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        create_transaction(&app, "Utilities").await;
+        let mut other = txn_body("Utilities");
+        other["to_account"] = json!("National Grid");
+        send(&app, Method::POST, "/api/transactions", Some(other)).await;
+        let from = account_id(&app, "Nat Grid").await;
+        let into = account_id(&app, "National Grid").await;
+        let uri = format!("/api/accounts/{from}/merge");
+        let (status, response) =
+            send(&app, Method::POST, &uri, Some(json!({ "into": into }))).await;
+        assert_eq!(
+            (
+                status,
+                response["account"]["name"].clone(),
+                response["moved"].clone()
+            ),
+            (StatusCode::OK, json!("National Grid"), json!(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_merges_accounts_under_the_new_name() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        create_transaction(&app, "Utilities").await;
+        let mut other = txn_body("Utilities");
+        other["to_account"] = json!("National Grid");
+        send(&app, Method::POST, "/api/transactions", Some(other)).await;
+        let ids = json!([
+            account_id(&app, "Nat Grid").await,
+            account_id(&app, "National Grid").await
+        ]);
+        let body = json!({ "ids": ids, "name": "Grid" });
+        let (status, response) = send(&app, Method::POST, "/api/accounts/rename", Some(body)).await;
+        assert_eq!(
+            (
+                status,
+                response["account"]["name"].clone(),
+                response["merged"].clone()
+            ),
+            (StatusCode::OK, json!("Grid"), json!(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_into_missing_account_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        create_transaction(&app, "Utilities").await;
+        let from = account_id(&app, "Nat Grid").await;
+        let uri = format!("/api/accounts/{from}/merge");
+        let (status, _) = send(&app, Method::POST, &uri, Some(json!({ "into": 999 }))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}

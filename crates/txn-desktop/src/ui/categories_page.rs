@@ -14,7 +14,7 @@ use gpui_kit::{
     ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use txn_core::messages::confirm_delete_category;
-use txn_core::{Category, CategoryId, OTHER_CATEGORY, Snapshot};
+use txn_core::{Category, CategoryId, OTHER_CATEGORY, Snapshot, filter_by_name};
 
 use crate::command::Command;
 use crate::grid::Align;
@@ -25,6 +25,8 @@ use crate::ui::{PageEvent, row_id};
 pub struct CategoriesPage {
     data: Rc<Snapshot>,
     new_name: Entity<InputState>,
+    filter: Entity<InputState>,
+    filter_text: String,
     renaming: Option<CategoryId>,
     rename_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -37,7 +39,14 @@ impl CategoriesPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let new_name = cx.new(|cx| InputState::new(window, cx).placeholder("New category name"));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter categories"));
         let subscriptions = vec![
+            cx.subscribe_in(&filter, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_text = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(
                 &new_name,
                 window,
@@ -60,6 +69,8 @@ impl CategoriesPage {
         Self {
             data: Rc::default(),
             new_name,
+            filter,
+            filter_text: String::new(),
             renaming: None,
             rename_input,
             _subscriptions: subscriptions,
@@ -90,6 +101,15 @@ impl CategoriesPage {
             _ => return,
         }
         cx.notify();
+    }
+
+    /// Names of the categories the filter lets through.
+    #[cfg(test)]
+    pub fn shown(&self) -> Vec<String> {
+        filter_by_name(&self.data.categories, &self.filter_text)
+            .iter()
+            .map(|c| c.name.clone())
+            .collect()
     }
 
     /// The category being renamed, if any.
@@ -254,13 +274,12 @@ impl Render for CategoriesPage {
             .child(header_cell("Transactions", Some(110.), Align::Right))
             .child(header_cell("", Some(170.), Align::Left));
         let categories = Rc::clone(&self.data);
-        let rows: Vec<Div> = categories
-            .categories
-            .iter()
+        let rows: Vec<Div> = filter_by_name(&categories.categories, &self.filter_text)
+            .into_iter()
             .map(|category| self.render_row(category, cx))
             .collect();
         let body = if rows.is_empty() {
-            v_flex().child(empty_note("No categories", cx))
+            v_flex().child(empty_note("No matching categories", cx))
         } else {
             v_flex().children(rows)
         };
@@ -280,6 +299,12 @@ impl Render for CategoriesPage {
                                 .disabled(!can_add)
                                 .on_click(cx.listener(|this, _, window, cx| this.add(window, cx))),
                         ),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .pb_2()
+                        .child(Input::new(&self.filter).cleanable(true)),
                 )
                 .child(header)
                 .child(
@@ -335,6 +360,17 @@ mod tests {
             .detach();
         });
         (page, events, cx)
+    }
+
+    #[gpui_kit::test]
+    fn typing_a_filter_hides_other_categories(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.filter
+                .update(cx, |input, cx| input.replace_all("ga", window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(page.read_with(cx, |page, _| page.shown()), ["Gas"]);
     }
 
     #[gpui_kit::test]

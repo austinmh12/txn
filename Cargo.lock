@@ -8883,6 +8883,7 @@ dependencies = [
  "chrono",
  "csv",
  "dotenvy",
+ "regex",
  "serde",
  "serde_json",
  "sqlx",

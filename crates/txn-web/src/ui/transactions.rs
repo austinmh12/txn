@@ -1,14 +1,19 @@
 //! Transactions page: filter bar, sortable table, edit and delete.
 
+use txn_core::bulk::{BulkEdited, DescriptionRename, UpdatedWithMatching, descriptions_renamed};
 use txn_core::{SortColumn, Transaction, TransactionView, messages};
 use yew::prelude::*;
 
 use super::widgets::{TransactionForm, category_select, transaction_cells};
-use super::{PageProps, confirm, on_input, on_select};
+use super::{PageProps, confirm, input_checked, on_input, on_select};
 use crate::state::api::ApiRequest;
 use crate::state::entry::{EntryAction, EntryState};
 use crate::state::format::date_input_value;
-use crate::state::transactions::{FilterAction, apply_filter, header_label};
+use crate::state::status::Status;
+use crate::state::transactions::{
+    FilterAction, RenameAction, apply_filter, apply_label, apply_rename, header_label, rename_note,
+    rename_request, save_with_matching_request,
+};
 
 /// The Transactions page.
 #[component]
@@ -16,6 +21,49 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
     let view = use_state(TransactionView::default);
     let editing = use_state(|| None::<EntryState>);
+    let apply_matching = use_state(|| false);
+    let renaming = use_state(|| None::<DescriptionRename>);
+    let on_rename_action = {
+        let renaming = renaming.clone();
+        Callback::from(move |action: RenameAction| {
+            if let Some(mut next) = (*renaming).clone() {
+                apply_rename(&mut next, action);
+                renaming.set(Some(next));
+            }
+        })
+    };
+    let toggle_rename = {
+        let renaming = renaming.clone();
+        Callback::from(move |_: MouseEvent| {
+            renaming.set(match *renaming {
+                Some(_) => None,
+                None => Some(DescriptionRename::default()),
+            });
+        })
+    };
+    let on_rename = {
+        let renaming = renaming.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let Some(rename) = (*renaming).clone() else {
+                return;
+            };
+            match rename_request(&rename, &ctx.data) {
+                Ok((request, question)) => {
+                    if !confirm(&question) {
+                        return;
+                    }
+                    let renaming = renaming.clone();
+                    ctx.submit(request, move |edited: BulkEdited| {
+                        renaming.set(None);
+                        descriptions_renamed(edited.changed, &rename.description)
+                    });
+                }
+                Err(message) => ctx.notify.emit(Status::error(&message)),
+            }
+        })
+    };
 
     let filter = {
         let view = view.clone();
@@ -37,17 +85,32 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
     };
     let on_save = {
         let editing = editing.clone();
+        let apply_matching = apply_matching.clone();
         let ctx = ctx.clone();
         Callback::from(move |()| {
             let Some(state) = (*editing).clone() else {
                 return;
             };
             let editing = editing.clone();
+            let with_matching = (*apply_matching)
+                .then(|| save_with_matching_request(&state, &ctx.data))
+                .flatten();
+            if let Some(request) = with_matching {
+                ctx.submit(request, move |saved: UpdatedWithMatching| {
+                    editing.set(None);
+                    messages::transactions_updated(&saved.transaction, saved.matching)
+                });
+                return;
+            }
             ctx.submit(state.save_request(), move |txn: Transaction| {
                 editing.set(None);
                 state.saved_message(&txn)
             });
         })
+    };
+    let on_apply_matching = {
+        let apply_matching = apply_matching.clone();
+        Callback::from(move |event: Event| apply_matching.set(input_checked(&event)))
     };
     let on_cancel = {
         let editing = editing.clone();
@@ -55,8 +118,12 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
     };
     let edit = |txn: &Transaction| {
         let editing = editing.clone();
+        let apply_matching = apply_matching.clone();
         let state = EntryState::editing(txn);
-        Callback::from(move |_: MouseEvent| editing.set(Some(state.clone())))
+        Callback::from(move |_: MouseEvent| {
+            apply_matching.set(false);
+            editing.set(Some(state.clone()));
+        })
     };
     let delete = |txn: &Transaction| {
         let ctx = ctx.clone();
@@ -97,7 +164,9 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
     html! {
         <div class="stack">
             <section class="panel filters">
-                <input type="search" placeholder="Search" value={f.text.clone()}
+                <input type="search" placeholder="Search (regex)" value={f.text.clone()}
+                    class={classes!((!f.text_is_pattern()).then_some("invalid"))}
+                    title="Regular expressions work, e.g. ^amazon; invalid patterns match the text as typed"
                     oninput={on_input(&filter, FilterAction::Text)} />
                 { category_select(&ctx.data.categories, f.category_id, "All categories",
                     on_select(&filter, FilterAction::Category)) }
@@ -110,11 +179,45 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
                 <label>{ "To " }<input type="date" value={date_value(f.date_to)}
                     oninput={on_input(&filter, FilterAction::DateTo)} /></label>
                 <button onclick={filter.reform(|_: MouseEvent| FilterAction::Clear)}>{ "Clear" }</button>
+                <button onclick={toggle_rename}>{ "Rename descriptions…" }</button>
                 <span class="count">{ format!("{count} shown") }</span>
             </section>
+            if let Some(rename) = &*renaming {
+                <form class="panel rename-panel" onsubmit={on_rename}>
+                    <h2>{ "Rename Descriptions" }</h2>
+                    <div class="rename-row">
+                        <label>
+                            <span>{ "Pattern (regular expression)" }</span>
+                            <input type="text" placeholder="e.g. Amazon.*" value={rename.pattern.clone()}
+                                oninput={on_input(&on_rename_action, RenameAction::Pattern)} />
+                        </label>
+                        <label>
+                            <span>{ "New description" }</span>
+                            <input type="text" placeholder="e.g. Amazon" value={rename.description.clone()}
+                                oninput={on_input(&on_rename_action, RenameAction::Description)} />
+                        </label>
+                        <button type="submit" class="primary">{ "Change descriptions" }</button>
+                    </div>
+                    { match rename_note(rename, &ctx.data) {
+                        None => html! { <p class="note">{ "The whole description must match, ignoring case." }</p> },
+                        Some(Ok(text)) => html! { <p class="note">{ text }</p> },
+                        Some(Err(text)) => html! { <p class="note error">{ text }</p> },
+                    } }
+                </form>
+            }
             if let Some(state) = &*editing {
                 <TransactionForm ctx={ctx.clone()} state={state.clone()} {on_action} {on_save}
                     on_cancel={Some(on_cancel)} id_prefix="edit" />
+                if let Some(label) = apply_label(state, &ctx.data) {
+                    <label class="panel apply-matching">
+                        <input type="checkbox" checked={*apply_matching}
+                            onchange={on_apply_matching} />
+                        <span>
+                            { label }
+                            <small>{ "Copies changes to description, category, From and To." }</small>
+                        </span>
+                    </label>
+                }
             }
             <section class="panel">
                 <table class="sheet">

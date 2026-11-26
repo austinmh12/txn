@@ -3,20 +3,22 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Window, div, px,
 };
-use txn_core::messages::confirm_delete_transaction;
+use txn_core::bulk::{self, BulkEdit, DescriptionRename};
+use txn_core::messages::{capitalise, confirm_delete_transaction};
 use txn_core::{
-    AccountId, CategoryId, EntryForm, Snapshot, SortColumn, Transaction, TransactionFilter,
-    TransactionId, TransactionView,
+    AccountId, CategoryId, EntryForm, Snapshot, SortColumn, Transaction, TransactionDraft,
+    TransactionFilter, TransactionId, TransactionView,
 };
 
 use crate::command::Command;
@@ -43,6 +45,15 @@ pub struct TransactionsPage {
     date_to: Entity<DatePickerState>,
     edit_form: Entity<TransactionForm>,
     editing: Option<TransactionId>,
+    /// Whether saving the edit also copies it to transactions with the same
+    /// description.
+    apply_to_matching: bool,
+    /// Pattern and new description of the rename dialog.
+    rename: DescriptionRename,
+    rename_pattern: Entity<InputState>,
+    rename_description: Entity<InputState>,
+    /// Whether the rename dialog is open.
+    renaming: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -53,8 +64,12 @@ impl TransactionsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let table = Self::new_table(window, cx);
         let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search description, category, account, amount")
+            InputState::new(window, cx)
+                .placeholder("Search (regex): description, category, account, amount")
         });
+        let rename_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon.*"));
+        let rename_description =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon"));
         let category = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
         let account = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
         let date_from =
@@ -62,7 +77,9 @@ impl TransactionsPage {
         let date_to = cx.new(|cx| DatePickerState::new(window, cx).date_format(PICKER_DATE_FORMAT));
         let edit_form = cx.new(|cx| TransactionForm::new(crate::dates::today(), window, cx));
 
-        let subscriptions = vec![
+        let mut subscriptions =
+            Self::rename_subscriptions(&rename_pattern, &rename_description, window, cx);
+        subscriptions.extend([
             cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.view.filter.text = input.read(cx).value().to_string();
@@ -108,15 +125,14 @@ impl TransactionsPage {
             cx.subscribe(&edit_form, |this, _, event: &FormEvent, cx| match event {
                 FormEvent::Submit(draft) => {
                     if let Some(id) = this.editing {
-                        cx.emit(PageEvent::Run(Command::UpdateTransaction(
-                            id,
-                            draft.clone(),
-                        )));
+                        cx.emit(PageEvent::Run(this.update_command(id, draft.clone())));
                     }
                 }
                 FormEvent::Invalid(message) => cx.emit(PageEvent::Error(message.clone())),
+                // The edit form never repeats.
+                FormEvent::SubmitMany(_) => {}
             }),
-        ];
+        ]);
 
         Self {
             data: Rc::default(),
@@ -129,8 +145,40 @@ impl TransactionsPage {
             date_to,
             edit_form,
             editing: None,
+            apply_to_matching: false,
+            rename: DescriptionRename::default(),
+            rename_pattern,
+            rename_description,
+            renaming: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Keeps the rename dialog's pattern and description in step with its inputs.
+    fn rename_subscriptions(
+        pattern: &Entity<InputState>,
+        description: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe_in(pattern, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.rename.pattern = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(
+                description,
+                window,
+                |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.rename.description = input.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                },
+            ),
+        ]
     }
 
     /// The transactions table, wired to sort on header clicks and to
@@ -191,12 +239,93 @@ impl TransactionsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Command::UpdateTransaction(id, _) = command
-            && self.editing == Some(*id)
-        {
+        let updated = match command {
+            Command::UpdateTransaction(id, _)
+            | Command::UpdateTransactionWithMatching { id, .. } => Some(*id),
+            _ => None,
+        };
+        if updated.is_some() && self.editing == updated {
             self.editing = None;
             window.close_dialog(cx);
         }
+        if matches!(command, Command::RenameDescriptions { .. }) && self.renaming {
+            self.renaming = false;
+            window.close_dialog(cx);
+        }
+    }
+
+    /// Opens the dialog that renames every description matching a pattern.
+    pub fn open_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = true;
+        let pattern = self.rename_pattern.clone();
+        let description = self.rename_description.clone();
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let state = page.upgrade().map(|entity| {
+                let page = entity.read(cx);
+                let preview = if page.rename.pattern.trim().is_empty() {
+                    None
+                } else {
+                    Some(
+                        page.rename
+                            .preview(&page.data.transactions)
+                            .map_err(|e| capitalise(&e.to_string())),
+                    )
+                };
+                let plan = page.rename.plan(&page.data.transactions).ok();
+                (preview, plan.map(|p| p.ids.len()))
+            });
+            let (preview, count) = state.unwrap_or((None, None));
+            let note = match preview {
+                None => div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("The whole description must match, ignoring case."),
+                Some(Ok(preview)) => div().text_xs().child(preview.note()),
+                Some(Err(problem)) => div().text_xs().text_color(cx.theme().danger).child(problem),
+            };
+            let label = count.map_or_else(
+                || "Change descriptions".to_owned(),
+                |n| format!("Change {}", txn_core::messages::plural(n, "description")),
+            );
+            let on_save = page.clone();
+            let on_close = page.clone();
+            dialog
+                .title("Rename Descriptions")
+                .w(px(440.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(field("Pattern (regular expression)", Input::new(&pattern)))
+                        .child(field("New description", Input::new(&description)))
+                        .child(note)
+                        .child(
+                            Button::new("rename-descriptions")
+                                .primary()
+                                .label(label)
+                                .disabled(count.is_none())
+                                .on_click(move |_, _, cx| {
+                                    let _ = on_save.update(cx, Self::submit_rename);
+                                }),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = on_close.update(cx, |page, _| page.renaming = false);
+                })
+        });
+    }
+
+    /// Asks the app to rename the matching descriptions, or reports why it
+    /// can't.
+    pub fn submit_rename(&mut self, cx: &mut Context<Self>) {
+        let event = match self.rename.plan(&self.data.transactions) {
+            Ok(bulk) => PageEvent::Run(Command::RenameDescriptions {
+                rename: self.rename.clone(),
+                bulk: Box::new(bulk),
+            }),
+            Err(error) => PageEvent::Error(capitalise(&error.to_string())),
+        };
+        cx.emit(event);
     }
 
     /// Handles a header click on column `col_ix`.
@@ -207,6 +336,42 @@ impl TransactionsPage {
         }
     }
 
+    /// The "Also apply to N other transactions…" label for the transaction
+    /// being edited; `None` when no other transaction matches.
+    pub fn apply_label(&self) -> Option<String> {
+        let txn = self.editing_transaction()?;
+        bulk::apply_label(&self.data.transactions, txn)
+    }
+
+    /// Ticks or unticks "apply to matching" for the open edit.
+    pub fn set_apply_to_matching(&mut self, apply: bool, cx: &mut Context<Self>) {
+        self.apply_to_matching = apply;
+        cx.notify();
+    }
+
+    fn editing_transaction(&self) -> Option<&Transaction> {
+        let id = self.editing?;
+        self.data.transactions.iter().find(|t| t.id == id)
+    }
+
+    /// The command saving `draft` over transaction `id`: also copying the
+    /// changes to matching transactions when that is ticked and something
+    /// copyable changed.
+    fn update_command(&self, id: TransactionId, draft: TransactionDraft) -> Command {
+        let bulk = self
+            .editing_transaction()
+            .filter(|_| self.apply_to_matching)
+            .and_then(|original| BulkEdit::plan(original, &draft, &self.data.transactions));
+        match bulk {
+            Some(bulk) => Command::UpdateTransactionWithMatching {
+                id,
+                draft,
+                bulk: Box::new(bulk),
+            },
+            None => Command::UpdateTransaction(id, draft),
+        }
+    }
+
     /// Opens the edit dialog for a transaction.
     pub fn edit(&mut self, id: TransactionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(txn) = self.data.transactions.iter().find(|t| t.id == id) else {
@@ -214,16 +379,47 @@ impl TransactionsPage {
         };
         let form = EntryForm::from_transaction(txn);
         self.editing = Some(id);
+        self.apply_to_matching = false;
         self.edit_form
             .update(cx, |edit, cx| edit.load(form, window, cx));
         let edit_form = self.edit_form.clone();
         let page = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let option = page.upgrade().and_then(|entity| {
+                let page = entity.read(cx);
+                page.apply_label()
+                    .map(|label| (label, page.apply_to_matching, entity.downgrade()))
+            });
             let page = page.clone();
             dialog
                 .title("Edit Transaction")
                 .w(px(380.))
                 .child(edit_form.clone())
+                .children(option.map(|(label, ticked, page)| {
+                    v_flex()
+                        .gap_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            Checkbox::new("apply-to-matching")
+                                .checked(ticked)
+                                .label(label)
+                                .on_click(move |checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    let _ = page.update(cx, |page, cx| {
+                                        page.set_apply_to_matching(checked, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .pl_6()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Copies changes to description, category, From and To."),
+                        )
+                }))
                 .on_close(move |_, _, cx| {
                     let _ = page.update(cx, |page, _| page.editing = None);
                 })
@@ -348,7 +544,17 @@ impl Render for TransactionsPage {
                 Button::new("clear-filters")
                     .label("Clear filters")
                     .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx))),
+            )
+            .child(
+                Button::new("open-rename")
+                    .label("Rename descriptions…")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_rename(window, cx))),
             );
+        let search_note = if self.view.filter.text_is_pattern() {
+            "Search accepts regular expressions, e.g. ^amazon. Click a column header to sort; click again to reverse."
+        } else {
+            "The search is not a valid regular expression, so it matches the text as typed."
+        };
         v_flex().size_full().gap_2().p_3().child(filters).child(
             panel(format!("Transactions ({shown} of {total})"), cx)
                 .flex_1()
@@ -365,7 +571,7 @@ impl Render for TransactionsPage {
                         .py_1()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("Click a column header to sort; click again to reverse."),
+                        .child(search_note),
                 ),
         )
     }
@@ -484,6 +690,167 @@ mod tests {
             [PageEvent::Run(Command::UpdateTransaction(TransactionId(2), draft))]
                 if draft.amount == Money::from_cents(1_000) && draft.to_account == "Wegmans"
         ));
+    }
+
+    /// Edits transaction 3 (a second "Nat Grid" bill) with its To account
+    /// changed to "National Grid", with "apply to matching" set to `ticked`.
+    fn save_grid_edit(page: &Entity<TransactionsPage>, cx: &mut VisualTestContext, ticked: bool) {
+        page.update_in(cx, |page, window, cx| {
+            let mut data = (*data()).clone();
+            let mut twin = data.transactions[0].clone();
+            twin.id = TransactionId(3);
+            data.transactions.push(twin);
+            for txn in &mut data.transactions {
+                if txn.to.name == "Nat Grid" {
+                    txn.memo = "NGRID36 BILL PAYMENT".into();
+                }
+            }
+            page.set_data(Rc::new(data), window, cx);
+            page.edit(TransactionId(1), window, cx);
+            page.set_apply_to_matching(ticked, cx);
+            let mut form = EntryForm::from_transaction(&page.data.transactions[0]);
+            form.to_account = "National Grid".into();
+            page.edit_form.update(cx, |edit, cx| {
+                edit.load(form, window, cx);
+                edit.submit(window, cx);
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn edit_offers_to_apply_to_matching_transactions(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        save_grid_edit(&page, cx, false);
+        page.update_in(cx, |page, window, cx| {
+            page.edit(TransactionId(1), window, cx);
+        });
+        let label = page.read_with(cx, |page, _| page.apply_label());
+        assert_eq!(
+            label,
+            Some("Also apply to 1 other transaction with this description".into())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn no_offer_without_matching_transactions(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.edit(TransactionId(2), window, cx);
+        });
+        assert_eq!(page.read_with(cx, |page, _| page.apply_label()), None);
+    }
+
+    #[gpui_kit::test]
+    fn unticked_save_updates_one_transaction(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        save_grid_edit(&page, cx, false);
+        assert!(matches!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::UpdateTransaction(
+                TransactionId(1),
+                _
+            ))]
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn ticked_save_copies_the_change_to_matches(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        save_grid_edit(&page, cx, true);
+        let bulk = events.borrow().iter().find_map(|event| match event {
+            PageEvent::Run(Command::UpdateTransactionWithMatching { bulk, .. }) => {
+                Some((**bulk).clone())
+            }
+            _ => None,
+        });
+        assert_eq!(
+            bulk,
+            Some(BulkEdit {
+                ids: vec![TransactionId(3)],
+                to_account: Some("National Grid".into()),
+                ..BulkEdit::default()
+            })
+        );
+    }
+
+    #[gpui_kit::test]
+    fn opening_another_edit_unticks_apply_to_matching(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.set_apply_to_matching(true, cx);
+            page.edit(TransactionId(2), window, cx);
+        });
+        assert!(!page.read_with(cx, |page, _| page.apply_to_matching));
+    }
+
+    mod rename_descriptions {
+        use super::*;
+
+        fn typed(
+            page: &Entity<TransactionsPage>,
+            cx: &mut VisualTestContext,
+            pattern: &str,
+            description: &str,
+        ) {
+            let (pattern, description) = (pattern.to_owned(), description.to_owned());
+            page.update_in(cx, |page, window, cx| {
+                page.open_rename(window, cx);
+                page.rename_pattern
+                    .update(cx, |input, cx| input.replace_all(pattern, window, cx));
+                page.rename_description
+                    .update(cx, |input, cx| input.replace_all(description, window, cx));
+            });
+            cx.run_until_parked();
+        }
+
+        #[gpui_kit::test]
+        fn typing_fills_the_rename(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            typed(&page, cx, "x.*", "Something");
+            assert_eq!(
+                page.read_with(cx, |page, _| page.rename.clone()),
+                DescriptionRename {
+                    pattern: "x.*".into(),
+                    description: "Something".into()
+                }
+            );
+        }
+
+        #[gpui_kit::test]
+        fn submit_emits_the_rename_for_every_match(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            typed(&page, cx, ".*", "Renamed");
+            page.update_in(cx, |page, _, cx| page.submit_rename(cx));
+            cx.run_until_parked();
+            assert!(matches!(
+                events.borrow().as_slice(),
+                [PageEvent::Run(Command::RenameDescriptions { bulk, .. })] if bulk.ids.len() == 2
+            ));
+        }
+
+        #[gpui_kit::test]
+        fn bad_pattern_is_reported(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            typed(&page, cx, "(", "Renamed");
+            page.update_in(cx, |page, _, cx| page.submit_rename(cx));
+            cx.run_until_parked();
+            assert!(matches!(
+                events.borrow().as_slice(),
+                [PageEvent::Error(message)] if message.starts_with("The pattern is not valid")
+            ));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn regex_search_narrows_the_rows(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.search
+                .update(cx, |input, cx| input.replace_all("^weg", window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(page.read_with(cx, super::TransactionsPage::row_count), 1);
     }
 
     #[gpui_kit::test]

@@ -1,10 +1,10 @@
 //! Categories page: list, add, rename and delete categories.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::{Category, Snapshot, StoreError, messages};
+use txn_core::{Category, Snapshot, StoreError, filter_by_name, messages};
 
 use crate::command::Command;
-use crate::pages::move_selection;
+use crate::pages::{ListFilter, move_selection};
 use crate::prompt::{NamePrompt, PromptKey};
 use crate::reaction::{Confirm, Reaction};
 use crate::text::is_plain;
@@ -16,11 +16,18 @@ pub struct CategoriesPage {
     pub selected: usize,
     /// Open add/rename prompt.
     pub prompt: Option<NamePrompt<Category>>,
+    /// Name filter (`/`).
+    pub filter: ListFilter,
 }
 
 impl CategoriesPage {
-    /// Handles a key: arrows move, `n` adds, `r`/Enter renames, `d`/Delete
-    /// deletes. "Other" cannot be renamed or deleted.
+    /// The categories the filter lets through, alphabetical.
+    pub fn rows<'a>(&self, data: &'a Snapshot) -> Vec<&'a Category> {
+        filter_by_name(&data.categories, &self.filter.text)
+    }
+
+    /// Handles a key: arrows move, `/` filters, `n` adds, `r`/Enter renames,
+    /// `d`/Delete deletes. "Other" cannot be renamed or deleted.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
         if let Some(prompt) = &mut self.prompt {
             return match prompt.handle_key(key) {
@@ -39,13 +46,18 @@ impl CategoriesPage {
                 },
             };
         }
-        if move_selection(&mut self.selected, data.categories.len(), key) {
+        if self.filter.handle_key(key) {
+            self.clamp(data);
+            return Reaction::Handled;
+        }
+        let rows = self.rows(data);
+        if move_selection(&mut self.selected, rows.len(), key) {
             return Reaction::Handled;
         }
         if !is_plain(key) {
             return Reaction::Ignored;
         }
-        let selected = data.categories.get(self.selected);
+        let selected = rows.get(self.selected).copied();
         match key.code {
             KeyCode::Char('n' | 'a') => self.prompt = Some(NamePrompt::add()),
             KeyCode::Char('r' | 'e') | KeyCode::Enter => match selected {
@@ -75,8 +87,9 @@ impl CategoriesPage {
         Reaction::Handled
     }
 
-    /// Keeps the selection inside a list of `len` rows.
-    pub fn clamp(&mut self, len: usize) {
+    /// Keeps the selection inside the filtered list.
+    pub fn clamp(&mut self, data: &Snapshot) {
+        let len = self.rows(data).len();
         self.selected = self.selected.min(len.saturating_sub(1));
     }
 }
@@ -95,7 +108,57 @@ mod tests {
     fn on_other() -> CategoriesPage {
         CategoriesPage {
             selected: 1,
-            prompt: None,
+            ..CategoriesPage::default()
+        }
+    }
+
+    mod filtering {
+        use super::*;
+
+        fn filtered(text: &str) -> CategoriesPage {
+            let mut page = CategoriesPage::default();
+            page.handle_key(&ch('/'), &data());
+            for c in text.chars() {
+                page.handle_key(&ch(c), &data());
+            }
+            page
+        }
+
+        fn names(page: &CategoriesPage) -> Vec<String> {
+            page.rows(&data()).iter().map(|c| c.name.clone()).collect()
+        }
+
+        #[test]
+        fn typing_filters_the_list() {
+            assert_eq!(names(&filtered("sub")), ["Subscription"]);
+        }
+
+        #[test]
+        fn q_while_filtering_is_typed() {
+            assert_eq!(filtered("q").filter.text, "q");
+        }
+
+        #[test]
+        fn rename_uses_the_filtered_row() {
+            let mut page = filtered("sub");
+            page.handle_key(&key(KeyCode::Enter), &data());
+            page.handle_key(&ch('r'), &data());
+            assert_eq!(
+                page.prompt.and_then(|p| p.target).map(|c| c.name),
+                Some("Subscription".into())
+            );
+        }
+
+        #[test]
+        fn filtering_keeps_the_selection_in_range() {
+            let mut page = CategoriesPage {
+                selected: 2,
+                ..CategoriesPage::default()
+            };
+            page.handle_key(&ch('/'), &data());
+            page.handle_key(&ch('s'), &data());
+            page.handle_key(&ch('u'), &data());
+            assert_eq!(page.selected, 0);
         }
     }
 

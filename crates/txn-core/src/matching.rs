@@ -39,6 +39,24 @@ pub fn find_by_name<'a, T: Named>(items: &'a [T], input: &str) -> Option<&'a T> 
     items.iter().find(|item| names_match(item.name(), input))
 }
 
+/// The items whose name contains `text`, ignoring case, in their original
+/// order; blank text keeps everything. Used by list filter boxes.
+///
+/// ```
+/// # use txn_core::{Account, AccountId, filter_by_name};
+/// let account = |id, name: &str| Account { id: AccountId(id), name: name.into(), tracked: true };
+/// let accounts = [account(1, "Chase Card"), account(2, "Ally Savings")];
+/// assert_eq!(filter_by_name(&accounts, "card").len(), 1);
+/// ```
+#[must_use]
+pub fn filter_by_name<'a, T: Named>(items: &'a [T], text: &str) -> Vec<&'a T> {
+    let needle = text.trim().to_lowercase();
+    items
+        .iter()
+        .filter(|item| item.name().to_lowercase().contains(&needle))
+        .collect()
+}
+
 /// Returns up to `limit` items matching `input` for an autocomplete list.
 ///
 /// Names starting with `input` come first, then names containing it
@@ -172,6 +190,25 @@ mod tests {
         fn returns_nothing_when_no_name_contains_input() {
             let accounts = accounts();
             assert_eq!(suggest(&accounts, "fidelity", 10).len(), 0);
+        }
+    }
+
+    mod filter_by_name {
+        use super::*;
+
+        #[test]
+        fn keeps_names_containing_the_text_in_order() {
+            let accounts = accounts();
+            assert_eq!(
+                names(&filter_by_name(&accounts, " CHECKING ")),
+                ["Empower Checking", "Chase Checking", "Capital One Checking"]
+            );
+        }
+
+        #[test]
+        fn blank_text_keeps_everything() {
+            let accounts = accounts();
+            assert_eq!(filter_by_name(&accounts, "").len(), 5);
         }
     }
 

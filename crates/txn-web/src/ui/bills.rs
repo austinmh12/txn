@@ -1,18 +1,29 @@
 //! Bills page: bill table plus a New/Edit form panel.
 
-use txn_core::{Account, Bill, messages};
+use txn_core::{Account, Bill, BillColumn, BillView, messages};
 use yew::prelude::*;
 
 use super::widgets::{account_input, amount_cell, category_input, save_hint};
 use super::{PageProps, confirm, on_input};
 use crate::state::api::ApiRequest;
-use crate::state::bills::{BillAction, BillEditor};
+use crate::state::bills::{BillAction, BillEditor, bill_header};
 
 /// The Bills page.
 #[component]
 pub fn BillsPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
     let editor = use_state(BillEditor::default);
+    let view = use_state(BillView::default);
+    let header = |column: BillColumn| {
+        let label = bill_header(*view, column);
+        let view = view.clone();
+        let onclick = Callback::from(move |_: MouseEvent| {
+            let mut next = *view;
+            next.toggle_sort(column);
+            view.set(next);
+        });
+        html! { <th class="sortable" {onclick}>{ label }</th> }
+    };
 
     let send = {
         let editor = editor.clone();
@@ -71,10 +82,10 @@ pub fn BillsPage(props: &PageProps) -> Html {
                 <h2>{ "Bills" }</h2>
                 <table class="sheet">
                     <tr>
-                        <th>{ "Memo" }</th><th>{ "Amount" }</th><th>{ "Category" }</th>
-                        <th>{ "From" }</th><th>{ "To" }</th><th></th>
+                        { for BillColumn::ALL.into_iter().map(header) }
+                        <th></th>
                     </tr>
-                    { for ctx.data.bills.iter().map(|bill| html! {
+                    { for view.apply(&ctx.data.bills).into_iter().map(|bill| html! {
                         <tr class={classes!((editor.editing == Some(bill.id)).then_some("selected"))}>
                             <td>{ bill.memo.clone() }</td>
                             { amount_cell(bill.amount) }

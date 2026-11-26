@@ -2,7 +2,8 @@
 //! missing accounts.
 
 use txn_core::Snapshot;
-use txn_core::import::{Answer, ImportError, ImportSession, parse_csv};
+use txn_core::bulk::{DescriptionRename, rows_renamed};
+use txn_core::import::{Answer, ImportError, ImportSession, RowForm, parse_csv};
 
 use super::api::ApiRequest;
 use super::error::UiError;
@@ -36,6 +37,37 @@ pub enum ImportAction {
     SkipAll,
     /// The import was saved.
     Imported,
+    /// Start editing row `index`.
+    EditRow(usize),
+    /// A field of the row being edited changed.
+    RowField(RowField, String),
+    /// Save the row being edited.
+    SaveRow,
+    /// Stop editing without saving.
+    CancelRow,
+    /// Show or hide the description rename panel.
+    ToggleRename,
+    /// New rename pattern text.
+    RenamePattern(String),
+    /// New rename description text.
+    RenameDescription(String),
+}
+
+/// A field of the row editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowField {
+    /// Date text.
+    Date,
+    /// Description.
+    Memo,
+    /// Signed amount.
+    Amount,
+    /// Category.
+    Category,
+    /// From account.
+    From,
+    /// To account.
+    To,
 }
 
 /// Import page state.
@@ -51,6 +83,10 @@ pub struct ImportState {
     pub default_account: String,
     /// Account typed for the current question.
     pub answer: String,
+    /// The row being edited and its values as typed.
+    pub editing_row: Option<(usize, RowForm)>,
+    /// The open description rename panel's pattern and new description.
+    pub renaming: Option<DescriptionRename>,
 }
 
 impl ImportState {
@@ -64,6 +100,7 @@ impl ImportState {
             ImportAction::Loaded { name, text } => {
                 self.file_name = Some(name);
                 self.answer.clear();
+                self.editing_row = None;
                 match parse_csv(&text) {
                     Ok(rows) => {
                         let mut session = ImportSession::new(rows);
@@ -103,9 +140,89 @@ impl ImportState {
                 self.session = None;
                 self.file_name = None;
                 self.problems.clear();
+                self.editing_row = None;
+            }
+            ImportAction::EditRow(index) => {
+                self.editing_row = self
+                    .session
+                    .as_ref()
+                    .filter(|s| index < s.rows().len())
+                    .map(|s| (index, s.row_form(index)));
+            }
+            ImportAction::RowField(field, text) => {
+                if let Some((_, form)) = &mut self.editing_row {
+                    let slot = match field {
+                        RowField::Date => &mut form.date,
+                        RowField::Memo => &mut form.memo,
+                        RowField::Amount => &mut form.amount,
+                        RowField::Category => &mut form.category,
+                        RowField::From => &mut form.from,
+                        RowField::To => &mut form.to,
+                    };
+                    *slot = text;
+                }
+            }
+            ImportAction::SaveRow => {
+                if let (Some((index, form)), Some(session)) = (&self.editing_row, &mut self.session)
+                {
+                    session.edit_row(*index, form).map_err(|e| e.to_string())?;
+                    self.editing_row = None;
+                    self.problems.clear();
+                }
+            }
+            ImportAction::CancelRow => self.editing_row = None,
+            ImportAction::ToggleRename => {
+                self.renaming = match self.renaming {
+                    Some(_) => None,
+                    None => Some(DescriptionRename::default()),
+                };
+            }
+            ImportAction::RenamePattern(text) => {
+                if let Some(rename) = &mut self.renaming {
+                    rename.pattern = text;
+                }
+            }
+            ImportAction::RenameDescription(text) => {
+                if let Some(rename) = &mut self.renaming {
+                    rename.description = text;
+                }
             }
         }
         Ok(())
+    }
+
+    /// What the rename panel's pattern matches among the rows (`Ok`) or why
+    /// it can't run (`Err`); `None` until a pattern is typed.
+    pub fn rename_note(&self) -> Option<Result<String, String>> {
+        let rename = self.renaming.as_ref()?;
+        let session = self.session.as_ref()?;
+        if rename.pattern.trim().is_empty() {
+            return None;
+        }
+        Some(
+            session
+                .rename_preview(rename)
+                .map(|preview| preview.note_for("row"))
+                .map_err(|error| capitalise(&error.to_string())),
+        )
+    }
+
+    /// Gives every row matching the rename panel's pattern its new
+    /// description and closes the panel.
+    ///
+    /// # Errors
+    ///
+    /// Why the rename can't run, for the status line; nothing changes.
+    pub fn rename_rows(&mut self) -> Result<String, String> {
+        let (Some(rename), Some(session)) = (&self.renaming, &mut self.session) else {
+            return Err("Choose a CSV file first".to_owned());
+        };
+        let changed = session
+            .rename_memos(rename)
+            .map_err(|error| capitalise(&error.to_string()))?;
+        let message = rows_renamed(changed, &rename.description);
+        self.renaming = None;
+        Ok(message)
     }
 
     fn answer_current(&mut self, answer: Answer) -> Result<(), String> {

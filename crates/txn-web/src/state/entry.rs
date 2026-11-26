@@ -2,7 +2,10 @@
 //! Transactions page).
 
 use chrono::NaiveDate;
-use txn_core::{Bill, EntryForm, Transaction, TransactionId, messages, parse_date};
+use txn_core::schedule::Interval;
+use txn_core::{
+    BalanceCheck, Bill, EntryForm, EntrySave, Transaction, TransactionId, messages, parse_date,
+};
 
 use super::api::ApiRequest;
 use super::error::UiError;
@@ -25,6 +28,46 @@ pub enum EntryAction {
     From(String),
     /// New To account text.
     To(String),
+    /// New Repeat `<select>` value: blank (never), "Day", "Week", "Month" or "Year".
+    Repeat(String),
+    /// New repeat period text.
+    Every(String),
+    /// New repeat end `<input type="date">` value; blank for the end of the year.
+    Until(String),
+}
+
+/// What saving a new entry sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntrySubmit {
+    /// One transaction: answered with the saved `Transaction`.
+    One(ApiRequest),
+    /// A repeating entry: answered with `CreatedResponse`.
+    Repeating {
+        /// The batch request.
+        request: ApiRequest,
+        /// Status message once saved.
+        message: String,
+    },
+}
+
+/// A change to the Entry page's balance check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckAction {
+    /// New account text.
+    Account(String),
+    /// New amount text.
+    Amount(String),
+    /// The amount lost focus: round to two decimals.
+    RoundAmount,
+}
+
+/// Applies a balance check change.
+pub fn apply_check(check: &mut BalanceCheck, action: CheckAction) {
+    match action {
+        CheckAction::Account(name) => check.account = name,
+        CheckAction::Amount(amount) => check.amount = amount,
+        CheckAction::RoundAmount => check.round_amount(),
+    }
 }
 
 /// The transaction form and whether it creates or edits a transaction.
@@ -79,6 +122,26 @@ impl EntryState {
             EntryAction::Category(name) => form.category = name,
             EntryAction::From(name) => form.from_account = name,
             EntryAction::To(name) => form.to_account = name,
+            EntryAction::Repeat(value) => form.repeat = Interval::from_label(&value),
+            EntryAction::Every(text) => form.repeat_every = text,
+            EntryAction::Until(value) => form.repeat_until = value,
+        }
+    }
+
+    /// The request saving a new entry: one transaction, or one per repeat
+    /// date as a batch.
+    ///
+    /// # Errors
+    ///
+    /// [`UiError::Form`] if the form or its repeat options are invalid,
+    /// [`UiError::Api`] if the request cannot be encoded.
+    pub fn submit_request(&self) -> Result<EntrySubmit, UiError> {
+        match self.form.to_save()? {
+            EntrySave::One(draft) => Ok(EntrySubmit::One(ApiRequest::create_transaction(&draft)?)),
+            EntrySave::Repeating(drafts) => Ok(EntrySubmit::Repeating {
+                request: ApiRequest::create_transactions(&drafts)?,
+                message: messages::transactions_created(&drafts),
+            }),
         }
     }
 

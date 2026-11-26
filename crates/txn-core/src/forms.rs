@@ -5,11 +5,14 @@
 
 use chrono::NaiveDate;
 
+use crate::balances::balance_on;
+use crate::dates::{format_date, parse_date};
 use crate::matching::find_by_name;
 use crate::model::{
     Account, Bill, BillDraft, BillId, Transaction, TransactionDraft, ValidationError,
 };
 use crate::money::{Money, ParseMoneyError};
+use crate::schedule::{Interval, Schedule, ScheduleError, dates_note};
 
 /// Why a form could not be turned into a draft.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -20,6 +23,9 @@ pub enum FormError {
     /// The values break a domain rule.
     #[error(transparent)]
     Validation(#[from] ValidationError),
+    /// The repeat options are not usable.
+    #[error(transparent)]
+    Schedule(#[from] ScheduleError),
 }
 
 /// A field of the entry or bill form, used to report what is still missing.
@@ -96,7 +102,22 @@ pub struct EntryForm {
     pub from_account: String,
     /// Destination account name as typed.
     pub to_account: String,
+    /// How the transaction repeats; `None` saves it once.
+    pub repeat: Option<Interval>,
+    /// Repeat period as typed: how many intervals apart occurrences are.
+    pub repeat_every: String,
+    /// Last repeat date as typed; blank means the end of the date's year.
+    pub repeat_until: String,
     applied_bill: Option<BillId>,
+}
+
+/// What saving the entry form creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntrySave {
+    /// One transaction.
+    One(TransactionDraft),
+    /// One transaction per repeat date, in date order.
+    Repeating(Vec<TransactionDraft>),
 }
 
 impl EntryForm {
@@ -110,6 +131,9 @@ impl EntryForm {
             category: String::new(),
             from_account: String::new(),
             to_account: String::new(),
+            repeat: None,
+            repeat_every: "1".to_owned(),
+            repeat_until: String::new(),
             applied_bill: None,
         }
     }
@@ -124,7 +148,7 @@ impl EntryForm {
             category: txn.category.name.clone(),
             from_account: txn.from.name.clone(),
             to_account: txn.to.name.clone(),
-            applied_bill: None,
+            ..Self::new(txn.date)
         }
     }
 
@@ -226,6 +250,164 @@ impl EntryForm {
         };
         draft.validate()?;
         Ok(draft)
+    }
+
+    /// The repeat options, or `None` when the transaction is saved once.
+    ///
+    /// # Errors
+    ///
+    /// [`ScheduleError::BadPeriod`] or [`ScheduleError::BadEndDate`] for
+    /// unreadable text.
+    pub fn schedule(&self) -> Result<Option<Schedule>, ScheduleError> {
+        let Some(interval) = self.repeat else {
+            return Ok(None);
+        };
+        let every = self
+            .repeat_every
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(ScheduleError::BadPeriod)?;
+        let until = match self.repeat_until.trim() {
+            "" => None,
+            text => {
+                Some(parse_date(text).ok_or_else(|| ScheduleError::BadEndDate(text.to_owned()))?)
+            }
+        };
+        Ok(Some(Schedule {
+            every,
+            interval,
+            until,
+        }))
+    }
+
+    /// The dates the form saves on: just [`EntryForm::date`] unless it repeats.
+    ///
+    /// # Errors
+    ///
+    /// The [`ScheduleError`] of unusable repeat options.
+    pub fn dates(&self) -> Result<Vec<NaiveDate>, ScheduleError> {
+        match self.schedule()? {
+            Some(schedule) => schedule.dates(self.date),
+            None => Ok(vec![self.date]),
+        }
+    }
+
+    /// Note shown under the repeat options, e.g. `Saves 6 transactions:
+    /// 11/25/2026 to 12/30/2026`, or why they can't be used; `None` when the
+    /// transaction doesn't repeat.
+    #[must_use]
+    pub fn repeat_note(&self) -> Option<Result<String, String>> {
+        self.repeat?;
+        Some(
+            self.dates()
+                .map(|dates| dates_note(&dates))
+                .map_err(|e| crate::messages::capitalise(&e.to_string())),
+        )
+    }
+
+    /// Builds what Save creates: one draft, or one per repeat date.
+    ///
+    /// # Errors
+    ///
+    /// As [`EntryForm::to_draft`], plus [`FormError::Schedule`] for unusable
+    /// repeat options.
+    pub fn to_save(&self) -> Result<EntrySave, FormError> {
+        let draft = self.to_draft()?;
+        if self.repeat.is_none() {
+            return Ok(EntrySave::One(draft));
+        }
+        let dates = self.dates()?;
+        if let [date] = dates.as_slice() {
+            return Ok(EntrySave::One(TransactionDraft {
+                date: *date,
+                ..draft
+            }));
+        }
+        Ok(EntrySave::Repeating(
+            dates
+                .into_iter()
+                .map(|date| TransactionDraft {
+                    date,
+                    ..draft.clone()
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// The Entry page's balance check: an account and the amount the user
+/// expects it to hold, e.g. from a bank statement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BalanceCheck {
+    /// Account name as typed or chosen.
+    pub account: String,
+    /// Expected balance as typed.
+    pub amount: String,
+}
+
+/// The outcome of a [`BalanceCheck`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BalanceComparison {
+    /// The account checked.
+    pub account: Account,
+    /// Day the balance is taken at the end of.
+    pub date: NaiveDate,
+    /// The account's balance from its transactions.
+    pub balance: Money,
+    /// The amount typed.
+    pub entered: Money,
+    /// `entered - balance`: positive when the typed amount is higher.
+    pub difference: Money,
+}
+
+impl BalanceComparison {
+    /// e.g. `$66.00 more than the balance of $1,234.00 on 11/25/2026`, or
+    /// `Matches the balance on 11/25/2026`.
+    #[must_use]
+    pub fn note(&self) -> String {
+        let on = format_date(self.date);
+        if self.difference == Money::ZERO {
+            return format!("Matches the balance on {on}");
+        }
+        let (amount, word) = if self.difference.is_negative() {
+            (-self.difference, "less")
+        } else {
+            (self.difference, "more")
+        };
+        format!(
+            "{amount} {word} than the balance of {} on {on}",
+            self.balance
+        )
+    }
+}
+
+impl BalanceCheck {
+    /// Compares the typed amount with the account's balance at the end of
+    /// `date`. `None` until a known account and a readable amount are given.
+    #[must_use]
+    pub fn compare(
+        &self,
+        accounts: &[Account],
+        transactions: &[Transaction],
+        date: NaiveDate,
+    ) -> Option<BalanceComparison> {
+        let account = find_by_name(accounts, &self.account)?;
+        let entered = Money::parse(&self.amount).ok()?;
+        let balance = balance_on(transactions, account.id, date);
+        Some(BalanceComparison {
+            account: account.clone(),
+            date,
+            balance,
+            entered,
+            difference: entered - balance,
+        })
+    }
+
+    /// Rewrites the amount rounded to two decimals; unreadable text is left.
+    pub fn round_amount(&mut self) {
+        round_amount_text(&mut self.amount);
     }
 }
 
@@ -589,6 +771,226 @@ mod tests {
             form.set_memo("Spotify", &bills);
             form.clear();
             assert!(form.set_memo("Spotify", &bills).is_some());
+        }
+    }
+
+    mod entry_repeat {
+        use super::*;
+
+        fn weekly() -> EntryForm {
+            EntryForm {
+                repeat: Some(Interval::Week),
+                date: date(2026, 12, 10),
+                ..filled_entry()
+            }
+        }
+
+        fn dates(save: EntrySave) -> Vec<NaiveDate> {
+            match save {
+                EntrySave::One(draft) => vec![draft.date],
+                EntrySave::Repeating(drafts) => drafts.iter().map(|d| d.date).collect(),
+            }
+        }
+
+        #[test]
+        fn new_form_saves_once_every_1() {
+            let form = EntryForm::new(date(2026, 11, 24));
+            assert_eq!((form.repeat, form.repeat_every.as_str()), (None, "1"));
+        }
+
+        #[test]
+        fn without_repeat_saves_one() {
+            assert!(matches!(filled_entry().to_save(), Ok(EntrySave::One(_))));
+        }
+
+        #[test]
+        fn weekly_saves_one_draft_per_week_to_the_end_of_the_year() {
+            assert_eq!(
+                dates(weekly().to_save().unwrap()),
+                [
+                    date(2026, 12, 10),
+                    date(2026, 12, 17),
+                    date(2026, 12, 24),
+                    date(2026, 12, 31)
+                ]
+            );
+        }
+
+        #[test]
+        fn repeated_drafts_share_everything_but_the_date() {
+            let EntrySave::Repeating(drafts) = weekly().to_save().unwrap() else {
+                panic!("not repeating");
+            };
+            assert_eq!(drafts[3].to_account, "Nat Grid");
+        }
+
+        #[test]
+        fn typed_end_date_is_used() {
+            let form = EntryForm {
+                repeat_until: "12/20/2026".into(),
+                ..weekly()
+            };
+            assert_eq!(
+                dates(form.to_save().unwrap()),
+                [date(2026, 12, 10), date(2026, 12, 17)]
+            );
+        }
+
+        #[test]
+        fn single_repeat_date_saves_one() {
+            let form = EntryForm {
+                repeat_until: "12/12/2026".into(),
+                ..weekly()
+            };
+            assert!(matches!(form.to_save(), Ok(EntrySave::One(_))));
+        }
+
+        #[test]
+        fn period_must_be_a_positive_number() {
+            let form = EntryForm {
+                repeat_every: "0".into(),
+                ..weekly()
+            };
+            assert_eq!(
+                form.to_save(),
+                Err(FormError::Schedule(ScheduleError::BadPeriod))
+            );
+        }
+
+        #[test]
+        fn unreadable_end_date_is_reported() {
+            let form = EntryForm {
+                repeat_until: "soon".into(),
+                ..weekly()
+            };
+            assert_eq!(
+                form.to_save(),
+                Err(FormError::Schedule(ScheduleError::BadEndDate(
+                    "soon".into()
+                )))
+            );
+        }
+
+        #[test]
+        fn note_describes_the_dates() {
+            assert_eq!(
+                weekly().repeat_note(),
+                Some(Ok("Saves 4 transactions: 12/10/2026 to 12/31/2026".into()))
+            );
+        }
+
+        #[test]
+        fn note_explains_bad_options() {
+            let form = EntryForm {
+                repeat_every: "x".into(),
+                ..weekly()
+            };
+            assert_eq!(
+                form.repeat_note(),
+                Some(Err(
+                    "Repeat every must be a whole number of at least 1".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn no_note_without_repeat() {
+            assert_eq!(filled_entry().repeat_note(), None);
+        }
+
+        #[test]
+        fn clear_turns_repeat_off() {
+            let mut form = weekly();
+            form.clear();
+            assert_eq!(form.repeat, None);
+        }
+    }
+
+    mod balance_check {
+        use super::*;
+
+        fn checking() -> Account {
+            account(1, "Empower Checking")
+        }
+
+        fn transactions() -> Vec<Transaction> {
+            let grid = account(2, "Nat Grid");
+            let employer = account(3, "Employer");
+            vec![
+                transaction(
+                    1,
+                    date(2026, 11, 20),
+                    "Pay",
+                    100_000,
+                    &employer,
+                    &checking(),
+                ),
+                transaction(2, date(2026, 11, 22), "Grid", 20_000, &checking(), &grid),
+                transaction(3, date(2026, 11, 30), "Later", 5_000, &checking(), &grid),
+            ]
+        }
+
+        fn compare(account_name: &str, amount: &str) -> Option<BalanceComparison> {
+            let check = BalanceCheck {
+                account: account_name.into(),
+                amount: amount.into(),
+            };
+            check.compare(
+                &[checking(), account(2, "Nat Grid")],
+                &transactions(),
+                date(2026, 11, 25),
+            )
+        }
+
+        #[test]
+        fn difference_is_entered_minus_balance_on_the_date() {
+            let found = compare("empower checking", "850").unwrap();
+            assert_eq!(
+                (found.balance, found.difference),
+                (Money::from_cents(80_000), Money::from_cents(5_000))
+            );
+        }
+
+        #[test]
+        fn none_for_an_unknown_account() {
+            assert_eq!(compare("Nowhere", "1"), None);
+        }
+
+        #[test]
+        fn none_for_an_unreadable_amount() {
+            assert_eq!(compare("Empower Checking", "lots"), None);
+        }
+
+        #[test]
+        fn note_for_a_higher_amount() {
+            assert_eq!(
+                compare("Empower Checking", "850").unwrap().note(),
+                "$50.00 more than the balance of $800.00 on 11/25/2026"
+            );
+        }
+
+        #[test]
+        fn note_for_a_lower_amount() {
+            assert_eq!(
+                compare("Empower Checking", "799.5").unwrap().note(),
+                "$0.50 less than the balance of $800.00 on 11/25/2026"
+            );
+        }
+
+        #[test]
+        fn note_for_a_match() {
+            assert_eq!(
+                compare("Empower Checking", "800").unwrap().note(),
+                "Matches the balance on 11/25/2026"
+            );
+        }
+
+        #[test]
+        fn untracked_accounts_can_be_checked() {
+            assert_eq!(
+                compare("Nat Grid", "0").map(|c| c.balance),
+                Some(Money::from_cents(20_000))
+            );
         }
     }
 

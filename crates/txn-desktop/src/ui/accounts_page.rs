@@ -8,17 +8,21 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
-use txn_core::{Account, AccountId, BalanceSheet, Snapshot};
+use txn_core::accounts::{AccountRename, MergePreview, TrackAll, confirm_merge, merge_target};
+use txn_core::messages::capitalise;
+use txn_core::{Account, AccountId, BalanceSheet, Snapshot, filter_by_name};
 
 use crate::command::Command;
 use crate::dates::today;
 use crate::grid::{Align, balance_grid};
-use crate::ui::style::{empty_note, header_cell, panel, sheet_row, text_cell};
+use crate::ui::style::{empty_note, field, header_cell, panel, sheet_row, text_cell};
 use crate::ui::table::GridDelegate;
 use crate::ui::{PageEvent, row_id};
 
@@ -29,6 +33,14 @@ pub struct AccountsPage {
     table: Entity<TableState<GridDelegate>>,
     renaming: Option<AccountId>,
     rename_input: Entity<InputState>,
+    filter: Entity<InputState>,
+    filter_text: String,
+    /// Pattern and new name of the rename-by-pattern dialog.
+    pattern_rename: AccountRename,
+    rename_pattern: Entity<InputState>,
+    rename_name: Entity<InputState>,
+    /// Whether the rename-by-pattern dialog is open.
+    renaming_by_pattern: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -45,21 +57,58 @@ impl AccountsPage {
                 .row_header(false)
         });
         let rename_input = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = vec![cx.subscribe_in(
-            &rename_input,
-            window,
-            |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.save_rename(cx);
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter accounts"));
+        let rename_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon.*"));
+        let rename_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon"));
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &rename_pattern,
+                window,
+                |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.pattern_rename.pattern = input.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &rename_name,
+                window,
+                |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.pattern_rename.name = input.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &rename_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.save_rename(window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(&filter, window, |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_text = input.read(cx).value().to_string();
+                    this.refresh_grid(cx);
                 }
-            },
-        )];
+            }),
+        ];
         Self {
             data: Rc::default(),
             show_untracked: false,
             table,
             renaming: None,
             rename_input,
+            filter,
+            filter_text: String::new(),
+            pattern_rename: AccountRename::default(),
+            rename_pattern,
+            rename_name,
+            renaming_by_pattern: false,
             _subscriptions: subscriptions,
         }
     }
@@ -71,12 +120,24 @@ impl AccountsPage {
     }
 
     /// Leaves rename mode after a successful rename.
-    pub fn command_succeeded(&mut self, command: &Command, _: &mut Window, cx: &mut Context<Self>) {
-        if let Command::RenameAccount { id, .. } = command
-            && self.renaming == Some(*id)
-        {
+    pub fn command_succeeded(
+        &mut self,
+        command: &Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let renamed = match command {
+            Command::RenameAccount { id, .. } => Some(*id),
+            Command::MergeAccounts { from, .. } => Some(from.id),
+            _ => None,
+        };
+        if renamed.is_some() && self.renaming == renamed {
             self.renaming = None;
             cx.notify();
+        }
+        if matches!(command, Command::RenameAccounts(_)) && self.renaming_by_pattern {
+            self.renaming_by_pattern = false;
+            window.close_dialog(cx);
         }
     }
 
@@ -97,6 +158,97 @@ impl AccountsPage {
             .iter()
             .map(|c| c.name.clone())
             .collect()
+    }
+
+    /// Opens the dialog renaming every account whose name matches a pattern.
+    pub fn open_pattern_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming_by_pattern = true;
+        let pattern = self.rename_pattern.clone();
+        let name = self.rename_name.clone();
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let state = page.upgrade().map(|entity| {
+                let page = entity.read(cx);
+                let rename = &page.pattern_rename;
+                let data = &page.data;
+                let preview = (!rename.pattern.trim().is_empty())
+                    .then(|| rename.preview(&data.accounts, &data.transactions, &data.bills));
+                let ready = rename.plan(&data.accounts).is_ok();
+                match preview {
+                    None => (None, None, ready),
+                    Some(Ok(preview)) => (
+                        Some(Ok(preview.note())),
+                        Some(rename.confirm(&preview)),
+                        ready,
+                    ),
+                    Some(Err(error)) => (Some(Err(capitalise(&error.to_string()))), None, ready),
+                }
+            });
+            let (note, consequences, ready) = state.unwrap_or((None, None, false));
+            let muted = cx.theme().muted_foreground;
+            let note = match note {
+                None => div().text_xs().text_color(muted).child(
+                    "The whole name must match, ignoring case. Matches merge into one account.",
+                ),
+                Some(Ok(text)) => div().text_xs().child(text),
+                Some(Err(text)) => div().text_xs().text_color(cx.theme().danger).child(text),
+            };
+            let on_save = page.clone();
+            let on_close = page.clone();
+            dialog
+                .title("Rename Accounts")
+                .w(px(460.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(field("Pattern (regular expression)", Input::new(&pattern)))
+                        .child(field("New name", Input::new(&name)))
+                        .child(note)
+                        .children(
+                            consequences
+                                .filter(|_| ready)
+                                .map(|text| div().text_sm().child(text)),
+                        )
+                        .child(
+                            Button::new("rename-accounts")
+                                .primary()
+                                .label("Rename")
+                                .disabled(!ready)
+                                .on_click(move |_, _, cx| {
+                                    let _ = on_save.update(cx, Self::submit_pattern_rename);
+                                }),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = on_close.update(cx, |page, _| page.renaming_by_pattern = false);
+                })
+        });
+    }
+
+    /// Asks the app to rename the matching accounts, or reports why it can't.
+    pub fn submit_pattern_rename(&mut self, cx: &mut Context<Self>) {
+        let event = match self.pattern_rename.plan(&self.data.accounts) {
+            Ok(body) => PageEvent::Run(Command::RenameAccounts(body)),
+            Err(error) => PageEvent::Error(capitalise(&error.to_string())),
+        };
+        cx.emit(event);
+    }
+
+    /// The accounts the filter lets through.
+    fn filtered(&self) -> Vec<&Account> {
+        filter_by_name(&self.data.accounts, &self.filter_text)
+    }
+
+    /// What the Track all / Untrack all button does to the filtered accounts.
+    pub fn track_all(&self) -> Option<TrackAll> {
+        TrackAll::for_accounts(&self.filtered())
+    }
+
+    /// Asks the app to track (or untrack) every filtered account.
+    pub fn apply_track_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(change) = self.track_all() {
+            cx.emit(PageEvent::Run(Command::SetAccountsTracked(change)));
+        }
     }
 
     /// Asks the app to include or exclude an account from totals.
@@ -121,25 +273,59 @@ impl AccountsPage {
         cx.notify();
     }
 
-    /// Asks the app to rename the account being edited.
-    pub fn save_rename(&mut self, cx: &mut Context<Self>) {
+    /// Asks the app to rename the account being edited, or, when another
+    /// account already has the new name, asks whether to merge into it.
+    pub fn save_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(account) = self
             .renaming
             .and_then(|id| self.data.accounts.iter().find(|a| a.id == id))
         else {
             return;
         };
+        let name = self.rename_input.read(cx).value().trim().to_owned();
+        if let Some(into) = merge_target(&self.data.accounts, account.id, &name) {
+            let preview = MergePreview::new(
+                &self.data.transactions,
+                &self.data.bills,
+                account.id,
+                into.id,
+            );
+            let description = confirm_merge(account, into, preview);
+            let (from, into) = (account.clone(), into.clone());
+            let page = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let page = page.clone();
+                let (from, into) = (from.clone(), into.clone());
+                alert
+                    .title("Merge accounts")
+                    .description(description.clone())
+                    .show_cancel(true)
+                    .ok_text("Merge")
+                    .on_ok(move |_, _, cx| {
+                        let (from, into) = (from.clone(), into.clone());
+                        page.update(cx, |_, cx| Self::confirm_merge(from, into, cx))
+                            .is_ok()
+                    })
+            });
+            return;
+        }
         let command = Command::RenameAccount {
             id: account.id,
             old_name: account.name.clone(),
-            name: self.rename_input.read(cx).value().trim().to_owned(),
+            name,
         };
         cx.emit(PageEvent::Run(command));
     }
 
+    /// Asks the app to merge `from` into `into` (after the user confirmed).
+    pub fn confirm_merge(from: Account, into: Account, cx: &mut Context<Self>) {
+        cx.emit(PageEvent::Run(Command::MergeAccounts { from, into }));
+    }
+
     fn refresh_grid(&mut self, cx: &mut Context<Self>) {
+        let accounts: Vec<Account> = self.filtered().into_iter().cloned().collect();
         let sheet = BalanceSheet::build(
-            &self.data.accounts,
+            &accounts,
             &self.data.transactions,
             today(),
             self.show_untracked,
@@ -172,7 +358,9 @@ impl AccountsPage {
                                 .label("Save")
                                 .xsmall()
                                 .primary()
-                                .on_click(cx.listener(|this, _, _, cx| this.save_rename(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.save_rename(window, cx)),
+                                ),
                         )
                         .child(
                             Button::new("cancel-account-name")
@@ -209,18 +397,44 @@ impl AccountsPage {
                 ),
             )
     }
+    /// Filter box, Rename… and Track all / Untrack all above the account list.
+    fn render_tools(&self, cx: &mut Context<Self>) -> Div {
+        let track_all = self.track_all();
+        h_flex()
+            .gap_2()
+            .p_2()
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&self.filter).cleanable(true).small()),
+            )
+            .child(
+                Button::new("rename-by-pattern")
+                    .label("Rename…")
+                    .small()
+                    .tooltip("Rename every account whose name matches a pattern")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_pattern_rename(window, cx);
+                    })),
+            )
+            .children(track_all.map(|change| {
+                Button::new("track-all")
+                    .label(format!("{} ({})", change.label(), change.ids.len()))
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_track_all(cx)))
+            }))
+    }
 }
 
 impl Render for AccountsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let data = Rc::clone(&self.data);
-        let rows: Vec<Div> = data
-            .accounts
-            .iter()
+        let rows: Vec<Div> = filter_by_name(&data.accounts, &self.filter_text)
+            .into_iter()
             .map(|account| self.render_account_row(account, cx))
             .collect();
         let accounts_body = if rows.is_empty() {
-            v_flex().child(empty_note("No accounts yet", cx))
+            v_flex().child(empty_note("No matching accounts", cx))
         } else {
             v_flex().children(rows)
         };
@@ -263,6 +477,7 @@ impl Render for AccountsPage {
                         panel("Accounts", cx)
                             .w(px(400.))
                             .max_h_full()
+                            .child(self.render_tools(cx))
                             .child(
                                 sheet_row(cx)
                                     .child(header_cell("Account", None, Align::Left))
@@ -276,6 +491,15 @@ impl Render for AccountsPage {
                                     .min_h_0()
                                     .child(accounts_body)
                                     .overflow_y_scrollbar(),
+                            )
+                            .child(
+                                div()
+                                    .p_2()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Renaming an account to another account's name merges them.",
+                                    ),
                             ),
                     ),
             )
@@ -350,6 +574,107 @@ mod tests {
         );
     }
 
+    mod filter_and_tools {
+        use txn_core::accounts::RenameAccounts;
+
+        use super::*;
+
+        #[gpui_kit::test]
+        fn pattern_rename_emits_the_matching_accounts(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.rename_pattern
+                    .update(cx, |input, cx| input.replace_all(".*i.*", window, cx));
+                page.rename_name
+                    .update(cx, |input, cx| input.replace_all("Merged", window, cx));
+            });
+            cx.run_until_parked();
+            page.update_in(cx, |page, _, cx| page.submit_pattern_rename(cx));
+            cx.run_until_parked();
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Run(Command::RenameAccounts(RenameAccounts {
+                    ids: vec![AccountId(1), AccountId(2)],
+                    name: "Merged".into()
+                }))]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn pattern_rename_without_matches_is_reported(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.rename_pattern
+                    .update(cx, |input, cx| input.replace_all("zzz", window, cx));
+                page.rename_name
+                    .update(cx, |input, cx| input.replace_all("x", window, cx));
+            });
+            cx.run_until_parked();
+            page.update_in(cx, |page, _, cx| page.submit_pattern_rename(cx));
+            cx.run_until_parked();
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Error(
+                    "No account name matches the pattern".into()
+                )]
+            );
+        }
+
+        fn filtered(page: &Entity<AccountsPage>, cx: &mut VisualTestContext, text: &str) {
+            let text = text.to_owned();
+            page.update_in(cx, |page, window, cx| {
+                page.filter
+                    .update(cx, |input, cx| input.replace_all(text, window, cx));
+            });
+            cx.run_until_parked();
+        }
+
+        #[gpui_kit::test]
+        fn filter_limits_the_grid(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            page.update_in(cx, |page, _, cx| page.set_show_untracked(true, cx));
+            filtered(&page, cx, "grid");
+            let columns = page.read_with(cx, super::super::AccountsPage::grid_columns);
+            assert_eq!(columns, ["Date", "Nat Grid", "Total"]);
+        }
+
+        #[gpui_kit::test]
+        fn track_all_tracks_the_untracked_filtered_accounts(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            page.update_in(cx, |page, _, cx| page.apply_track_all(cx));
+            cx.run_until_parked();
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Run(Command::SetAccountsTracked(TrackAll {
+                    ids: vec![AccountId(2)],
+                    tracked: true
+                }))]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn untrack_all_when_every_filtered_account_is_tracked(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            filtered(&page, cx, "check");
+            let label = page.read_with(cx, |page, _| page.track_all().map(|t| t.label()));
+            assert_eq!(label, Some("Untrack all"));
+        }
+
+        #[gpui_kit::test]
+        fn confirmed_merge_emits_merge(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            let (from, into) = (account(2, "Nat Grid", false), account(1, "Checking", true));
+            page.update_in(cx, |_, _, cx| {
+                AccountsPage::confirm_merge(from.clone(), into.clone(), cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Run(Command::MergeAccounts { from, into })]
+            );
+        }
+    }
+
     #[gpui_kit::test]
     fn rename_emits_old_and_trimmed_new_name(cx: &mut TestAppContext) {
         let (page, events, cx) = mount(cx);
@@ -357,7 +682,7 @@ mod tests {
             page.start_rename(AccountId(1), window, cx);
             page.rename_input
                 .update(cx, |input, cx| input.set_value("Ally ", window, cx));
-            page.save_rename(cx);
+            page.save_rename(window, cx);
         });
         cx.run_until_parked();
         assert_eq!(

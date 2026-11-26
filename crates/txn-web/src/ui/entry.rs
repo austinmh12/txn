@@ -1,17 +1,30 @@
 //! Entry page: New Transaction form | Balances | Today's & Upcoming.
 
-use txn_core::{Money, Transaction, format_date, total};
+use txn_core::api::CreatedResponse;
+use txn_core::{BalanceCheck, Money, Transaction, format_date, total};
 use yew::prelude::*;
 
-use super::PageProps;
-use super::widgets::{TransactionForm, money_cell, transaction_cells, transaction_header};
-use crate::state::entry::{EntryAction, EntryState};
+use super::widgets::{
+    TransactionForm, account_input, money_cell, transaction_cells, transaction_header,
+};
+use super::{PageProps, on_input};
+use crate::state::entry::{CheckAction, EntryAction, EntryState, EntrySubmit, apply_check};
+use crate::state::status::Status;
 
 /// The Entry page.
 #[component]
 pub fn EntryPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
     let state = use_state(|| EntryState::new(ctx.today));
+    let check = use_state(BalanceCheck::default);
+    let on_check = {
+        let check = check.clone();
+        Callback::from(move |action: CheckAction| {
+            let mut next = (*check).clone();
+            apply_check(&mut next, action);
+            check.set(next);
+        })
+    };
 
     let on_action = {
         let state = state.clone();
@@ -27,14 +40,45 @@ pub fn EntryPage(props: &PageProps) -> Html {
         let ctx = ctx.clone();
         Callback::from(move |()| {
             let state = state.clone();
-            ctx.submit(state.save_request(), move |txn: Transaction| {
-                let mut next = (*state).clone();
-                let message = next.saved_message(&txn);
-                next.saved();
-                state.set(next);
-                message
-            });
+            match state.submit_request() {
+                Ok(EntrySubmit::One(request)) => {
+                    ctx.submit(Ok(request), move |txn: Transaction| {
+                        let mut next = (*state).clone();
+                        let message = next.saved_message(&txn);
+                        next.saved();
+                        state.set(next);
+                        message
+                    });
+                }
+                Ok(EntrySubmit::Repeating { request, message }) => {
+                    ctx.submit(Ok(request), move |_: CreatedResponse| {
+                        let mut next = (*state).clone();
+                        next.saved();
+                        state.set(next);
+                        message
+                    });
+                }
+                Err(error) => ctx.notify.emit(Status::error(&error)),
+            }
         })
+    };
+    let comparison = check.compare(&ctx.data.accounts, &ctx.data.transactions, state.form.date);
+    let check_result = match comparison {
+        Some(found) => html! {
+            <>
+                <table class="sheet">
+                    <tr><td>{ "Balance" }</td>{ money_cell(found.balance) }</tr>
+                    <tr class="total"><td>{ "Difference" }</td>{ money_cell(found.difference) }</tr>
+                </table>
+                <p class="note">{ found.note() }</p>
+            </>
+        },
+        None => html! {
+            <p class="note">
+                { format!("Pick an account and type its balance to compare with {}.",
+                    format_date(state.form.date)) }
+            </p>
+        },
     };
 
     let data = &ctx.data;
@@ -46,7 +90,8 @@ pub fn EntryPage(props: &PageProps) -> Html {
     html! {
         <div class="entry-grid">
             <TransactionForm ctx={ctx.clone()} state={(*state).clone()} {on_action} {on_save}
-                id_prefix="entry" />
+                id_prefix="entry" repeatable=true />
+            <div class="stack">
             <section class="panel">
                 <h2>{ "Balances" }</h2>
                 <table class="sheet">
@@ -59,6 +104,19 @@ pub fn EntryPage(props: &PageProps) -> Html {
                     }
                 </table>
             </section>
+            <section class="panel check">
+                <h2>{ "Check Balance" }</h2>
+                <div class="check-form">
+                    { account_input(ctx, "check-account", &check.account,
+                        on_input(&on_check, CheckAction::Account)) }
+                    <input type="text" inputmode="decimal" class="money" placeholder="Balance"
+                        value={check.amount.clone()}
+                        oninput={on_input(&on_check, CheckAction::Amount)}
+                        onblur={on_check.reform(|_: FocusEvent| CheckAction::RoundAmount)} />
+                </div>
+                { check_result }
+            </section>
+            </div>
             <div class="stack">
                 { listing(&format!("Today's Transactions ({})", format_date(state.form.date)), &on_date) }
                 { listing("Upcoming Transactions", &later) }

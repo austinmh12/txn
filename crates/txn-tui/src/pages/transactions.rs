@@ -1,6 +1,7 @@
 //! Transactions page: filter bar, sortable table, edit and delete.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::{
     AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionView, messages,
 };
@@ -8,6 +9,7 @@ use txn_core::{
 use crate::command::Command;
 use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::move_selection;
+use crate::pages::rename::{RenameDialog, RenameKey};
 use crate::reaction::{Confirm, Reaction};
 use crate::text::{edit_text, is_plain, parse_date};
 
@@ -69,6 +71,11 @@ pub struct TransactionsPage {
     pub date_to: String,
     /// Open edit dialog.
     pub editor: Option<EntryEditor>,
+    /// Whether saving the edit also copies it to transactions with the same
+    /// description (Ctrl+B in the edit dialog).
+    pub apply_to_matching: bool,
+    /// Open description rename dialog.
+    pub rename: Option<RenameDialog>,
 }
 
 impl TransactionsPage {
@@ -82,6 +89,14 @@ impl TransactionsPage {
         SortColumn::ALL[self.sort_cursor % SortColumn::ALL.len()]
     }
 
+    /// The "Also apply to N other transactions…" label for the open edit
+    /// dialog; `None` when no other transaction matches.
+    pub fn apply_label(&self, data: &Snapshot) -> Option<String> {
+        let id = self.editor.as_ref()?.editing?;
+        let txn = data.transactions.iter().find(|t| t.id == id)?;
+        bulk::apply_label(&data.transactions, txn)
+    }
+
     /// Keeps the selection inside the table.
     pub fn clamp(&mut self, data: &Snapshot) {
         let len = self.rows(data).len();
@@ -90,13 +105,44 @@ impl TransactionsPage {
 
     /// Handles a key. In the table: arrows move, ←/→ pick a header, `s`
     /// toggles its sort, `/` focuses the filters, `e`/Enter edits, `d`/Delete
-    /// deletes. In the filters: Tab/Shift-Tab move, Esc/Enter return to the table.
+    /// deletes, `R` renames descriptions by pattern. In the filters:
+    /// Tab/Shift-Tab move, Esc/Enter return to the table.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
+        if let Some(dialog) = &mut self.rename {
+            return match dialog.handle_key(key) {
+                RenameKey::Handled => Reaction::Handled,
+                RenameKey::Ignored => Reaction::Ignored,
+                RenameKey::Cancel => {
+                    self.rename = None;
+                    Reaction::Handled
+                }
+                RenameKey::Submit => confirm_rename(&dialog.rename, data),
+            };
+        }
         if let Some(editor) = &mut self.editor {
+            let original = editor
+                .editing
+                .and_then(|id| data.transactions.iter().find(|t| t.id == id));
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
+                if original.is_some_and(|txn| !bulk::matching(&data.transactions, txn).is_empty()) {
+                    self.apply_to_matching = !self.apply_to_matching;
+                }
+                return Reaction::Handled;
+            }
             let reaction = editor.handle_key(key, data);
             if reaction == Reaction::Cancel {
                 self.editor = None;
                 return Reaction::Handled;
+            }
+            if let (true, Some(original), Reaction::Run(Command::UpdateTransaction(id, draft))) =
+                (self.apply_to_matching, original, &reaction)
+                && let Some(bulk) = BulkEdit::plan(original, draft, &data.transactions)
+            {
+                return Reaction::Run(Command::UpdateTransactionWithMatching {
+                    id: *id,
+                    draft: draft.clone(),
+                    bulk,
+                });
             }
             return reaction;
         }
@@ -125,10 +171,12 @@ impl TransactionsPage {
                 self.view.toggle_sort(column);
             }
             KeyCode::Char('/') | KeyCode::Tab => self.focus = TxnFocus::Text,
+            KeyCode::Char('R') => self.rename = Some(RenameDialog::default()),
             KeyCode::BackTab => self.focus = TxnFocus::DateTo,
             KeyCode::Char('e') | KeyCode::Enter => {
                 if let Some(txn) = selected {
                     self.editor = Some(EntryEditor::edit(txn));
+                    self.apply_to_matching = false;
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete => {
@@ -191,6 +239,20 @@ impl TransactionsPage {
             self.clamp(data);
         }
         Reaction::handled_if(consumed)
+    }
+}
+
+/// Asks to confirm renaming every matching description, or says why it can't run.
+fn confirm_rename(rename: &DescriptionRename, data: &Snapshot) -> Reaction {
+    match rename.plan(&data.transactions) {
+        Ok(bulk) => Reaction::Confirm(Confirm {
+            message: rename.confirm(&bulk),
+            command: Command::RenameDescriptions {
+                rename: rename.clone(),
+                bulk,
+            },
+        }),
+        Err(error) => Reaction::Error(messages::capitalise(&error.to_string())),
     }
 }
 
@@ -338,6 +400,205 @@ mod tests {
             press(&mut page, &ch('e'));
             press(&mut page, &ch('!'));
             assert_eq!(page.editor.map(|e| e.form.memo), Some("Rent!".into()));
+        }
+    }
+
+    mod apply_to_matching {
+        use txn_core::bulk::BulkEdit;
+
+        use super::*;
+        use crate::test_support::{account, ctrl, date, transaction};
+
+        /// The fixture data plus a second "Rent" paid on 11/1.
+        fn twin_data() -> Snapshot {
+            let mut data = data();
+            data.transactions.push(transaction(
+                4,
+                date(2026, 11, 1),
+                "Rent",
+                50_000,
+                &account(1, "Empower Checking", true),
+                &account(3, "Nat Grid", false),
+            ));
+            data
+        }
+
+        fn press_twin(page: &mut TransactionsPage, key_event: &KeyEvent) -> Reaction {
+            page.handle_key(key_event, &twin_data())
+        }
+
+        /// Editing the 12/1 "Rent" with its To account changed to "Landlord".
+        fn editing_rent() -> TransactionsPage {
+            let mut page = TransactionsPage::default();
+            press_twin(&mut page, &ch('e'));
+            if let Some(editor) = &mut page.editor {
+                editor.form.to_account = "Landlord".into();
+            }
+            page
+        }
+
+        #[test]
+        fn starts_unticked() {
+            assert!(!editing_rent().apply_to_matching);
+        }
+
+        #[test]
+        fn ctrl_b_ticks_it() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            assert!(page.apply_to_matching);
+        }
+
+        #[test]
+        fn ctrl_b_does_nothing_without_matches() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('e'));
+            press(&mut page, &ctrl('b'));
+            assert!(!page.apply_to_matching);
+        }
+
+        #[test]
+        fn unticked_save_updates_one_transaction() {
+            let mut page = editing_rent();
+            assert!(matches!(
+                press_twin(&mut page, &ctrl('s')),
+                Reaction::Run(Command::UpdateTransaction(..))
+            ));
+        }
+
+        #[test]
+        fn ticked_save_copies_the_change_to_matches() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            let Reaction::Run(Command::UpdateTransactionWithMatching { id, bulk, .. }) =
+                press_twin(&mut page, &ctrl('s'))
+            else {
+                panic!("not a bulk update");
+            };
+            assert_eq!(
+                (id, bulk),
+                (
+                    TransactionId(3),
+                    BulkEdit {
+                        ids: vec![TransactionId(4)],
+                        to_account: Some("Landlord".into()),
+                        ..BulkEdit::default()
+                    }
+                )
+            );
+        }
+
+        #[test]
+        fn ticked_save_with_only_a_date_change_updates_one_transaction() {
+            let mut page = TransactionsPage::default();
+            press_twin(&mut page, &ch('e'));
+            if let Some(editor) = &mut page.editor {
+                editor.form.amount = "450".into();
+            }
+            press_twin(&mut page, &ctrl('b'));
+            assert!(matches!(
+                press_twin(&mut page, &ctrl('s')),
+                Reaction::Run(Command::UpdateTransaction(..))
+            ));
+        }
+
+        #[test]
+        fn opening_another_edit_unticks_it() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            press_twin(&mut page, &key(KeyCode::Esc));
+            press_twin(&mut page, &ch('e'));
+            assert!(!page.apply_to_matching);
+        }
+    }
+
+    mod rename_descriptions {
+        use super::*;
+        use crate::test_support::ctrl;
+
+        fn typed(page: &mut TransactionsPage, text: &str) {
+            for c in text.chars() {
+                press(page, &ch(c));
+            }
+        }
+
+        /// The dialog with pattern "nat.*" and new description "National Grid".
+        fn filled() -> TransactionsPage {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('R'));
+            typed(&mut page, "nat.*");
+            press(&mut page, &key(KeyCode::Enter));
+            typed(&mut page, "National Grid");
+            page
+        }
+
+        #[test]
+        fn shift_r_opens_the_dialog() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('R'));
+            assert_eq!(page.rename, Some(RenameDialog::default()));
+        }
+
+        #[test]
+        fn typing_fills_pattern_then_description() {
+            let page = filled();
+            assert_eq!(
+                page.rename
+                    .map(|d| (d.rename.pattern, d.rename.description)),
+                Some(("nat.*".into(), "National Grid".into()))
+            );
+        }
+
+        #[test]
+        fn enter_on_description_asks_to_confirm() {
+            let mut page = filled();
+            let Reaction::Confirm(confirm) = press(&mut page, &key(KeyCode::Enter)) else {
+                panic!("no confirmation");
+            };
+            assert_eq!(
+                confirm.message,
+                "Change the description of 1 transaction matching \"nat.*\" to \"National Grid\"?"
+            );
+        }
+
+        #[test]
+        fn confirmed_command_lists_the_matches() {
+            let mut page = filled();
+            let Reaction::Confirm(confirm) = press(&mut page, &ctrl('s')) else {
+                panic!("no confirmation");
+            };
+            assert!(matches!(
+                confirm.command,
+                Command::RenameDescriptions { bulk, .. } if bulk.ids == [TransactionId(2)]
+            ));
+        }
+
+        #[test]
+        fn no_match_is_an_error() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('R'));
+            typed(&mut page, "zzz");
+            press(&mut page, &key(KeyCode::Enter));
+            typed(&mut page, "x");
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Error("No description matches the pattern".into())
+            );
+        }
+
+        #[test]
+        fn esc_closes_the_dialog() {
+            let mut page = filled();
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.rename, None);
+        }
+
+        #[test]
+        fn q_in_the_dialog_is_typed() {
+            let mut page = TransactionsPage::default();
+            press(&mut page, &ch('R'));
+            press(&mut page, &ch('q'));
+            assert_eq!(page.rename.map(|d| d.rename.pattern), Some("q".into()));
         }
     }
 

@@ -16,16 +16,11 @@ use std::fmt;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+use crate::bulk::{DescriptionRename, RenameError, RenamePreview, same_description};
 use crate::dates::{format_date, parse_date};
 use crate::messages::plural;
 use crate::model::{Transaction, TransactionDraft, ValidationError, names_match};
 use crate::money::Money;
-
-/// Lowercase words marking descriptions that say nothing about the purchase
-/// (`PayPal` debits and transfers to `PayPal` look the same whatever they
-/// paid for). An account answer only carries over to another row with such a
-/// description when the amount matches too.
-pub const MATCH_AMOUNT_TOO: &[&str] = &["paypal"];
 
 /// Columns a file must have, by their display names.
 pub const REQUIRED_COLUMNS: [&str; 3] = ["Date", "Description", "Amount"];
@@ -299,6 +294,23 @@ impl Filled {
     }
 }
 
+/// One import row as editable text, for changing it before importing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowForm {
+    /// Date as typed (`M/D/YYYY` or `YYYY-MM-DD`).
+    pub date: String,
+    /// Description.
+    pub memo: String,
+    /// Signed amount: negative leaves the default account.
+    pub amount: String,
+    /// Category; blank saves as "Other".
+    pub category: String,
+    /// From account; blank to be asked again.
+    pub from: String,
+    /// To account; blank to be asked again.
+    pub to: String,
+}
+
 /// Ready-to-save transactions from a file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportBatch {
@@ -443,20 +455,13 @@ impl ImportSession {
         }
     }
 
-    /// Rows with the same (non-blank) description as row `index`, ignoring
-    /// case and surrounding spaces; includes `index` itself. Descriptions
-    /// containing one of [`MATCH_AMOUNT_TOO`] must also have the same amount.
+    /// Rows matching row `index` by [`same_description`] (so `PayPal` rows
+    /// also need the same amount); includes `index` itself.
     fn alike(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         let row = &self.rows[index];
-        let memo = row.memo.trim();
-        let lower = memo.to_lowercase();
-        let by_amount = MATCH_AMOUNT_TOO.iter().any(|word| lower.contains(word));
         (0..self.rows.len()).filter(move |&i| {
             let other = &self.rows[i];
-            i == index
-                || (!memo.is_empty()
-                    && names_match(&other.memo, memo)
-                    && (!by_amount || other.amount == row.amount))
+            i == index || same_description(&row.memo, row.amount, &other.memo, other.amount)
         })
     }
 
@@ -498,6 +503,112 @@ impl ImportSession {
     /// description.
     pub fn skip_all(&mut self) {
         self.skip_all = true;
+    }
+
+    /// What renaming descriptions by `rename`'s pattern would change.
+    ///
+    /// # Errors
+    ///
+    /// As [`DescriptionRename::preview_memos`].
+    pub fn rename_preview(&self, rename: &DescriptionRename) -> Result<RenamePreview, RenameError> {
+        rename.preview_memos(&self.memos())
+    }
+
+    /// Gives every row whose whole description matches `rename`'s pattern
+    /// (ignoring case) the new description. Accounts that use the
+    /// description follow it; typed answers stay. Returns how many rows
+    /// changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`DescriptionRename::plan_memos`]; nothing changes.
+    pub fn rename_memos(&mut self, rename: &DescriptionRename) -> Result<usize, RenameError> {
+        let changed = rename.plan_memos(&self.memos())?;
+        let new = rename.description.trim();
+        for &i in &changed {
+            new.clone_into(&mut self.rows[i].memo);
+        }
+        Ok(changed.len())
+    }
+
+    fn memos(&self) -> Vec<&str> {
+        self.rows.iter().map(|row| row.memo.as_str()).collect()
+    }
+
+    /// Row `index` as editable text: the signed amount as in the file and
+    /// the accounts as currently filled in (blank when missing).
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of range.
+    #[must_use]
+    pub fn row_form(&self, index: usize) -> RowForm {
+        let row = &self.rows[index];
+        let account = |side| {
+            self.account(index, side)
+                .name()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        RowForm {
+            date: format_date(row.date),
+            memo: row.memo.clone(),
+            amount: row.amount.to_input_string(),
+            category: row.category.clone(),
+            from: account(Side::From),
+            to: account(Side::To),
+        }
+    }
+
+    /// Replaces row `index` with the edited `form`.
+    ///
+    /// An account typed differently from what was filled in is used as if
+    /// the file named it; a cleared account is asked about again (or filled
+    /// by the default account). When the amount changes sign, both accounts
+    /// shown are kept on their sides rather than letting the default account
+    /// move across.
+    ///
+    /// # Errors
+    ///
+    /// A [`RowError`] for an unreadable date, an unreadable or zero amount;
+    /// the row is left unchanged.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of range.
+    pub fn edit_row(&mut self, index: usize, form: &RowForm) -> Result<(), RowError> {
+        let line = self.rows[index].line;
+        let error = |message: String| RowError { line, message };
+        let date = parse_date(&form.date)
+            .ok_or_else(|| error(format!("\"{}\" is not a date", form.date.trim())))?;
+        let amount = parse_amount(form.amount.trim()).map_err(error)?;
+        let flipped = amount.is_negative() != self.rows[index].amount.is_negative();
+        for side in [Side::From, Side::To] {
+            let typed = match side {
+                Side::From => form.from.trim(),
+                Side::To => form.to.trim(),
+            };
+            let current = self.account(index, side);
+            let named = if typed.is_empty() {
+                self.answers[index][side.index()] = None;
+                None
+            } else if flipped || current.name().is_none_or(|name| !names_match(name, typed)) {
+                Some(typed.to_owned())
+            } else {
+                continue;
+            };
+            let row = &mut self.rows[index];
+            match side {
+                Side::From => row.from = named,
+                Side::To => row.to = named,
+            }
+        }
+        let row = &mut self.rows[index];
+        row.date = date;
+        form.memo.trim().clone_into(&mut row.memo);
+        row.amount = amount;
+        form.category.trim().clone_into(&mut row.category);
+        Ok(())
     }
 
     /// The transactions to save, leaving out rows identical to one in
@@ -976,6 +1087,226 @@ mod tests {
                 .unwrap();
             s.skip_all();
             assert_eq!(s.account(0, Side::To), Filled::Typed("Coffee".into()));
+        }
+    }
+
+    mod rename_memos {
+        use super::*;
+
+        const AMAZON: &str = "Date,Description,Amount
+            11/3/2026,AMAZON MKTP US*2K4,-5
+            11/4/2026,Amazon.com,-6
+            11/5/2026,Paid Amazon,-7
+            11/6/2026,Amazon,-8
+";
+
+        fn rename(pattern: &str, description: &str) -> DescriptionRename {
+            DescriptionRename {
+                pattern: pattern.into(),
+                description: description.into(),
+            }
+        }
+
+        #[test]
+        fn renames_rows_whose_whole_description_matches() {
+            let mut s = session(AMAZON);
+            let changed = s.rename_memos(&rename("amazon.*", "Amazon")).unwrap();
+            let memos: Vec<&str> = s.rows().iter().map(|r| r.memo.as_str()).collect();
+            assert_eq!(
+                (changed, memos),
+                (2, vec!["Amazon", "Amazon", "Paid Amazon", "Amazon"])
+            );
+        }
+
+        #[test]
+        fn preview_counts_rows() {
+            let s = session(AMAZON);
+            assert_eq!(
+                s.rename_preview(&rename("amazon.*", "Amazon"))
+                    .unwrap()
+                    .note_for("row"),
+                "Matches 3 rows: \"AMAZON MKTP US*2K4\", \"Amazon.com\", \"Amazon\""
+            );
+        }
+
+        #[test]
+        fn skipped_accounts_follow_the_new_description() {
+            let mut s = session(AMAZON);
+            s.set_default_account("Checking");
+            s.answer(0, Side::To, Answer::Memo).unwrap();
+            s.rename_memos(&rename("amazon mktp.*", "Amazon")).unwrap();
+            assert_eq!(s.account(0, Side::To), Filled::Memo("Amazon".into()));
+        }
+
+        #[test]
+        fn no_match_changes_nothing() {
+            let mut s = session(AMAZON);
+            assert_eq!(
+                s.rename_memos(&rename("netflix", "x")),
+                Err(RenameError::NoMatches)
+            );
+        }
+
+        #[test]
+        fn message_counts_rows() {
+            assert_eq!(
+                crate::bulk::rows_renamed(1, "Amazon"),
+                "Changed the description of 1 row to \"Amazon\""
+            );
+        }
+    }
+
+    mod edit_row {
+        use super::*;
+
+        fn with_default() -> ImportSession {
+            let mut s = session(BANK);
+            s.set_default_account("Checking");
+            s
+        }
+
+        #[test]
+        fn form_shows_the_row_as_filled_in() {
+            assert_eq!(
+                with_default().row_form(0),
+                RowForm {
+                    date: "11/3/2026".into(),
+                    memo: "STARBUCKS".into(),
+                    amount: "-5.40".into(),
+                    category: String::new(),
+                    from: "Checking".into(),
+                    to: String::new(),
+                }
+            );
+        }
+
+        #[test]
+        fn edits_date_description_amount_and_category() {
+            let mut s = with_default();
+            let form = RowForm {
+                date: "2026-11-05".into(),
+                memo: " Starbucks Coffee ".into(),
+                amount: "-6.25".into(),
+                category: "Coffee".into(),
+                ..s.row_form(0)
+            };
+            s.edit_row(0, &form).unwrap();
+            let row = &s.rows()[0];
+            assert_eq!(
+                (
+                    row.date,
+                    row.memo.as_str(),
+                    row.amount,
+                    row.category.as_str()
+                ),
+                (
+                    date(2026, 11, 5),
+                    "Starbucks Coffee",
+                    Money::from_cents(-625),
+                    "Coffee"
+                )
+            );
+        }
+
+        #[test]
+        fn typed_account_fills_a_missing_one() {
+            let mut s = with_default();
+            let form = RowForm {
+                to: "Starbucks".into(),
+                ..s.row_form(0)
+            };
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.account(0, Side::To), Filled::File("Starbucks".into()));
+        }
+
+        #[test]
+        fn typed_account_replaces_the_default() {
+            let mut s = with_default();
+            let form = RowForm {
+                from: "Card".into(),
+                ..s.row_form(0)
+            };
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.account(0, Side::From), Filled::File("Card".into()));
+        }
+
+        #[test]
+        fn unchanged_default_stays_the_default() {
+            let mut s = with_default();
+            let form = s.row_form(0);
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.account(0, Side::From), Filled::Default("Checking".into()));
+        }
+
+        #[test]
+        fn unchanged_skipped_account_stays_a_description_account() {
+            let mut s = with_default();
+            s.answer(0, Side::To, Answer::Memo).unwrap();
+            let form = s.row_form(0);
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.account(0, Side::To), Filled::Memo("STARBUCKS".into()));
+        }
+
+        #[test]
+        fn cleared_account_is_asked_about_again() {
+            let mut s = with_default();
+            s.answer(0, Side::To, Answer::Account("Cafe".into()))
+                .unwrap();
+            let form = RowForm {
+                to: " ".into(),
+                ..s.row_form(0)
+            };
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn flipping_the_sign_keeps_accounts_on_their_sides() {
+            let mut s = with_default();
+            let form = RowForm {
+                amount: "5.40".into(),
+                to: "Cafe".into(),
+                ..s.row_form(0)
+            };
+            s.edit_row(0, &form).unwrap();
+            let both = [Side::From, Side::To].map(|side| s.account(0, side));
+            assert_eq!(
+                both,
+                [Filled::File("Checking".into()), Filled::File("Cafe".into())]
+            );
+        }
+
+        #[test]
+        fn bad_date_is_refused_and_row_kept() {
+            let mut s = with_default();
+            let form = RowForm {
+                date: "soon".into(),
+                memo: "Changed".into(),
+                ..s.row_form(0)
+            };
+            assert_eq!(
+                (s.edit_row(0, &form), s.rows()[0].memo.as_str()),
+                (
+                    Err(RowError {
+                        line: 2,
+                        message: "\"soon\" is not a date".into()
+                    }),
+                    "STARBUCKS"
+                )
+            );
+        }
+
+        #[test]
+        fn zero_amount_is_refused() {
+            let mut s = with_default();
+            let form = RowForm {
+                amount: "0".into(),
+                ..s.row_form(0)
+            };
+            assert_eq!(
+                s.edit_row(0, &form).map_err(|e| e.message),
+                Err("the amount is zero".into())
+            );
         }
     }
 

@@ -1,10 +1,11 @@
-//! Sorting and filtering for the transactions table.
+//! Sorting and filtering for the transactions and bills tables.
 
 use std::cmp::Ordering;
 
 use chrono::NaiveDate;
+use regex::{Regex, RegexBuilder};
 
-use crate::model::{AccountId, CategoryId, Transaction};
+use crate::model::{Account, AccountId, Bill, CategoryId, Transaction};
 
 /// A sortable column of the transactions table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,24 +103,70 @@ pub struct TransactionFilter {
     pub date_to: Option<NaiveDate>,
 }
 
+/// Search text compiled once for filtering many rows.
+///
+/// The text is a regular expression matched anywhere in a field, ignoring
+/// case (`^amazon` finds descriptions starting with "Amazon"). Text that is
+/// not a valid expression, such as `(`, is searched for literally.
+#[derive(Debug, Clone)]
+pub struct TextSearch(Option<Regex>);
+
+impl TextSearch {
+    /// Compiles `text`; blank text matches everything.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        let text = text.trim();
+        if text.is_empty() {
+            return Self(None);
+        }
+        let regex = case_insensitive(text).or_else(|_| case_insensitive(&regex::escape(text)));
+        Self(regex.ok())
+    }
+
+    /// Whether `text` is read as a regular expression (rather than
+    /// literally because it is not a valid one).
+    #[must_use]
+    pub fn is_pattern(text: &str) -> bool {
+        text.trim().is_empty() || case_insensitive(text.trim()).is_ok()
+    }
+
+    /// Whether `field` contains a match.
+    #[must_use]
+    pub fn is_match(&self, field: &str) -> bool {
+        self.0.as_ref().is_none_or(|regex| regex.is_match(field))
+    }
+}
+
+fn case_insensitive(pattern: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern).case_insensitive(true).build()
+}
+
 impl TransactionFilter {
-    /// Whether `txn` passes every set criterion.
+    /// Whether `txn` passes every set criterion. Compiles the search text on
+    /// every call; [`TransactionView::apply`] compiles it once.
     #[must_use]
     pub fn matches(&self, txn: &Transaction) -> bool {
+        self.matches_with(&TextSearch::new(&self.text), txn)
+    }
+
+    /// Whether the search text is used as a regular expression; `false`
+    /// when it is not a valid one and is searched for literally.
+    #[must_use]
+    pub fn text_is_pattern(&self) -> bool {
+        TextSearch::is_pattern(&self.text)
+    }
+
+    fn matches_with(&self, search: &TextSearch, txn: &Transaction) -> bool {
         self.category_id.is_none_or(|id| txn.category.id == id)
             && self
                 .account_id
                 .is_none_or(|id| txn.from.id == id || txn.to.id == id)
             && self.date_from.is_none_or(|from| txn.date >= from)
             && self.date_to.is_none_or(|to| txn.date <= to)
-            && self.matches_text(txn)
+            && Self::matches_text(search, txn)
     }
 
-    fn matches_text(&self, txn: &Transaction) -> bool {
-        let needle = self.text.trim().to_lowercase();
-        if needle.is_empty() {
-            return true;
-        }
+    fn matches_text(search: &TextSearch, txn: &Transaction) -> bool {
         let amount = txn.amount.to_input_string();
         [
             txn.memo.as_str(),
@@ -129,7 +176,7 @@ impl TransactionFilter {
             amount.as_str(),
         ]
         .iter()
-        .any(|field| field.to_lowercase().contains(&needle))
+        .any(|field| search.is_match(field))
     }
 }
 
@@ -173,9 +220,10 @@ impl TransactionView {
     /// Ties are broken by newest id first so the order is stable.
     #[must_use]
     pub fn apply<'a>(&self, transactions: &'a [Transaction]) -> Vec<&'a Transaction> {
+        let search = TextSearch::new(&self.filter.text);
         let mut rows: Vec<&Transaction> = transactions
             .iter()
-            .filter(|txn| self.filter.matches(txn))
+            .filter(|txn| self.filter.matches_with(&search, txn))
             .collect();
         rows.sort_by(|a, b| {
             let primary = self.compare(a, b);
@@ -202,6 +250,105 @@ impl TransactionView {
 
 fn compare_text(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
+}
+
+/// A sortable column of the bills table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BillColumn {
+    /// Memo that triggers the bill.
+    Memo,
+    /// Amount.
+    Amount,
+    /// Category name.
+    Category,
+    /// Source account name; bills without one sort first.
+    From,
+    /// Destination account name; bills without one sort first.
+    To,
+}
+
+impl BillColumn {
+    /// Every column in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Memo,
+        Self::Amount,
+        Self::Category,
+        Self::From,
+        Self::To,
+    ];
+
+    /// Column header text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Memo => "Memo",
+            Self::Amount => "Amount",
+            Self::Category => "Category",
+            Self::From => "From",
+            Self::To => "To",
+        }
+    }
+}
+
+/// Sort state of the bills table; defaults to memo ascending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BillView {
+    /// Column the rows are ordered by.
+    pub sort: BillColumn,
+    /// Order direction.
+    pub direction: SortDirection,
+}
+
+impl Default for BillView {
+    fn default() -> Self {
+        Self {
+            sort: BillColumn::Memo,
+            direction: SortDirection::Ascending,
+        }
+    }
+}
+
+impl BillView {
+    /// Handles a click on a column header: the current column flips
+    /// direction, a new column starts ascending.
+    pub fn toggle_sort(&mut self, column: BillColumn) {
+        if self.sort == column {
+            self.direction = self.direction.flipped();
+        } else {
+            self.sort = column;
+            self.direction = SortDirection::Ascending;
+        }
+    }
+
+    /// The bills in display order; ties are broken by memo, then id.
+    #[must_use]
+    pub fn apply<'a>(&self, bills: &'a [Bill]) -> Vec<&'a Bill> {
+        let mut rows: Vec<&Bill> = bills.iter().collect();
+        rows.sort_by(|a, b| {
+            let primary = self.compare(a, b);
+            let primary = match self.direction {
+                SortDirection::Ascending => primary,
+                SortDirection::Descending => primary.reverse(),
+            };
+            primary
+                .then_with(|| compare_text(&a.memo, &b.memo))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    fn compare(self, a: &Bill, b: &Bill) -> Ordering {
+        fn name(account: Option<&Account>) -> &str {
+            account.map_or("", |a| a.name.as_str())
+        }
+        match self.sort {
+            BillColumn::Memo => compare_text(&a.memo, &b.memo),
+            BillColumn::Amount => a.amount.cmp(&b.amount),
+            BillColumn::Category => compare_text(&a.category.name, &b.category.name),
+            BillColumn::From => compare_text(name(a.from.as_ref()), name(b.from.as_ref())),
+            BillColumn::To => compare_text(name(a.to.as_ref()), name(b.to.as_ref())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -402,6 +549,130 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(filtered(filter), [1]);
+        }
+    }
+
+    mod regex_search {
+        use super::*;
+
+        fn searched(text: &str) -> Vec<i64> {
+            filtered(TransactionFilter {
+                text: text.into(),
+                ..Default::default()
+            })
+        }
+
+        #[test]
+        fn anchored_pattern_matches_the_start_of_a_field() {
+            // Both pay "Nat Grid"; "ExpressVPN" only matches by its To account.
+            assert_eq!(searched("^nat"), [4, 1]);
+        }
+
+        #[test]
+        fn anchored_pattern_does_not_match_mid_field() {
+            assert_eq!(searched("^grid"), Vec::<i64>::new());
+        }
+
+        #[test]
+        fn alternation_matches_either() {
+            assert_eq!(searched("wegmans|paycheck"), [2, 3]);
+        }
+
+        #[test]
+        fn wildcard_spans_words() {
+            assert_eq!(searched("chase.*card"), [2]);
+        }
+
+        #[test]
+        fn invalid_pattern_is_searched_literally() {
+            assert_eq!(searched("grid("), Vec::<i64>::new());
+        }
+
+        #[test]
+        fn invalid_pattern_is_reported() {
+            let filter = TransactionFilter {
+                text: "grid(".into(),
+                ..Default::default()
+            };
+            assert!(!filter.text_is_pattern());
+        }
+
+        #[test]
+        fn plain_text_is_a_pattern() {
+            let filter = TransactionFilter {
+                text: "grid".into(),
+                ..Default::default()
+            };
+            assert!(filter.text_is_pattern());
+        }
+
+        #[test]
+        fn single_matches_agrees_with_apply() {
+            let txns = sample();
+            let filter = TransactionFilter {
+                text: "^EXPRESS".into(),
+                ..Default::default()
+            };
+            assert!(filter.matches(&txns[3]));
+        }
+    }
+
+    mod bills {
+        use super::*;
+        use crate::model::BillId;
+        use crate::money::Money;
+
+        fn bill(id: i64, memo: &str, cents: i64, to: Option<&str>) -> Bill {
+            Bill {
+                id: BillId(id),
+                memo: memo.into(),
+                amount: Money::from_cents(cents),
+                category: category(1, "Other"),
+                from: None,
+                to: to.map(|name| account(id + 10, name)),
+            }
+        }
+
+        fn bills() -> Vec<Bill> {
+            vec![
+                bill(1, "spotify", 2_199, Some("Spotify")),
+                bill(2, "Nat Grid", 20_000, None),
+                bill(3, "Amazon", 1_499, Some("Amazon")),
+            ]
+        }
+
+        fn sorted(view: BillView) -> Vec<i64> {
+            let bills = bills();
+            view.apply(&bills).iter().map(|b| b.id.0).collect()
+        }
+
+        #[test]
+        fn default_is_memo_ascending_ignoring_case() {
+            assert_eq!(sorted(BillView::default()), [3, 2, 1]);
+        }
+
+        #[test]
+        fn toggling_memo_flips_to_descending() {
+            let mut view = BillView::default();
+            view.toggle_sort(BillColumn::Memo);
+            assert_eq!(sorted(view), [1, 2, 3]);
+        }
+
+        #[test]
+        fn new_column_starts_ascending() {
+            let mut view = BillView::default();
+            view.toggle_sort(BillColumn::Memo);
+            view.toggle_sort(BillColumn::Amount);
+            assert_eq!(sorted(view), [3, 1, 2]);
+        }
+
+        #[test]
+        fn bills_without_an_account_sort_first() {
+            let view = BillView {
+                sort: BillColumn::To,
+                direction: SortDirection::Ascending,
+            };
+            assert_eq!(sorted(view), [2, 3, 1]);
         }
     }
 

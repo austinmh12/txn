@@ -139,3 +139,22 @@ mod saved_message {
         );
     }
 }
+
+mod sorting {
+    use txn_core::{BillColumn, BillView};
+
+    use super::*;
+
+    #[test]
+    fn sorted_column_shows_its_arrow() {
+        assert_eq!(bill_header(BillView::default(), BillColumn::Memo), "Memo ▲");
+    }
+
+    #[test]
+    fn other_columns_show_no_arrow() {
+        assert_eq!(
+            bill_header(BillView::default(), BillColumn::Amount),
+            "Amount"
+        );
+    }
+}

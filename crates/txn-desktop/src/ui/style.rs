@@ -62,6 +62,22 @@ pub fn header_cell(text: impl Into<SharedString>, width: Option<f32>, align: Ali
         .child(text.into())
 }
 
+/// A [`header_cell`] that sorts by its column when clicked: shows `arrow`
+/// (e.g. `"▲"`) when it is the sorted column.
+pub fn sort_header(
+    id: impl Into<SharedString>,
+    label: &str,
+    arrow: Option<&str>,
+    width: Option<f32>,
+    align: Align,
+) -> gpui_kit::Stateful<Div> {
+    let text = match arrow {
+        Some(arrow) => format!("{label} {arrow}"),
+        None => label.to_owned(),
+    };
+    gpui_kit::InteractiveElement::id(header_cell(text, width, align), id.into()).cursor_pointer()
+}
+
 /// A plain text cell.
 pub fn text_cell(text: impl Into<SharedString>, width: Option<f32>, align: Align) -> Div {
     cell_base(width, align).child(text.into())

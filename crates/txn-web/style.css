@@ -642,3 +642,91 @@ td.from-memo {
   font-style: italic;
   color: var(--muted);
 }
+
+/* ---- apply edit to matching transactions ------------------------------- */
+
+label.apply-matching {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 8px 12px;
+  background: var(--flat);
+  cursor: pointer;
+}
+
+label.apply-matching small {
+  display: block;
+  color: var(--muted);
+}
+
+/* ---- repeat, balance check, filters, renames, row editor ----------------- */
+
+.repeat-note {
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.repeat-note.error,
+.note.error {
+  color: var(--danger);
+}
+
+td.every {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+td.every input {
+  width: 5em;
+}
+
+.check-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+}
+
+.panel .note {
+  margin: 6px 8px;
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.list-tools {
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+}
+
+.list-filter {
+  flex: 1;
+  margin: 8px;
+}
+
+.list-tools .list-filter {
+  margin: 0;
+}
+
+input.invalid {
+  outline: 2px solid var(--flat);
+}
+
+.rename-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+  padding: 8px;
+}
+
+.rename-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rename-row input {
+  min-width: 16em;
+}

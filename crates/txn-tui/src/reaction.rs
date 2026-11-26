@@ -24,6 +24,8 @@ pub enum Reaction {
     Confirm(Confirm),
     /// Show an error in the status line.
     Error(String),
+    /// Show a success message in the status line.
+    Notice(String),
     /// The user cancelled (Esc) the open form or prompt.
     Cancel,
 }
