@@ -127,6 +127,9 @@ pub struct TransactionFormProps {
     /// Shows a Cancel button when set.
     #[prop_or_default]
     pub on_cancel: Option<Callback<()>>,
+    /// Shows a Clear button when set.
+    #[prop_or_default]
+    pub on_clear: Option<Callback<()>>,
     /// Makes the autocomplete list ids unique on the page.
     pub id_prefix: AttrValue,
     /// Offers the Repeat, Every and Until fields (new entries only).
@@ -205,6 +208,10 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
         let onclick = on_cancel.reform(|_: MouseEvent| ());
         html! { <button type="button" {onclick}>{ "Cancel" }</button> }
     });
+    let clear = props.on_clear.as_ref().map(|on_clear| {
+        let onclick = on_clear.reform(|_: MouseEvent| ());
+        html! { <button type="button" {onclick}>{ "Clear" }</button> }
+    });
     html! {
         <form class="panel" {onsubmit}>
             <h2>{ props.state.title() }</h2>
@@ -245,6 +252,7 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
             </table>
             <div class="buttons">
                 <button type="submit" class="primary" disabled={!can_save}>{ "Save" }</button>
+                { for clear }
                 { for cancel }
                 { save_hint(form.save_hint()) }
             </div>

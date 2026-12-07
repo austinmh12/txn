@@ -1,0 +1,91 @@
+//! Settings page: what is stored and the delete-all dialog.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
+use txn_core::messages::plural;
+
+use crate::app::App;
+use crate::pages::settings::{CONFIRM_WORD, RESET_WARNING};
+use crate::ui::{panel, popup};
+
+/// Inner width of the delete-all dialog: the longest warning line fits.
+const DIALOG_WIDTH: u16 = 76;
+
+/// Draws the Settings page.
+pub fn render(app: &App, frame: &mut Frame, area: Rect) {
+    let data = &app.data;
+    let user_categories = data.categories.iter().filter(|c| !c.is_protected).count();
+    let dim = Style::new().fg(Color::DarkGray);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Delete all data",
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled("  press d (or Enter) to start", dim)),
+        Line::default(),
+        Line::from("  Currently stored:"),
+        Line::from(format!(
+            "    {}",
+            plural(data.transactions.len(), "transaction")
+        )),
+        Line::from(format!("    {}", plural(data.bills.len(), "bill"))),
+        Line::from(format!("    {}", plural(data.accounts.len(), "account"))),
+        Line::from(format!(
+            "    {user_categories} {}",
+            if user_categories == 1 {
+                "category"
+            } else {
+                "categories"
+            }
+        )),
+        Line::default(),
+        Line::from(Span::styled(
+            "  The built-in \"Other\" and \"Start\" categories are always kept.",
+            dim,
+        )),
+    ];
+    let block = panel("Settings", app.settings.confirm.is_none());
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+
+    if let Some(text) = &app.settings.confirm {
+        render_dialog(frame, area, text);
+    }
+}
+
+/// The "type DELETE to confirm" dialog with the cursor after `text`.
+fn render_dialog(frame: &mut Frame, area: Rect, text: &str) {
+    let warning_rows = RESET_WARNING.len();
+    // Warning, blank, instruction, input, blank, hint and the borders.
+    let height = u16::try_from(warning_rows + 7).unwrap_or(u16::MAX);
+    let dialog = popup(area, DIALOG_WIDTH + 2, height);
+    frame.render_widget(Clear, dialog);
+    let block = panel("Delete All Data", true).border_style(Style::new().fg(Color::Red));
+    let inner = block.inner(dialog);
+    let mut lines: Vec<Line> = RESET_WARNING.iter().map(|&l| Line::from(l)).collect();
+    lines.extend([
+        Line::default(),
+        Line::from(format!("Type {CONFIRM_WORD} to confirm:")),
+        Line::from(Span::styled(
+            text,
+            Style::new().add_modifier(Modifier::BOLD),
+        )),
+        Line::default(),
+        Line::from(Span::styled(
+            "Enter delete everything · Esc cancel",
+            Style::new().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        dialog,
+    );
+    // The input sits below the warning, a blank and the instruction.
+    let row = u16::try_from(warning_rows + 2).unwrap_or(u16::MAX);
+    let column = u16::try_from(Span::raw(text).width()).unwrap_or(u16::MAX);
+    if row < inner.height && column < inner.width {
+        frame.set_cursor_position((inner.x + column, inner.y + row));
+    }
+}

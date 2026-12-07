@@ -1409,3 +1409,88 @@ mod rename_accounts {
         );
     }
 }
+
+mod reset_all {
+    use super::*;
+
+    async fn seeded(db: &TestDb) -> Store {
+        let store = db.store();
+        store.create_category("Bills").await.unwrap();
+        store
+            .create_transaction(&draft("Bills", "Empower Checking", "Nat Grid"))
+            .await
+            .unwrap();
+        store.create_bill(&bill("Bills")).await.unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn removes_transactions() {
+        let db = TestDb::new().await;
+        let store = seeded(&db).await;
+        store.reset_all().await.unwrap();
+        assert_eq!(store.transactions().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn removes_bills() {
+        let db = TestDb::new().await;
+        let store = seeded(&db).await;
+        store.reset_all().await.unwrap();
+        assert_eq!(store.bills().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn removes_accounts() {
+        let db = TestDb::new().await;
+        let store = seeded(&db).await;
+        store.reset_all().await.unwrap();
+        assert_eq!(store.accounts().await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn keeps_only_built_in_categories() {
+        let db = TestDb::new().await;
+        let store = seeded(&db).await;
+        store.reset_all().await.unwrap();
+        assert_eq!(
+            category_names(&store).await,
+            [OTHER_CATEGORY, START_CATEGORY]
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_what_was_removed() {
+        let db = TestDb::new().await;
+        let store = seeded(&db).await;
+        let reset = store.reset_all().await.unwrap();
+        assert_eq!(
+            reset,
+            txn_core::api::DataReset {
+                transactions: 1,
+                bills: 1,
+                accounts: 2,
+                categories: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_store_resets_cleanly() {
+        let db = TestDb::new().await;
+        let reset = db.store().reset_all().await.unwrap();
+        assert_eq!(reset, txn_core::api::DataReset::default());
+    }
+
+    #[tokio::test]
+    async fn store_is_usable_after_reset() {
+        let db = TestDb::new().await;
+        let store = seeded(&db).await;
+        store.reset_all().await.unwrap();
+        store
+            .create_transaction(&draft("Bills", "Empower Checking", "Nat Grid"))
+            .await
+            .unwrap();
+        assert_eq!(store.transactions().await.unwrap().len(), 1);
+    }
+}

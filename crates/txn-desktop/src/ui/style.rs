@@ -1,5 +1,10 @@
 //! Spreadsheet-like styling shared by every page: grey header cells, thin
 //! borders, bold labels and red/green money cells.
+//!
+//! The light "Google Sheet" colours are used as-is in light mode. In dark
+//! mode header cells and title bars switch to the theme's secondary colours;
+//! the pastel money/tint cells keep their light backgrounds and dark
+//! [`SHEET_TEXT`], so they stay readable on either background.
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
@@ -20,6 +25,44 @@ const UNCHANGED_BG: u32 = 0x00fc_e8b2;
 const HEADER_BG: u32 = 0x00ef_efef;
 /// Text drawn on the light red/green/grey sheet backgrounds.
 pub const SHEET_TEXT: u32 = 0x0020_2124;
+/// Dark green of success messages on a light background.
+const SUCCESS_TEXT: u32 = 0x0018_7a3d;
+
+/// `color` at `alpha` opacity laid over white, as an opaque colour, so a
+/// faint tint looks the same (and keeps [`SHEET_TEXT`] readable) on light
+/// and dark windows.
+pub fn tint(color: u32, alpha: f32) -> Hsla {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let base = rgb(color);
+    let over_white = |channel: f32| 1.0 - alpha * (1.0 - channel);
+    Hsla::from(Rgba {
+        r: over_white(base.r),
+        g: over_white(base.g),
+        b: over_white(base.b),
+        a: 1.0,
+    })
+}
+
+/// Background and text colour of header cells and panel title bars: the
+/// sheet grey in light mode, the theme's secondary colour in dark mode.
+pub fn header_colors(cx: &App) -> (Hsla, Hsla) {
+    let theme = cx.theme();
+    if theme.is_dark() {
+        (theme.secondary, theme.foreground)
+    } else {
+        (rgb(HEADER_BG).into(), rgb(SHEET_TEXT).into())
+    }
+}
+
+/// Colour of success text such as the status bar after a save.
+pub fn success_color(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.is_dark() {
+        theme.success
+    } else {
+        rgb(SUCCESS_TEXT).into()
+    }
+}
 
 /// Background colour for a money cell, `None` for zero.
 pub fn tone_background(tone: Tone) -> Option<Rgba> {
@@ -54,10 +97,16 @@ pub fn border_color(cx: &App) -> Hsla {
 }
 
 /// A grey, bold header cell `width` pixels wide (`None` grows to fill).
-pub fn header_cell(text: impl Into<SharedString>, width: Option<f32>, align: Align) -> Div {
+pub fn header_cell(
+    text: impl Into<SharedString>,
+    width: Option<f32>,
+    align: Align,
+    cx: &App,
+) -> Div {
+    let (background, foreground) = header_colors(cx);
     cell_base(width, align)
-        .bg(rgb(HEADER_BG))
-        .text_color(rgb(SHEET_TEXT))
+        .bg(background)
+        .text_color(foreground)
         .font_weight(FontWeight::BOLD)
         .child(text.into())
 }
@@ -70,12 +119,14 @@ pub fn sort_header(
     arrow: Option<&str>,
     width: Option<f32>,
     align: Align,
+    cx: &App,
 ) -> gpui_kit::Stateful<Div> {
     let text = match arrow {
         Some(arrow) => format!("{label} {arrow}"),
         None => label.to_owned(),
     };
-    gpui_kit::InteractiveElement::id(header_cell(text, width, align), id.into()).cursor_pointer()
+    gpui_kit::InteractiveElement::id(header_cell(text, width, align, cx), id.into())
+        .cursor_pointer()
 }
 
 /// A plain text cell.
@@ -127,6 +178,7 @@ pub fn panel(title: impl Into<SharedString>, cx: &App) -> Div {
 
 /// A [`panel`] whose title bar also shows `total` on the right.
 pub fn panel_with_total(title: impl Into<SharedString>, total: Option<Money>, cx: &App) -> Div {
+    let (background, foreground) = header_colors(cx);
     v_flex()
         .border_1()
         .border_color(border_color(cx))
@@ -136,8 +188,8 @@ pub fn panel_with_total(title: impl Into<SharedString>, total: Option<Money>, cx
                 .justify_between()
                 .px_2()
                 .py_1()
-                .bg(rgb(HEADER_BG))
-                .text_color(rgb(SHEET_TEXT))
+                .bg(background)
+                .text_color(foreground)
                 .border_b_1()
                 .border_color(border_color(cx))
                 .font_weight(FontWeight::BOLD)
@@ -177,6 +229,71 @@ pub fn empty_note(text: &'static str, cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod tint {
+        use super::*;
+
+        #[test]
+        fn zero_alpha_is_white() {
+            assert_eq!(Rgba::from(tint(0x00ff_0000, 0.0)), rgb(0x00ff_ffff));
+        }
+
+        #[test]
+        fn full_alpha_is_the_colour() {
+            assert_eq!(Rgba::from(tint(0x0000_00ff, 1.0)), rgb(0x0000_00ff));
+        }
+
+        #[test]
+        fn is_opaque() {
+            assert!((tint(0x0012_3456, 0.3).a - 1.0).abs() < f32::EPSILON);
+        }
+    }
+
+    mod theme_colours {
+        use gpui_kit::TestAppContext;
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        use super::*;
+
+        fn in_mode<R>(cx: &mut TestAppContext, mode: ThemeMode, f: impl Fn(&App) -> R) -> R {
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                Theme::change(mode, None, cx);
+                f(cx)
+            })
+        }
+
+        #[gpui_kit::test]
+        fn light_header_keeps_sheet_grey(cx: &mut TestAppContext) {
+            let (bg, _) = in_mode(cx, ThemeMode::Light, header_colors);
+            assert_eq!(bg, Hsla::from(rgb(HEADER_BG)));
+        }
+
+        #[gpui_kit::test]
+        fn dark_header_follows_theme(cx: &mut TestAppContext) {
+            let colours = in_mode(cx, ThemeMode::Dark, |cx| {
+                (
+                    header_colors(cx),
+                    (cx.theme().secondary, cx.theme().foreground),
+                )
+            });
+            assert_eq!(colours.0, colours.1);
+        }
+
+        #[gpui_kit::test]
+        fn dark_success_text_follows_theme(cx: &mut TestAppContext) {
+            let colours = in_mode(cx, ThemeMode::Dark, |cx| {
+                (success_color(cx), cx.theme().success)
+            });
+            assert_eq!(colours.0, colours.1);
+        }
+
+        #[gpui_kit::test]
+        fn light_success_text_is_sheet_green(cx: &mut TestAppContext) {
+            let colour = in_mode(cx, ThemeMode::Light, success_color);
+            assert_eq!(colour, Hsla::from(rgb(SUCCESS_TEXT)));
+        }
+    }
 
     mod change_background {
         use super::*;

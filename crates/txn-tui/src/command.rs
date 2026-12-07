@@ -5,7 +5,7 @@
 //! [`App::complete`](crate::app::App::complete).
 
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::AccountUpdate;
+use txn_core::api::{AccountUpdate, DataReset};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::{
@@ -78,6 +78,8 @@ pub enum Command {
         /// Rows left out as duplicates, for the status message.
         duplicates: usize,
     },
+    /// Delete every transaction, bill, account and user category.
+    ResetAll,
 }
 
 /// What a successfully executed [`Command`] did, used for the status line.
@@ -161,6 +163,8 @@ pub enum Outcome {
         /// Rows left out as duplicates.
         duplicates: usize,
     },
+    /// All data was deleted; the counts say how much.
+    DataReset(DataReset),
 }
 
 impl Outcome {
@@ -204,6 +208,7 @@ impl Outcome {
                 imported,
                 duplicates,
             } => messages::import_finished(*imported, *duplicates),
+            Self::DataReset(reset) => messages::data_reset(reset),
         };
         Some(text)
     }
@@ -308,6 +313,7 @@ pub async fn execute(store: &Store, command: &Command) -> Result<Completion, Sto
             imported: store.import_transactions(batch).await?,
             duplicates: *duplicates,
         },
+        Command::ResetAll => Outcome::DataReset(store.reset_all().await?),
     };
     Ok(Completion {
         data: store.snapshot().await?,
@@ -355,6 +361,20 @@ mod tests {
         assert_eq!(
             outcome.message(),
             Some("Renamed account \"Ally\" to \"Ally Savings\"".into())
+        );
+    }
+
+    #[test]
+    fn data_reset_reports_every_count() {
+        let outcome = Outcome::DataReset(DataReset {
+            transactions: 12,
+            bills: 1,
+            accounts: 4,
+            categories: 0,
+        });
+        assert_eq!(
+            outcome.message(),
+            Some("Deleted all data: 12 transactions, 1 bill, 4 accounts and 0 categories".into())
         );
     }
 }

@@ -153,6 +153,10 @@ pub trait FormEditor {
     fn note_after(&self, _field: Field) -> Option<(String, bool)> {
         None
     }
+    /// Whether the form offers Clear (Ctrl+L), shown beside the Save button.
+    fn can_clear(&self) -> bool {
+        false
+    }
     /// The focused field.
     fn focus(&self) -> Field;
     /// Index of the highlighted suggestion.
@@ -294,6 +298,14 @@ impl EntryEditor {
         self.focus = Field::Memo;
         self.highlighted = 0;
     }
+
+    /// Resets the form to how the Entry page first opens: every field and
+    /// the balance check blank, repeat off, dated `today` and focused on the
+    /// description. Unlike [`Self::reset_after_save`] the date is not kept,
+    /// and an edit becomes a new entry.
+    pub fn clear(&mut self, today: NaiveDate) {
+        *self = Self::new(today);
+    }
 }
 
 impl FormEditor for EntryEditor {
@@ -319,6 +331,11 @@ impl FormEditor for EntryEditor {
             order.extend(CHECK_FIELDS);
         }
         order
+    }
+
+    /// Only new entries: the Entry page binds Ctrl+L, the edit dialog does not.
+    fn can_clear(&self) -> bool {
+        self.editing.is_none()
     }
 
     fn focus(&self) -> Field {
@@ -1077,6 +1094,84 @@ mod tests {
         #[test]
         fn focuses_description() {
             assert_eq!(reset().focus, Field::Memo);
+        }
+    }
+
+    mod entry_clear {
+        use super::*;
+
+        /// A new entry with every part of its state changed from launch.
+        fn cleared() -> EntryEditor {
+            let mut editor = filled_entry();
+            editor.form.category = "Groceries".into();
+            editor.form.date = date(2026, 12, 1);
+            editor.date_input = DateInput::new(date(2026, 12, 1));
+            editor.form.repeat = Some(Interval::Week);
+            editor.form.repeat_every = "2".into();
+            editor.form.repeat_until = "12/31/2026".into();
+            editor.check.account = "Empower Checking".into();
+            editor.check.amount = "800".into();
+            editor.focus = Field::CheckAccount;
+            editor.highlighted = 1;
+            editor.clear(today());
+            editor
+        }
+
+        #[test]
+        fn matches_a_freshly_opened_form() {
+            assert_eq!(cleared(), EntryEditor::new(today()));
+        }
+
+        #[test]
+        fn sets_the_date_to_today() {
+            assert_eq!(cleared().form.date, today());
+        }
+
+        #[test]
+        fn resets_the_date_text_to_today() {
+            assert_eq!(cleared().date_input, DateInput::new(today()));
+        }
+
+        #[test]
+        fn turns_repeat_off() {
+            assert_eq!(cleared().form.repeat, None);
+        }
+
+        #[test]
+        fn empties_the_balance_check() {
+            assert_eq!(cleared().check, BalanceCheck::default());
+        }
+
+        #[test]
+        fn focuses_description() {
+            assert_eq!(cleared().focus, Field::Memo);
+        }
+
+        #[test]
+        fn resets_the_highlighted_suggestion() {
+            assert_eq!(cleared().highlighted, 0);
+        }
+
+        #[test]
+        fn discards_a_half_typed_date() {
+            let mut editor = EntryEditor::new(today());
+            editor.focus = Field::Date;
+            type_text(&mut editor, "12/");
+            editor.clear(today());
+            assert_eq!(editor, EntryEditor::new(today()));
+        }
+
+        #[test]
+        fn leaves_edit_mode() {
+            let mut editor = EntryEditor::edit(&data().transactions[1]);
+            editor.clear(today());
+            assert_eq!(editor.editing, None);
+        }
+
+        #[test]
+        fn ctrl_l_is_not_typed_into_the_description() {
+            let mut editor = EntryEditor::new(today());
+            assert_eq!(editor.handle_key(&ctrl('l'), &data()), Reaction::Ignored);
         }
     }
 

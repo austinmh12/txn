@@ -1126,3 +1126,40 @@ mod new_routes {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
+
+mod reset_data {
+    use super::*;
+
+    #[tokio::test]
+    async fn delete_reports_what_was_removed() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        create_transaction(&app, "Utilities").await;
+        create_bill(&app, "Utilities").await;
+        let (status, body) = send(&app, Method::DELETE, "/api/data", None).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::OK,
+                json!({ "transactions": 1, "bills": 1, "accounts": 2, "categories": 1 })
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_leaves_an_empty_snapshot() {
+        let db = TestDb::new().await;
+        let app = app(&db);
+        create_transaction(&app, "Utilities").await;
+        send(&app, Method::DELETE, "/api/data", None).await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(
+            (
+                snapshot["transactions"].as_array().unwrap().len(),
+                snapshot["accounts"].as_array().unwrap().len(),
+                category_names(&app).await.len(),
+            ),
+            (0, 0, 2)
+        );
+    }
+}

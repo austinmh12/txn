@@ -10,6 +10,7 @@ mod dates;
 #[cfg(test)]
 mod fixtures;
 mod grid;
+mod settings;
 mod ui;
 
 use std::cell::RefCell;
@@ -20,6 +21,7 @@ use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOpt
 use txn_core::Store;
 
 use crate::backend::Backend;
+use crate::settings::Settings;
 use crate::ui::app::TxnApp;
 
 fn main() -> anyhow::Result<()> {
@@ -40,6 +42,18 @@ fn main() -> anyhow::Result<()> {
         .context("failed to connect to the database")?;
     let backend = Backend::new(runtime.handle().clone(), store);
 
+    // Preferences (theme) live in the OS config dir; an unreadable file only
+    // costs the saved choice, so fall back to the defaults.
+    let settings_path = settings::default_path();
+    let settings = match settings_path.as_deref().map(Settings::load) {
+        Some(Ok(settings)) => settings,
+        Some(Err(error)) => {
+            eprintln!("could not read settings, using defaults: {error}");
+            Settings::default()
+        }
+        None => Settings::default(),
+    };
+
     let open_error: Rc<RefCell<Option<anyhow::Error>>> = Rc::default();
     let report = Rc::clone(&open_error);
     gpui_kit::application()
@@ -56,7 +70,7 @@ fn main() -> anyhow::Result<()> {
                 ..WindowOptions::default()
             };
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| TxnApp::new(backend, window, cx))
+                cx.new(|cx| TxnApp::new(backend, settings, settings_path, window, cx))
             });
             match opened {
                 Ok(_) => cx.activate(true),

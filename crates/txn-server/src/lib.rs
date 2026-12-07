@@ -11,7 +11,7 @@ use std::path::Path;
 
 use axum::Router;
 use axum::http::HeaderValue;
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use txn_core::Store;
@@ -22,6 +22,7 @@ pub use error::ApiError;
 pub fn router(store: Store) -> Router {
     let api = Router::new()
         .route("/snapshot", get(routes::snapshot))
+        .route("/data", delete(routes::reset_all))
         .route(
             "/categories",
             get(routes::list_categories).post(routes::create_category),

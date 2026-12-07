@@ -245,11 +245,12 @@ impl BillsPage {
                     arrow,
                     width,
                     align,
+                    cx,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(column, cx))),
             );
         }
-        let header = header.child(header_cell("", Some(130.), Align::Left));
+        let header = header.child(header_cell("", Some(130.), Align::Left, cx));
         let name = |account: Option<&txn_core::Account>| {
             account.map(|a| a.name.clone()).unwrap_or_default()
         };

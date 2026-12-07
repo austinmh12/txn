@@ -47,6 +47,23 @@ mod reads {
     }
 }
 
+mod data {
+    use super::*;
+
+    #[test]
+    fn delete_all_data_deletes_data_path() {
+        assert_eq!(
+            route(&ApiRequest::delete_all_data()),
+            (Method::Delete, "/api/data")
+        );
+    }
+
+    #[test]
+    fn delete_all_data_has_no_body() {
+        assert_eq!(ApiRequest::delete_all_data().body, None);
+    }
+}
+
 mod categories {
     use super::*;
 

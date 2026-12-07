@@ -38,7 +38,11 @@ impl EventEmitter<PageEvent> for EntryPage {}
 impl EntryPage {
     /// Creates the page with an empty form dated today.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let form = cx.new(|cx| TransactionForm::new(today(), window, cx).repeatable());
+        let form = cx.new(|cx| {
+            TransactionForm::new(today(), window, cx)
+                .repeatable()
+                .clearable()
+        });
         let check_account = AccountInput::new("Account", window, cx);
         let check_amount = cx.new(|cx| InputState::new(window, cx).placeholder("Balance"));
         let subscriptions = vec![
@@ -159,8 +163,8 @@ impl EntryPage {
         let row = sheet.rows.first();
         let mut body = v_flex().child(
             sheet_row(cx)
-                .child(header_cell("Account", None, Align::Left))
-                .child(header_cell("Balance", Some(120.), Align::Right)),
+                .child(header_cell("Account", None, Align::Left, cx))
+                .child(header_cell("Balance", Some(120.), Align::Right, cx)),
         );
         if sheet.accounts.is_empty() {
             body = body.child(empty_note("No tracked accounts", cx));
@@ -193,12 +197,12 @@ impl EntryPage {
 /// Today's and Upcoming panels.
 fn transaction_list(id: &'static str, rows: &[&Transaction], cx: &App) -> Div {
     let header = sheet_row(cx)
-        .child(header_cell("Date", Some(95.), Align::Left))
-        .child(header_cell("Description", None, Align::Left))
-        .child(header_cell("Amount", Some(95.), Align::Right))
-        .child(header_cell("Category", Some(115.), Align::Left))
-        .child(header_cell("From", Some(140.), Align::Left))
-        .child(header_cell("To", Some(140.), Align::Left));
+        .child(header_cell("Date", Some(95.), Align::Left, cx))
+        .child(header_cell("Description", None, Align::Left, cx))
+        .child(header_cell("Amount", Some(95.), Align::Right, cx))
+        .child(header_cell("Category", Some(115.), Align::Left, cx))
+        .child(header_cell("From", Some(140.), Align::Left, cx))
+        .child(header_cell("To", Some(140.), Align::Left, cx));
     let body_rows = rows.iter().map(|txn| {
         sheet_row(cx)
             .child(text_cell(format_date(txn.date), Some(95.), Align::Left))
@@ -326,6 +330,12 @@ mod tests {
             compared(&page, cx).map(|c| c.difference),
             Some(Money::from_cents(2_500))
         );
+    }
+
+    #[gpui_kit::test]
+    fn form_offers_the_clear_button(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        assert!(page.read_with(cx, |page, cx| page.form.read(cx).is_clearable()));
     }
 
     #[gpui_kit::test]

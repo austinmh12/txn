@@ -206,6 +206,53 @@ mod saved {
     }
 }
 
+mod clear {
+    use super::*;
+
+    #[test]
+    fn resets_filled_form_to_new_state_dated_today() {
+        let mut state = filled();
+        state.apply(EntryAction::Date("2026-12-01".into()), &[]);
+        state.clear(today());
+        assert_eq!(state, EntryState::new(today()));
+    }
+
+    #[test]
+    fn turns_repeat_off() {
+        let mut state = filled();
+        state.apply(EntryAction::Repeat("Week".into()), &[]);
+        state.apply(EntryAction::Every("2".into()), &[]);
+        state.apply(EntryAction::Until("2026-12-31".into()), &[]);
+        state.clear(today());
+        assert_eq!(state, EntryState::new(today()));
+    }
+
+    #[test]
+    fn forgets_applied_bill() {
+        let mut state = EntryState::new(today());
+        state.apply(EntryAction::Memo("Spotify".into()), &[spotify()]);
+        state.clear(today());
+        assert_eq!(state, EntryState::new(today()));
+    }
+
+    #[test]
+    fn memo_matching_bill_auto_fills_again_after_clear() {
+        let mut state = EntryState::new(today());
+        state.apply(EntryAction::Memo("Spotify".into()), &[spotify()]);
+        state.clear(today());
+        state.apply(EntryAction::Memo("Spotify".into()), &[spotify()]);
+        assert_eq!(state.form.amount, "21.99");
+    }
+
+    #[test]
+    fn leaves_edit_mode() {
+        let t = txn(9, date(2026, 12, 1), "Gas", 4000, &checking(), &grid());
+        let mut state = EntryState::editing(&t);
+        state.clear(today());
+        assert_eq!(state, EntryState::new(today()));
+    }
+}
+
 mod saved_message {
     use super::*;
 

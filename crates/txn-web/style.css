@@ -1,18 +1,102 @@
 /* Spreadsheet-like look inspired by the Google Sheet the app replaces. */
 
 :root {
-  --border: #c0c0c0;
+  --bg: #f8f9fa;
+  --surface: #fff;
   --header: #efefef;
+  --tab: #e2e2e2;
+  --section: #d9d9d9;
+  --hover: #f1f3f4;
+  --border: #c0c0c0;
+  --strong-border: #888;
+  --gridline: #e3e3e3;
+  --text: #202124;
+  --muted: #5f6368;
+  --accent: #1a73e8;
+  --accent-hover: #1765cc;
+  --on-accent: #fff;
+  --selected: #e8f0fe;
+  --danger: #c5221f;
+  --on-danger: #fff;
+  --ok-bg: #e6f4ea;
+  --ok-text: #137333;
+  --err-bg: #fce8e6;
+  --warn: #e39b00;
   --neg: #e99a9a;
   --pos: #b7e1cd;
   --flat: #fce8b2;
-  --accent: #1a73e8;
-  --danger: #c5221f;
-  --text: #202124;
-  --muted: #5f6368;
+  --shadow: rgba(0, 0, 0, 0.12);
+  color-scheme: light;
   font-family: Arial, Helvetica, sans-serif;
   font-size: 13px;
   color: var(--text);
+}
+
+/* Dark palette: chosen on the Settings page (data-theme="dark", set on
+   <html>), or "system" (the default) while the browser prefers dark. Keep
+   the two blocks identical. The chart's --series-N colours are generated
+   by the app from txn-core's palettes. */
+
+:root[data-theme="dark"] {
+  --bg: #1b1c1e;
+  --surface: #242528;
+  --header: #2f3033;
+  --tab: #2a2b2e;
+  --section: #3a3b3e;
+  --hover: #34363a;
+  --border: #4a4c50;
+  --strong-border: #8a8d91;
+  --gridline: #393b3f;
+  --text: #e8eaed;
+  --muted: #9aa0a6;
+  --accent: #8ab4f8;
+  --accent-hover: #aecbfa;
+  --on-accent: #202124;
+  --selected: #283a55;
+  --danger: #f28b82;
+  --on-danger: #202124;
+  --ok-bg: #1e3a2a;
+  --ok-text: #81c995;
+  --err-bg: #4a2523;
+  --warn: #fbbc04;
+  /* Darker red/green/yellow so the light text stays legible on them. */
+  --neg: #6e2b2b;
+  --pos: #1f4d37;
+  --flat: #5a4a14;
+  --shadow: rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #1b1c1e;
+    --surface: #242528;
+    --header: #2f3033;
+    --tab: #2a2b2e;
+    --section: #3a3b3e;
+    --hover: #34363a;
+    --border: #4a4c50;
+    --strong-border: #8a8d91;
+    --gridline: #393b3f;
+    --text: #e8eaed;
+    --muted: #9aa0a6;
+    --accent: #8ab4f8;
+    --accent-hover: #aecbfa;
+    --on-accent: #202124;
+    --selected: #283a55;
+    --danger: #f28b82;
+    --on-danger: #202124;
+    --ok-bg: #1e3a2a;
+    --ok-text: #81c995;
+    --err-bg: #4a2523;
+    --warn: #fbbc04;
+    /* Darker red/green/yellow so the light text stays legible on them. */
+    --neg: #6e2b2b;
+    --pos: #1f4d37;
+    --flat: #5a4a14;
+    --shadow: rgba(0, 0, 0, 0.5);
+    color-scheme: dark;
+  }
 }
 
 * {
@@ -21,7 +105,8 @@
 
 body {
   margin: 0;
-  background: #f8f9fa;
+  background: var(--bg);
+  color: var(--text);
 }
 
 /* ---- navigation and status ------------------------------------------ */
@@ -38,14 +123,15 @@ nav button {
   border: 1px solid var(--border);
   border-bottom: none;
   border-radius: 4px 4px 0 0;
-  background: #e2e2e2;
+  background: var(--tab);
+  color: var(--text);
   padding: 6px 16px;
   font-weight: bold;
   cursor: pointer;
 }
 
 nav button.active {
-  background: #fff;
+  background: var(--surface);
   position: relative;
   top: 1px;
 }
@@ -54,16 +140,16 @@ nav button.active {
   min-height: 26px;
   padding: 5px 12px;
   border-bottom: 1px solid var(--border);
-  background: #fff;
+  background: var(--surface);
 }
 
 .status.ok {
-  background: #e6f4ea;
-  color: #137333;
+  background: var(--ok-bg);
+  color: var(--ok-text);
 }
 
 .status.err {
-  background: #fce8e6;
+  background: var(--err-bg);
   color: var(--danger);
 }
 
@@ -108,7 +194,7 @@ main {
 }
 
 .panel {
-  background: #fff;
+  background: var(--surface);
   border: 1px solid var(--border);
   padding: 8px;
 }
@@ -153,11 +239,11 @@ table.sheet th {
 
 table.sheet tr.total td {
   font-weight: bold;
-  border-top: 2px solid #888;
+  border-top: 2px solid var(--strong-border);
 }
 
 table.sheet tr.selected td {
-  background: #e8f0fe;
+  background: var(--selected);
 }
 
 table.sheet tr.today td:first-child {
@@ -179,7 +265,7 @@ th.sortable {
 }
 
 th.sortable:hover {
-  background: #e2e2e2;
+  background: var(--tab);
 }
 
 td.money,
@@ -294,7 +380,7 @@ button.swatch-toggle:focus-visible {
 }
 
 .balance-chart .tick line {
-  stroke: #e3e3e3;
+  stroke: var(--gridline);
   stroke-width: 1;
 }
 
@@ -315,7 +401,7 @@ button.swatch-toggle:focus-visible {
 }
 
 .balance-chart .crosshair .dot {
-  stroke: #fff;
+  stroke: var(--surface);
   stroke-width: 2;
 }
 
@@ -323,10 +409,10 @@ button.swatch-toggle:focus-visible {
   position: absolute;
   top: 8px;
   pointer-events: none;
-  background: #fff;
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 4px;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 2px 6px var(--shadow);
   padding: 6px 8px;
   white-space: nowrap;
   z-index: 2;
@@ -410,6 +496,8 @@ select {
   padding: 3px 5px;
   border: 1px solid var(--border);
   border-radius: 2px;
+  background: var(--surface);
+  color: var(--text);
 }
 
 input:focus,
@@ -423,12 +511,13 @@ button {
   padding: 3px 10px;
   border: 1px solid var(--border);
   border-radius: 3px;
-  background: #fff;
+  background: var(--surface);
+  color: var(--text);
   cursor: pointer;
 }
 
 button:hover:not(:disabled) {
-  background: #f1f3f4;
+  background: var(--hover);
 }
 
 button:disabled {
@@ -439,16 +528,28 @@ button:disabled {
 button.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-weight: bold;
 }
 
 button.primary:hover:not(:disabled) {
-  background: #1765cc;
+  background: var(--accent-hover);
 }
 
 button.danger {
   color: var(--danger);
+}
+
+button.danger.solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-danger);
+  font-weight: bold;
+}
+
+button.danger.solid:hover:not(:disabled) {
+  background: var(--danger);
+  filter: brightness(1.1);
 }
 
 td.actions button + button {
@@ -531,7 +632,7 @@ label.toggle {
 }
 
 table.sheet tr.section th {
-  background: #d9d9d9;
+  background: var(--section);
 }
 
 td.bar-cell,
@@ -590,7 +691,7 @@ td.year-total {
 label.file-button {
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: #fff;
+  background: var(--surface);
   padding: 5px 12px;
   cursor: pointer;
 }
@@ -616,14 +717,14 @@ form.question {
 
 p.all-filled {
   margin: 0;
-  color: #187a3d;
+  color: var(--ok-text);
 }
 
 ul.problems {
   margin: 0;
   padding: 8px 12px 8px 28px;
   color: var(--danger);
-  background: #fce8e6;
+  background: var(--err-bg);
   border-radius: 4px;
 }
 
@@ -634,7 +735,7 @@ td.missing {
 }
 
 td.missing.asked {
-  outline: 2px solid #e39b00;
+  outline: 2px solid var(--warn);
   outline-offset: -2px;
 }
 
@@ -729,4 +830,44 @@ input.invalid {
 
 .rename-row input {
   min-width: 16em;
+}
+
+/* ---- settings ---------------------------------------------------------- */
+
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+fieldset.theme-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin: 0;
+  padding: 4px 0;
+  border: none;
+}
+
+fieldset.theme-choice legend.note {
+  padding: 0;
+  margin: 0 0 6px;
+}
+
+fieldset.theme-choice label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.danger-zone {
+  border-color: var(--danger);
+}
+
+.danger-zone h2 {
+  color: var(--danger);
+}
+
+.danger-zone p {
+  margin: 0 0 8px;
 }

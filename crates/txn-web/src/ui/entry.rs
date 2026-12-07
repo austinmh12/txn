@@ -62,6 +62,15 @@ pub fn EntryPage(props: &PageProps) -> Html {
             }
         })
     };
+    let on_clear = {
+        let state = state.clone();
+        let today = ctx.today;
+        Callback::from(move |()| {
+            let mut next = (*state).clone();
+            next.clear(today);
+            state.set(next);
+        })
+    };
     let comparison = check.compare(&ctx.data.accounts, &ctx.data.transactions, state.form.date);
     let check_result = match comparison {
         Some(found) => html! {
@@ -90,7 +99,7 @@ pub fn EntryPage(props: &PageProps) -> Html {
     html! {
         <div class="entry-grid">
             <TransactionForm ctx={ctx.clone()} state={(*state).clone()} {on_action} {on_save}
-                id_prefix="entry" repeatable=true />
+                on_clear={Some(on_clear)} id_prefix="entry" repeatable=true />
             <div class="stack">
             <section class="panel">
                 <h2>{ "Balances" }</h2>

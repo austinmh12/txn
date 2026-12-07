@@ -4,7 +4,7 @@
 //! every interface reports changes identically.
 
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::AccountUpdate;
+use txn_core::api::{AccountUpdate, DataReset};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::messages;
@@ -97,6 +97,9 @@ pub enum Command {
         /// Rows left out because they already exist, for the status message.
         duplicates: usize,
     },
+    /// Delete every transaction, bill, account and user category, keeping
+    /// the built-in "Other" and "Start" categories.
+    ResetAll,
 }
 
 /// What a successful [`Command`] saved.
@@ -178,6 +181,8 @@ pub enum Outcome {
         /// Rows left out as duplicates.
         duplicates: usize,
     },
+    /// All data was deleted; how many rows of each kind went.
+    DataReset(DataReset),
 }
 
 impl Outcome {
@@ -220,6 +225,7 @@ impl Outcome {
                 imported,
                 duplicates,
             } => messages::import_finished(*imported, *duplicates),
+            Self::DataReset(reset) => messages::data_reset(reset),
         }
     }
 }
@@ -312,6 +318,7 @@ impl Command {
                 imported: store.import_transactions(&batch).await?,
                 duplicates,
             },
+            Self::ResetAll => Outcome::DataReset(store.reset_all().await?),
         })
     }
 }
@@ -438,6 +445,32 @@ mod tests {
             assert_eq!(
                 outcome.message(),
                 "Changed the description of 3 transactions to \"Amazon\""
+            );
+        }
+
+        #[test]
+        fn data_reset_counts_everything_removed() {
+            let outcome = Outcome::DataReset(DataReset {
+                transactions: 12,
+                bills: 1,
+                accounts: 3,
+                categories: 2,
+            });
+            assert_eq!(
+                outcome.message(),
+                "Deleted all data: 12 transactions, 1 bill, 3 accounts and 2 categories"
+            );
+        }
+
+        #[test]
+        fn data_reset_uses_singular_category() {
+            let outcome = Outcome::DataReset(DataReset {
+                categories: 1,
+                ..DataReset::default()
+            });
+            assert_eq!(
+                outcome.message(),
+                "Deleted all data: 0 transactions, 0 bills, 0 accounts and 1 category"
             );
         }
 

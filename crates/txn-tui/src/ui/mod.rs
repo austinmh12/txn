@@ -7,6 +7,7 @@ mod details;
 mod entry;
 mod form;
 mod import;
+mod settings;
 mod summary;
 mod transactions;
 
@@ -58,6 +59,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         Page::Accounts => accounts::render(app, frame, body),
         Page::Transactions => transactions::render(app, frame, body),
         Page::Import => import::render(app, frame, body),
+        Page::Settings => settings::render(app, frame, body),
     }
 
     let status_line = match &app.status {
@@ -73,7 +75,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     frame.render_widget(Paragraph::new(status_line), status);
 
-    let hints = format!("F1-F8/Alt+1-8 pages · {}", hints(app));
+    let hints = format!("F1-F9/Alt+1-9 pages · {}", hints(app));
     frame.render_widget(
         Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
         footer,
@@ -111,15 +113,21 @@ fn hints(app: &App) -> &'static str {
         Page::Details if app.details.picker.prompt.is_some() => month_picker::PROMPT_HINT,
         Page::Details => DETAILS_HINT,
         Page::Entry => match app.entry.focus {
-            Field::Date => "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save",
-            Field::Category | Field::From | Field::To | Field::CheckAccount => {
-                "Tab/Shift-Tab field · ↑↓ suggestion · Enter accept · Ctrl+S save"
+            Field::Date => {
+                "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save · Ctrl+L clear"
             }
-            Field::Repeat => "←→/Space Never · Day · Week · Month · Year · Tab next · Ctrl+S save",
-            Field::Until => "Last date M/D/YYYY, blank = end of year · Tab next · Ctrl+S save",
-            Field::Save => "Tab/Shift-Tab field · Enter save · q quit",
+            Field::Category | Field::From | Field::To | Field::CheckAccount => {
+                "Tab/Shift-Tab field · ↑↓ suggestion · Enter accept · Ctrl+S save · Ctrl+L clear"
+            }
+            Field::Repeat => {
+                "←→/Space Never · Day · Week · Month · Year · Tab next · Ctrl+S save · Ctrl+L clear"
+            }
+            Field::Until => {
+                "Last date M/D/YYYY, blank = end of year · Tab next · Ctrl+S save · Ctrl+L clear"
+            }
+            Field::Save => "Tab/Shift-Tab field · Enter save · Ctrl+L clear · q quit",
             Field::Memo | Field::Amount | Field::Every | Field::CheckAmount => {
-                "Tab/Shift-Tab field · Enter next · Ctrl+S save"
+                "Tab/Shift-Tab field · Enter next · Ctrl+S save · Ctrl+L clear"
             }
         },
         Page::Bills if app.bills.editor.is_some() => FORM,
@@ -151,6 +159,10 @@ fn hints(app: &App) -> &'static str {
         Page::Transactions => {
             "↑↓ row · ←→ column · s sort · / filter (regex) · e edit · R rename by pattern · d delete · q quit"
         }
+        Page::Settings if app.settings.confirm.is_some() => {
+            "Type DELETE · Enter delete everything · Esc cancel"
+        }
+        Page::Settings => "d delete all data · q quit",
         Page::Import => match app.import.focus {
             ImportFocus::Path => "Type a file path · Enter load · Tab next · Ctrl+C quit",
             ImportFocus::Default => {
@@ -504,7 +516,7 @@ mod tests {
 
         #[test]
         fn footer_shows_page_shortcuts() {
-            assert!(screen(&draw(&loaded())).contains("F1-F8"));
+            assert!(screen(&draw(&loaded())).contains("F1-F9/Alt+1-9"));
         }
 
         #[test]
@@ -728,8 +740,8 @@ mod tests {
         }
 
         #[test]
-        fn footer_shows_seven_pages() {
-            assert!(screen(&draw(&on_page())).contains("F1-F8"));
+        fn footer_shows_every_page_shortcut() {
+            assert!(screen(&draw(&on_page())).contains("F1-F9"));
         }
     }
 
@@ -876,8 +888,8 @@ mod tests {
         }
 
         #[test]
-        fn footer_shows_eight_pages() {
-            assert!(screen(&draw(&on_page())).contains("F1-F8"));
+        fn footer_shows_every_page_shortcut() {
+            assert!(screen(&draw(&on_page())).contains("F1-F9"));
         }
     }
 
@@ -1058,6 +1070,38 @@ mod tests {
         }
 
         #[test]
+        fn footer_hint_mentions_clear_in_description() {
+            assert!(screen(&draw(&loaded())).contains("Ctrl+L clear"));
+        }
+
+        #[test]
+        fn every_entry_field_hint_mentions_clear() {
+            let missing: Vec<Field> = crate::editor::REPEAT_ENTRY_FIELDS
+                .into_iter()
+                .chain(crate::editor::CHECK_FIELDS)
+                .filter(|field| {
+                    let mut app = loaded();
+                    app.entry.focus = *field;
+                    !hints(&app).contains("Ctrl+L clear")
+                })
+                .collect();
+            assert_eq!(missing, []);
+        }
+
+        #[test]
+        fn form_shows_clear_button_next_to_save() {
+            assert!(screen(&draw(&loaded())).contains("[ Save ]  [ Ctrl+L Clear ]"));
+        }
+
+        #[test]
+        fn bill_form_has_no_clear_button() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(ch('n'));
+            assert!(!screen(&draw(&app)).contains("Clear"));
+        }
+
+        #[test]
         fn category_hint_mentions_suggestions() {
             let mut app = loaded();
             app.entry.focus = crate::editor::Field::Category;
@@ -1090,6 +1134,83 @@ mod tests {
             app.page = Page::Bills;
             app.handle_key(ch('n'));
             assert!(screen(&draw(&app)).contains("Fill in memo and amount to save"));
+        }
+    }
+
+    mod settings {
+        use super::*;
+
+        fn on_page() -> App {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app
+        }
+
+        /// Settings page with the dialog open and `text` typed.
+        fn typed(text: &str) -> App {
+            let mut app = on_page();
+            app.handle_key(ch('d'));
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+            app
+        }
+
+        #[test]
+        fn tab_bar_names_the_page() {
+            assert!(lines(&draw(&loaded()))[0].contains("F9 Settings"));
+        }
+
+        #[test]
+        fn delete_all_action_is_listed() {
+            assert!(screen(&draw(&on_page())).contains("Delete all data"));
+        }
+
+        #[test]
+        fn page_shows_what_would_be_deleted() {
+            let text = screen(&draw(&on_page()));
+            assert!(
+                text.contains("3 transactions") && text.contains("1 bill"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn footer_explains_the_action() {
+            assert!(screen(&draw(&on_page())).contains("d delete all data"));
+        }
+
+        #[test]
+        fn dialog_warns_what_is_deleted() {
+            let text = screen(&draw(&typed("")));
+            assert!(
+                text.contains("transactions, bills, categories and accounts"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn dialog_says_built_ins_are_kept() {
+            let text = screen(&draw(&typed("")));
+            assert!(text.contains("\"Other\" and \"Start\""), "{text}");
+        }
+
+        #[test]
+        fn dialog_asks_to_type_the_word() {
+            assert!(screen(&draw(&typed(""))).contains("Type DELETE"));
+        }
+
+        #[test]
+        fn dialog_shows_typed_text() {
+            assert!(screen(&draw(&typed("DELX"))).contains("DELX"));
+        }
+
+        #[test]
+        fn footer_explains_the_dialog() {
+            assert!(
+                screen(&draw(&typed("")))
+                    .contains("Type DELETE · Enter delete everything · Esc cancel")
+            );
         }
     }
 

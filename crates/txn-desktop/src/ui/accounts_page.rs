@@ -480,9 +480,9 @@ impl Render for AccountsPage {
                             .child(self.render_tools(cx))
                             .child(
                                 sheet_row(cx)
-                                    .child(header_cell("Account", None, Align::Left))
-                                    .child(header_cell("Tracked", Some(80.), Align::Left))
-                                    .child(header_cell("", Some(80.), Align::Left)),
+                                    .child(header_cell("Account", None, Align::Left, cx))
+                                    .child(header_cell("Tracked", Some(80.), Align::Left, cx))
+                                    .child(header_cell("", Some(80.), Align::Left, cx)),
                             )
                             .child(
                                 div()

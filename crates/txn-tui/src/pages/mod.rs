@@ -7,6 +7,7 @@ pub mod details;
 pub mod import;
 pub mod month_picker;
 pub mod rename;
+pub mod settings;
 pub mod summary;
 pub mod transactions;
 

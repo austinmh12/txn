@@ -93,6 +93,12 @@ impl ApiRequest {
         })
     }
 
+    /// `DELETE /api/data`: every transaction, bill, account and user
+    /// category, answered with [`txn_core::api::DataReset`].
+    pub fn delete_all_data() -> Self {
+        Self::new(Method::Delete, "/data")
+    }
+
     /// `GET /api/snapshot`: every category, account, bill and transaction.
     pub fn snapshot() -> Self {
         Self::new(Method::Get, "/snapshot")

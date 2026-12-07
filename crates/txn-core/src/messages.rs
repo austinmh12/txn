@@ -1,6 +1,7 @@
 //! User-facing status lines and confirmation prompts, worded identically in
 //! every interface.
 
+use crate::api::DataReset;
 use crate::dates::format_date;
 use crate::model::{Account, Bill, Category, OTHER_CATEGORY, Transaction, TransactionDraft};
 use crate::snapshot::CategoryUsage;
@@ -196,6 +197,24 @@ pub fn account_tracking_changed(account: &Account) -> String {
     }
 }
 
+/// Status after deleting all data (Settings → Delete all data): `"Deleted
+/// all data: 12 transactions, 1 bill, 3 accounts and 2 categories"`.
+#[must_use]
+pub fn data_reset(reset: &DataReset) -> String {
+    let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    // `plural` would give "categorys".
+    let categories = match reset.categories {
+        1 => "1 category".to_owned(),
+        n => format!("{n} categories"),
+    };
+    format!(
+        "Deleted all data: {}, {}, {} and {categories}",
+        plural(count(reset.transactions), "transaction"),
+        plural(count(reset.bills), "bill"),
+        plural(count(reset.accounts), "account"),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +386,32 @@ mod tests {
     fn other_category_constant_is_used_in_messages() {
         assert!(
             category_deleted(&category(2, "Gas"), 1).ends_with(&format!("\"{OTHER_CATEGORY}\""))
+        );
+    }
+
+    #[test]
+    fn data_reset_counts_everything_removed() {
+        let reset = DataReset {
+            transactions: 12,
+            bills: 1,
+            accounts: 3,
+            categories: 2,
+        };
+        assert_eq!(
+            data_reset(&reset),
+            "Deleted all data: 12 transactions, 1 bill, 3 accounts and 2 categories"
+        );
+    }
+
+    #[test]
+    fn data_reset_uses_singular_category() {
+        let reset = DataReset {
+            categories: 1,
+            ..DataReset::default()
+        };
+        assert_eq!(
+            data_reset(&reset),
+            "Deleted all data: 0 transactions, 0 bills, 0 accounts and 1 category"
         );
     }
 }

@@ -7,13 +7,15 @@ use std::rc::Rc;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px, rgb,
     transparent_black,
 };
-use txn_core::chart::{Axis, ChartSelection, ChartSeries, SERIES_COLORS_LIGHT, compact_dollars};
+use txn_core::chart::{
+    Axis, ChartSelection, ChartSeries, SERIES_COLORS_DARK, SERIES_COLORS_LIGHT, compact_dollars,
+};
 use txn_core::{AccountId, Money, Month, MonthSummary, Movement, Snapshot};
 
 use crate::grid::Align;
@@ -131,18 +133,23 @@ fn from_dollars(value: f64) -> Money {
     Money::from_cents((value * 100.0).round() as i64)
 }
 
-/// The colour of chart series `slot` on the light window background.
-fn series_color(slot: usize) -> Hsla {
-    rgb(SERIES_COLORS_LIGHT[slot % SERIES_COLORS_LIGHT.len()]).into()
+/// The colour of chart series `slot` on a light or `dark` window background.
+fn series_color(slot: usize, dark: bool) -> Hsla {
+    let palette = if dark {
+        &SERIES_COLORS_DARK
+    } else {
+        &SERIES_COLORS_LIGHT
+    };
+    rgb(palette[slot % palette.len()]).into()
 }
 
 /// A small filled circle in the series colour.
-fn swatch(slot: usize) -> Div {
+fn swatch(slot: usize, dark: bool) -> Div {
     div()
         .size(px(10.))
         .flex_shrink_0()
         .rounded_full()
-        .bg(series_color(slot))
+        .bg(series_color(slot, dark))
 }
 
 /// Daily balances of the charted accounts on one shared dollar axis, with a
@@ -154,6 +161,7 @@ fn balance_chart(summary: &MonthSummary, series: &[ChartSeries<'_>], cx: &gpui_k
             cx,
         ));
     }
+    let dark = cx.theme().is_dark();
     let axis = Axis::fit(series.iter().flat_map(|s| s.points.iter().copied()));
     let days: Vec<ChartDay> = summary
         .days
@@ -181,7 +189,7 @@ fn balance_chart(summary: &MonthSummary, series: &[ChartSeries<'_>], cx: &gpui_k
     for (i, s) in series.iter().enumerate() {
         chart = chart
             .y(move |day: &ChartDay| day.balances.get(i).copied().unwrap_or_default())
-            .stroke(series_color(s.slot))
+            .stroke(series_color(s.slot, dark))
             .fill(transparent_black())
             .linear()
             .name(s.account.name.clone());
@@ -196,7 +204,7 @@ fn balance_chart(summary: &MonthSummary, series: &[ChartSeries<'_>], cx: &gpui_k
             h_flex()
                 .gap_1()
                 .items_center()
-                .child(swatch(s.slot))
+                .child(swatch(s.slot, dark))
                 .child(s.account.name.clone())
         }));
     v_flex()
@@ -222,10 +230,10 @@ impl Render for SummaryPage {
         let mut table = v_flex()
             .child(
                 sheet_row(cx)
-                    .child(header_cell("Chart", Some(CHART_WIDTH), Align::Left))
-                    .child(header_cell("Account", None, Align::Left))
-                    .child(header_cell("Start", Some(MONEY_WIDTH), Align::Right))
-                    .child(header_cell("End", Some(MONEY_WIDTH), Align::Right)),
+                    .child(header_cell("Chart", Some(CHART_WIDTH), Align::Left, cx))
+                    .child(header_cell("Account", None, Align::Left, cx))
+                    .child(header_cell("Start", Some(MONEY_WIDTH), Align::Right, cx))
+                    .child(header_cell("End", Some(MONEY_WIDTH), Align::Right, cx)),
             )
             .child(
                 sheet_row(cx)
@@ -236,6 +244,7 @@ impl Render for SummaryPage {
         if summary.lines.is_empty() {
             table = table.child(empty_note("No tracked accounts", cx));
         }
+        let dark = cx.theme().is_dark();
         for (i, line) in summary.lines.iter().enumerate() {
             let id = line.account.id;
             let slot = series.iter().find(|s| s.line == i).map(|s| s.slot);
@@ -250,7 +259,7 @@ impl Render for SummaryPage {
                         .checked(slot.is_some())
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_chart(id, cx))),
                 )
-                .children(slot.map(swatch));
+                .children(slot.map(|slot| swatch(slot, dark)));
             table = table.child(
                 sheet_row(cx)
                     .child(toggle)
@@ -297,6 +306,28 @@ mod tests {
     use super::*;
     use crate::dates::today;
     use crate::fixtures::{account, date, txn};
+
+    mod series_color {
+        use txn_core::chart::SERIES_COLORS_DARK;
+
+        use super::*;
+
+        #[test]
+        fn light_mode_uses_light_palette() {
+            assert_eq!(
+                series_color(1, false),
+                Hsla::from(rgb(SERIES_COLORS_LIGHT[1]))
+            );
+        }
+
+        #[test]
+        fn dark_mode_uses_dark_palette() {
+            assert_eq!(
+                series_color(1, true),
+                Hsla::from(rgb(SERIES_COLORS_DARK[1]))
+            );
+        }
+    }
 
     fn month(year: i32, number: u32) -> Month {
         Month::new(year, number).unwrap()

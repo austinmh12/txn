@@ -17,7 +17,7 @@ use txn_core::{MONTH_NAMES, Money, Month, Snapshot};
 use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
-use crate::ui::style::{SHEET_TEXT, header_cell, panel, sheet_row, text_cell};
+use crate::ui::style::{SHEET_TEXT, header_cell, panel, sheet_row, text_cell, tint};
 
 const CATEGORY_WIDTH: f32 = 170.;
 const MONEY_WIDTH: f32 = 115.;
@@ -81,9 +81,10 @@ fn amount_cell(amount: Money, width: Option<f32>) -> Div {
     text_cell(text, width, Align::Right)
 }
 
-/// A section's colour at `alpha` opacity.
+/// A section's colour at `alpha` opacity over white (opaque, so the dark
+/// sheet text stays readable in dark mode too).
 fn section_color(section: &Section, alpha: f32) -> Hsla {
-    Hsla::from(rgb(section.flow.color())).opacity(alpha)
+    tint(section.flow.color(), alpha)
 }
 
 /// A bar `share` of the cell wide, in the section's colour.
@@ -112,11 +113,12 @@ fn month_table(details: &Details, cx: &App) -> Div {
                     section.flow.label(),
                     Some(CATEGORY_WIDTH),
                     Align::Left,
+                    cx,
                 ))
-                .child(header_cell("Month", Some(MONEY_WIDTH), Align::Right))
-                .child(header_cell("YTD", Some(MONEY_WIDTH), Align::Right))
-                .child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right))
-                .child(header_cell("Share of month", None, Align::Left)),
+                .child(header_cell("Month", Some(MONEY_WIDTH), Align::Right, cx))
+                .child(header_cell("YTD", Some(MONEY_WIDTH), Align::Right, cx))
+                .child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right, cx))
+                .child(header_cell("Share of month", None, Align::Left, cx)),
         );
         for line in &section.lines {
             let totals = &line.totals;
@@ -160,13 +162,14 @@ fn year_table(details: &Details, cx: &App) -> Div {
                     section.flow.label(),
                     Some(YEAR_CATEGORY_WIDTH),
                     Align::Left,
+                    cx,
                 ))
                 .children(
                     MONTH_NAMES
                         .iter()
-                        .map(|name| header_cell(*name, Some(YEAR_MONEY_WIDTH), Align::Right)),
+                        .map(|name| header_cell(*name, Some(YEAR_MONEY_WIDTH), Align::Right, cx)),
                 )
-                .child(header_cell("Total", None, Align::Right)),
+                .child(header_cell("Total", None, Align::Right, cx)),
         );
         for line in &section.lines {
             table = table.child(

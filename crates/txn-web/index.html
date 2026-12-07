@@ -4,6 +4,19 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Transactions</title>
+    <script>
+      // Apply the theme chosen on the Settings page before first paint (the
+      // wasm app keeps it in step afterwards). Same key and values as
+      // src/state/theme.rs; storage errors fall back to "system".
+      (function () {
+        var theme = "system";
+        try {
+          var stored = window.localStorage.getItem("txn-web.theme");
+          if (stored === "light" || stored === "dark") theme = stored;
+        } catch (e) {}
+        document.documentElement.setAttribute("data-theme", theme);
+      })();
+    </script>
     <link data-trunk rel="css" href="style.css" />
     <link data-trunk rel="rust" data-bin="txn-web" />
   </head>

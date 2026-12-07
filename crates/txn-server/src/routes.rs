@@ -5,8 +5,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, CreatedResponse, DeleteCategoryResponse, ImportResponse, MergeRequest,
-    NameRequest, TrackedResponse,
+    AccountUpdate, CreatedResponse, DataReset, DeleteCategoryResponse, ImportResponse,
+    MergeRequest, NameRequest, TrackedResponse,
 };
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
@@ -24,6 +24,12 @@ type Created<T> = (StatusCode, Json<T>);
 
 pub async fn snapshot(State(store): State<Store>) -> ApiResult<Json<Snapshot>> {
     Ok(Json(store.snapshot().await?))
+}
+
+// ---- reset ----------------------------------------------------------------
+
+pub async fn reset_all(State(store): State<Store>) -> ApiResult<Json<DataReset>> {
+    Ok(Json(store.reset_all().await?))
 }
 
 // ---- categories -----------------------------------------------------------

@@ -1,7 +1,7 @@
 //! Display formatting and parsing of form control values.
 
 use chrono::NaiveDate;
-use txn_core::chart::SERIES_COLORS_LIGHT;
+use txn_core::chart::MAX_SERIES;
 use txn_core::{Money, Tone};
 
 /// CSS class colouring an amount by its [`Tone`]: `"neg"` (red), `"pos"`
@@ -24,9 +24,10 @@ pub fn change_class(tone: Tone) -> &'static str {
     }
 }
 
-/// CSS colour of chart series `slot` on the light page, e.g. `#2a78d6`.
-pub fn series_hex(slot: usize) -> String {
-    rgb_hex(SERIES_COLORS_LIGHT[slot % SERIES_COLORS_LIGHT.len()])
+/// CSS colour of chart series `slot`: a custom property set for the current
+/// theme by [`super::theme::series_palette_css`], e.g. `var(--series-0)`.
+pub fn series_color(slot: usize) -> String {
+    format!("var(--series-{})", slot % MAX_SERIES)
 }
 
 /// A `0xRRGGBB` colour as CSS, e.g. `#57bb8a`.

@@ -175,6 +175,12 @@ impl EntryState {
         self.form.clear();
         self.editing = None;
     }
+
+    /// The Clear button: back to the blank form the page opens with, dated
+    /// `today`, repeat off and edit mode left.
+    pub fn clear(&mut self, today: NaiveDate) {
+        *self = Self::new(today);
+    }
 }
 
 #[cfg(test)]

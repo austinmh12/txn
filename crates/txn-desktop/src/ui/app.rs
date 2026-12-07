@@ -1,18 +1,20 @@
-//! The window's root view: tab navigation, the eight pages and the status bar.
+//! The window's root view: tab navigation, the nine pages and the status bar.
 //! It runs the pages' commands against the database and reloads afterwards.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Window, div, rgb,
+    Render, Styled as _, Subscription, Window, div,
 };
 use txn_core::{Snapshot, StoreError};
 
 use crate::backend::Backend;
 use crate::command::Command;
+use crate::settings::Settings;
 use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
 use crate::ui::bills_page::BillsPage;
@@ -20,6 +22,8 @@ use crate::ui::categories_page::CategoriesPage;
 use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::import_page::ImportPage;
+use crate::ui::settings_page::SettingsPage;
+use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
 use crate::ui::transactions_page::TransactionsPage;
 
@@ -43,11 +47,13 @@ pub enum Page {
     Transactions,
     /// CSV import.
     Import,
+    /// Theme choice and deleting all data.
+    Settings,
 }
 
 impl Page {
     /// Every page in tab order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
@@ -56,6 +62,7 @@ impl Page {
         Self::Accounts,
         Self::Transactions,
         Self::Import,
+        Self::Settings,
     ];
 
     /// Tab label.
@@ -69,6 +76,7 @@ impl Page {
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
             Self::Import => "Import",
+            Self::Settings => "Settings",
         }
     }
 }
@@ -97,12 +105,21 @@ pub struct TxnApp {
     accounts: Entity<AccountsPage>,
     transactions: Entity<TransactionsPage>,
     import: Entity<ImportPage>,
+    settings: Entity<SettingsPage>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TxnApp {
-    /// Creates the pages and starts loading data.
-    pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Creates the pages, applies the saved `settings` (kept in the file at
+    /// `settings_path`) and starts loading data.
+    pub fn new(
+        backend: Backend,
+        settings: Settings,
+        settings_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings = cx.new(|cx| SettingsPage::new(settings, settings_path, window, cx));
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
         let details = cx.new(|cx| DetailsPage::new(window, cx));
         let entry = cx.new(|cx| EntryPage::new(window, cx));
@@ -119,6 +136,7 @@ impl TxnApp {
             subscribe_page(&accounts, window, cx),
             subscribe_page(&transactions, window, cx),
             subscribe_page(&import, window, cx),
+            subscribe_page(&settings, window, cx),
         ];
         let mut this = Self {
             backend,
@@ -132,6 +150,7 @@ impl TxnApp {
             accounts,
             transactions,
             import,
+            settings,
             _subscriptions: subscriptions,
         };
         this.reload(window, cx);
@@ -176,6 +195,8 @@ impl TxnApp {
         self.transactions
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.import
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.settings
             .update(cx, |page, cx| page.set_data(data, window, cx));
         cx.notify();
     }
@@ -244,13 +265,14 @@ impl TxnApp {
             Page::Accounts => self.accounts.clone().into_any_element(),
             Page::Transactions => self.transactions.clone().into_any_element(),
             Page::Import => self.import.clone().into_any_element(),
+            Page::Settings => self.settings.clone().into_any_element(),
         }
     }
 
     fn render_status(&self, cx: &Context<Self>) -> impl IntoElement {
         let (text, color) = match &self.status {
             Status::Info(text) => (text.as_str(), cx.theme().muted_foreground),
-            Status::Success(text) => (text.as_str(), rgb(0x0018_7a3d).into()),
+            Status::Success(text) => (text.as_str(), success_color(cx)),
             Status::Error(text) => (text.as_str(), cx.theme().danger),
         };
         h_flex()
@@ -328,7 +350,8 @@ mod tests {
                     "Categories",
                     "Accounts",
                     "Transactions",
-                    "Import"
+                    "Import",
+                    "Settings"
                 ]
             );
         }

@@ -13,7 +13,8 @@ fn navigation_order_matches_shared_layout() {
             "Categories",
             "Accounts",
             "Transactions",
-            "Import"
+            "Import",
+            "Settings"
         ]
     );
 }

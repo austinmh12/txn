@@ -19,6 +19,9 @@ const BUTTON_INDENT: u16 = 2;
 /// Columns a field's note is indented by.
 const NOTE_INDENT: usize = 4;
 
+/// The Clear item beside Save; not focusable, it names its key instead.
+const CLEAR_BUTTON: &str = "[ Ctrl+L Clear ]";
+
 /// Rows reserved under the Save button for its (wrapped) hint.
 pub const SAVE_HINT_ROWS: usize = 2;
 
@@ -42,7 +45,12 @@ pub fn render_form(
         let focused = active && field == editor.focus();
         if field == Field::Save {
             lines.push(Line::default());
-            lines.push(save_button(hint.is_none(), focused));
+            let mut buttons = save_button(hint.is_none(), focused);
+            if editor.can_clear() {
+                buttons.push_span(Span::raw("  "));
+                buttons.push_span(Span::styled(CLEAR_BUTTON, Style::new().fg(Color::Gray)));
+            }
+            lines.push(buttons);
             continue;
         }
         let value = editor.value(field);

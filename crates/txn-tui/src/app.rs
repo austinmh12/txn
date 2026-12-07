@@ -11,6 +11,7 @@ use crate::pages::bills::BillsPage;
 use crate::pages::categories::CategoriesPage;
 use crate::pages::details::DetailsPage;
 use crate::pages::import::ImportPage;
+use crate::pages::settings::SettingsPage;
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
@@ -35,11 +36,13 @@ pub enum Page {
     Transactions,
     /// CSV import.
     Import,
+    /// Deleting all data.
+    Settings,
 }
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
@@ -48,6 +51,7 @@ impl Page {
         Self::Accounts,
         Self::Transactions,
         Self::Import,
+        Self::Settings,
     ];
 
     /// Navigation title.
@@ -61,6 +65,7 @@ impl Page {
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
             Self::Import => "Import",
+            Self::Settings => "Settings",
         }
     }
 
@@ -128,6 +133,8 @@ pub struct App {
     pub transactions: TransactionsPage,
     /// Import page.
     pub import: ImportPage,
+    /// Settings page.
+    pub settings: SettingsPage,
 }
 
 impl App {
@@ -149,6 +156,7 @@ impl App {
             accounts: AccountsPage::default(),
             transactions: TransactionsPage::default(),
             import: ImportPage::default(),
+            settings: SettingsPage::default(),
         }
     }
 
@@ -165,8 +173,9 @@ impl App {
 
     /// Handles a key press and returns a command for the event loop, if any.
     ///
-    /// Ctrl+C always quits; F1–F8 / Alt+1–8 switch pages; `q` quits when
-    /// the key is not used by the page (e.g. not typing in a field).
+    /// Ctrl+C always quits; F1–F9 / Alt+1–9 switch pages; Ctrl+L clears the
+    /// Entry page form; `q` quits when the key is not used by the page
+    /// (e.g. not typing in a field).
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         if key.kind == KeyEventKind::Release {
             return None;
@@ -184,6 +193,10 @@ impl App {
         let reaction = match self.page {
             Page::Summary => self.summary.handle_key(&key, &self.data, self.today),
             Page::Details => self.details.handle_key(&key, &self.data, self.today),
+            Page::Entry if is_clear_key(&key) => {
+                self.entry.clear(self.today);
+                Reaction::Handled
+            }
             Page::Entry => match self.entry.handle_key(&key, &self.data) {
                 // There is nothing to close on the Entry page.
                 Reaction::Cancel => Reaction::Handled,
@@ -194,6 +207,7 @@ impl App {
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
             Page::Import => self.import.handle_key(&key, &self.data),
+            Page::Settings => self.settings.handle_key(&key),
         };
         match reaction {
             Reaction::Ignored if key.code == KeyCode::Char('q') && key.modifiers.is_empty() => {
@@ -256,6 +270,7 @@ impl App {
             Command::RenameAccount(..) | Command::MergeAccounts(..) => self.accounts.prompt = None,
             Command::RenameAccounts(_) => self.accounts.rename = None,
             Command::ImportTransactions { .. } => self.import.imported(),
+            Command::ResetAll => self.settings.reset_done(),
             Command::Quit
             | Command::Reload
             | Command::DeleteTransaction(_)
@@ -267,7 +282,12 @@ impl App {
     }
 }
 
-/// The page selected by F1–F8 or Alt+1–8.
+/// Ctrl+L, which clears the Entry page form.
+fn is_clear_key(key: &KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l')
+}
+
+/// The page selected by F1–F9 or Alt+1–9.
 fn page_shortcut(key: &KeyEvent) -> Option<Page> {
     let index = match key.code {
         KeyCode::F(n) => usize::from(n).checked_sub(1)?,
@@ -353,9 +373,28 @@ mod tests {
         }
 
         #[test]
-        fn f9_does_nothing() {
+        fn f9_opens_settings() {
             let mut app = loaded();
             app.handle_key(key(KeyCode::F(9)));
+            assert_eq!(app.page, Page::Settings);
+        }
+
+        #[test]
+        fn alt_9_opens_settings() {
+            let mut app = loaded();
+            app.handle_key(alt('9'));
+            assert_eq!(app.page, Page::Settings);
+        }
+
+        #[test]
+        fn settings_is_the_last_page() {
+            assert_eq!(Page::ALL.last(), Some(&Page::Settings));
+        }
+
+        #[test]
+        fn f10_does_nothing() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(10)));
             assert_eq!(app.page, Page::Entry);
         }
 
@@ -548,6 +587,180 @@ mod tests {
             let mut app = confirming();
             app.handle_key(key(KeyCode::F(1)));
             assert_eq!(app.page, Page::Bills);
+        }
+    }
+
+    mod reset_all {
+        use txn_core::api::DataReset;
+
+        use super::*;
+        use crate::pages::settings::CONFIRM_WORD;
+
+        fn on_settings() -> App {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app
+        }
+
+        /// Settings page with the dialog open and `text` typed.
+        fn typed(text: &str) -> App {
+            let mut app = on_settings();
+            app.handle_key(ch('d'));
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+            app
+        }
+
+        fn reset() -> DataReset {
+            DataReset {
+                transactions: 3,
+                bills: 1,
+                accounts: 3,
+                categories: 2,
+            }
+        }
+
+        /// Only the built-in categories are left.
+        fn emptied() -> Snapshot {
+            Snapshot {
+                categories: vec![category(1, txn_core::OTHER_CATEGORY)],
+                ..Snapshot::default()
+            }
+        }
+
+        fn completed() -> App {
+            let mut app = typed(CONFIRM_WORD);
+            app.complete(
+                &Command::ResetAll,
+                Ok(Completion {
+                    data: emptied(),
+                    outcome: Outcome::DataReset(reset()),
+                }),
+            );
+            app
+        }
+
+        #[test]
+        fn q_quits_from_settings_page() {
+            assert_eq!(on_settings().handle_key(ch('q')), Some(Command::Quit));
+        }
+
+        #[test]
+        fn q_in_the_dialog_does_not_quit() {
+            assert_eq!(typed("").handle_key(ch('q')), None);
+        }
+
+        #[test]
+        fn typed_word_and_enter_runs_reset() {
+            assert_eq!(
+                typed(CONFIRM_WORD).handle_key(key(KeyCode::Enter)),
+                Some(Command::ResetAll)
+            );
+        }
+
+        #[test]
+        fn mistyped_word_shows_an_error() {
+            let mut app = typed("DELET");
+            app.handle_key(key(KeyCode::Enter));
+            assert!(app.status.is_some_and(|s| s.is_error));
+        }
+
+        #[test]
+        fn mistyped_word_runs_nothing() {
+            assert_eq!(typed("yes").handle_key(key(KeyCode::Enter)), None);
+        }
+
+        #[test]
+        fn success_empties_every_page() {
+            let app = completed();
+            assert_eq!(
+                (
+                    app.data.transactions.len(),
+                    app.data.bills.len(),
+                    app.data.accounts.len(),
+                    app.balances.accounts.len(),
+                    app.accounts.sheet.accounts.len(),
+                ),
+                (0, 0, 0, 0, 0)
+            );
+        }
+
+        #[test]
+        fn success_closes_the_dialog() {
+            assert_eq!(completed().settings.confirm, None);
+        }
+
+        #[test]
+        fn success_reports_the_counts() {
+            assert_eq!(
+                completed().status,
+                Some(Status::info(
+                    "Deleted all data: 3 transactions, 1 bill, 3 accounts and 2 categories"
+                ))
+            );
+        }
+
+        #[test]
+        fn failure_shows_the_error() {
+            let mut app = typed(CONFIRM_WORD);
+            app.complete(&Command::ResetAll, Err("database error: boom".into()));
+            assert_eq!(app.status, Some(Status::error("database error: boom")));
+        }
+
+        #[test]
+        fn failure_keeps_the_data() {
+            let mut app = typed(CONFIRM_WORD);
+            app.complete(&Command::ResetAll, Err("boom".into()));
+            assert_eq!(app.data.transactions.len(), 3);
+        }
+    }
+
+    mod entry_clear {
+        use super::*;
+
+        /// The Entry page after typing a description and moving on.
+        fn typed_entry() -> App {
+            let mut app = loaded();
+            for c in "Groceries".chars() {
+                app.handle_key(ch(c));
+            }
+            app.handle_key(key(KeyCode::Tab));
+            app
+        }
+
+        #[test]
+        fn ctrl_l_resets_the_entry_form() {
+            let mut app = typed_entry();
+            app.handle_key(ctrl('l'));
+            assert_eq!(app.entry, EntryEditor::new(today()));
+        }
+
+        #[test]
+        fn ctrl_l_runs_no_command() {
+            assert_eq!(typed_entry().handle_key(ctrl('l')), None);
+        }
+
+        #[test]
+        fn ctrl_l_resets_the_date_to_today() {
+            let mut app = loaded();
+            app.entry.focus = Field::Date;
+            app.handle_key(ch('+'));
+            app.handle_key(ctrl('l'));
+            assert_eq!(app.entry.form.date, today());
+        }
+
+        #[test]
+        fn ctrl_l_does_not_clear_the_transactions_edit_dialog() {
+            let mut app = loaded();
+            app.page = Page::Transactions;
+            app.handle_key(ch('e'));
+            let Some(before) = app.transactions.editor.clone() else {
+                panic!("e should open the edit dialog");
+            };
+            let before = Some(before);
+            app.handle_key(ctrl('l'));
+            assert_eq!(app.transactions.editor, before);
         }
     }
 

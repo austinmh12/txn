@@ -24,7 +24,9 @@ use txn_core::{Snapshot, format_date};
 use crate::command::Command;
 use crate::grid::Align;
 use crate::ui::name_input::{AccountInput, CategoryInput};
-use crate::ui::style::{SHEET_TEXT, empty_note, field, header_cell, panel, sheet_row, text_cell};
+use crate::ui::style::{
+    SHEET_TEXT, empty_note, field, header_cell, panel, sheet_row, success_color, text_cell,
+};
 use crate::ui::{PageEvent, row_id};
 
 /// Highlight of a missing account in the preview.
@@ -547,7 +549,7 @@ impl ImportPage {
             controls = controls.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0x0018_7a3d))
+                    .text_color(success_color(cx))
                     .child("Every row has both accounts."),
             );
         }
@@ -624,14 +626,14 @@ fn account_cell(filled: Filled, asked: bool) -> Div {
 fn preview(session: &ImportSession, cx: &mut Context<ImportPage>) -> Div {
     let question = session.next_question();
     let header = sheet_row(cx)
-        .child(header_cell("Line", Some(55.), Align::Right))
-        .child(header_cell("Date", Some(95.), Align::Left))
-        .child(header_cell("Description", None, Align::Left))
-        .child(header_cell("Amount", Some(110.), Align::Right))
-        .child(header_cell("Category", Some(130.), Align::Left))
-        .child(header_cell("From", None, Align::Left))
-        .child(header_cell("To", None, Align::Left))
-        .child(header_cell("", Some(60.), Align::Left));
+        .child(header_cell("Line", Some(55.), Align::Right, cx))
+        .child(header_cell("Date", Some(95.), Align::Left, cx))
+        .child(header_cell("Description", None, Align::Left, cx))
+        .child(header_cell("Amount", Some(110.), Align::Right, cx))
+        .child(header_cell("Category", Some(130.), Align::Left, cx))
+        .child(header_cell("From", None, Align::Left, cx))
+        .child(header_cell("To", None, Align::Left, cx))
+        .child(header_cell("", Some(60.), Align::Left, cx));
     let rows: Vec<Div> = session
         .rows()
         .iter()

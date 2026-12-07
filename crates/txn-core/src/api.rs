@@ -17,6 +17,7 @@
 //! | `PUT /transactions/bulk` | [`BulkEdit`](crate::bulk::BulkEdit) | [`BulkEdited`](crate::bulk::BulkEdited) |
 //! | `PUT /transactions/{id}/matching` | [`UpdateWithMatching`](crate::bulk::UpdateWithMatching) | [`UpdatedWithMatching`](crate::bulk::UpdatedWithMatching) |
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
+//! | `DELETE /data` | | [`DataReset`] |
 //!
 //! Errors use [`ErrorResponse`].
 
@@ -75,6 +76,21 @@ pub struct CreatedResponse {
 pub struct ImportResponse {
     /// Transactions saved.
     pub imported: usize,
+}
+
+/// Response to deleting all data (Settings → Reset): how many rows of each
+/// kind were removed. The built-in "Other" and "Start" categories are kept
+/// and not counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataReset {
+    /// Transactions removed.
+    pub transactions: u64,
+    /// Bills removed.
+    pub bills: u64,
+    /// Accounts removed.
+    pub accounts: u64,
+    /// User categories removed.
+    pub categories: u64,
 }
 
 /// Body of every error response.

@@ -270,9 +270,9 @@ impl Render for CategoriesPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let can_add = !self.new_name.read(cx).value().trim().is_empty();
         let header = sheet_row(cx)
-            .child(header_cell("Category", None, Align::Left))
-            .child(header_cell("Transactions", Some(110.), Align::Right))
-            .child(header_cell("", Some(170.), Align::Left));
+            .child(header_cell("Category", None, Align::Left, cx))
+            .child(header_cell("Transactions", Some(110.), Align::Right, cx))
+            .child(header_cell("", Some(170.), Align::Left, cx));
         let categories = Rc::clone(&self.data);
         let rows: Vec<Div> = filter_by_name(&categories.categories, &self.filter_text)
             .into_iter()

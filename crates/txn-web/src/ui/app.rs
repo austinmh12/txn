@@ -14,11 +14,13 @@ use super::categories::CategoriesPage;
 use super::details::DetailsPage;
 use super::entry::EntryPage;
 use super::import::ImportPage;
+use super::settings::{SettingsPage, apply_theme, load_theme, store_theme};
 use super::summary::SummaryPage;
 use super::transactions::TransactionsPage;
 use crate::http;
 use crate::state::pages::Page;
 use crate::state::status::Status;
+use crate::state::theme::{Theme, series_palette_css};
 
 /// Root component.
 #[component]
@@ -27,6 +29,8 @@ pub fn App() -> Html {
     let data = use_state(|| Rc::new(Snapshot::default()));
     let status = use_state(|| None::<Status>);
     let today = *use_state(|| Local::now().date_naive());
+    let theme = use_state(load_theme);
+    let palette = use_memo((), |()| series_palette_css());
 
     let notify = {
         let status = status.clone();
@@ -50,6 +54,16 @@ pub fn App() -> Html {
         let reload = reload.clone();
         use_effect_with((), move |()| reload.emit(()));
     }
+    // index.html applies the stored theme before first paint; this keeps
+    // `data-theme` in step with the state afterwards.
+    use_effect_with(*theme, |theme| apply_theme(*theme));
+    let on_theme = {
+        let theme = theme.clone();
+        Callback::from(move |chosen: Theme| {
+            store_theme(chosen);
+            theme.set(chosen);
+        })
+    };
 
     let ctx = Ctx {
         data: (*data).clone(),
@@ -78,9 +92,11 @@ pub fn App() -> Html {
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },
         Page::Transactions => html! { <TransactionsPage ctx={ctx} /> },
         Page::Import => html! { <ImportPage ctx={ctx} /> },
+        Page::Settings => html! { <SettingsPage ctx={ctx} theme={*theme} {on_theme} /> },
     };
     html! {
         <>
+            <style>{ (*palette).clone() }</style>
             <nav>{ for nav }</nav>
             { status_line }
             <main>{ body }</main>

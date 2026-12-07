@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+dirs = "6"
 dotenvy.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -19,6 +20,7 @@ jiff = "1.0"
 
 [dev-dependencies]
 gpui-kit = { version = "0.11.0", features = ["test-support"] }
+tempfile = "3"
 
 [lints]
 workspace = true

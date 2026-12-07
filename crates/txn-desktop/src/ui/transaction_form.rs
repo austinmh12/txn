@@ -15,7 +15,7 @@ use gpui_kit::{
 use txn_core::schedule::{Interval, end_of_year};
 use txn_core::{Bill, EntryForm, EntrySave, Snapshot, TransactionDraft, format_date};
 
-use crate::dates::{PICKER_DATE_FORMAT, from_civil, to_civil};
+use crate::dates::{PICKER_DATE_FORMAT, from_civil, to_civil, today};
 use crate::ui::choice::{Choice, repeat_choices};
 use crate::ui::name_input::{AccountInput, CategoryInput};
 use crate::ui::style::{field, save_hint};
@@ -33,7 +33,8 @@ pub enum FormEvent {
     Invalid(String),
 }
 
-/// Date, Description, Amount, Category, From and To inputs plus a Save button.
+/// Date, Description, Amount, Category, From and To inputs plus a Save
+/// button, and optionally a Clear button beside it.
 pub struct TransactionForm {
     form: EntryForm,
     bills: Vec<Bill>,
@@ -44,6 +45,7 @@ pub struct TransactionForm {
     from: AccountInput,
     to: AccountInput,
     repeatable: bool,
+    clearable: bool,
     repeat: Entity<RepeatSelect>,
     every: Entity<InputState>,
     until: Entity<InputState>,
@@ -128,6 +130,7 @@ impl TransactionForm {
             from,
             to,
             repeatable: false,
+            clearable: false,
             repeat,
             every,
             until,
@@ -142,6 +145,20 @@ impl TransactionForm {
     pub fn repeatable(mut self) -> Self {
         self.repeatable = true;
         self
+    }
+
+    /// Offers a Clear button beside Save that calls [`Self::reset`]
+    /// (Entry page only; the edit dialog has its own Cancel).
+    #[must_use]
+    pub fn clearable(mut self) -> Self {
+        self.clearable = true;
+        self
+    }
+
+    /// Whether the Clear button is shown.
+    #[cfg(test)]
+    pub fn is_clearable(&self) -> bool {
+        self.clearable
     }
 
     /// The current field values.
@@ -168,6 +185,12 @@ impl TransactionForm {
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form.clear();
         self.sync_fields(window, cx);
+    }
+
+    /// Starts over with a blank form dated today, exactly as when the page
+    /// opened. Unlike [`Self::clear`] it does not keep the date.
+    pub fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(EntryForm::new(today()), window, cx);
     }
 
     /// Validates the form and emits [`FormEvent::Submit`] or [`FormEvent::Invalid`].
@@ -340,11 +363,20 @@ impl Render for TransactionForm {
             .child(field("To", self.to.element()))
             .children(self.repeatable.then(|| self.render_repeat(cx)))
             .child(
-                Button::new("save-transaction")
-                    .primary()
-                    .label("Save")
-                    .disabled(hint.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("save-transaction")
+                            .primary()
+                            .label("Save")
+                            .disabled(hint.is_some())
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    )
+                    .children(self.clearable.then(|| {
+                        Button::new("clear-transaction")
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx)))
+                    })),
             )
             .children(save_hint(hint, cx))
     }
@@ -721,7 +753,7 @@ mod tests {
         }
 
         #[gpui_kit::test]
-        fn keeps_the_date(cx: &mut TestAppContext) {
+        fn after_save_keeps_the_date(cx: &mut TestAppContext) {
             let mut h = mount(cx);
             let later = date(2026, 12, 1);
             h.form.update_in(h.cx, |form, window, cx| {
@@ -729,6 +761,117 @@ mod tests {
                 form.clear(window, cx);
             });
             assert_eq!(h.form_state().date, later);
+        }
+    }
+
+    mod reset {
+        use super::*;
+
+        /// Fills every field, applies a bill, picks another date and turns
+        /// weekly repeat on, so a reset has something to undo everywhere.
+        fn fill_everything(h: &mut Harness<'_>) {
+            h.type_into(memo, "spotify");
+            h.type_into(category_field, "Brand New");
+            h.form.update_in(h.cx, |form, window, cx| {
+                let mut loaded = form.form().clone();
+                loaded.date = date(2026, 12, 25);
+                loaded.repeat = Some(Interval::Week);
+                loaded.repeat_every = "3".into();
+                loaded.repeat_until = "1/31/2027".into();
+                form.load(loaded, window, cx);
+            });
+        }
+
+        fn reset(h: &mut Harness<'_>) {
+            h.form.update_in(h.cx, super::super::TransactionForm::reset);
+            h.cx.run_until_parked();
+        }
+
+        #[gpui_kit::test]
+        fn matches_a_fresh_form_dated_today(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            fill_everything(&mut h);
+            reset(&mut h);
+            assert_eq!(h.form_state(), EntryForm::new(today()));
+        }
+
+        #[gpui_kit::test]
+        fn empties_every_text_input(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            fill_everything(&mut h);
+            reset(&mut h);
+            assert_eq!(
+                [
+                    h.value(memo),
+                    h.value(amount),
+                    h.value(category_field),
+                    h.value(from),
+                    h.value(to),
+                ],
+                [const { String::new() }; 5]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn restores_the_repeat_inputs(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            fill_everything(&mut h);
+            reset(&mut h);
+            let (every, until) = h
+                .form
+                .read_with(h.cx, |form, _| (form.every.clone(), form.until.clone()));
+            let values = (
+                every.read_with(h.cx, |input, _| input.value().to_string()),
+                until.read_with(h.cx, |input, _| input.value().to_string()),
+            );
+            assert_eq!(values, ("1".to_owned(), String::new()));
+        }
+
+        #[gpui_kit::test]
+        fn sets_the_date_picker_to_today(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            fill_everything(&mut h);
+            reset(&mut h);
+            let picker = h.form.read_with(h.cx, |form, _| form.date.clone());
+            let shown =
+                picker.read_with(h.cx, |picker, _| picker.date().start().and_then(from_civil));
+            assert_eq!(shown, Some(today()));
+        }
+
+        #[gpui_kit::test]
+        fn lets_the_same_bill_fill_the_form_again(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            fill_everything(&mut h);
+            reset(&mut h);
+            h.type_into(memo, "spotify");
+            assert_eq!(h.value(amount), "21.99");
+        }
+
+        #[gpui_kit::test]
+        fn emits_no_event(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            fill_everything(&mut h);
+            reset(&mut h);
+            assert!(h.events.borrow().is_empty());
+        }
+    }
+
+    mod clear_button {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn is_off_by_default(cx: &mut TestAppContext) {
+            let h = mount(cx);
+            assert!(!h.form.read_with(h.cx, |form, _| form.clearable));
+        }
+
+        #[gpui_kit::test]
+        fn is_offered_when_clearable(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            let (form, cx) = cx.add_window_view(|window, cx| {
+                TransactionForm::new(date(2026, 11, 24), window, cx).clearable()
+            });
+            assert!(form.read_with(cx, |form, _| form.clearable));
         }
     }
 }

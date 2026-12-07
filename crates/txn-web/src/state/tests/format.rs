@@ -1,4 +1,5 @@
 use txn_core::Money;
+use txn_core::chart::MAX_SERIES;
 
 use super::*;
 use crate::state::tests::fixtures::date;
@@ -66,16 +67,25 @@ mod change_class {
     }
 }
 
-mod series_hex {
+mod series_color {
     use super::*;
 
     #[test]
-    fn first_slot_is_palette_blue() {
-        assert_eq!(series_hex(0), "#2a78d6");
+    fn refers_to_slot_variable() {
+        assert_eq!(series_color(0), "var(--series-0)");
     }
 
     #[test]
+    fn wraps_past_last_slot() {
+        assert_eq!(series_color(MAX_SERIES + 2), "var(--series-2)");
+    }
+}
+
+mod rgb_hex {
+    use super::*;
+
+    #[test]
     fn pads_leading_zeros() {
-        assert_eq!(series_hex(5), "#008300");
+        assert_eq!(rgb_hex(0x0000_8300), "#008300");
     }
 }

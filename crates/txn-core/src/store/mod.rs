@@ -13,7 +13,7 @@ use sqlx::{PgConnection, PgPool};
 pub use self::error::StoreError;
 use self::rows::{BillRow, TransactionRow, bill_select, transaction_select};
 use crate::accounts::{AccountMerge, AccountsRenamed};
-use crate::api::AccountUpdate;
+use crate::api::{AccountUpdate, DataReset};
 use crate::bulk::BulkEdit;
 use crate::import::ImportBatch;
 use crate::model::{
@@ -67,6 +67,45 @@ impl Store {
     #[must_use]
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    // ---- reset ------------------------------------------------------------
+
+    /// Deletes every transaction, bill, account and user category in one
+    /// database transaction, returning the store to its freshly-migrated
+    /// state. The built-in "Other" and "Start" categories are kept.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure; nothing is deleted then.
+    pub async fn reset_all(&self) -> Result<DataReset> {
+        let mut tx = self.pool.begin().await?;
+        // Children first: transactions and bills reference accounts and
+        // categories.
+        let transactions = sqlx::query("DELETE FROM transactions")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let bills = sqlx::query("DELETE FROM bills")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let accounts = sqlx::query("DELETE FROM accounts")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        // The protect trigger would reject the built-ins, so skip them.
+        let categories = sqlx::query("DELETE FROM categories WHERE NOT is_protected")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(DataReset {
+            transactions,
+            bills,
+            accounts,
+            categories,
+        })
     }
 
     // ---- categories -------------------------------------------------------

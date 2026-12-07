@@ -8,7 +8,7 @@ use yew::prelude::*;
 use super::PageProps;
 use super::month_picker::MonthPicker;
 use crate::state::chart::{BOTTOM, ChartGeometry, HEIGHT, LEFT, RIGHT, TOP, WIDTH};
-use crate::state::format::{change_class, series_hex};
+use crate::state::format::{change_class, series_color};
 use crate::state::status::Status;
 use crate::state::summary::{SummaryAction, SummaryState};
 
@@ -42,7 +42,7 @@ pub fn SummaryPage(props: &PageProps) -> Html {
         };
         let swatch = slot.map_or_else(
             || "border-color: var(--muted)".to_owned(),
-            |slot| format!("background: {0}; border-color: {0}", series_hex(slot)),
+            |slot| format!("background: {0}; border-color: {0}", series_color(slot)),
         );
         html! {
             <tr>
@@ -157,7 +157,7 @@ pub fn BalanceChart(props: &ChartProps) -> Html {
     });
     let lines = series.iter().map(|s| {
         html! {
-            <path d={geometry.path(&s.points)} fill="none" stroke={series_hex(s.slot)}
+            <path d={geometry.path(&s.points)} fill="none" style={format!("stroke: {}", series_color(s.slot))}
                 stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
         }
     });
@@ -176,7 +176,7 @@ pub fn BalanceChart(props: &ChartProps) -> Html {
             let value = s.points.get(day)?;
             Some(html! {
                 <circle class="dot" cx={x.clone()} cy={geometry.y(*value).to_string()} r="4"
-                    fill={series_hex(s.slot)} />
+                    style={format!("fill: {}", series_color(s.slot))} />
             })
         });
         html! {
@@ -202,7 +202,7 @@ pub fn BalanceChart(props: &ChartProps) -> Html {
                 <div class="title">{ date }</div>
                 { for series.iter().map(|s| html! {
                     <div class="row">
-                        <span class="swatch" style={format!("background: {0}; border-color: {0}", series_hex(s.slot))}></span>
+                        <span class="swatch" style={format!("background: {0}; border-color: {0}", series_color(s.slot))}></span>
                         <span class="name">{ s.name.clone() }</span>
                         <span class="value">{ s.points.get(day).map(ToString::to_string).unwrap_or_default() }</span>
                     </div>
@@ -213,7 +213,7 @@ pub fn BalanceChart(props: &ChartProps) -> Html {
     let legend = series.iter().map(|s| {
         html! {
             <li>
-                <span class="swatch" style={format!("background: {0}; border-color: {0}", series_hex(s.slot))}></span>
+                <span class="swatch" style={format!("background: {0}; border-color: {0}", series_color(s.slot))}></span>
                 { s.name.clone() }
             </li>
         }
