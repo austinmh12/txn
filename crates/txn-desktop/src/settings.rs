@@ -6,18 +6,25 @@
 //! Parsing is lenient: unknown keys, comments and unreadable values fall back
 //! to the defaults, so a hand-edited or outdated file never stops the app.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::ThemeMode;
+use txn_core::colors::{ColorRole, Palette, Rgb};
+
+use crate::ui::app::Page;
 
 /// Directory (inside the OS config dir) holding the settings file.
-const APP_DIR: &str = "txn-desktop";
+pub const APP_DIR: &str = "txn-desktop";
 /// Name of the settings file.
 const FILE_NAME: &str = "settings.toml";
 /// Key of the theme setting.
 const THEME_KEY: &str = "theme";
+/// Key of the page shown at launch.
+const START_PAGE_KEY: &str = "start_page";
+/// Prefix of the colour keys, e.g. `color.good`.
+const COLOR_PREFIX: &str = "color.";
 
 /// The colour scheme the user picked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -82,6 +89,10 @@ impl fmt::Display for ThemeChoice {
 pub struct Settings {
     /// Light, dark or follow the OS.
     pub theme: ThemeChoice,
+    /// The page shown when the app opens.
+    pub start_page: Page,
+    /// Colour overrides; unset roles use the theme default.
+    pub colors: Palette,
 }
 
 impl Settings {
@@ -97,19 +108,43 @@ impl Settings {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let value = value.trim().trim_matches('"');
-            if key.trim() == THEME_KEY
-                && let Some(theme) = ThemeChoice::from_key(value)
-            {
-                settings.theme = theme;
-            }
+            settings.read(key.trim(), value.trim().trim_matches('"'));
         }
         settings
     }
 
-    /// The file contents for these settings.
+    /// Applies one `key = value` line, ignoring unknown keys and values.
+    fn read(&mut self, key: &str, value: &str) {
+        if key == THEME_KEY {
+            if let Some(theme) = ThemeChoice::from_key(value) {
+                self.theme = theme;
+            }
+        } else if key == START_PAGE_KEY {
+            if let Some(page) = Page::from_key(value) {
+                self.start_page = page;
+            }
+        } else if let Some(role) = color_role(key)
+            && let Ok(color) = value.parse::<Rgb>()
+        {
+            self.colors.set(role, Some(color));
+        }
+    }
+
+    /// The file contents for these settings: theme, start page, then one
+    /// line per colour override.
     pub fn render(self) -> String {
-        format!("{THEME_KEY} = \"{}\"\n", self.theme.key())
+        let mut text = format!(
+            "{THEME_KEY} = \"{}\"\n{START_PAGE_KEY} = \"{}\"\n",
+            self.theme.key(),
+            self.start_page.key()
+        );
+        for role in ColorRole::ALL {
+            if let Some(color) = self.colors.get(role) {
+                // Writing to a String cannot fail.
+                let _ = writeln!(text, "{COLOR_PREFIX}{} = \"{color}\"", role.key());
+            }
+        }
+        text
     }
 
     /// Loads settings from `path`; a missing file gives the defaults.
@@ -136,6 +171,15 @@ impl Settings {
         }
         std::fs::write(path, self.render())
     }
+}
+
+/// The colour role of a `color.<role>` key (prefix case-insensitive).
+fn color_role(key: &str) -> Option<ColorRole> {
+    let prefix = key.get(..COLOR_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(COLOR_PREFIX) {
+        return None;
+    }
+    ColorRole::from_key(key.get(COLOR_PREFIX.len()..)?)
 }
 
 /// Where the settings file lives: `<OS config dir>/txn-desktop/settings.toml`,
@@ -197,13 +241,120 @@ pub(crate) mod tests {
         }
     }
 
+    mod start_page {
+        use super::*;
+
+        #[test]
+        fn defaults_to_summary() {
+            assert_eq!(Settings::default().start_page, Page::Summary);
+        }
+
+        #[test]
+        fn reads_page_key() {
+            assert_eq!(
+                Settings::parse("start_page = \"entry\"").start_page,
+                Page::Entry
+            );
+        }
+
+        #[test]
+        fn unknown_page_falls_back_to_summary() {
+            assert_eq!(
+                Settings::parse("start_page = \"Nowhere\"").start_page,
+                Page::Summary
+            );
+        }
+
+        #[test]
+        fn round_trips_every_page() {
+            for start_page in Page::ALL {
+                let settings = Settings {
+                    start_page,
+                    ..Settings::default()
+                };
+                assert_eq!(Settings::parse(&settings.render()), settings);
+            }
+        }
+    }
+
+    mod colors {
+        use super::*;
+
+        const MINT: Rgb = Rgb::from_u32(0x00b7_e1cd);
+
+        #[test]
+        fn default_palette_is_theme_default() {
+            assert!(Settings::default().colors.is_default());
+        }
+
+        #[test]
+        fn reads_role_colour() {
+            assert_eq!(
+                Settings::parse("color.good = \"#b7e1cd\"").colors.good,
+                Some(MINT)
+            );
+        }
+
+        #[test]
+        fn reads_role_key_case_insensitively() {
+            assert_eq!(
+                Settings::parse("Color.Accent=B7E1CD").colors.accent,
+                Some(MINT)
+            );
+        }
+
+        #[test]
+        fn ignores_bad_colour() {
+            assert_eq!(Settings::parse("color.bad = \"#nope\"").colors.bad, None);
+        }
+
+        #[test]
+        fn ignores_unknown_role() {
+            assert!(
+                Settings::parse("color.purple = \"#b7e1cd\"")
+                    .colors
+                    .is_default()
+            );
+        }
+
+        #[test]
+        fn renders_only_set_roles() {
+            let mut colors = Palette::default();
+            colors.set(ColorRole::Neutral, Some(MINT));
+            let settings = Settings {
+                colors,
+                ..Settings::default()
+            };
+            assert_eq!(
+                settings.render(),
+                "theme = \"system\"\nstart_page = \"summary\"\ncolor.neutral = \"#b7e1cd\"\n"
+            );
+        }
+
+        #[test]
+        fn round_trips_every_role() {
+            let mut colors = Palette::default();
+            for (index, role) in (0_u32..).zip(ColorRole::ALL) {
+                colors.set(role, Some(Rgb::from_u32(0x0010_2030 + index)));
+            }
+            let settings = Settings {
+                colors,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+    }
+
     mod render {
         use super::*;
 
         #[test]
         fn round_trips_every_theme() {
             for theme in ThemeChoice::ALL {
-                let settings = Settings { theme };
+                let settings = Settings {
+                    theme,
+                    ..Settings::default()
+                };
                 assert_eq!(Settings::parse(&settings.render()), settings);
             }
         }
@@ -212,8 +363,12 @@ pub(crate) mod tests {
         fn writes_quoted_lowercase_value() {
             let settings = Settings {
                 theme: ThemeChoice::Dark,
+                ..Settings::default()
             };
-            assert_eq!(settings.render(), "theme = \"dark\"\n");
+            assert_eq!(
+                settings.render(),
+                "theme = \"dark\"\nstart_page = \"summary\"\n"
+            );
         }
     }
 
@@ -230,7 +385,12 @@ pub(crate) mod tests {
         fn save_creates_directory_and_load_reads_it_back() {
             let (_dir, path) = temp_settings_path();
             let settings = Settings {
-                theme: ThemeChoice::System,
+                theme: ThemeChoice::Dark,
+                start_page: Page::Bills,
+                colors: Palette {
+                    bad: Some(Rgb::from_u32(0x0012_3456)),
+                    ..Palette::default()
+                },
             };
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap(), settings);

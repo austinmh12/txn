@@ -1,24 +1,81 @@
-//! Import page: file path, default account, the current missing-account
-//! question, the Import button, any problems, and a preview of the rows.
+//! Import page: the File panel (path, header, skip rows, column mapping,
+//! Load rows), the Accounts panel (default account, the current
+//! missing-account question, the Import button), any problems, then the
+//! rows that can't be read and a preview of the rows (or of the file before
+//! its rows are loaded). Dialogs: row editor, rename, y/N confirmation and
+//! the close prompt.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use txn_core::format_date;
-use txn_core::import::{Filled, ImportSession, Side};
+use txn_core::import::{BadRow, Field, Filled, ImportSession, Side};
 use txn_core::messages::plural;
 
 use crate::app::App;
 use crate::fields::name_suggestions;
-use crate::pages::import::{ImportFocus, ImportPage, RowEditor, RowField};
+use crate::pages::import::{
+    ClosePrompt, ImportFocus, ImportPage, PREVIEW_ROWS, RowEditor, RowTarget, SourceFile,
+};
 use crate::ui::{RenameKind, SELECTED, header_row, panel, popup, render_rename};
 
 /// Columns taken by the focus marker and a field label.
 const LABEL_WIDTH: u16 = 14;
 /// Most problem lines shown before "…and N more".
 const PROBLEM_LIMIT: usize = 6;
+/// Most bad rows shown at once.
+const BAD_ROW_LIMIT: usize = 5;
+
+/// How the page works, shown before a file is loaded.
+const HELP: [&str; 7] = [
+    "1. Type the path of a .csv file and press Enter.",
+    "2. Say whether the first row is a header (Space) and how many rows after it to skip.",
+    "3. Pick the column for each field with ↑↓ and ←→ (* = required), then Load rows (Enter or Ctrl+L).",
+    "4. Fix or remove the rows that can't be read, choose a default account and answer for",
+    "   missing accounts (Ctrl+K uses the description, Ctrl+A for all), then Import (Ctrl+S).",
+    "The unfinished import is kept automatically and restored next time.",
+    "Esc saves a copy of it as CSV (s) or discards it (d).",
+];
+
+fn focus_style(focused: bool) -> Style {
+    if focused {
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    }
+}
+
+fn dim() -> Style {
+    Style::new().fg(Color::DarkGray)
+}
+
+/// `▸ Label       ` before a value, highlighted when focused.
+fn label(focused: bool, text: &str) -> Vec<Span<'static>> {
+    let marker = if focused { "▸ " } else { "  " };
+    vec![
+        Span::raw(marker),
+        Span::styled(format!("{text:<12}"), focus_style(focused)),
+    ]
+}
+
+/// The cursor position after `value` on line `row` of `inner`.
+fn cursor_after(inner: Rect, row: usize, value: &str) -> (u16, u16) {
+    (
+        inner.x + LABEL_WIDTH + u16::try_from(Span::raw(value).width()).unwrap_or(0),
+        inner.y + u16::try_from(row).unwrap_or(0),
+    )
+}
+
+/// A text value, or the placeholder in grey when blank.
+fn value_span(value: &str, placeholder: &str) -> Span<'static> {
+    if value.is_empty() {
+        Span::styled(placeholder.to_owned(), dim())
+    } else {
+        Span::raw(value.to_owned())
+    }
+}
 
 /// Draws the Import page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -28,18 +85,28 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     } else {
         u16::try_from(page.problems.len().min(PROBLEM_LIMIT + 1)).unwrap_or(0) + 1
     };
-    let [form_area, problem_area, preview_area] = Layout::vertical([
-        Constraint::Length(11),
+    let [top, problem_area, bottom] = Layout::vertical([
+        Constraint::Length(12),
         Constraint::Length(problem_rows),
         Constraint::Fill(1),
     ])
     .areas(area);
+    let [file_area, accounts_area] =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(top);
 
-    render_form(app, frame, form_area);
+    render_file(page, frame, file_area);
+    render_accounts(app, frame, accounts_area);
     render_problems(page, frame, problem_area);
-    if let Some(session) = &page.session {
-        render_preview(page, session, frame, preview_area);
+    match (&page.session, &page.file) {
+        (Some(session), _) => render_rows(page, session, frame, bottom),
+        (None, Some(file)) => render_file_preview(file, frame, bottom),
+        (None, None) => render_help(frame, bottom),
     }
+    render_dialogs(app, frame, area);
+}
+
+fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
+    let page = &app.import;
     if let Some(editor) = &page.row_editor {
         render_row_editor(app, editor, frame, area);
     }
@@ -52,138 +119,172 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         });
         render_rename(frame, area, RenameKind::Descriptions, dialog, preview);
     }
-}
-
-/// Columns taken by the focus marker and a label in the row editor.
-const ROW_LABEL: usize = 15;
-
-/// The dialog editing one row before import.
-fn render_row_editor(app: &App, editor: &RowEditor, frame: &mut Frame, area: Rect) {
-    let line = app
-        .import
-        .session
-        .as_ref()
-        .and_then(|s| s.rows().get(editor.index))
-        .map_or(0, |row| row.line);
-    let dialog = popup(area, 64, 16);
-    frame.render_widget(ratatui::widgets::Clear, dialog);
-    let block = panel(&format!("Edit Row {line}"), true);
-    let inner = block.inner(dialog);
-    frame.render_widget(block, dialog);
-
-    let mut lines = Vec::new();
-    let mut cursor = None;
-    for field in RowField::ALL {
-        let value = editor.value(field);
-        let focused = editor.focus == field;
-        if focused {
-            cursor = Some((ROW_LABEL + Span::raw(value).width(), lines.len()));
-        }
-        let style = if focused {
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(Color::Gray)
-        };
-        let marker = if focused { "▸ " } else { "  " };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{marker}{:<13}", field.label()), style),
-            Span::raw(value.to_owned()),
-        ]));
-        if focused {
-            let suggestions = match field {
-                RowField::Category => name_suggestions(&app.data.categories, value),
-                RowField::From | RowField::To => name_suggestions(&app.data.accounts, value),
-                _ => Vec::new(),
-            };
-            for (i, name) in suggestions.iter().enumerate() {
-                let style = if i == editor.suggestion {
-                    Style::new().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::new().fg(Color::Cyan)
-                };
-                lines.push(Line::from(vec![
-                    Span::raw(" ".repeat(ROW_LABEL)),
-                    Span::styled(format!("› {name}"), style),
-                ]));
-            }
-        }
+    if let Some(close) = &page.close {
+        render_close(page, close, frame, area);
     }
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "  Negative amounts leave the default account. Blank accounts are asked again.",
-        Style::new().fg(Color::DarkGray),
-    )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-    if let Some((x, y)) = cursor {
-        let (x, y) = (
-            u16::try_from(x).unwrap_or(u16::MAX),
-            u16::try_from(y).unwrap_or(u16::MAX),
-        );
-        if x < inner.width && y < inner.height {
-            frame.set_cursor_position((inner.x + x, inner.y + y));
-        }
+    if let Some(message) = page.confirm_message() {
+        render_confirm(frame, area, &message);
     }
 }
 
-fn render_form(app: &App, frame: &mut Frame, area: Rect) {
-    let page = &app.import;
-    let block = panel("Import CSV", true);
+/// Path, header, skip rows, the column mapping and the Load rows button.
+fn render_file(page: &ImportPage, frame: &mut Frame, area: Rect) {
+    let block = panel("File", true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let mut lines = Vec::new();
     let mut cursor = None;
-    let mut field = |lines: &mut Vec<Line<'static>>,
-                     focus: ImportFocus,
-                     label: &str,
-                     value: &str,
-                     placeholder: &str| {
-        let focused = page.focus == focus;
-        if focused {
-            cursor = Some((
-                inner.x + LABEL_WIDTH + u16::try_from(Span::raw(value).width()).unwrap_or(0),
-                inner.y + u16::try_from(lines.len()).unwrap_or(0),
-            ));
-        }
-        let (marker, label_style) = if focused {
-            (
-                "▸ ",
-                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            ("  ", Style::new().add_modifier(Modifier::BOLD))
-        };
-        let value = if value.is_empty() {
-            Span::styled(placeholder.to_owned(), Style::new().fg(Color::DarkGray))
-        } else {
-            Span::raw(value.to_owned())
-        };
-        lines.push(Line::from(vec![
-            Span::raw(marker),
-            Span::styled(format!("{label:<12}"), label_style),
-            value,
-        ]));
-    };
+    let mut lines = Vec::new();
+    let focused = page.focus == ImportFocus::Path;
+    if focused {
+        cursor = Some(cursor_after(inner, lines.len(), &page.path));
+    }
+    let mut path = label(focused, "CSV file");
+    path.push(value_span(&page.path, "type a path and press Enter"));
+    lines.push(Line::from(path));
 
-    field(
-        &mut lines,
-        ImportFocus::Path,
-        "CSV file",
-        &page.path,
-        "type the path of a .csv file and press Enter",
-    );
-    let Some(session) = &page.session else {
+    let Some(file) = &page.file else {
         frame.render_widget(Paragraph::new(lines), inner);
         set_cursor(frame, cursor);
         return;
     };
-    field(
-        &mut lines,
-        ImportFocus::Default,
-        "Default",
+
+    let focused = page.focus == ImportFocus::Header;
+    let mut header = label(focused, "Header");
+    let check = if file.options.has_header {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    header.push(Span::raw(format!("{check} First row is a header")));
+    lines.push(Line::from(header));
+
+    let focused = page.focus == ImportFocus::Skip;
+    if focused {
+        cursor = Some(cursor_after(inner, lines.len(), &page.skip_text));
+    }
+    let mut skip = label(focused, "Skip rows");
+    skip.push(value_span(&page.skip_text, "0"));
+    if page.session.is_some() && page.pending_skip().is_some() {
+        skip.push(Span::styled(
+            "  Enter to apply",
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    lines.push(Line::from(skip));
+
+    lines.extend(mapping_lines(page, file));
+    lines.push(load_button(page, file));
+
+    frame.render_widget(Paragraph::new(lines), inner);
+    set_cursor(frame, cursor);
+}
+
+/// One line per field: `Date *      ‹ Posted Date ›`.
+fn mapping_lines(page: &ImportPage, file: &SourceFile) -> Vec<Line<'static>> {
+    let names = file.column_names();
+    let focused = page.focus == ImportFocus::Columns;
+    Field::ALL
+        .into_iter()
+        .map(|field| {
+            let picked = focused && page.column_field() == field;
+            let star = if field.is_required() { " *" } else { "" };
+            let title = if field == Field::Date { "Columns" } else { "" };
+            let mut spans = label(field == Field::Date && focused, title);
+            spans.push(Span::styled(
+                format!("{:<14}", format!("{}{star}", field.label())),
+                if picked {
+                    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                },
+            ));
+            let column = file.columns.get(field);
+            let name = column.map_or_else(
+                || "(none)".to_owned(),
+                |c| {
+                    names
+                        .get(c)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Column {}", c + 1))
+                },
+            );
+            let style = match column {
+                None if field.is_required() => Style::new().fg(Color::Red),
+                None => dim(),
+                Some(_) => Style::new().fg(Color::Cyan),
+            };
+            if picked {
+                spans.push(Span::styled(
+                    format!("‹ {name} ›"),
+                    style.add_modifier(Modifier::REVERSED),
+                ));
+            } else {
+                spans.push(Span::styled(format!("  {name}"), style));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn load_button(page: &ImportPage, file: &SourceFile) -> Line<'static> {
+    let focused = page.focus == ImportFocus::LoadRows;
+    let text = if page.session.is_some() {
+        "[ Reload rows ]"
+    } else {
+        "[ Load rows ]"
+    };
+    let missing = file.columns.missing_required();
+    let mut style = if missing.is_empty() {
+        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
+    } else {
+        dim()
+    };
+    if focused {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    let mut spans = label(false, "");
+    spans.push(Span::styled(text, style));
+    if missing.is_empty() {
+        spans.push(Span::styled("  Enter or Ctrl+L", dim()));
+    } else {
+        spans.push(Span::styled(
+            format!("  needs a column for {}", missing.join(", ")),
+            Style::new().fg(Color::Red),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Default account, the current question and the Import button; a note
+/// before rows are loaded.
+fn render_accounts(app: &App, frame: &mut Frame, area: Rect) {
+    let page = &app.import;
+    let block = panel("Accounts", page.session.is_some());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(session) = &page.session else {
+        let note = Paragraph::new(Line::from(Span::styled(
+            "  Load the rows to choose a default account and answer for missing accounts.",
+            dim(),
+        )))
+        .wrap(Wrap { trim: false });
+        frame.render_widget(note, inner);
+        return;
+    };
+
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    let focused = page.focus == ImportFocus::Default;
+    if focused {
+        cursor = Some(cursor_after(inner, lines.len(), &page.default_account));
+    }
+    let mut default = label(focused, "Default");
+    default.push(value_span(
         &page.default_account,
         "none: fills From on negative amounts, To on positive",
-    );
+    ));
+    lines.push(Line::from(default));
     lines.push(suggestion_line(
         app,
         ImportFocus::Default,
@@ -194,13 +295,16 @@ fn render_form(app: &App, frame: &mut Frame, area: Rect) {
             format!("  {}", session.question(index, side)),
             Style::new().fg(Color::Yellow),
         )));
-        field(
-            &mut lines,
-            ImportFocus::Answer,
-            "Account",
+        let focused = page.focus == ImportFocus::Answer;
+        if focused {
+            cursor = Some(cursor_after(inner, lines.len(), &page.answer));
+        }
+        let mut answer = label(focused, "Account");
+        answer.push(value_span(
             &page.answer,
             "type an account, or Ctrl+K to use the description",
-        );
+        ));
+        lines.push(Line::from(answer));
         lines.push(suggestion_line(app, ImportFocus::Answer, &page.answer));
     } else {
         lines.push(Line::from(Span::styled(
@@ -213,7 +317,7 @@ fn render_form(app: &App, frame: &mut Frame, area: Rect) {
     lines.push(Line::default());
     lines.push(import_button(page, session));
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     set_cursor(frame, cursor);
 }
 
@@ -235,7 +339,7 @@ fn suggestion_line(app: &App, focus: ImportFocus, text: &str) -> Line<'static> {
         let style = if i == page.suggestion.min(suggestions.len() - 1) {
             Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
         } else {
-            Style::new().fg(Color::DarkGray)
+            dim()
         };
         let marker = if i == page.suggestion { "› " } else { "  " };
         spans.push(Span::styled(format!("{marker}{name}  "), style));
@@ -245,21 +349,29 @@ fn suggestion_line(app: &App, focus: ImportFocus, text: &str) -> Line<'static> {
 
 fn import_button(page: &ImportPage, session: &ImportSession) -> Line<'static> {
     let missing = session.missing_count();
+    let bad = session.bad_rows().len();
     let focused = page.focus == ImportFocus::Import;
     let label = format!("[ Import {} ]", plural(session.rows().len(), "transaction"));
-    let mut style = if missing == 0 {
+    let mut style = if missing == 0 && bad == 0 {
         Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(Color::DarkGray)
+        dim()
     };
     if focused {
         style = style.add_modifier(Modifier::REVERSED);
     }
     let mut spans = vec![Span::raw("  "), Span::styled(label, style)];
+    if bad > 0 {
+        let verb = if bad == 1 { "needs" } else { "need" };
+        spans.push(Span::styled(
+            format!("  {} {verb} fixing", plural(bad, "row")),
+            Style::new().fg(Color::Red),
+        ));
+    }
     if missing > 0 {
         spans.push(Span::styled(
             format!("  {} still needed", plural(missing, "account")),
-            Style::new().fg(Color::DarkGray),
+            dim(),
         ));
     }
     Line::from(spans)
@@ -283,6 +395,126 @@ fn render_problems(page: &ImportPage, frame: &mut Frame, area: Rect) {
         )));
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_help(frame: &mut Frame, area: Rect) {
+    let lines: Vec<Line> = HELP
+        .iter()
+        .map(|line| Line::from(Span::styled(format!(" {line}"), dim())))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(panel("How to import", false)),
+        area,
+    );
+}
+
+/// The first records of the file under their column names, each mapped
+/// column titled with its field.
+fn render_file_preview(file: &SourceFile, frame: &mut Frame, area: Rect) {
+    let Some(table) = &file.table else {
+        return;
+    };
+    let names = file.column_names();
+    let header = std::iter::once(Cell::from("Line")).chain(names.iter().enumerate().map(
+        |(column, name)| match file.columns.field_of(column) {
+            Some(field) => Cell::from(Span::styled(
+                format!("{name} → {}", field.label()),
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )),
+            None => Cell::from(Span::styled(name.clone(), dim())),
+        },
+    ));
+    let rows = table.preview(PREVIEW_ROWS).iter().map(|record| {
+        Row::new(
+            std::iter::once(Cell::from(record.line.to_string()))
+                .chain((0..names.len()).map(|c| Cell::from(record.cell(c).to_owned()))),
+        )
+    });
+    let widths = std::iter::once(Constraint::Length(5))
+        .chain(std::iter::repeat_n(Constraint::Fill(1), names.len()));
+    let shown = table.preview(PREVIEW_ROWS).len();
+    let title = format!(
+        "File preview · first {shown} of {}",
+        plural(table.records().len(), "record")
+    );
+    let widget = Table::new(rows, widths)
+        .header(Row::new(header).style(Style::new().add_modifier(Modifier::BOLD)))
+        .block(panel(&title, false));
+    frame.render_widget(widget, area);
+}
+
+/// The bad rows (if any) above the preview of the readable rows.
+fn render_rows(page: &ImportPage, session: &ImportSession, frame: &mut Frame, area: Rect) {
+    let bad = session.bad_rows();
+    if bad.is_empty() {
+        render_preview(page, session, frame, area);
+        return;
+    }
+    let height = u16::try_from(bad.len().min(BAD_ROW_LIMIT)).unwrap_or(0) + 3;
+    let [bad_area, preview_area] =
+        Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(area);
+    render_bad_rows(page, bad, frame, bad_area);
+    render_preview(page, session, frame, preview_area);
+}
+
+/// Line | Problem | the row as typed, problem cells in red.
+fn render_bad_rows(page: &ImportPage, bad: &[BadRow], frame: &mut Frame, area: Rect) {
+    let red = Style::new().fg(Color::Red);
+    let rows = bad.iter().map(|row| {
+        let problems: Vec<&str> = row.problems.iter().map(|p| p.message.as_str()).collect();
+        let cell = |field: Field, text: &str| {
+            let style = if row.has_problem(field) {
+                red.add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            Cell::from(Span::styled(text.to_owned(), style))
+        };
+        Row::new([
+            Cell::from(row.line.to_string()),
+            Cell::from(Span::styled(problems.join("; "), red)),
+            cell(Field::Date, &row.form.date),
+            cell(Field::Description, &row.form.memo),
+            cell(Field::Amount, &row.form.amount),
+        ])
+    });
+    let focused = page.focus == ImportFocus::BadRows;
+    let title = format!(
+        "Rows to fix · {} · ↑↓ pick, Enter fix, d remove · import waits until none are left",
+        plural(bad.len(), "row")
+    );
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(5),
+            Constraint::Fill(2),
+            Constraint::Length(12),
+            Constraint::Fill(2),
+            Constraint::Length(12),
+        ],
+    )
+    .header(header_row([
+        "Line",
+        "Problem",
+        "Date",
+        "Description",
+        "Amount",
+    ]))
+    .row_highlight_style(SELECTED)
+    .block(
+        panel(&title, focused).border_style(Style::new().fg(if focused {
+            Color::Cyan
+        } else {
+            Color::Red
+        })),
+    );
+    let mut state = TableState::default();
+    if focused {
+        state = state.with_selected(Some(page.bad_selected));
+    }
+    frame.render_stateful_widget(table, area, &mut state);
 }
 
 /// Line | Date | Description | Amount | Category | From | To, with "?" for
@@ -364,4 +596,152 @@ fn render_preview(page: &ImportPage, session: &ImportSession, frame: &mut Frame,
     });
     let mut state = TableState::default().with_offset(offset);
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+/// Columns taken by the focus marker and a label in the row editor.
+const ROW_LABEL: usize = 15;
+
+/// The dialog editing one row before import, or fixing a bad row: problem
+/// fields in red, with the problems listed below.
+fn render_row_editor(app: &App, editor: &RowEditor, frame: &mut Frame, area: Rect) {
+    let session = app.import.session.as_ref();
+    let (title, line, bad) = match editor.target {
+        RowTarget::Row(index) => (
+            "Edit Row",
+            session.and_then(|s| s.rows().get(index)).map(|r| r.line),
+            None,
+        ),
+        RowTarget::Bad(index) => {
+            let bad = session.and_then(|s| s.bad_rows().get(index));
+            ("Fix Row", bad.map(|b| b.line), bad)
+        }
+    };
+    let problem_lines = bad.map_or(0, |b| b.problems.len() + 1);
+    let height = u16::try_from(16 + problem_lines).unwrap_or(u16::MAX);
+    let dialog = popup(area, 72, height);
+    frame.render_widget(Clear, dialog);
+    let block = panel(&format!("{title} {}", line.unwrap_or_default()), true);
+    let inner = block.inner(dialog);
+    frame.render_widget(block, dialog);
+
+    let red = Style::new().fg(Color::Red);
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    for field in Field::ALL {
+        let value = editor.value(field);
+        let focused = editor.focus == field;
+        let wrong = bad.is_some_and(|b| b.has_problem(field));
+        if focused {
+            cursor = Some((ROW_LABEL + Span::raw(value).width(), lines.len()));
+        }
+        let style = match (focused, wrong) {
+            (_, true) => red.add_modifier(Modifier::BOLD),
+            (true, false) => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            (false, false) => Style::new().fg(Color::Gray),
+        };
+        let marker = if focused { "▸ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker}{:<13}", field.label()), style),
+            Span::styled(value.to_owned(), if wrong { red } else { Style::new() }),
+        ]));
+        if focused {
+            let suggestions = match field {
+                Field::Category => name_suggestions(&app.data.categories, value),
+                Field::From | Field::To => name_suggestions(&app.data.accounts, value),
+                _ => Vec::new(),
+            };
+            for (i, name) in suggestions.iter().enumerate() {
+                let style = if i == editor.suggestion {
+                    Style::new().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::new().fg(Color::Cyan)
+                };
+                lines.push(Line::from(vec![
+                    Span::raw(" ".repeat(ROW_LABEL)),
+                    Span::styled(format!("› {name}"), style),
+                ]));
+            }
+        }
+    }
+    if let Some(bad) = bad {
+        lines.push(Line::default());
+        for problem in &bad.problems {
+            lines.push(Line::from(Span::styled(
+                format!("  {}: {}", problem.field.label(), problem.message),
+                red,
+            )));
+        }
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "  Negative amounts leave the default account. Blank accounts are asked again.",
+        dim(),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if let Some((x, y)) = cursor {
+        let (x, y) = (
+            u16::try_from(x).unwrap_or(u16::MAX),
+            u16::try_from(y).unwrap_or(u16::MAX),
+        );
+        if x < inner.width && y < inner.height {
+            frame.set_cursor_position((inner.x + x, inner.y + y));
+        }
+    }
+}
+
+/// The page's own y/N question; anything but `y` answers no.
+fn render_confirm(frame: &mut Frame, area: Rect, message: &str) {
+    let wrapped = Span::raw(message).width() / 66 + 1;
+    let dialog = popup(area, 70, u16::try_from(wrapped + 4).unwrap_or(u16::MAX));
+    frame.render_widget(Clear, dialog);
+    let lines = vec![
+        Line::from(message.to_owned()),
+        Line::default(),
+        Line::from(Span::styled("y = yes · n/Esc/Enter = no", dim())),
+    ];
+    let block = panel("Confirm", true).border_style(Style::new().fg(Color::Yellow));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        dialog,
+    );
+}
+
+/// The Esc prompt: save a copy, discard or cancel; or the copy's path.
+fn render_close(page: &ImportPage, close: &ClosePrompt, frame: &mut Frame, area: Rect) {
+    let dialog = popup(area, 70, 8);
+    frame.render_widget(Clear, dialog);
+    let block = panel("Close Import", true).border_style(Style::new().fg(Color::Yellow));
+    let inner = block.inner(dialog);
+    let name = page.file.as_ref().map_or("", |f| f.name.as_str());
+    let key = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let lines = match close {
+        ClosePrompt::Choose => vec![
+            Line::from(format!("Close the import of \"{name}\"?")),
+            Line::default(),
+            Line::from(vec![
+                Span::styled("s    ", key),
+                Span::raw("save a copy as CSV to finish later"),
+            ]),
+            Line::from(vec![Span::styled("d    ", key), Span::raw("discard it")]),
+            Line::from(vec![Span::styled("Esc  ", key), Span::raw("keep working")]),
+        ],
+        ClosePrompt::SaveAs(text) => vec![
+            Line::from("Save a copy of the unfinished import as:"),
+            Line::from(text.clone()),
+            Line::default(),
+            Line::from(Span::styled("Enter save · Esc back", dim())),
+        ],
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        dialog,
+    );
+    if let ClosePrompt::SaveAs(text) = close {
+        let x = u16::try_from(Span::raw(text.as_str()).width()).unwrap_or(u16::MAX);
+        if x < inner.width {
+            frame.set_cursor_position((inner.x + x, inner.y + 1));
+        }
+    }
 }

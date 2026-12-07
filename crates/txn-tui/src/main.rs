@@ -5,14 +5,20 @@
 //! key presses go to [`app::App::handle_key`], which returns
 //! [`command::Command`]s that are executed against the store; the results
 //! are fed back with [`app::App::complete`].
+//!
+//! Preferences such as the startup tab are read from
+//! [`settings::default_path`] before the terminal UI starts, and an
+//! unfinished import is restored from [`draft::default_dir`].
 
 mod app;
 mod command;
+mod draft;
 mod editor;
 mod fields;
 mod pages;
 mod prompt;
 mod reaction;
+mod settings;
 mod text;
 mod ui;
 
@@ -27,6 +33,7 @@ use txn_core::Store;
 
 use crate::app::App;
 use crate::command::{Command, execute};
+use crate::settings::Settings;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -38,7 +45,11 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("could not connect to the database")?;
 
-    let mut app = App::new(Local::now().date_naive());
+    let settings_file = settings::default_path();
+    let preferences = load_settings(settings_file.as_deref());
+    let mut app = App::new(Local::now().date_naive())
+        .with_settings(preferences, settings_file)
+        .with_import_drafts(draft::default_dir());
     let loaded = execute(&store, &Command::Reload).await;
     app.complete(&Command::Reload, loaded.map_err(|e| e.to_string()));
 
@@ -46,6 +57,22 @@ async fn main() -> anyhow::Result<()> {
     let result = run(terminal, &mut app, &store).await;
     ratatui::restore();
     result
+}
+
+/// Reads the settings file at `path`, warning on stderr (before the
+/// terminal UI takes over) and using the defaults if it can't be read.
+fn load_settings(path: Option<&std::path::Path>) -> Settings {
+    let Some(path) = path else {
+        eprintln!("warning: no config directory found; using default settings");
+        return Settings::default();
+    };
+    Settings::load(path).unwrap_or_else(|error| {
+        eprintln!(
+            "warning: could not read settings file {}: {error}; using default settings",
+            path.display()
+        );
+        Settings::default()
+    })
 }
 
 /// Draws, waits for a key and runs the resulting command until the user quits.

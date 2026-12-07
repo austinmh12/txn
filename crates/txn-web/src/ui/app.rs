@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use chrono::Local;
 use txn_core::Snapshot;
+use txn_core::colors::{ColorRole, Rgb};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
@@ -13,8 +14,11 @@ use super::bills::BillsPage;
 use super::categories::CategoriesPage;
 use super::details::DetailsPage;
 use super::entry::EntryPage;
-use super::import::ImportPage;
-use super::settings::{SettingsPage, apply_theme, load_theme, store_theme};
+use super::import::{ImportPage, load_draft};
+use super::settings::{
+    SettingsPage, apply_palette, apply_theme, load_palette, load_start_page, load_theme,
+    prefers_dark, store_palette, store_start_page, store_theme,
+};
 use super::summary::SummaryPage;
 use super::transactions::TransactionsPage;
 use crate::http;
@@ -25,12 +29,19 @@ use crate::state::theme::{Theme, series_palette_css};
 /// Root component.
 #[component]
 pub fn App() -> Html {
-    let page = use_state(Page::default);
+    // An unfinished import from an earlier visit, restored as it was. The
+    // app still opens on the user's startup tab (like desktop and terminal);
+    // the status line says an import was restored.
+    let restored = use_memo((), |()| load_draft());
+    let import = use_state(|| restored.0.clone());
+    let page = use_state(load_start_page);
+    let start_page = use_state(load_start_page);
     let data = use_state(|| Rc::new(Snapshot::default()));
-    let status = use_state(|| None::<Status>);
+    let status = use_state(|| restored.1.clone());
     let today = *use_state(|| Local::now().date_naive());
     let theme = use_state(load_theme);
     let palette = use_memo((), |()| series_palette_css());
+    let colors = use_state(load_palette);
 
     let notify = {
         let status = status.clone();
@@ -65,6 +76,27 @@ pub fn App() -> Html {
         })
     };
 
+    let on_start_page = {
+        let start_page = start_page.clone();
+        Callback::from(move |chosen: Page| {
+            store_start_page(chosen);
+            start_page.set(chosen);
+        })
+    };
+    // index.html applies the stored colours before first paint too.
+    use_effect_with(*colors, apply_palette);
+    let on_color = {
+        let colors = colors.clone();
+        Callback::from(move |(role, color): (ColorRole, Option<Rgb>)| {
+            let mut chosen = *colors;
+            chosen.set(role, color);
+            store_palette(&chosen);
+            colors.set(chosen);
+        })
+    };
+    // Read on every render so a theme change shows the right defaults.
+    let dark = theme.is_dark(prefers_dark());
+
     let ctx = Ctx {
         data: (*data).clone(),
         today,
@@ -91,8 +123,11 @@ pub fn App() -> Html {
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },
         Page::Transactions => html! { <TransactionsPage ctx={ctx} /> },
-        Page::Import => html! { <ImportPage ctx={ctx} /> },
-        Page::Settings => html! { <SettingsPage ctx={ctx} theme={*theme} {on_theme} /> },
+        Page::Import => html! { <ImportPage ctx={ctx} state={import} /> },
+        Page::Settings => html! {
+            <SettingsPage ctx={ctx} theme={*theme} {on_theme} {dark}
+                start_page={*start_page} {on_start_page} palette={*colors} {on_color} />
+        },
     };
     html! {
         <>

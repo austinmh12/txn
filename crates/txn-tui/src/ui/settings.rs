@@ -1,4 +1,4 @@
-//! Settings page: what is stored and the delete-all dialog.
+//! Settings page: the startup tab, what is stored and the delete-all dialog.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -8,8 +8,8 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use txn_core::messages::plural;
 
 use crate::app::App;
-use crate::pages::settings::{CONFIRM_WORD, RESET_WARNING};
-use crate::ui::{panel, popup};
+use crate::pages::settings::{CONFIRM_WORD, RESET_WARNING, SettingsItem};
+use crate::ui::{SELECTED, panel, popup};
 
 /// Inner width of the delete-all dialog: the longest warning line fits.
 const DIALOG_WIDTH: u16 = 76;
@@ -19,22 +19,35 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let data = &app.data;
     let user_categories = data.categories.iter().filter(|c| !c.is_protected).count();
     let dim = Style::new().fg(Color::DarkGray);
+    let selected = app.settings.selected;
+    let start_page = app.preferences.start_page;
     let lines = vec![
+        item_line(
+            selected == SettingsItem::StartPage,
+            format!("Startup tab: {}", start_page.title()),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
         Line::from(Span::styled(
-            "Delete all data",
-            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            "    ←→ choose the page shown when the app starts",
+            dim,
         )),
-        Line::from(Span::styled("  press d (or Enter) to start", dim)),
         Line::default(),
-        Line::from("  Currently stored:"),
+        item_line(
+            selected == SettingsItem::DeleteAll,
+            "Delete all data".to_owned(),
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled("    press d (or Enter) to start", dim)),
+        Line::default(),
+        Line::from("    Currently stored:"),
         Line::from(format!(
-            "    {}",
+            "      {}",
             plural(data.transactions.len(), "transaction")
         )),
-        Line::from(format!("    {}", plural(data.bills.len(), "bill"))),
-        Line::from(format!("    {}", plural(data.accounts.len(), "account"))),
+        Line::from(format!("      {}", plural(data.bills.len(), "bill"))),
+        Line::from(format!("      {}", plural(data.accounts.len(), "account"))),
         Line::from(format!(
-            "    {user_categories} {}",
+            "      {user_categories} {}",
             if user_categories == 1 {
                 "category"
             } else {
@@ -43,7 +56,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         )),
         Line::default(),
         Line::from(Span::styled(
-            "  The built-in \"Other\" and \"Start\" categories are always kept.",
+            "    The built-in \"Other\" and \"Start\" categories are always kept.",
             dim,
         )),
     ];
@@ -53,6 +66,17 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(text) = &app.settings.confirm {
         render_dialog(frame, area, text);
     }
+}
+
+/// A selectable item's title: marked with `▸` and highlighted when
+/// `selected`.
+fn item_line(selected: bool, title: String, style: Style) -> Line<'static> {
+    let (marker, style) = if selected {
+        ("▸ ", style.patch(SELECTED))
+    } else {
+        ("  ", style)
+    };
+    Line::from(vec![Span::raw(marker), Span::styled(title, style)])
 }
 
 /// The "type DELETE to confirm" dialog with the cursor after `text`.

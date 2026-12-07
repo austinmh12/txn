@@ -10,6 +10,8 @@ mod dates;
 #[cfg(test)]
 mod fixtures;
 mod grid;
+mod import_draft;
+mod import_flow;
 mod settings;
 mod ui;
 
@@ -70,7 +72,16 @@ fn main() -> anyhow::Result<()> {
                 ..WindowOptions::default()
             };
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| TxnApp::new(backend, settings, settings_path, window, cx))
+                cx.new(|cx| {
+                    TxnApp::new(
+                        backend,
+                        settings,
+                        settings_path,
+                        import_draft::default_path(),
+                        window,
+                        cx,
+                    )
+                })
             });
             match opened {
                 Ok(_) => cx.activate(true),

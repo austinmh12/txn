@@ -9,11 +9,12 @@ use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::{
     App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    prelude::FluentBuilder as _, px, rgb,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::grid::{Align, Grid};
-use crate::ui::style::{SHEET_TEXT, tone_background};
+use crate::ui::palette::active_palette;
+use crate::ui::style::{paint_cell, tone_background};
 
 /// Which row button was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +145,7 @@ impl TableDelegate for GridDelegate {
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         if self.is_actions_column(col_ix) {
             return self.render_actions(row_ix).into_any_element();
@@ -159,14 +160,17 @@ impl TableDelegate for GridDelegate {
             .rows
             .get(row_ix)
             .and_then(|row| row.cells.get(col_ix));
-        let background = cell.and_then(|c| c.tone).and_then(tone_background);
+        let palette = active_palette(cx);
+        let colors = cell
+            .and_then(|c| c.tone)
+            .and_then(|tone| tone_background(tone, &palette));
         h_flex()
             .size_full()
             .px_2()
             .overflow_hidden()
             .whitespace_nowrap()
             .when(right, gpui_kit::Styled::justify_end)
-            .when_some(background, |td, bg| td.bg(bg).text_color(rgb(SHEET_TEXT)))
+            .when_some(colors, paint_cell)
             .child(cell.map(|c| c.text.clone()).unwrap_or_default())
             .into_any_element()
     }

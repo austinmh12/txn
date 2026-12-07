@@ -25,6 +25,16 @@
   --neg: #e99a9a;
   --pos: #b7e1cd;
   --flat: #fce8b2;
+  /* Text on --pos/--neg/--flat cells. The app replaces these (and the
+     colours) with a dark or light text colour when a custom colour is chosen
+     on the Settings page; see src/state/colors.rs. */
+  --pos-text: var(--text);
+  --neg-text: var(--text);
+  --flat-text: var(--text);
+  /* Accent-coloured text (links) on the page. A custom accent sets
+     --accent-text-light/-dark, falling back to --text when the accent would
+     not stand out against the light or dark page. */
+  --accent-text: var(--accent-text-light, var(--accent));
   --shadow: rgba(0, 0, 0, 0.12);
   color-scheme: light;
   font-family: Arial, Helvetica, sans-serif;
@@ -63,6 +73,7 @@
   --neg: #6e2b2b;
   --pos: #1f4d37;
   --flat: #5a4a14;
+  --accent-text: var(--accent-text-dark, var(--accent));
   --shadow: rgba(0, 0, 0, 0.5);
   color-scheme: dark;
 }
@@ -94,6 +105,7 @@
     --neg: #6e2b2b;
     --pos: #1f4d37;
     --flat: #5a4a14;
+    --accent-text: var(--accent-text-dark, var(--accent));
     --shadow: rgba(0, 0, 0, 0.5);
     color-scheme: dark;
   }
@@ -276,14 +288,17 @@ input.money {
 
 td.neg {
   background: var(--neg);
+  color: var(--neg-text);
 }
 
 td.pos {
   background: var(--pos);
+  color: var(--pos-text);
 }
 
 td.flat {
   background: var(--flat);
+  color: var(--flat-text);
 }
 
 th.money {
@@ -317,7 +332,7 @@ th.money {
 button.link {
   border: none;
   background: none;
-  color: var(--accent);
+  color: var(--accent-text);
   cursor: pointer;
   font-weight: normal;
   padding: 0;
@@ -706,6 +721,7 @@ form.question {
   gap: 8px;
   padding: 8px 10px;
   background: var(--flat);
+  color: var(--flat-text);
   border-radius: 4px;
 }
 
@@ -730,6 +746,7 @@ ul.problems {
 
 td.missing {
   background: var(--flat);
+  color: var(--flat-text);
   font-weight: bold;
   text-align: center;
 }
@@ -744,6 +761,89 @@ td.from-memo {
   color: var(--muted);
 }
 
+input.skip-rows {
+  width: 5em;
+}
+
+input.skip-rows.invalid {
+  outline: 2px solid var(--danger);
+}
+
+.column-map {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px 12px;
+}
+
+.column-map label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: bold;
+}
+
+.column-map label.missing select {
+  outline: 2px solid var(--danger);
+}
+
+.mapping-preview {
+  overflow-x: auto;
+}
+
+.mapping-preview th small.mapped {
+  display: block;
+  margin-top: 2px;
+  padding: 0 4px;
+  background: var(--flat);
+  color: var(--flat-text);
+  border-radius: 3px;
+  font-weight: normal;
+}
+
+.import .note.error,
+.bad-rows h2 {
+  color: var(--danger);
+}
+
+.bad-rows {
+  border-color: var(--danger);
+}
+
+.bad-rows td.problem {
+  background: var(--neg);
+  color: var(--neg-text);
+}
+
+.bad-rows td.problem input {
+  outline: 2px solid var(--danger);
+}
+
+.bad-rows tr.editing input {
+  width: 100%;
+  min-width: 6em;
+  box-sizing: border-box;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--shadow);
+}
+
+.panel.modal {
+  max-width: 460px;
+  box-shadow: 0 6px 24px var(--shadow);
+}
+
+.panel.modal p {
+  margin: 4px 0 8px;
+}
+
 /* ---- apply edit to matching transactions ------------------------------- */
 
 label.apply-matching {
@@ -752,12 +852,15 @@ label.apply-matching {
   align-items: flex-start;
   padding: 8px 12px;
   background: var(--flat);
+  color: var(--flat-text);
   cursor: pointer;
 }
 
+/* Muted by fading the cell's own text: --muted may not read on a custom
+   --flat. */
 label.apply-matching small {
   display: block;
-  color: var(--muted);
+  opacity: 0.75;
 }
 
 /* ---- repeat, balance check, filters, renames, row editor ----------------- */
@@ -870,4 +973,28 @@ fieldset.theme-choice label {
 
 .danger-zone p {
   margin: 0 0 8px;
+}
+
+label.start-page {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+table.color-choice td {
+  padding: 4px 8px 4px 0;
+  vertical-align: middle;
+}
+
+table.color-choice td.note {
+  color: var(--muted);
+  font-size: 0.85em;
+}
+
+table.color-choice input[type="color"] {
+  width: 3em;
+  height: 2em;
+  padding: 1px;
+  cursor: pointer;
 }

@@ -16,6 +16,45 @@
         } catch (e) {}
         document.documentElement.setAttribute("data-theme", theme);
       })();
+      // Apply the custom colours from the Settings page before first paint.
+      // Mirrors palette_properties in src/state/colors.rs (storage key
+      // "txn-web.colors", JSON like {"good":"#b7e1cd"} with unset roles
+      // omitted; is_light from txn-core's colors.rs): keep the two in step.
+      // Anything unreadable leaves the theme defaults.
+      (function () {
+        var palette;
+        try {
+          palette = JSON.parse(window.localStorage.getItem("txn-web.colors"));
+        } catch (e) {}
+        if (!palette || typeof palette !== "object") return;
+        var DARK_TEXT = "#202124", LIGHT_TEXT = "#e8eaed";
+        var style = document.documentElement.style;
+        var roles = { accent: "--accent", good: "--pos", neutral: "--flat", bad: "--neg" };
+        // Like the Rust parse: one unreadable colour discards the palette.
+        var colors = {};
+        for (var key in roles) {
+          var value = palette[key];
+          if (value === undefined || value === null) continue;
+          var match = typeof value === "string" && /^\s*#?([0-9a-fA-F]{6})\s*$/.exec(value);
+          if (!match) return;
+          colors[key] = "#" + match[1].toLowerCase();
+        }
+        for (var key in colors) {
+          var color = colors[key];
+          var n = parseInt(color.slice(1), 16);
+          var light = 299 * (n >> 16) + 587 * ((n >> 8) & 255) + 114 * (n & 255) > 128000;
+          var text = light ? DARK_TEXT : LIGHT_TEXT;
+          style.setProperty(roles[key], color);
+          if (key === "accent") {
+            style.setProperty("--accent-hover", "color-mix(in srgb, " + color + " 85%, var(--text))");
+            style.setProperty("--on-accent", text);
+            style.setProperty("--accent-text-light", light ? "var(--text)" : color);
+            style.setProperty("--accent-text-dark", light ? color : "var(--text)");
+          } else {
+            style.setProperty(roles[key] + "-text", text);
+          }
+        }
+      })();
     </script>
     <link data-trunk rel="css" href="style.css" />
     <link data-trunk rel="rust" data-bin="txn-web" />

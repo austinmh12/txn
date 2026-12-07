@@ -21,8 +21,9 @@ use txn_core::{Money, Tone, Transaction, format_date};
 
 use crate::app::{App, Page};
 use crate::editor::Field;
-use crate::pages::import::ImportFocus;
+use crate::pages::import::{ClosePrompt, ImportFocus, ImportPage, RowTarget};
 use crate::pages::rename::{RenameDialog, RenameField};
+use crate::pages::settings::SettingsItem;
 use crate::pages::transactions::TxnFocus;
 use crate::pages::{ListFilter, month_picker};
 
@@ -162,24 +163,71 @@ fn hints(app: &App) -> &'static str {
         Page::Settings if app.settings.confirm.is_some() => {
             "Type DELETE · Enter delete everything · Esc cancel"
         }
-        Page::Settings => "d delete all data · q quit",
-        Page::Import => match app.import.focus {
-            ImportFocus::Path => "Type a file path · Enter load · Tab next · Ctrl+C quit",
-            ImportFocus::Default => {
-                "Default account · ↑↓ suggestion · Enter accept · Tab next · Ctrl+R rename descriptions · Esc close file"
+        Page::Settings => match app.settings.selected {
+            SettingsItem::StartPage => {
+                "↑↓ select · ←→ change startup tab · d delete all data · q quit"
             }
-            ImportFocus::Answer => {
-                "Enter use account · Ctrl+K skip (use description) · Ctrl+A skip all · Tab next"
-            }
-            _ if app.import.rename.is_some() => "Tab switch field · Enter next/rename · Esc cancel",
-            ImportFocus::Rows if app.import.row_editor.is_some() => {
+            SettingsItem::DeleteAll => "↑↓ select · Enter/d delete all data · q quit",
+        },
+        Page::Import => import_hint(&app.import),
+    }
+}
+
+/// Footer hint of the Import page.
+fn import_hint(page: &ImportPage) -> &'static str {
+    if page.confirm.is_some() {
+        return "y yes · n/Esc no";
+    }
+    match &page.close {
+        Some(ClosePrompt::Choose) => return "s save a copy · d discard · Esc keep working",
+        Some(ClosePrompt::SaveAs(_)) => return "Type the copy's path · Enter save · Esc back",
+        None => {}
+    }
+    if page.rename.is_some() {
+        return "Tab switch field · Enter next/rename · Esc cancel";
+    }
+    if let Some(editor) = &page.row_editor {
+        return match editor.target {
+            RowTarget::Row(_) => {
                 "Tab/Shift-Tab field · ↑↓ suggestion · Enter next · Ctrl+S save row · Esc cancel"
             }
-            ImportFocus::Rows => "↑↓ pick a row · Enter/e edit it · Tab next · Esc close file",
-            ImportFocus::Import => {
-                "Enter/Ctrl+S import · Ctrl+R rename descriptions · ↑↓ scroll preview · Tab back · Esc close file"
+            RowTarget::Bad(_) => {
+                "Fix the fields in red · Tab/Shift-Tab field · Enter next · Ctrl+S save fix · Esc cancel"
             }
-        },
+        };
+    }
+    if page.file.is_none() {
+        return "Type a file path · Enter load · Ctrl+C quit";
+    }
+    match page.focus {
+        ImportFocus::Path => {
+            "Type a file path · Enter load another file · Tab next · Ctrl+L load rows · Esc close import (save a copy/discard)"
+        }
+        ImportFocus::Header => {
+            "Space/Enter toggle header · Tab next · Ctrl+L load rows · Esc close import (save a copy/discard)"
+        }
+        ImportFocus::Skip => {
+            "Type rows to skip after the header · Enter apply · Tab next · Ctrl+L load rows · Esc close import (save a copy/discard)"
+        }
+        ImportFocus::Columns => {
+            "↑↓ field · ←→ column · Enter/Ctrl+L load rows · Tab next · Esc close import (save a copy/discard)"
+        }
+        ImportFocus::LoadRows => {
+            "Enter/Ctrl+L load rows · Tab next · Esc close import (save a copy/discard)"
+        }
+        ImportFocus::BadRows => {
+            "↑↓ pick a row · Enter/e fix it · d remove it · Tab next · Esc close import (save a copy/discard)"
+        }
+        ImportFocus::Default => {
+            "Default account · ↑↓ suggestion · Enter accept · Tab next · Ctrl+R rename descriptions · Esc close import"
+        }
+        ImportFocus::Answer => {
+            "Enter use account · Ctrl+K skip (use description) · Ctrl+A skip all · Tab next · Esc close import"
+        }
+        ImportFocus::Rows => "↑↓ pick a row · Enter/e edit it · Tab next · Esc close import",
+        ImportFocus::Import => {
+            "Enter/Ctrl+S import · Ctrl+R rename descriptions · ↑↓ scroll preview · Tab back · Esc close import"
+        }
     }
 }
 
@@ -772,11 +820,13 @@ mod tests {
             let mut app = loaded();
             app.page = Page::Import;
             app.import.load_text(
+                "bank.csv",
                 "Date,Description,Amount
 11/3/2026,AMAZON MKTP,-5
 11/4/2026,Coffee,-1
 ",
             );
+            app.import.load_rows();
             app.handle_key(ctrl('r'));
             for c in "amazon.*".chars() {
                 app.handle_key(ch(c));
@@ -797,8 +847,11 @@ mod tests {
         fn edit_dialog_shows_the_row() {
             let mut app = loaded();
             app.page = Page::Import;
-            app.import
-                .load_text("Date,Description,Amount\n11/3/2026,STARBUCKS,-5.40\n");
+            app.import.load_text(
+                "bank.csv",
+                "Date,Description,Amount\n11/3/2026,STARBUCKS,-5.40\n",
+            );
+            app.import.load_rows();
             app.import.focus = crate::pages::import::ImportFocus::Rows;
             app.handle_key(key(KeyCode::Enter));
             let text = screen(&draw(&app));
@@ -825,7 +878,8 @@ mod tests {
 
         fn with_file() -> App {
             let mut app = on_page();
-            app.import.load_text(BANK);
+            app.import.load_text("bank.csv", BANK);
+            app.import.load_rows();
             app
         }
 
@@ -844,10 +898,12 @@ mod tests {
         fn problems_are_shown_in_red() {
             let mut app = on_page();
             app.import.load_text(
+                "bank.csv",
                 "Date,Amount
 11/3/2026,1
 ",
             );
+            app.import.load_rows();
             assert_eq!(fg_at(&draw(&app), "The file is missing"), Some(Color::Red));
         }
 
@@ -890,6 +946,118 @@ mod tests {
         #[test]
         fn footer_shows_every_page_shortcut() {
             assert!(screen(&draw(&on_page())).contains("F1-F9"));
+        }
+
+        const ONE_BAD: &str = "Date,Description,Amount
+11/3/2026,STARBUCKS,-5.40
+soon,PAYROLL,1500
+";
+
+        fn mapping() -> App {
+            let mut app = on_page();
+            app.import.load_text("bank.csv", BANK);
+            app
+        }
+
+        fn with_bad_row() -> App {
+            let mut app = on_page();
+            app.import.load_text("bank.csv", ONE_BAD);
+            app.import.load_rows();
+            app
+        }
+
+        #[test]
+        fn explains_the_steps_before_a_file_is_loaded() {
+            assert!(screen(&draw(&on_page())).contains("Type the path of a .csv file"));
+        }
+
+        #[test]
+        fn shows_the_header_option() {
+            assert!(screen(&draw(&mapping())).contains("[x] First row is a header"));
+        }
+
+        #[test]
+        fn shows_each_field_with_its_column() {
+            let text = screen(&draw(&mapping()));
+            assert!(
+                text.contains("Date *") && text.contains("Category") && text.contains("(none)"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn file_preview_titles_mapped_columns() {
+            let text = screen(&draw(&mapping()));
+            assert!(
+                text.contains("Description → Description") && text.contains("STARBUCKS"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn names_required_fields_without_a_column() {
+            let mut app = on_page();
+            app.import.load_text(
+                "bank.csv", "A,B
+1,2
+",
+            );
+            assert!(screen(&draw(&app)).contains("needs a column for Date, Description, Amount"));
+        }
+
+        #[test]
+        fn lists_rows_to_fix() {
+            let text = screen(&draw(&with_bad_row()));
+            assert!(
+                text.contains("Rows to fix") && text.contains("\"soon\" is not a date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn import_button_counts_rows_to_fix() {
+            assert!(screen(&draw(&with_bad_row())).contains("1 row needs fixing"));
+        }
+
+        #[test]
+        fn fix_dialog_lists_the_problems() {
+            let mut app = with_bad_row();
+            app.handle_key(key(KeyCode::Enter));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Fix Row 3") && text.contains("Date: \"soon\" is not a date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn fix_dialog_shows_problem_fields_in_red() {
+            let mut app = with_bad_row();
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(fg_at(&draw(&app), "▸ Date"), Some(Color::Red));
+        }
+
+        #[test]
+        fn footer_explains_bad_row_keys() {
+            assert!(screen(&draw(&with_bad_row())).contains("d remove it"));
+        }
+
+        #[test]
+        fn removing_a_bad_row_asks_first() {
+            let mut app = with_bad_row();
+            app.handle_key(ch('d'));
+            assert!(screen(&draw(&app)).contains("Remove row 3 from the import?"));
+        }
+
+        #[test]
+        fn esc_shows_the_close_prompt() {
+            let mut app = with_file();
+            app.handle_key(key(KeyCode::Esc));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("save a copy as CSV") && text.contains("discard it"),
+                "{text}"
+            );
         }
     }
 
@@ -1178,6 +1346,68 @@ mod tests {
         #[test]
         fn footer_explains_the_action() {
             assert!(screen(&draw(&on_page())).contains("d delete all data"));
+        }
+
+        /// Settings page with "Delete all data" selected.
+        fn on_delete_all() -> App {
+            let mut app = on_page();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// The screen row containing `needle`.
+        fn row_with(app: &App, needle: &str) -> String {
+            lines(&draw(app))
+                .into_iter()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("`{needle}` not on screen"))
+        }
+
+        #[test]
+        fn startup_tab_is_listed() {
+            assert!(screen(&draw(&on_page())).contains("Startup tab: Summary"));
+        }
+
+        #[test]
+        fn startup_tab_shows_the_saved_page() {
+            let mut app = on_page();
+            app.preferences.start_page = Page::Transactions;
+            assert!(screen(&draw(&app)).contains("Startup tab: Transactions"));
+        }
+
+        #[test]
+        fn startup_tab_is_marked_when_selected() {
+            assert!(row_with(&on_page(), "Startup tab").contains('▸'));
+        }
+
+        #[test]
+        fn delete_all_is_not_marked_when_startup_tab_selected() {
+            assert!(!row_with(&on_page(), "Delete all data").contains('▸'));
+        }
+
+        #[test]
+        fn delete_all_is_marked_when_selected() {
+            assert!(row_with(&on_delete_all(), "Delete all data").contains('▸'));
+        }
+
+        #[test]
+        fn startup_tab_is_not_marked_when_delete_all_selected() {
+            assert!(!row_with(&on_delete_all(), "Startup tab").contains('▸'));
+        }
+
+        #[test]
+        fn footer_explains_the_startup_tab_keys() {
+            assert!(
+                screen(&draw(&on_page()))
+                    .contains("↑↓ select · ←→ change startup tab · d delete all data")
+            );
+        }
+
+        #[test]
+        fn footer_explains_enter_on_delete_all() {
+            assert!(
+                screen(&draw(&on_delete_all())).contains("↑↓ select · Enter/d delete all data")
+            );
         }
 
         #[test]

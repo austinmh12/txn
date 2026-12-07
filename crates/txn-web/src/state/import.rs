@@ -1,12 +1,29 @@
-//! State of the Import page: the chosen file, its rows, and the answers for
-//! missing accounts.
+//! State of the Import page.
+//!
+//! The flow: choose a file; set the CSV options (header, skipped rows) and
+//! map file columns to fields, with a preview; load the rows; fix or remove
+//! rows that could not be read; answer for missing accounts; import. The
+//! whole import is kept in browser storage as an [`ImportDraft`] under
+//! [`IMPORT_DRAFT_STORAGE_KEY`] so it survives closing the page.
 
 use txn_core::Snapshot;
 use txn_core::bulk::{DescriptionRename, rows_renamed};
-use txn_core::import::{Answer, ImportError, ImportSession, RowForm, parse_csv};
+use txn_core::import::{
+    Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
+    RowForm, import_exported, read_csv,
+};
+use txn_core::messages::plural;
 
 use super::api::ApiRequest;
 use super::error::UiError;
+
+/// Browser storage key holding the unfinished import as
+/// [`ImportDraft::to_json`].
+pub const IMPORT_DRAFT_STORAGE_KEY: &str = "txn-web.import-draft";
+
+/// Confirmation before changing the options or mapping of loaded rows.
+pub const RELOAD_PROMPT: &str = "This reloads the rows from the file: row fixes, edits and \
+     account answers will be lost. Continue?";
 
 /// Something the user did on the Import page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +42,14 @@ pub enum ImportAction {
         /// Why.
         error: String,
     },
+    /// "First row is a header" was ticked or cleared.
+    SetHeader(bool),
+    /// The "Skip rows" box changed.
+    SetSkip(String),
+    /// A field's column was chosen (`None` for no column).
+    SetColumn(Field, Option<usize>),
+    /// "Load rows": read the records through the mapping.
+    LoadRows,
     /// The default account box changed.
     SetDefault(String),
     /// The answer box changed.
@@ -45,15 +70,78 @@ pub enum ImportAction {
     SaveRow,
     /// Stop editing without saving.
     CancelRow,
+    /// Start fixing bad row `index`.
+    EditBadRow(usize),
+    /// A field of the bad row being fixed changed.
+    BadRowField(RowField, String),
+    /// Save the bad row being fixed.
+    SaveBadRow,
+    /// Stop fixing without saving.
+    CancelBadRow,
+    /// Drop bad row `index` from the import.
+    RemoveBadRow(usize),
     /// Show or hide the description rename panel.
     ToggleRename,
     /// New rename pattern text.
     RenamePattern(String),
     /// New rename description text.
     RenameDescription(String),
+    /// "Close import": offer to save a copy or discard.
+    Close,
+    /// Keep working on the import.
+    CancelClose,
+    /// Drop the import.
+    Discard,
+    /// A copy was saved to a file; drop the import.
+    SavedCopy,
 }
 
-/// A field of the row editor.
+/// What an action means for the stored draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftChange {
+    /// Nothing worth keeping changed.
+    Keep,
+    /// Store the current draft.
+    Save,
+    /// The import is over: remove the draft.
+    Remove,
+}
+
+impl ImportAction {
+    /// Whether the draft must be saved or removed after this action.
+    pub const fn draft_change(&self) -> DraftChange {
+        match self {
+            Self::Loaded { .. }
+            | Self::SetHeader(_)
+            | Self::SetSkip(_)
+            | Self::SetColumn(..)
+            | Self::LoadRows
+            | Self::SetDefault(_)
+            | Self::UseAnswer
+            | Self::Skip
+            | Self::SkipAll
+            | Self::SaveRow
+            | Self::SaveBadRow
+            | Self::RemoveBadRow(_) => DraftChange::Save,
+            Self::Imported | Self::Discard | Self::SavedCopy => DraftChange::Remove,
+            Self::ReadFailed { .. }
+            | Self::SetAnswer(_)
+            | Self::EditRow(_)
+            | Self::RowField(..)
+            | Self::CancelRow
+            | Self::EditBadRow(_)
+            | Self::BadRowField(..)
+            | Self::CancelBadRow
+            | Self::ToggleRename
+            | Self::RenamePattern(_)
+            | Self::RenameDescription(_)
+            | Self::Close
+            | Self::CancelClose => DraftChange::Keep,
+        }
+    }
+}
+
+/// A field of the row editors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowField {
     /// Date text.
@@ -70,12 +158,85 @@ pub enum RowField {
     To,
 }
 
+impl RowField {
+    /// Every field, in column order.
+    pub const ALL: [Self; 6] = [
+        Self::Date,
+        Self::Memo,
+        Self::Amount,
+        Self::Category,
+        Self::From,
+        Self::To,
+    ];
+
+    /// The import [`Field`] this edits, for highlighting problems.
+    pub const fn field(self) -> Field {
+        match self {
+            Self::Date => Field::Date,
+            Self::Memo => Field::Description,
+            Self::Amount => Field::Amount,
+            Self::Category => Field::Category,
+            Self::From => Field::From,
+            Self::To => Field::To,
+        }
+    }
+
+    /// This field's text in `form`.
+    pub fn text(self, form: &RowForm) -> &str {
+        match self {
+            Self::Date => &form.date,
+            Self::Memo => &form.memo,
+            Self::Amount => &form.amount,
+            Self::Category => &form.category,
+            Self::From => &form.from,
+            Self::To => &form.to,
+        }
+    }
+
+    fn set(self, form: &mut RowForm, text: String) {
+        let slot = match self {
+            Self::Date => &mut form.date,
+            Self::Memo => &mut form.memo,
+            Self::Amount => &mut form.amount,
+            Self::Category => &mut form.category,
+            Self::From => &mut form.from,
+            Self::To => &mut form.to,
+        };
+        *slot = text;
+    }
+}
+
+/// A copy of an unfinished import to save as a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportCopy {
+    /// Suggested file name, e.g. `bank (unfinished).csv`.
+    pub file_name: String,
+    /// CSV text.
+    pub text: String,
+    /// Status line message once saved.
+    pub message: String,
+}
+
 /// Import page state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportState {
     /// Name of the chosen file.
     pub file_name: Option<String>,
-    /// Rows and answers of a readable file.
+    /// The chosen file's text.
+    pub source: Option<String>,
+    /// How the file is read.
+    pub options: CsvOptions,
+    /// "Skip rows" as typed; blank is 0.
+    pub skip_text: String,
+    /// Which column fills each field.
+    pub columns: ColumnMap,
+    /// The file read with [`ImportState::options`], when readable.
+    pub table: Option<CsvTable>,
+    /// Why the file cannot be read with the current options.
+    pub file_error: Option<String>,
+    /// Why "Load rows" failed (missing columns, no rows).
+    pub mapping_error: Option<String>,
+    /// Rows and answers, once loaded.
     pub session: Option<ImportSession>,
     /// Why the file cannot be imported: a summary, then one line per row.
     pub problems: Vec<String>,
@@ -85,8 +246,14 @@ pub struct ImportState {
     pub answer: String,
     /// The row being edited and its values as typed.
     pub editing_row: Option<(usize, RowForm)>,
+    /// The bad row being fixed and its values as typed.
+    pub editing_bad: Option<(usize, RowForm)>,
     /// The open description rename panel's pattern and new description.
     pub renaming: Option<DescriptionRename>,
+    /// The "Close import" choice is open.
+    pub closing: bool,
+    /// The user was already told this import can't be kept in storage.
+    pub storage_warned: bool,
 }
 
 impl ImportState {
@@ -94,31 +261,21 @@ impl ImportState {
     ///
     /// # Errors
     ///
-    /// A message for the status line when an answer is blank.
+    /// A message for the status line when an answer is blank, an edited row
+    /// is unreadable, or a fixed bad row still can't be read.
     pub fn apply(&mut self, action: ImportAction) -> Result<(), String> {
         match action {
-            ImportAction::Loaded { name, text } => {
-                self.file_name = Some(name);
-                self.answer.clear();
-                self.editing_row = None;
-                match parse_csv(&text) {
-                    Ok(rows) => {
-                        let mut session = ImportSession::new(rows);
-                        session.set_default_account(&self.default_account);
-                        self.session = Some(session);
-                        self.problems.clear();
-                    }
-                    Err(error) => {
-                        self.session = None;
-                        self.problems = problems(&error);
-                    }
-                }
-            }
+            ImportAction::Loaded { name, text } => self.pick(name, text),
             ImportAction::ReadFailed { name, error } => {
-                self.session = None;
                 self.problems = vec![format!("Could not read \"{name}\": {error}")];
-                self.file_name = Some(name);
             }
+            ImportAction::SetHeader(on) => self.set_header(on),
+            ImportAction::SetSkip(text) => self.set_skip(text),
+            ImportAction::SetColumn(field, column) => {
+                self.columns.set(field, column);
+                self.reload_if_loaded();
+            }
+            ImportAction::LoadRows => self.load_rows(),
             ImportAction::SetDefault(name) => {
                 if let Some(session) = &mut self.session {
                     session.set_default_account(&name);
@@ -136,11 +293,8 @@ impl ImportState {
                     session.skip_all();
                 }
             }
-            ImportAction::Imported => {
-                self.session = None;
-                self.file_name = None;
-                self.problems.clear();
-                self.editing_row = None;
+            ImportAction::Imported | ImportAction::Discard | ImportAction::SavedCopy => {
+                self.reset();
             }
             ImportAction::EditRow(index) => {
                 self.editing_row = self
@@ -151,15 +305,7 @@ impl ImportState {
             }
             ImportAction::RowField(field, text) => {
                 if let Some((_, form)) = &mut self.editing_row {
-                    let slot = match field {
-                        RowField::Date => &mut form.date,
-                        RowField::Memo => &mut form.memo,
-                        RowField::Amount => &mut form.amount,
-                        RowField::Category => &mut form.category,
-                        RowField::From => &mut form.from,
-                        RowField::To => &mut form.to,
-                    };
-                    *slot = text;
+                    field.set(form, text);
                 }
             }
             ImportAction::SaveRow => {
@@ -171,6 +317,21 @@ impl ImportState {
                 }
             }
             ImportAction::CancelRow => self.editing_row = None,
+            ImportAction::EditBadRow(index) => {
+                self.editing_bad = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.bad_rows().get(index))
+                    .map(|bad| (index, bad.form.clone()));
+            }
+            ImportAction::BadRowField(field, text) => {
+                if let Some((_, form)) = &mut self.editing_bad {
+                    field.set(form, text);
+                }
+            }
+            ImportAction::SaveBadRow => self.save_bad_row()?,
+            ImportAction::CancelBadRow => self.editing_bad = None,
+            ImportAction::RemoveBadRow(index) => self.remove_bad_row(index),
             ImportAction::ToggleRename => {
                 self.renaming = match self.renaming {
                     Some(_) => None,
@@ -187,8 +348,252 @@ impl ImportState {
                     rename.description = text;
                 }
             }
+            ImportAction::Close => self.closing = true,
+            ImportAction::CancelClose => self.closing = false,
         }
         Ok(())
+    }
+
+    /// Starts over with a newly chosen file, keeping the options.
+    fn pick(&mut self, name: String, text: String) {
+        *self = Self {
+            file_name: Some(name),
+            source: Some(text),
+            options: self.options,
+            skip_text: std::mem::take(&mut self.skip_text),
+            default_account: std::mem::take(&mut self.default_account),
+            ..Self::default()
+        };
+        self.reread();
+        if let Some(table) = &self.table {
+            self.columns = table.detect_columns();
+        }
+    }
+
+    /// Turning the header on detects the columns again; turning it off
+    /// keeps them.
+    fn set_header(&mut self, on: bool) {
+        self.options.has_header = on;
+        self.reread();
+        if on && let Some(table) = &self.table {
+            self.columns = table.detect_columns();
+        }
+        self.reload_if_loaded();
+    }
+
+    /// Invalid text is kept for [`ImportState::skip_error`]; the last valid
+    /// count stays in use.
+    fn set_skip(&mut self, text: String) {
+        let skip = parse_skip(&text);
+        self.skip_text = text;
+        if let Ok(skip) = skip {
+            self.options.skip_rows = skip;
+            self.reread();
+            self.reload_if_loaded();
+        }
+    }
+
+    /// Clears the page, keeping only the default account.
+    fn reset(&mut self) {
+        *self = Self {
+            default_account: std::mem::take(&mut self.default_account),
+            ..Self::default()
+        };
+    }
+
+    /// Reads the source again with the current options.
+    fn reread(&mut self) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        match read_csv(source, &self.options) {
+            Ok(table) => {
+                self.table = Some(table);
+                self.file_error = None;
+            }
+            Err(error) => {
+                self.table = None;
+                self.file_error = Some(capitalise(&error.to_string()));
+            }
+        }
+    }
+
+    /// After an option or mapping change: loads the rows again if they were
+    /// loaded (the user confirmed losing their changes).
+    fn reload_if_loaded(&mut self) {
+        self.mapping_error = None;
+        if self.session.is_some() {
+            self.load_rows();
+        }
+    }
+
+    fn load_rows(&mut self) {
+        self.session = None;
+        self.editing_row = None;
+        self.editing_bad = None;
+        self.renaming = None;
+        self.answer.clear();
+        self.problems.clear();
+        let Some(table) = &self.table else {
+            self.mapping_error = Some("Choose a readable CSV file first".to_owned());
+            return;
+        };
+        match table.session(&self.columns) {
+            Ok(mut session) => {
+                session.set_default_account(&self.default_account);
+                self.session = Some(session);
+                self.mapping_error = None;
+            }
+            Err(error) => self.mapping_error = Some(capitalise(&error.to_string())),
+        }
+    }
+
+    fn save_bad_row(&mut self) -> Result<(), String> {
+        let (Some((index, form)), Some(session)) = (&self.editing_bad, &mut self.session) else {
+            return Ok(());
+        };
+        let index = *index;
+        match session.fix_bad_row(index, form) {
+            Ok(at) => {
+                self.editing_bad = None;
+                if let Some((row, _)) = &mut self.editing_row
+                    && *row >= at
+                {
+                    *row += 1;
+                }
+                self.problems.clear();
+                Ok(())
+            }
+            Err(_) => Err(session
+                .bad_rows()
+                .get(index)
+                .map(ToString::to_string)
+                .unwrap_or_default()),
+        }
+    }
+
+    fn remove_bad_row(&mut self, index: usize) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if index >= session.bad_rows().len() {
+            return;
+        }
+        session.remove_bad_row(index);
+        self.editing_bad = match self.editing_bad.take() {
+            Some((editing, _)) if editing == index => None,
+            Some((editing, form)) if editing > index => Some((editing - 1, form)),
+            other => other,
+        };
+    }
+
+    /// Whether the rows were loaded, so changing options or the mapping
+    /// needs confirming ([`RELOAD_PROMPT`]).
+    pub const fn rows_loaded(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Confirmation before choosing another file over this one; `None` when
+    /// no file is chosen.
+    pub fn replace_prompt(&self) -> Option<String> {
+        self.file_name.as_ref().map(|name| {
+            format!("Replace the import of \"{name}\"? Changes made to it will be lost.")
+        })
+    }
+
+    /// Why the "Skip rows" box is invalid, if it is.
+    pub fn skip_error(&self) -> Option<String> {
+        parse_skip(&self.skip_text).err()
+    }
+
+    /// `2 rows need fixing before importing`; `None` without bad rows.
+    pub fn bad_rows_note(&self) -> Option<String> {
+        let bad = self.session.as_ref()?.bad_rows().len();
+        let verb = if bad == 1 { "needs" } else { "need" };
+        (bad > 0).then(|| format!("{} {verb} fixing before importing", plural(bad, "row")))
+    }
+
+    /// The import as a draft for browser storage; `None` without a file.
+    pub fn draft(&self) -> Option<ImportDraft> {
+        Some(ImportDraft::new(
+            self.file_name.as_deref()?,
+            self.source.as_deref()?,
+            self.options,
+            self.columns,
+            self.session.clone(),
+        ))
+    }
+
+    /// The page as saved in `json`, and the status line message saying so.
+    ///
+    /// # Errors
+    ///
+    /// Why the draft can't be read.
+    pub fn restore(json: &str) -> Result<(Self, String), String> {
+        let draft = ImportDraft::from_json(json).map_err(|e| capitalise(&e.to_string()))?;
+        let message = draft.restored_message();
+        let (table, file_error) = match draft.table() {
+            Ok(table) => (Some(table), None),
+            Err(error) => (None, Some(capitalise(&error.to_string()))),
+        };
+        let skip_rows = draft.options.skip_rows;
+        let state = Self {
+            default_account: draft
+                .session
+                .as_ref()
+                .map(|s| s.default_account().to_owned())
+                .unwrap_or_default(),
+            file_name: Some(draft.file_name),
+            source: Some(draft.source),
+            options: draft.options,
+            skip_text: if skip_rows == 0 {
+                String::new()
+            } else {
+                skip_rows.to_string()
+            },
+            columns: draft.columns,
+            table,
+            file_error,
+            session: draft.session,
+            ..Self::default()
+        };
+        Ok((state, message))
+    }
+
+    /// Records that storing the draft failed: a warning the first time for
+    /// this import, `None` after that.
+    pub fn storage_failed(&mut self) -> Option<String> {
+        if self.storage_warned {
+            return None;
+        }
+        self.storage_warned = true;
+        Some(
+            "This import can't be kept in browser storage (it may be too big): \
+             it will be lost if the page closes"
+                .to_owned(),
+        )
+    }
+
+    /// The unfinished import to save as a file: the loaded rows, or the
+    /// original file before they are loaded. `None` without a file.
+    pub fn export_copy(&self) -> Option<ExportCopy> {
+        let file_name = copy_file_name(self.file_name.as_deref()?);
+        let (text, rows) = match &self.session {
+            Some(session) => (
+                session.to_csv(),
+                session.rows().len() + session.bad_rows().len(),
+            ),
+            None => (
+                self.source.clone()?,
+                self.table.as_ref().map_or(0, |t| t.records().len()),
+            ),
+        };
+        let message = import_exported(rows, &file_name);
+        Some(ExportCopy {
+            file_name,
+            text,
+            message,
+        })
     }
 
     /// What the rename panel's pattern matches among the rows (`Ok`) or why
@@ -242,8 +647,8 @@ impl ImportState {
     ///
     /// # Errors
     ///
-    /// A message for the status line while accounts are missing or rows
-    /// would not save.
+    /// A message for the status line while bad rows remain, accounts are
+    /// missing or rows would not save.
     pub fn import_request(
         &mut self,
         data: &Snapshot,
@@ -263,6 +668,25 @@ impl ImportState {
             }
         }
     }
+}
+
+/// `bank.csv` → `bank (unfinished).csv`.
+pub fn copy_file_name(name: &str) -> String {
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+    format!("{stem} (unfinished).csv")
+}
+
+/// "Skip rows" text as a count; blank is 0.
+fn parse_skip(text: &str) -> Result<usize, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse()
+        .map_err(|_| "Skip rows must be a whole number (0 or more)".to_owned())
 }
 
 /// The error as lines: the summary, then each problem row.

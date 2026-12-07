@@ -9,7 +9,7 @@ use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla, IntoElement,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px, rgb,
     transparent_black,
 };
@@ -215,11 +215,11 @@ fn balance_chart(summary: &MonthSummary, series: &[ChartSeries<'_>], cx: &gpui_k
 }
 
 /// Name | Start | End cells, the end coloured by how the balance moved.
-fn movement_cells(name: String, movement: Movement) -> [Div; 3] {
+fn movement_cells(name: String, movement: Movement, cx: &App) -> [Div; 3] {
     [
         text_cell(name, None, Align::Left),
         text_cell(movement.start.to_string(), Some(MONEY_WIDTH), Align::Right),
-        change_cell(movement.end, movement.tone(), Some(MONEY_WIDTH)),
+        change_cell(movement.end, movement.tone(), Some(MONEY_WIDTH), cx),
     ]
 }
 
@@ -239,7 +239,7 @@ impl Render for SummaryPage {
                 sheet_row(cx)
                     .font_weight(FontWeight::BOLD)
                     .child(div().w(px(CHART_WIDTH)).flex_shrink_0())
-                    .children(movement_cells("Total".to_owned(), summary.total)),
+                    .children(movement_cells("Total".to_owned(), summary.total, cx)),
             );
         if summary.lines.is_empty() {
             table = table.child(empty_note("No tracked accounts", cx));
@@ -260,11 +260,11 @@ impl Render for SummaryPage {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_chart(id, cx))),
                 )
                 .children(slot.map(|slot| swatch(slot, dark)));
-            table = table.child(
-                sheet_row(cx)
-                    .child(toggle)
-                    .children(movement_cells(line.account.name.clone(), line.movement)),
-            );
+            table = table.child(sheet_row(cx).child(toggle).children(movement_cells(
+                line.account.name.clone(),
+                line.movement,
+                cx,
+            )));
         }
         let reset = (!self.chart.is_automatic()).then(|| {
             Button::new("largest-accounts")

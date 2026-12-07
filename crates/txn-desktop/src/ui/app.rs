@@ -14,6 +14,7 @@ use txn_core::{Snapshot, StoreError};
 
 use crate::backend::Backend;
 use crate::command::Command;
+use crate::import_draft::DraftStore;
 use crate::settings::Settings;
 use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
@@ -30,7 +31,7 @@ use crate::ui::transactions_page::TransactionsPage;
 /// The pages, in tab order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
-    /// Start and end balances of a chosen month; shown when the window opens.
+    /// Start and end balances of a chosen month; the default start page.
     #[default]
     Summary,
     /// Income and debit per category for a month, its year and all time.
@@ -47,7 +48,7 @@ pub enum Page {
     Transactions,
     /// CSV import.
     Import,
-    /// Theme choice and deleting all data.
+    /// Theme, start page and colour choices, and deleting all data.
     Settings,
 }
 
@@ -78,6 +79,36 @@ impl Page {
             Self::Import => "Import",
             Self::Settings => "Settings",
         }
+    }
+
+    /// Stable lower-case key for the settings file (`start_page = "entry"`).
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Details => "details",
+            Self::Entry => "entry",
+            Self::Bills => "bills",
+            Self::Categories => "categories",
+            Self::Accounts => "accounts",
+            Self::Transactions => "transactions",
+            Self::Import => "import",
+            Self::Settings => "settings",
+        }
+    }
+
+    /// The page stored under `key` (ignoring case and surrounding spaces);
+    /// `None` if unknown.
+    pub fn from_key(key: &str) -> Option<Self> {
+        let key = key.trim();
+        Self::ALL
+            .into_iter()
+            .find(|page| page.key().eq_ignore_ascii_case(key))
+    }
+}
+
+impl std::fmt::Display for Page {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
     }
 }
 
@@ -111,14 +142,17 @@ pub struct TxnApp {
 
 impl TxnApp {
     /// Creates the pages, applies the saved `settings` (kept in the file at
-    /// `settings_path`) and starts loading data.
+    /// `settings_path`), resumes an unfinished import kept at `draft_path`
+    /// and starts loading data.
     pub fn new(
         backend: Backend,
         settings: Settings,
         settings_path: Option<PathBuf>,
+        draft_path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let start_page = settings.start_page;
         let settings = cx.new(|cx| SettingsPage::new(settings, settings_path, window, cx));
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
         let details = cx.new(|cx| DetailsPage::new(window, cx));
@@ -127,7 +161,8 @@ impl TxnApp {
         let categories = cx.new(|cx| CategoriesPage::new(window, cx));
         let accounts = cx.new(|cx| AccountsPage::new(window, cx));
         let transactions = cx.new(|cx| TransactionsPage::new(window, cx));
-        let import = cx.new(|cx| ImportPage::new(window, cx));
+        let import = cx.new(|cx| ImportPage::with_drafts(DraftStore::new(draft_path), window, cx));
+        let restored = import.update(cx, |page, cx| page.restore_draft(window, cx));
         let subscriptions = vec![
             subscribe_page(&summary, window, cx),
             subscribe_page(&entry, window, cx),
@@ -140,7 +175,7 @@ impl TxnApp {
         ];
         let mut this = Self {
             backend,
-            page: Page::default(),
+            page: start_page,
             status: Status::Info("Loading…".to_owned()),
             summary,
             details,
@@ -153,6 +188,10 @@ impl TxnApp {
             settings,
             _subscriptions: subscriptions,
         };
+        // Shown instead of "Connected" once data loads.
+        if let Some(event) = restored {
+            this.on_page_event(&event, window, cx);
+        }
         this.reload(window, cx);
         this
     }
@@ -354,6 +393,44 @@ mod tests {
                     "Settings"
                 ]
             );
+        }
+
+        #[test]
+        fn keys_are_stable_lower_case_names() {
+            let keys: Vec<&str> = Page::ALL.iter().map(|p| p.key()).collect();
+            assert_eq!(
+                keys,
+                [
+                    "summary",
+                    "details",
+                    "entry",
+                    "bills",
+                    "categories",
+                    "accounts",
+                    "transactions",
+                    "import",
+                    "settings"
+                ]
+            );
+        }
+
+        #[test]
+        fn from_key_round_trips() {
+            assert!(
+                Page::ALL
+                    .into_iter()
+                    .all(|page| Page::from_key(page.key()) == Some(page))
+            );
+        }
+
+        #[test]
+        fn from_key_ignores_case_and_spaces() {
+            assert_eq!(Page::from_key(" Bills "), Some(Page::Bills));
+        }
+
+        #[test]
+        fn from_key_rejects_unknown() {
+            assert_eq!(Page::from_key("home"), None);
         }
 
         #[test]

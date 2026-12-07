@@ -1,34 +1,146 @@
-//! Import page: choose a CSV file, pick a default account, answer for rows
-//! still missing an account (or skip them to use their descriptions), then
-//! import.
+//! Import page: choose a CSV file, set how it is read and which columns
+//! fill which fields, load the rows, fix the ones that could not be read,
+//! pick a default account, answer for rows still missing an account (or
+//! skip them to use their descriptions), then import.
+//!
+//! The page state lives in the app shell so it survives switching pages,
+//! and is kept in browser storage (see [`load_draft`]) so it survives
+//! closing the page.
 
 use txn_core::api::ImportResponse;
 use txn_core::format_date;
-use txn_core::import::{Filled, ImportSession, Side};
+use txn_core::import::{Field, Filled, ImportSession, Side};
 use txn_core::messages::{import_finished, plural};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::HtmlInputElement;
+use web_sys::wasm_bindgen::closure::Closure;
+use web_sys::wasm_bindgen::{JsCast, JsValue};
+use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
 use super::widgets::{account_input, category_input};
-use super::{Ctx, PageProps, on_input};
+use super::{Ctx, confirm, on_input};
 use crate::http;
-use crate::state::import::{ImportAction, ImportState, RowField};
+use crate::state::import::{
+    DraftChange, IMPORT_DRAFT_STORAGE_KEY, ImportAction, ImportState, RELOAD_PROMPT, RowField,
+};
 use crate::state::status::Status;
+
+/// How many records the mapping step previews.
+const PREVIEW_RECORDS: usize = 5;
+
+/// The unfinished import saved in browser storage, and the status line
+/// message saying it was restored (or why it could not be; the damaged
+/// draft is then removed). A fresh page when nothing is stored.
+pub fn load_draft() -> (ImportState, Option<Status>) {
+    let Some(json) = storage().and_then(|s| s.get_item(IMPORT_DRAFT_STORAGE_KEY).ok().flatten())
+    else {
+        return (ImportState::default(), None);
+    };
+    match ImportState::restore(&json) {
+        Ok((state, message)) => (state, Some(Status::success(message))),
+        Err(error) => {
+            remove_draft();
+            (ImportState::default(), Some(Status::error(&error)))
+        }
+    }
+}
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// Stores `state`'s draft (or removes it without a file); `false` if
+/// storage is unavailable or full.
+fn store_draft(state: &ImportState) -> bool {
+    let Some(draft) = state.draft() else {
+        remove_draft();
+        return true;
+    };
+    storage().is_some_and(|s| {
+        s.set_item(IMPORT_DRAFT_STORAGE_KEY, &draft.to_json())
+            .is_ok()
+    })
+}
+
+fn remove_draft() {
+    if let Some(storage) = storage() {
+        // A leftover draft is only offered again on the next visit.
+        let _ = storage.remove_item(IMPORT_DRAFT_STORAGE_KEY);
+    }
+}
+
+/// Saves or removes the draft after a change, warning once per import when
+/// it can't be stored.
+fn persist(state: &mut ImportState, change: DraftChange, notify: &Callback<Status>) {
+    match change {
+        DraftChange::Keep => {}
+        DraftChange::Remove => remove_draft(),
+        DraftChange::Save => {
+            if !store_draft(state)
+                && let Some(warning) = state.storage_failed()
+            {
+                notify.emit(Status::error(&warning));
+            }
+        }
+    }
+}
+
+/// Offers `text` as a download named `file_name`, so the browser saves it
+/// where the user chooses.
+fn download(file_name: &str, text: &str) -> Result<(), String> {
+    let fail = |error: JsValue| format!("Could not save the copy: {error:?}");
+    let window = web_sys::window().ok_or("Could not save the copy: no window")?;
+    let document = window
+        .document()
+        .ok_or("Could not save the copy: no document")?;
+    let parts = web_sys::js_sys::Array::of1(&JsValue::from_str(text));
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type("text/csv;charset=utf-8");
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options).map_err(fail)?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(fail)?;
+    let link: web_sys::HtmlAnchorElement =
+        document
+            .create_element("a")
+            .map_err(fail)?
+            .dyn_into()
+            .map_err(|_| "Could not save the copy: no link element".to_owned())?;
+    link.set_href(&url);
+    link.set_download(file_name);
+    link.click();
+    // Revoked later: some browsers start the download after `click` returns.
+    let revoke = Closure::once_into_js(move || {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+    // If the timer can't be set the URL lives until the page closes.
+    let _ = window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 60_000);
+    Ok(())
+}
+
+/// Props of the Import page.
+#[derive(Properties, Clone, PartialEq)]
+pub struct ImportProps {
+    /// Shared app context.
+    pub ctx: Ctx,
+    /// The page state, kept by the app shell.
+    pub state: UseStateHandle<ImportState>,
+}
 
 /// The Import page.
 #[component]
-pub fn ImportPage(props: &PageProps) -> Html {
+pub fn ImportPage(props: &ImportProps) -> Html {
     let ctx = &props.ctx;
-    let state = use_state(ImportState::default);
+    let state = &props.state;
     let send = {
         let state = state.clone();
         let notify = ctx.notify.clone();
         Callback::from(move |action: ImportAction| {
+            let change = action.draft_change();
             let mut next = (*state).clone();
             if let Err(message) = next.apply(action) {
                 notify.emit(Status::error(&message));
             }
+            persist(&mut next, change, &notify);
             state.set(next);
         })
     };
@@ -36,6 +148,7 @@ pub fn ImportPage(props: &PageProps) -> Html {
 
     let on_file = {
         let send = send.clone();
+        let prompt = state.replace_prompt();
         Callback::from(move |event: Event| {
             let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
                 return;
@@ -45,6 +158,9 @@ pub fn ImportPage(props: &PageProps) -> Html {
             };
             // Clear the input so choosing the same file again reloads it.
             input.set_value("");
+            if prompt.as_deref().is_some_and(|prompt| !confirm(prompt)) {
+                return;
+            }
             let name = file.name();
             let send = send.clone();
             spawn_local(async move {
@@ -62,7 +178,10 @@ pub fn ImportPage(props: &PageProps) -> Html {
             event.prevent_default();
             let mut next = (*state).clone();
             match next.rename_rows() {
-                Ok(message) => notify.emit(Status::success(message)),
+                Ok(message) => {
+                    notify.emit(Status::success(message));
+                    persist(&mut next, DraftChange::Save, &notify);
+                }
                 Err(message) => notify.emit(Status::error(&message)),
             }
             state.set(next);
@@ -111,6 +230,7 @@ pub fn ImportPage(props: &PageProps) -> Html {
                     ctx.submit(request, move |response: ImportResponse| {
                         let mut done = (*state).clone();
                         let _ = done.apply(ImportAction::Imported);
+                        remove_draft();
                         state.set(done);
                         import_finished(response.imported, duplicates)
                     });
@@ -126,6 +246,7 @@ pub fn ImportPage(props: &PageProps) -> Html {
     });
     let controls = state.session.as_ref().map(|session| {
         let missing = session.missing_count();
+        let bad = session.bad_rows().len();
         let question = session.next_question().map(|(index, side)| {
             html! {
                 <form class="question" onsubmit={on_answer.clone()}>
@@ -157,9 +278,12 @@ pub fn ImportPage(props: &PageProps) -> Html {
                 }) }
                 <div class="import-row">
                     <button onclick={click(ImportAction::ToggleRename)}>{ "Rename descriptions…" }</button>
-                    <button class="primary" disabled={missing > 0} onclick={on_import}>
+                    <button class="primary" disabled={missing > 0 || bad > 0} onclick={on_import}>
                         { format!("Import {}", plural(session.rows().len(), "transaction")) }
                     </button>
+                    if let Some(note) = state.bad_rows_note() {
+                        <span class="note error">{ note }</span>
+                    }
                     if missing > 0 {
                         <span class="note">{ format!("{} still needed", plural(missing, "account")) }</span>
                     }
@@ -171,7 +295,12 @@ pub fn ImportPage(props: &PageProps) -> Html {
     html! {
         <div class="import">
             <section class="panel">
-                <h2>{ "Import CSV" }</h2>
+                <h2>
+                    { "Import CSV" }
+                    if state.file_name.is_some() {
+                        <button onclick={click(ImportAction::Close)}>{ "Close import" }</button>
+                    }
+                </h2>
                 <div class="import-form">
                     <div class="import-row">
                         <label class="file-button">
@@ -180,6 +309,8 @@ pub fn ImportPage(props: &PageProps) -> Html {
                         </label>
                         <span class="note">{ file_note }</span>
                     </div>
+                    { for state.source.is_some().then(|| read_options(state, &send)) }
+                    { for state.table.as_ref().map(|_| column_mapping(state, &send)) }
                     { for controls }
                 </div>
             </section>
@@ -188,9 +319,311 @@ pub fn ImportPage(props: &PageProps) -> Html {
                     { for state.problems.iter().map(|problem| html! { <li>{ problem.clone() }</li> }) }
                 </ul>
             }
+            { for state.session.as_ref().map(|session| bad_rows(ctx, state, session, &send)) }
             { for rename_panel }
-            { for row_editor(ctx, &state, &send) }
+            { for row_editor(ctx, state, &send) }
             { for state.session.as_ref().map(|session| preview(session, &send)) }
+            if state.closing {
+                { close_choice(ctx, state, &send) }
+            }
+        </div>
+    }
+}
+
+/// A callback sending the action `make` returns for an event, if any.
+fn maybe<E: 'static>(
+    send: &Callback<ImportAction>,
+    make: impl Fn(E) -> Option<ImportAction> + 'static,
+) -> Callback<E> {
+    let send = send.clone();
+    Callback::from(move |event: E| {
+        if let Some(action) = make(event) {
+            send.emit(action);
+        }
+    })
+}
+
+/// "First row is a header" and "Skip rows", plus why the file can't be read.
+fn read_options(state: &ImportState, send: &Callback<ImportAction>) -> Html {
+    let loaded = state.rows_loaded();
+    let on_header = maybe(send, move |event: Event| {
+        let input = event.target_dyn_into::<HtmlInputElement>()?;
+        if loaded && !confirm(RELOAD_PROMPT) {
+            input.set_checked(!input.checked());
+            return None;
+        }
+        Some(ImportAction::SetHeader(input.checked()))
+    });
+    let skip_value = move |input: &HtmlInputElement| {
+        // A number box reports text it can't read as ""; send something
+        // the state rejects so the error shows instead of meaning 0.
+        if input.validity().bad_input() {
+            "-".to_owned()
+        } else {
+            input.value()
+        }
+    };
+    let skip_text = state.skip_text.clone();
+    let on_skip_change = maybe(send, move |event: Event| {
+        let input = event.target_dyn_into::<HtmlInputElement>()?;
+        if !confirm(RELOAD_PROMPT) {
+            input.set_value(&skip_text);
+            return None;
+        }
+        Some(ImportAction::SetSkip(skip_value(&input)))
+    });
+    let on_skip_input = maybe(send, move |event: InputEvent| {
+        let input = event.target_dyn_into::<HtmlInputElement>()?;
+        Some(ImportAction::SetSkip(skip_value(&input)))
+    });
+    // Before the rows are loaded every keystroke applies; after, only a
+    // finished change does, so the confirmation is asked once.
+    let (oninput, onchange) = if loaded {
+        (None, Some(on_skip_change))
+    } else {
+        (Some(on_skip_input), None)
+    };
+    let skip_error = state.skip_error();
+    html! {
+        <>
+            <div class="import-row">
+                <label class="toggle">
+                    <input type="checkbox" checked={state.options.has_header} onchange={on_header} />
+                    { "First row is a header" }
+                </label>
+                <label>
+                    <span>{ "Skip rows" }</span>
+                    <input type="number" min="0" class={classes!("skip-rows", skip_error.is_some().then_some("invalid"))}
+                        placeholder="0" value={state.skip_text.clone()} {oninput} {onchange} />
+                </label>
+                <span class="note">{ "Rows to skip after the header, e.g. a bank's preamble." }</span>
+            </div>
+            if let Some(error) = skip_error {
+                <p class="note error">{ error }</p>
+            }
+            if let Some(error) = &state.file_error {
+                <p class="note error">{ error.clone() }</p>
+            }
+        </>
+    }
+}
+
+/// A column choice per field, a preview of the first records and "Load
+/// rows".
+fn column_mapping(state: &ImportState, send: &Callback<ImportAction>) -> Html {
+    let Some(table) = &state.table else {
+        return Html::default();
+    };
+    let names = table.column_names();
+    let loaded = state.rows_loaded();
+    let choices = Field::ALL.map(|field| {
+        let current = state.columns.get(field);
+        let current_value = current.map(|c| c.to_string()).unwrap_or_default();
+        let onchange = maybe(send, move |event: Event| {
+            let select = event.target_dyn_into::<HtmlSelectElement>()?;
+            if loaded && !confirm(RELOAD_PROMPT) {
+                select.set_value(&current_value);
+                return None;
+            }
+            Some(ImportAction::SetColumn(field, select.value().parse().ok()))
+        });
+        let placeholder = if field.is_required() {
+            html! { <option value="" disabled=true selected={current.is_none()}>{ "Choose a column…" }</option> }
+        } else {
+            html! { <option value="" selected={current.is_none()}>{ "(none)" }</option> }
+        };
+        let missing = field.is_required() && current.is_none();
+        html! {
+            <label class={classes!(missing.then_some("missing"))}>
+                <span>{ field.label() }{ if field.is_required() { "" } else { " (optional)" } }</span>
+                <select {onchange}>
+                    { placeholder }
+                    { for names.iter().enumerate().map(|(column, name)| html! {
+                        <option value={column.to_string()} selected={current == Some(column)}>
+                            { name.clone() }
+                        </option>
+                    }) }
+                </select>
+            </label>
+        }
+    });
+    let records = table.preview(PREVIEW_RECORDS);
+    let preview = (!loaded).then(|| {
+        html! {
+            <div class="mapping-preview">
+                <table class="sheet">
+                    <tr>
+                        <th class="money">{ "Line" }</th>
+                        { for names.iter().enumerate().map(|(column, name)| html! {
+                            <th>
+                                { name.clone() }
+                                { for state.columns.field_of(column).map(|field| html! {
+                                    <small class="mapped">{ field.label() }</small>
+                                }) }
+                            </th>
+                        }) }
+                    </tr>
+                    { for records.iter().map(|record| html! {
+                        <tr>
+                            <td class="money">{ record.line }</td>
+                            { for (0..names.len()).map(|column| html! { <td>{ record.cell(column) }</td> }) }
+                        </tr>
+                    }) }
+                </table>
+                <p class="note">
+                    { format!("Showing {} of {}", records.len(), plural(table.records().len(), "record")) }
+                </p>
+            </div>
+        }
+    });
+    html! {
+        <>
+            <div class="column-map">{ for choices }</div>
+            { for preview }
+            <div class="import-row">
+                if !loaded {
+                    <button class="primary" onclick={send.reform(|_: MouseEvent| ImportAction::LoadRows)}>
+                        { "Load rows" }
+                    </button>
+                }
+                if let Some(error) = &state.mapping_error {
+                    <span class="note error">{ error.clone() }</span>
+                }
+            </div>
+        </>
+    }
+}
+
+/// The rows that could not be read, each editable in place or removable.
+fn bad_rows(
+    ctx: &Ctx,
+    state: &ImportState,
+    session: &ImportSession,
+    send: &Callback<ImportAction>,
+) -> Html {
+    if session.bad_rows().is_empty() {
+        return Html::default();
+    }
+    let rows = session.bad_rows().iter().enumerate().map(|(index, bad)| {
+        let cell_class = |field: RowField| classes!(bad.has_problem(field.field()).then_some("problem"));
+        let problems = bad
+            .problems
+            .iter()
+            .map(|p| p.message.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let remove = send.reform(move |_: MouseEvent| ImportAction::RemoveBadRow(index));
+        match &state.editing_bad {
+            Some((editing, form)) if *editing == index => {
+                let input = |field: RowField| {
+                    let oninput = send.reform(move |event: InputEvent| {
+                        ImportAction::BadRowField(field, super::input_value(&event))
+                    });
+                    let value = field.text(form);
+                    match field {
+                        RowField::Category => category_input(ctx, "bad-category", value, oninput),
+                        RowField::From => account_input(ctx, "bad-from", value, oninput),
+                        RowField::To => account_input(ctx, "bad-to", value, oninput),
+                        RowField::Date | RowField::Memo | RowField::Amount => html! {
+                            <input type="text" value={value.to_owned()} {oninput} />
+                        },
+                    }
+                };
+                let onkeydown = maybe(send, |event: KeyboardEvent| {
+                    (event.key() == "Enter").then_some(ImportAction::SaveBadRow)
+                });
+                html! {
+                    <tr class="editing" {onkeydown}>
+                        <td class="money">{ bad.line }</td>
+                        { for RowField::ALL.into_iter().map(|field| html! {
+                            <td class={cell_class(field)}>{ input(field) }</td>
+                        }) }
+                        <td>{ problems }</td>
+                        <td class="actions">
+                            <button class="primary" onclick={send.reform(|_: MouseEvent| ImportAction::SaveBadRow)}>
+                                { "Save" }
+                            </button>
+                            <button onclick={send.reform(|_: MouseEvent| ImportAction::CancelBadRow)}>
+                                { "Cancel" }
+                            </button>
+                            <button class="danger" onclick={remove}>{ "Remove" }</button>
+                        </td>
+                    </tr>
+                }
+            }
+            _ => html! {
+                <tr>
+                    <td class="money">{ bad.line }</td>
+                    { for RowField::ALL.into_iter().map(|field| html! {
+                        <td class={cell_class(field)}>{ field.text(&bad.form).to_owned() }</td>
+                    }) }
+                    <td>{ problems }</td>
+                    <td class="actions">
+                        <button onclick={send.reform(move |_: MouseEvent| ImportAction::EditBadRow(index))}>
+                            { "Fix" }
+                        </button>
+                        <button class="danger" onclick={remove}>{ "Remove" }</button>
+                    </td>
+                </tr>
+            },
+        }
+    });
+    html! {
+        <section class="panel bad-rows">
+            <h2>{ state.bad_rows_note().unwrap_or_default() }</h2>
+            <table class="sheet">
+                <tr>
+                    <th class="money">{ "Line" }</th>
+                    <th>{ "Date" }</th>
+                    <th>{ "Description" }</th>
+                    <th class="money">{ "Amount" }</th>
+                    <th>{ "Category" }</th>
+                    <th>{ "From" }</th>
+                    <th>{ "To" }</th>
+                    <th>{ "Problems" }</th>
+                    <th></th>
+                </tr>
+                { for rows }
+            </table>
+        </section>
+    }
+}
+
+/// "Close import": save a copy to a file, discard, or keep working.
+fn close_choice(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -> Html {
+    let on_save = {
+        let copy = state.export_copy();
+        let send = send.clone();
+        let notify = ctx.notify.clone();
+        Callback::from(move |_: MouseEvent| {
+            let Some(copy) = &copy else {
+                return;
+            };
+            match download(&copy.file_name, &copy.text) {
+                Ok(()) => {
+                    send.emit(ImportAction::SavedCopy);
+                    notify.emit(Status::success(copy.message.clone()));
+                }
+                Err(error) => notify.emit(Status::error(&error)),
+            }
+        })
+    };
+    let on_discard = send.reform(|_: MouseEvent| ImportAction::Discard);
+    let on_cancel = send.reform(|_: MouseEvent| ImportAction::CancelClose);
+    let name = state.file_name.clone().unwrap_or_default();
+    html! {
+        <div class="modal-backdrop">
+            <section class="panel modal" role="dialog" aria-modal="true" aria-labelledby="close-import-title">
+                <h2 id="close-import-title">{ "Close Import" }</h2>
+                <p>
+                    { format!("Save a copy of the unfinished import of \"{name}\" as a CSV file to finish later, or discard it?") }
+                </p>
+                <div class="buttons">
+                    <button class="primary" onclick={on_save}>{ "Save copy…" }</button>
+                    <button class="danger" onclick={on_discard}>{ "Discard" }</button>
+                    <button onclick={on_cancel}>{ "Cancel" }</button>
+                </div>
+            </section>
         </div>
     }
 }

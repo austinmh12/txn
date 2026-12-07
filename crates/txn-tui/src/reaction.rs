@@ -1,5 +1,6 @@
 //! What a page wants done after handling a key.
 
+use crate::app::Page;
 use crate::command::Command;
 
 /// A destructive command awaiting a yes/no answer.
@@ -28,6 +29,8 @@ pub enum Reaction {
     Notice(String),
     /// The user cancelled (Esc) the open form or prompt.
     Cancel,
+    /// Make this the page shown on launch and save the settings file.
+    SetStartPage(Page),
 }
 
 impl Reaction {

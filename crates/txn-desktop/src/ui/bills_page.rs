@@ -264,7 +264,7 @@ impl BillsPage {
                 sheet_row(cx)
                     .when_selected(selected, cx)
                     .child(text_cell(bill.memo.clone(), None, Align::Left))
-                    .child(money_cell(bill.amount, Some(100.), false))
+                    .child(money_cell(bill.amount, Some(100.), false, cx))
                     .child(text_cell(
                         bill.category.name.clone(),
                         Some(130.),

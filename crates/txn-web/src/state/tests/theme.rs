@@ -73,3 +73,27 @@ mod series_palette_css {
         ));
     }
 }
+
+mod is_dark {
+    use super::*;
+
+    #[test]
+    fn dark_choice_is_dark_whatever_the_browser_prefers() {
+        assert!(Theme::Dark.is_dark(false));
+    }
+
+    #[test]
+    fn light_choice_is_light_whatever_the_browser_prefers() {
+        assert!(!Theme::Light.is_dark(true));
+    }
+
+    #[test]
+    fn system_choice_follows_browser_dark_preference() {
+        assert!(Theme::System.is_dark(true));
+    }
+
+    #[test]
+    fn system_choice_follows_browser_light_preference() {
+        assert!(!Theme::System.is_dark(false));
+    }
+}

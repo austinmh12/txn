@@ -6,6 +6,7 @@ pub mod api;
 pub mod bills;
 pub mod categories;
 pub mod chart;
+pub mod colors;
 pub mod details;
 pub mod entry;
 pub mod error;

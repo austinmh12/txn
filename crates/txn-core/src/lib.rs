@@ -33,6 +33,7 @@ pub mod api;
 pub mod balances;
 pub mod bulk;
 pub mod chart;
+pub mod colors;
 pub mod dates;
 pub mod details;
 pub mod forms;

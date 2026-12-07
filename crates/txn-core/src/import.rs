@@ -1,15 +1,32 @@
 //! Importing transactions from a CSV file, shared by every interface.
 //!
-//! 1. [`parse_csv`] reads the file. Date, Description (or Memo) and Amount
-//!    columns are required; Category, From and To are optional; any other
-//!    column is ignored. Every unreadable row is reported and nothing is
-//!    imported until the file is fixed.
-//! 2. An [`ImportSession`] fills in accounts a row leaves blank: the default
+//! 1. [`read_csv`] reads the file into a [`CsvTable`] using the user's
+//!    [`CsvOptions`]: whether the first record is a header, and how many
+//!    records after it to skip (bank preambles). Blank rows are dropped, and
+//!    every record keeps its real line number in the file.
+//! 2. The user maps file columns to [`Field`]s with a [`ColumnMap`], shown
+//!    with [`CsvTable::column_names`] and [`CsvTable::preview`]. With a
+//!    header, [`CsvTable::detect_columns`] pre-fills it from the header names.
+//!    Date, Description and Amount are required; Category, From and To are
+//!    optional; other columns are ignored.
+//! 3. [`CsvTable::session`] turns the records into an [`ImportSession`].
+//!    Readable records become [`ImportRow`]s; unreadable ones become
+//!    [`BadRow`]s holding the text as typed, which the user can fix
+//!    ([`ImportSession::fix_bad_row`]) or remove
+//!    ([`ImportSession::remove_bad_row`]).
+//! 4. The session fills in accounts a row leaves blank: the default
 //!    account takes the From side of negative amounts and the To side of
 //!    positive ones, and the user is asked for each account still missing,
 //!    or can skip one or all of them to use the row's description instead.
-//! 3. [`ImportSession::plan`] turns the rows into an [`ImportBatch`] for the
-//!    store, leaving out rows identical to existing transactions.
+//! 5. [`ImportSession::plan`] turns the rows into an [`ImportBatch`] for the
+//!    store, leaving out rows identical to existing transactions. It is
+//!    refused while bad rows or missing accounts remain.
+//!
+//! An unfinished import can be kept as an [`ImportDraft`] (JSON, for
+//! restoring after a restart) or written out with [`ImportSession::to_csv`].
+//!
+//! [`parse_csv`] is the older one-step reader: default options, detected
+//! columns, and an error if any row is unreadable.
 
 use std::fmt;
 
@@ -25,20 +42,58 @@ use crate::money::Money;
 /// Columns a file must have, by their display names.
 pub const REQUIRED_COLUMNS: [&str; 3] = ["Date", "Description", "Amount"];
 
-/// A column the importer understands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Column {
+/// A part of an import row that a file column can fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Field {
+    /// Transaction date (required).
     Date,
+    /// Description, also called Memo (required).
     Description,
+    /// Signed amount (required).
     Amount,
+    /// Category name.
     Category,
+    /// From account.
     From,
+    /// To account.
     To,
 }
 
-impl Column {
-    /// The column a header names, ignoring case and surrounding spaces.
-    fn of(header: &str) -> Option<Self> {
+impl Field {
+    /// Every field, in display (and export) order.
+    pub const ALL: [Self; 6] = [
+        Self::Date,
+        Self::Description,
+        Self::Amount,
+        Self::Category,
+        Self::From,
+        Self::To,
+    ];
+
+    /// Display name, e.g. `"Description"`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Date => "Date",
+            Self::Description => "Description",
+            Self::Amount => "Amount",
+            Self::Category => "Category",
+            Self::From => "From",
+            Self::To => "To",
+        }
+    }
+
+    /// Whether a file must map a column to this field.
+    #[must_use]
+    pub const fn is_required(self) -> bool {
+        matches!(self, Self::Date | Self::Description | Self::Amount)
+    }
+
+    /// The field a header names, ignoring case and surrounding spaces, e.g.
+    /// `"Posted Date"` is [`Field::Date`] and `"Memo"` is
+    /// [`Field::Description`].
+    #[must_use]
+    pub fn from_header(header: &str) -> Option<Self> {
         Some(match header.trim().to_lowercase().as_str() {
             "date" | "transaction date" | "posted date" | "posting date" => Self::Date,
             "description" | "memo" => Self::Description,
@@ -51,10 +106,280 @@ impl Column {
     }
 }
 
-/// One readable row of the file.
+/// How to read a CSV file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CsvOptions {
+    /// The first record is a header naming the columns.
+    pub has_header: bool,
+    /// How many non-blank records after the header (or from the start,
+    /// without one) to skip before the data.
+    pub skip_rows: usize,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            has_header: true,
+            skip_rows: 0,
+        }
+    }
+}
+
+/// Which file column (0-based) fills each [`Field`]. A column fills at most
+/// one field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColumnMap {
+    date: Option<usize>,
+    description: Option<usize>,
+    amount: Option<usize>,
+    category: Option<usize>,
+    from: Option<usize>,
+    to: Option<usize>,
+}
+
+impl ColumnMap {
+    /// The column filling `field`, if any.
+    #[must_use]
+    pub const fn get(&self, field: Field) -> Option<usize> {
+        match field {
+            Field::Date => self.date,
+            Field::Description => self.description,
+            Field::Amount => self.amount,
+            Field::Category => self.category,
+            Field::From => self.from,
+            Field::To => self.to,
+        }
+    }
+
+    /// Makes `column` fill `field` (`None` unmaps it). Any other field that
+    /// used `column` is cleared.
+    pub fn set(&mut self, field: Field, column: Option<usize>) {
+        if let Some(column) = column
+            && let Some(other) = self.field_of(column)
+        {
+            *self.slot(other) = None;
+        }
+        *self.slot(field) = column;
+    }
+
+    const fn slot(&mut self, field: Field) -> &mut Option<usize> {
+        match field {
+            Field::Date => &mut self.date,
+            Field::Description => &mut self.description,
+            Field::Amount => &mut self.amount,
+            Field::Category => &mut self.category,
+            Field::From => &mut self.from,
+            Field::To => &mut self.to,
+        }
+    }
+
+    /// The field `column` fills, if any.
+    #[must_use]
+    pub fn field_of(&self, column: usize) -> Option<Field> {
+        Field::ALL
+            .into_iter()
+            .find(|&field| self.get(field) == Some(column))
+    }
+
+    /// Labels of the required fields with no column, in [`Field::ALL`]
+    /// order; empty when the map is ready for [`CsvTable::session`].
+    #[must_use]
+    pub fn missing_required(&self) -> Vec<&'static str> {
+        Field::ALL
+            .into_iter()
+            .filter(|&field| field.is_required() && self.get(field).is_none())
+            .map(Field::label)
+            .collect()
+    }
+}
+
+/// One non-blank record of a CSV file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvRecord {
+    /// Line number in the file where the record starts (the first line is 1).
+    pub line: usize,
+    /// The cells, trimmed. Records may be shorter or longer than others.
+    pub cells: Vec<String>,
+}
+
+impl CsvRecord {
+    /// Cell `column`, or `""` past the end of the record.
+    #[must_use]
+    pub fn cell(&self, column: usize) -> &str {
+        self.cells.get(column).map_or("", String::as_str)
+    }
+}
+
+/// A CSV file read with [`read_csv`], before columns are mapped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvTable {
+    header: Option<CsvRecord>,
+    records: Vec<CsvRecord>,
+}
+
+/// Reads CSV `text` with `options`: strips a byte order mark, trims cells,
+/// allows records of different lengths, drops blank rows, takes the header
+/// (if any), then skips [`CsvOptions::skip_rows`] records.
+///
+/// # Errors
+///
+/// - [`ImportError::Csv`] if the text is not CSV.
+/// - [`ImportError::Empty`] for a file with no records, or a blank header.
+pub fn read_csv(text: &str, options: &CsvOptions) -> Result<CsvTable, ImportError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .trim(csv::Trim::All)
+        .from_reader(text.as_bytes());
+    let mut records = Vec::new();
+    for (index, record) in reader.records().enumerate() {
+        let record = record.map_err(|e| ImportError::Csv(e.to_string()))?;
+        let blank = record.iter().all(str::is_empty);
+        // A blank header row means the file is empty, as before; blank data
+        // rows are simply dropped.
+        if blank && !(options.has_header && index == 0) {
+            continue;
+        }
+        records.push(CsvRecord {
+            line: record
+                .position()
+                .map_or(0, |p| usize::try_from(p.line()).unwrap_or(usize::MAX)),
+            cells: record.iter().map(str::to_owned).collect(),
+        });
+    }
+    let mut records = records.into_iter();
+    let header = match records.next() {
+        None => return Err(ImportError::Empty),
+        Some(header) if header.cells.iter().all(String::is_empty) => {
+            return Err(ImportError::Empty);
+        }
+        Some(header) if options.has_header => Some(header),
+        // Without a header the first record is data: put it back.
+        Some(first) => {
+            let records = std::iter::once(first)
+                .chain(records)
+                .skip(options.skip_rows)
+                .collect();
+            return Ok(CsvTable {
+                header: None,
+                records,
+            });
+        }
+    };
+    let records = records.skip(options.skip_rows).collect();
+    Ok(CsvTable { header, records })
+}
+
+impl CsvTable {
+    /// The header cells, if the file has a header.
+    #[must_use]
+    pub fn header(&self) -> Option<&[String]> {
+        self.header.as_ref().map(|h| h.cells.as_slice())
+    }
+
+    /// The data records (after the header and skipped records).
+    #[must_use]
+    pub fn records(&self) -> &[CsvRecord] {
+        &self.records
+    }
+
+    /// The first `count` data records, for showing beside the mapping.
+    #[must_use]
+    pub fn preview(&self, count: usize) -> &[CsvRecord] {
+        &self.records[..count.min(self.records.len())]
+    }
+
+    /// How many columns the widest record (or the header) has.
+    #[must_use]
+    pub fn column_count(&self) -> usize {
+        self.header
+            .iter()
+            .chain(&self.records)
+            .map(|r| r.cells.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// A name for every column: the header's, or `"Column 3"` for a column
+    /// without one.
+    #[must_use]
+    pub fn column_names(&self) -> Vec<String> {
+        (0..self.column_count())
+            .map(|i| {
+                let named = self.header.as_ref().map_or("", |h| h.cell(i));
+                if named.is_empty() {
+                    format!("Column {}", i + 1)
+                } else {
+                    named.to_owned()
+                }
+            })
+            .collect()
+    }
+
+    /// The mapping the header names suggest ([`Field::from_header`]; the
+    /// first matching column wins). Empty without a header.
+    #[must_use]
+    pub fn detect_columns(&self) -> ColumnMap {
+        let mut map = ColumnMap::default();
+        for (column, name) in self.header().unwrap_or_default().iter().enumerate() {
+            if let Some(field) = Field::from_header(name)
+                && map.get(field).is_none()
+            {
+                map.set(field, Some(column));
+            }
+        }
+        map
+    }
+
+    /// Reads every record through `columns` into a session. Unreadable
+    /// records become [`BadRow`]s instead of failing.
+    ///
+    /// # Errors
+    ///
+    /// - [`ImportError::MissingColumns`] if a required field has no column.
+    /// - [`ImportError::NoRows`] if there are no records at all.
+    pub fn session(&self, columns: &ColumnMap) -> Result<ImportSession, ImportError> {
+        let missing = columns.missing_required();
+        if !missing.is_empty() {
+            return Err(ImportError::MissingColumns(missing));
+        }
+        let mut rows = Vec::new();
+        let mut bad_rows = Vec::new();
+        for record in &self.records {
+            let text = |field| columns.get(field).map_or("", |c| record.cell(c)).to_owned();
+            let form = RowForm {
+                date: text(Field::Date),
+                memo: text(Field::Description),
+                amount: text(Field::Amount),
+                category: text(Field::Category),
+                from: text(Field::From),
+                to: text(Field::To),
+            };
+            match read_row(record.line, &form) {
+                Ok(row) => rows.push(row),
+                Err(problems) => bad_rows.push(BadRow {
+                    line: record.line,
+                    form,
+                    problems,
+                }),
+            }
+        }
+        if rows.is_empty() && bad_rows.is_empty() {
+            return Err(ImportError::NoRows);
+        }
+        let mut session = ImportSession::new(rows);
+        session.bad_rows = bad_rows;
+        Ok(session)
+    }
+}
+
+/// One readable row of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportRow {
-    /// Line number in the file (the header is line 1).
+    /// Line number in the file (with a header, the header is line 1).
     pub line: usize,
     /// Transaction date.
     pub date: NaiveDate,
@@ -86,6 +411,54 @@ impl fmt::Display for RowError {
     }
 }
 
+/// What is wrong with one field of a [`BadRow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowProblem {
+    /// The field to highlight ([`Field::Date`] or [`Field::Amount`]).
+    pub field: Field,
+    /// What is wrong, e.g. `"abc" is not an amount`.
+    pub message: String,
+}
+
+/// A record that could not be read, kept as typed so the user can fix it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadRow {
+    /// Line number in the file.
+    pub line: usize,
+    /// The cells as typed (in the file, or by the user's last fix).
+    pub form: RowForm,
+    /// Why it cannot be read; never empty.
+    pub problems: Vec<RowProblem>,
+}
+
+impl BadRow {
+    /// Whether `field` has a problem, for highlighting it.
+    #[must_use]
+    pub fn has_problem(&self, field: Field) -> bool {
+        self.problems.iter().any(|p| p.field == field)
+    }
+
+    /// One [`RowError`] per problem, as [`ImportError::BadRows`] lists them.
+    #[must_use]
+    pub fn errors(&self) -> Vec<RowError> {
+        distinct_messages(&self.problems)
+            .into_iter()
+            .map(|message| RowError {
+                line: self.line,
+                message: message.to_owned(),
+            })
+            .collect()
+    }
+}
+
+impl fmt::Display for BadRow {
+    /// `Row 3: "soon" is not a date; "abc" is not an amount`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Row {}: ", self.line)?;
+        f.write_str(&distinct_messages(&self.problems).join("; "))
+    }
+}
+
 /// Why a file cannot be imported (yet).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ImportError {
@@ -95,7 +468,7 @@ pub enum ImportError {
     /// The file is empty or has a blank header row.
     #[error("the file is empty")]
     Empty,
-    /// Required columns are missing from the header row.
+    /// Required columns are missing from the header row (or the mapping).
     #[error(
         "the file is missing the {} {}; it needs Date, Description (or Memo) and Amount",
         .0.join(", "),
@@ -103,7 +476,7 @@ pub enum ImportError {
     )]
     MissingColumns(Vec<&'static str>),
     /// Some rows cannot be read; see [`ImportError::rows`].
-    #[error("{} can't be imported", plural(.0.len(), "row"))]
+    #[error("{} can't be imported", plural(distinct_lines(.0), "row"))]
     BadRows(Vec<RowError>),
     /// The file has a header but no transactions.
     #[error("the file has no transactions")]
@@ -111,6 +484,16 @@ pub enum ImportError {
     /// Some accounts still need an answer before importing.
     #[error("{} still {} an account", plural(*.0, "row"), if *.0 == 1 { "needs" } else { "need" })]
     Unanswered(usize),
+}
+
+/// How many different rows `errors` are about (one row can have several
+/// problems, e.g. both its date and amount).
+fn distinct_lines(errors: &[RowError]) -> usize {
+    errors
+        .iter()
+        .map(|e| e.line)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 impl ImportError {
@@ -124,7 +507,10 @@ impl ImportError {
     }
 }
 
-/// Reads a CSV export into rows.
+/// Reads a CSV export into rows in one step: [`read_csv`] with default
+/// options (header on, nothing skipped), [`CsvTable::detect_columns`], then
+/// [`CsvTable::session`], refusing the file if any row is unreadable.
+/// Interfaces that let the user fix bad rows use those steps directly.
 ///
 /// # Errors
 ///
@@ -136,84 +522,86 @@ impl ImportError {
 ///   amount, or a zero amount.
 /// - [`ImportError::NoRows`] if there is nothing to import.
 pub fn parse_csv(text: &str) -> Result<Vec<ImportRow>, ImportError> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut reader = csv::ReaderBuilder::new()
-        .flexible(true)
-        .trim(csv::Trim::All)
-        .from_reader(text.as_bytes());
-    let headers = reader
-        .headers()
-        .map_err(|e| ImportError::Csv(e.to_string()))?
-        .clone();
-    if headers.iter().all(str::is_empty) {
-        return Err(ImportError::Empty);
+    let table = read_csv(text, &CsvOptions::default())?;
+    let session = table.session(&table.detect_columns())?;
+    if !session.bad_rows.is_empty() {
+        return Err(ImportError::BadRows(session.bad_row_errors()));
     }
-    let index = |column: Column| headers.iter().position(|h| Column::of(h) == Some(column));
-    let required = [Column::Date, Column::Description, Column::Amount];
-    let missing: Vec<&'static str> = required
-        .iter()
-        .zip(REQUIRED_COLUMNS)
-        .filter(|(column, _)| index(**column).is_none())
-        .map(|(_, name)| name)
-        .collect();
-    if !missing.is_empty() {
-        return Err(ImportError::MissingColumns(missing));
-    }
-    let columns = [
-        Column::Date,
-        Column::Description,
-        Column::Amount,
-        Column::Category,
-        Column::From,
-        Column::To,
-    ]
-    .map(index);
+    Ok(session.rows)
+}
 
-    let mut rows = Vec::new();
-    let mut errors = Vec::new();
-    for record in reader.records() {
-        let record = record.map_err(|e| ImportError::Csv(e.to_string()))?;
-        if record.iter().all(str::is_empty) {
-            continue;
-        }
-        let line = record
-            .position()
-            .map_or(0, |p| usize::try_from(p.line()).unwrap_or(usize::MAX));
-        let cell = |i: usize| columns[i].and_then(|c| record.get(c)).unwrap_or("");
-        let optional = |i: usize| Some(cell(i).to_owned()).filter(|s| !s.is_empty());
-
-        let date = parse_date(cell(0));
-        let amount = parse_amount(cell(2));
-        match (date, amount) {
-            (Some(date), Ok(amount)) => rows.push(ImportRow {
+/// Reads `form` as the row on `line`, or says which fields are wrong.
+fn read_row(line: usize, form: &RowForm) -> Result<ImportRow, Vec<RowProblem>> {
+    let date = parse_date(&form.date);
+    let amount = parse_amount(form.amount.trim());
+    let clash = same_accounts_problems(&form.from, &form.to);
+    match (date, amount) {
+        (Some(date), Ok(amount)) if clash.is_empty() => {
+            let optional = |text: &str| Some(text.trim().to_owned()).filter(|s| !s.is_empty());
+            Ok(ImportRow {
                 line,
                 date,
-                memo: cell(1).to_owned(),
+                memo: form.memo.trim().to_owned(),
                 amount,
-                category: cell(3).to_owned(),
-                from: optional(4),
-                to: optional(5),
-            }),
-            (date, amount) => {
-                if date.is_none() {
-                    errors.push(RowError {
-                        line,
-                        message: format!("\"{}\" is not a date", cell(0)),
-                    });
-                }
-                if let Err(message) = amount {
-                    errors.push(RowError { line, message });
-                }
+                category: form.category.trim().to_owned(),
+                from: optional(&form.from),
+                to: optional(&form.to),
+            })
+        }
+        (date, amount) => {
+            let mut problems = Vec::new();
+            if date.is_none() {
+                problems.push(RowProblem {
+                    field: Field::Date,
+                    message: format!("\"{}\" is not a date", form.date.trim()),
+                });
             }
+            if let Err(message) = amount {
+                problems.push(RowProblem {
+                    field: Field::Amount,
+                    message,
+                });
+            }
+            problems.extend(clash);
+            Err(problems)
         }
     }
-    if !errors.is_empty() {
-        return Err(ImportError::BadRows(errors));
+}
+
+/// `From and To are both "Checking"`.
+fn same_accounts_message(name: &str) -> String {
+    format!("From and To are both \"{}\"", name.trim())
+}
+
+/// Whether two account names are both given and name the same account.
+fn clash(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if !a.trim().is_empty() && names_match(a, b))
+}
+
+/// Problems on both the From and To fields when `from` and `to` name the
+/// same account (one message; [`BadRow`] shows it once); empty otherwise.
+fn same_accounts_problems(from: &str, to: &str) -> Vec<RowProblem> {
+    if !clash(Some(from), Some(to)) {
+        return Vec::new();
     }
-    if rows.is_empty() {
-        return Err(ImportError::NoRows);
+    let message = same_accounts_message(from);
+    [Field::From, Field::To]
+        .map(|field| RowProblem {
+            field,
+            message: message.clone(),
+        })
+        .into()
+}
+
+/// `problems`' messages without repeats (the From/To pair shares one).
+fn distinct_messages(problems: &[RowProblem]) -> Vec<&str> {
+    let mut messages: Vec<&str> = Vec::new();
+    for problem in problems {
+        if !messages.contains(&problem.message.as_str()) {
+            messages.push(&problem.message);
+        }
     }
-    Ok(rows)
+    messages
 }
 
 /// Reads an amount, accepting `(12.34)` for negative as bank exports do.
@@ -254,10 +642,18 @@ impl Side {
             Self::To => 1,
         }
     }
+
+    /// The opposite side.
+    const fn other(self) -> Self {
+        match self {
+            Self::From => Self::To,
+            Self::To => Self::From,
+        }
+    }
 }
 
 /// The user's answer for a missing account.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     /// Use this account (created if new).
     Account(String),
@@ -282,6 +678,19 @@ pub enum Filled {
 }
 
 impl Filled {
+    /// Which side keeps its account when both name the same one: the
+    /// file beats the user's typing, which beats the default account,
+    /// which beats a skipped description.
+    const fn strength(&self) -> u8 {
+        match self {
+            Self::File(_) => 4,
+            Self::Typed(_) => 3,
+            Self::Default(_) => 2,
+            Self::Memo(_) => 1,
+            Self::Missing => 0,
+        }
+    }
+
     /// The account name, unless missing.
     #[must_use]
     pub fn name(&self) -> Option<&str> {
@@ -295,7 +704,7 @@ impl Filled {
 }
 
 /// One import row as editable text, for changing it before importing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowForm {
     /// Date as typed (`M/D/YYYY` or `YYYY-MM-DD`).
     pub date: String,
@@ -332,12 +741,53 @@ pub struct ImportPlan {
 }
 
 /// Parsed rows plus the user's choices for filling in missing accounts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Serialises (as part of an [`ImportDraft`]) with every row, bad row,
+/// answer and the default account, so it resumes exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SessionData")]
 pub struct ImportSession {
     rows: Vec<ImportRow>,
+    bad_rows: Vec<BadRow>,
     default_account: String,
+    /// One `[From, To]` slot per row, kept in step with `rows`.
     answers: Vec<[Option<Answer>; 2]>,
     skip_all: bool,
+}
+
+/// [`ImportSession`] as stored, checked before use so that a damaged draft
+/// cannot make indexing panic later.
+#[derive(Deserialize)]
+struct SessionData {
+    rows: Vec<ImportRow>,
+    #[serde(default)]
+    bad_rows: Vec<BadRow>,
+    #[serde(default)]
+    default_account: String,
+    answers: Vec<[Option<Answer>; 2]>,
+    #[serde(default)]
+    skip_all: bool,
+}
+
+impl TryFrom<SessionData> for ImportSession {
+    type Error = String;
+
+    fn try_from(data: SessionData) -> Result<Self, Self::Error> {
+        if data.answers.len() != data.rows.len() {
+            return Err(format!(
+                "{} but {}",
+                plural(data.rows.len(), "row"),
+                plural(data.answers.len(), "answer slot")
+            ));
+        }
+        Ok(Self {
+            rows: data.rows,
+            bad_rows: data.bad_rows,
+            default_account: data.default_account,
+            answers: data.answers,
+            skip_all: data.skip_all,
+        })
+    }
 }
 
 impl ImportSession {
@@ -347,6 +797,7 @@ impl ImportSession {
         let answers = vec![[None, None]; rows.len()];
         Self {
             rows,
+            bad_rows: Vec::new(),
             default_account: String::new(),
             answers,
             skip_all: false,
@@ -357,6 +808,103 @@ impl ImportSession {
     #[must_use]
     pub fn rows(&self) -> &[ImportRow] {
         &self.rows
+    }
+
+    /// Rows that could not be read, in file order; they block
+    /// [`ImportSession::plan`] until fixed or removed.
+    #[must_use]
+    pub fn bad_rows(&self) -> &[BadRow] {
+        &self.bad_rows
+    }
+
+    /// Every problem of every bad row, as [`ImportError::BadRows`] lists them.
+    fn bad_row_errors(&self) -> Vec<RowError> {
+        self.bad_rows.iter().flat_map(BadRow::errors).collect()
+    }
+
+    /// Replaces bad row `index`'s text with `form`. If it now reads, it moves
+    /// to [`ImportSession::rows`] in file-line order (accounts typed in the
+    /// form count as named in the file; blank ones are asked about) and its
+    /// new row index is returned. Row indexes from that point on shift by
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// The remaining problems if `form` still cannot be read; it stays a bad
+    /// row, keeping the newly typed text and those problems.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of range.
+    pub fn fix_bad_row(&mut self, index: usize, form: &RowForm) -> Result<usize, Vec<RowProblem>> {
+        let line = self.bad_rows[index].line;
+        match read_row(line, form) {
+            Ok(row) => {
+                self.bad_rows.remove(index);
+                let at = self.rows.partition_point(|r| r.line <= line);
+                self.rows.insert(at, row);
+                self.answers.insert(at, [None, None]);
+                Ok(at)
+            }
+            Err(problems) => {
+                let bad = &mut self.bad_rows[index];
+                bad.form = form.clone();
+                bad.problems.clone_from(&problems);
+                Err(problems)
+            }
+        }
+    }
+
+    /// Drops bad row `index` from the import and returns it.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of range.
+    pub fn remove_bad_row(&mut self, index: usize) -> BadRow {
+        self.bad_rows.remove(index)
+    }
+
+    /// The whole import as CSV text with the header
+    /// `Date,Description,Amount,Category,From,To`, for saving an unfinished
+    /// import to a file. Rows and bad rows are written in file-line order:
+    /// rows with their accounts as currently filled in (see
+    /// [`ImportSession::account`]; blank while missing), bad rows as typed.
+    /// Reading it back with a header and detected columns gives the same
+    /// rows, with every filled-in account named in the file.
+    #[must_use]
+    pub fn to_csv(&self) -> String {
+        let mut records: Vec<(usize, [String; 6])> = Vec::new();
+        for index in 0..self.rows.len() {
+            let RowForm {
+                date,
+                memo,
+                amount,
+                category,
+                from,
+                to,
+            } = self.row_form(index);
+            records.push((
+                self.rows[index].line,
+                [date, memo, amount, category, from, to],
+            ));
+        }
+        for bad in &self.bad_rows {
+            let form = bad.form.clone();
+            records.push((
+                bad.line,
+                [
+                    form.date,
+                    form.memo,
+                    form.amount,
+                    form.category,
+                    form.from,
+                    form.to,
+                ],
+            ));
+        }
+        // Stable: on a shared line number, rows stay ahead of bad rows.
+        records.sort_by_key(|(line, _)| *line);
+        write_csv(Field::ALL.map(Field::label), records.iter().map(|(_, r)| r))
     }
 
     /// The default account name; empty when none is chosen.
@@ -377,28 +925,93 @@ impl ImportSession {
     /// If `index` is out of range.
     #[must_use]
     pub fn account(&self, index: usize, side: Side) -> Filled {
+        let mut filled = self.resolve(index);
+        std::mem::replace(&mut filled[side.index()], Filled::Missing)
+    }
+
+    /// The side the default account fills on row `index`: From for
+    /// negative amounts, To for positive ones.
+    fn default_side(&self, index: usize) -> Side {
+        if self.rows[index].amount.is_negative() {
+            Side::From
+        } else {
+            Side::To
+        }
+    }
+
+    /// Both accounts of row `index`, never naming the same account twice.
+    ///
+    /// In order: accounts named in the file, then the user's answers; then
+    /// the default account on its side, unless the other side already is
+    /// that account; then, after Skip all, the description on any side
+    /// still missing, unless the other side already is that name. A clash
+    /// left after that (e.g. a skipped description renamed to the other
+    /// side's account) drops the weaker side back to missing so it is
+    /// asked about again.
+    fn resolve(&self, index: usize) -> [Filled; 2] {
+        let mut filled = self.resolve_unchecked(index);
+        if clash(filled[0].name(), filled[1].name()) {
+            // On a tie, To goes back to missing.
+            let weaker = usize::from(filled[0].strength() >= filled[1].strength());
+            filled[weaker] = Filled::Missing;
+        }
+        filled
+    }
+
+    /// [`ImportSession::resolve`] without the final clash check.
+    fn resolve_unchecked(&self, index: usize) -> [Filled; 2] {
+        let row = &self.rows[index];
+        let mut filled = [Side::From, Side::To].map(|side| {
+            let named = match side {
+                Side::From => &row.from,
+                Side::To => &row.to,
+            };
+            if let Some(name) = named {
+                return Filled::File(name.clone());
+            }
+            match &self.answers[index][side.index()] {
+                Some(Answer::Account(name)) => Filled::Typed(name.clone()),
+                Some(Answer::Memo) => Filled::Memo(row.memo.clone()),
+                None => Filled::Missing,
+            }
+        });
+        let ds = self.default_side(index).index();
+        let file_names_default_side = match ds {
+            0 => row.from.is_some(),
+            _ => row.to.is_some(),
+        };
+        if !file_names_default_side
+            && !self.default_account.is_empty()
+            && !clash(filled[1 - ds].name(), Some(&self.default_account))
+        {
+            filled[ds] = Filled::Default(self.default_account.clone());
+        }
+        if self.skip_all {
+            for side in 0..2 {
+                if filled[side] == Filled::Missing
+                    && !clash(filled[1 - side].name(), Some(&row.memo))
+                {
+                    filled[side] = Filled::Memo(row.memo.clone());
+                }
+            }
+        }
+        filled
+    }
+
+    /// The default account when it is not used on row `index` because the
+    /// other side already is that account.
+    fn blocked_default(&self, index: usize, side: Side) -> Option<&str> {
         let row = &self.rows[index];
         let named = match side {
             Side::From => &row.from,
             Side::To => &row.to,
         };
-        if let Some(name) = named {
-            return Filled::File(name.clone());
-        }
-        let default_side = if row.amount.is_negative() {
-            Side::From
-        } else {
-            Side::To
-        };
-        if side == default_side && !self.default_account.is_empty() {
-            return Filled::Default(self.default_account.clone());
-        }
-        match &self.answers[index][side.index()] {
-            Some(Answer::Account(name)) => Filled::Typed(name.clone()),
-            Some(Answer::Memo) => Filled::Memo(row.memo.clone()),
-            None if self.skip_all => Filled::Memo(row.memo.clone()),
-            None => Filled::Missing,
-        }
+        let other = self.account(index, side.other());
+        (side == self.default_side(index)
+            && named.is_none()
+            && !self.default_account.is_empty()
+            && clash(other.name(), Some(&self.default_account)))
+        .then_some(self.default_account.as_str())
     }
 
     /// The first missing account to ask about: `(row index, side)`.
@@ -441,6 +1054,13 @@ impl ImportSession {
             row.amount,
             side.label()
         );
+        let question = match self.blocked_default(index, side) {
+            Some(default) => format!(
+                "{question}; the default account \"{default}\" is already its {} account",
+                side.other().label()
+            ),
+            None => question,
+        };
         let others = self
             .alike(index)
             .filter(|&i| i != index && self.account(i, side) == Filled::Missing)
@@ -471,7 +1091,10 @@ impl ImportSession {
     ///
     /// # Errors
     ///
-    /// [`ValidationError::Blank`] when [`Answer::Account`] names no account.
+    /// - [`ValidationError::Blank`] when [`Answer::Account`] names no account.
+    /// - [`ValidationError::SameAccount`] when the answer is the account
+    ///   already on row `index`'s other side. Rows with the same
+    ///   description whose other side is that account are left unanswered.
     ///
     /// # Panics
     ///
@@ -488,9 +1111,17 @@ impl ImportSession {
             }
             Answer::Memo => Answer::Memo,
         };
+        let name_for = |i: usize| match &answer {
+            Answer::Account(name) => name.clone(),
+            Answer::Memo => self.rows[i].memo.clone(),
+        };
+        let clashes = |i: usize| clash(self.account(i, side.other()).name(), Some(&name_for(i)));
+        if clashes(index) {
+            return Err(ValidationError::SameAccount);
+        }
         let others: Vec<usize> = self
             .alike(index)
-            .filter(|&i| i != index && self.answers[i][side.index()].is_none())
+            .filter(|&i| i != index && self.answers[i][side.index()].is_none() && !clashes(i))
             .collect();
         for i in others {
             self.answers[i][side.index()] = Some(answer.clone());
@@ -570,13 +1201,28 @@ impl ImportSession {
     ///
     /// # Errors
     ///
-    /// A [`RowError`] for an unreadable date, an unreadable or zero amount;
-    /// the row is left unchanged.
+    /// A [`RowError`] for an unreadable date, an unreadable or zero amount,
+    /// or From and To naming the same account; the row is left unchanged.
     ///
     /// # Panics
     ///
     /// If `index` is out of range.
     pub fn edit_row(&mut self, index: usize, form: &RowForm) -> Result<(), RowError> {
+        let mut edited = self.clone();
+        edited.apply_edit(index, form)?;
+        let [from, to] = edited.resolve_unchecked(index);
+        if clash(from.name(), to.name()) {
+            return Err(RowError {
+                line: self.rows[index].line,
+                message: same_accounts_message(from.name().unwrap_or_default()),
+            });
+        }
+        *self = edited;
+        Ok(())
+    }
+
+    /// [`ImportSession::edit_row`] without the same-account check.
+    fn apply_edit(&mut self, index: usize, form: &RowForm) -> Result<(), RowError> {
         let line = self.rows[index].line;
         let error = |message: String| RowError { line, message };
         let date = parse_date(&form.date)
@@ -616,10 +1262,14 @@ impl ImportSession {
     ///
     /// # Errors
     ///
+    /// - [`ImportError::BadRows`] while [`ImportSession::bad_rows`] remain.
     /// - [`ImportError::Unanswered`] while accounts are missing.
     /// - [`ImportError::BadRows`] for rows that would not save, e.g. the same
     ///   account on both sides or a blank description used as an account.
     pub fn plan(&self, existing: &[Transaction]) -> Result<ImportPlan, ImportError> {
+        if !self.bad_rows.is_empty() {
+            return Err(ImportError::BadRows(self.bad_row_errors()));
+        }
         let unanswered = self.missing_count();
         if unanswered > 0 {
             return Err(ImportError::Unanswered(unanswered));
@@ -686,6 +1336,164 @@ fn same(txn: &Transaction, draft: &TransactionDraft) -> bool {
         && names_match(&txn.memo, &draft.memo)
         && names_match(&txn.from.name, &draft.from_account)
         && names_match(&txn.to.name, &draft.to_account)
+}
+
+/// `header` and `records` as CSV text, quoting cells as needed.
+fn write_csv<'a>(header: [&str; 6], records: impl Iterator<Item = &'a [String; 6]>) -> String {
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_writer(Vec::new());
+    let written: Result<(), csv::Error> = std::iter::once(header.map(str::to_owned))
+        .chain(records.cloned())
+        .try_for_each(|record| writer.write_record(&record));
+    // Writing to memory cannot fail, and every cell is valid UTF-8, so the
+    // fallbacks below are never taken.
+    let bytes = match written {
+        Ok(()) => writer.into_inner().unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Status after saving an unfinished import to a file: `Saved 3 rows of the
+/// unfinished import to "copy.csv"`. `rows` counts rows and bad rows.
+#[must_use]
+pub fn import_exported(rows: usize, file_name: &str) -> String {
+    format!(
+        "Saved {} of the unfinished import to \"{file_name}\"",
+        plural(rows, "row")
+    )
+}
+
+/// An unfinished import, saved locally so it can be resumed after the app
+/// restarts. Every interface stores it with [`ImportDraft::to_json`] and
+/// reads it with [`ImportDraft::from_json`].
+///
+/// Changing the header, skip or column options after restoring re-reads
+/// [`ImportDraft::source`] (see [`ImportDraft::table`]) and starts a new
+/// session, discarding row edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportDraft {
+    /// Format version; [`ImportDraft::VERSION`] when written by this build.
+    pub version: u32,
+    /// Name of the file the import came from, e.g. `bank.csv`.
+    pub file_name: String,
+    /// The file's original text.
+    pub source: String,
+    /// How the file is read.
+    pub options: CsvOptions,
+    /// The column mapping chosen so far.
+    pub columns: ColumnMap,
+    /// The session, once the columns were accepted; `None` while the user is
+    /// still choosing options and columns.
+    pub session: Option<ImportSession>,
+}
+
+/// Why a saved [`ImportDraft`] cannot be restored.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DraftError {
+    /// The JSON is damaged or not a draft.
+    #[error("the unfinished import is damaged: {0}")]
+    Corrupt(String),
+    /// Written by a newer build in a format this one cannot read.
+    #[error("the unfinished import was saved by a newer version of the app (format {0})")]
+    NewerVersion(u32),
+    /// A format version that never existed.
+    #[error("the unfinished import has an unknown format ({0})")]
+    UnknownVersion(u32),
+}
+
+/// Just the version of a draft, read before the rest.
+#[derive(Deserialize)]
+struct DraftVersion {
+    version: u32,
+}
+
+impl ImportDraft {
+    /// The current draft format.
+    pub const VERSION: u32 = 1;
+
+    /// A draft in the current format.
+    #[must_use]
+    pub fn new(
+        file_name: &str,
+        source: &str,
+        options: CsvOptions,
+        columns: ColumnMap,
+        session: Option<ImportSession>,
+    ) -> Self {
+        Self {
+            version: Self::VERSION,
+            file_name: file_name.to_owned(),
+            source: source.to_owned(),
+            options,
+            columns,
+            session,
+        }
+    }
+
+    /// The draft as JSON, for saving.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        // Every field is a string, number, bool, list or plain struct, so
+        // serialising cannot fail; an empty string would only restore as
+        // `DraftError::Corrupt`.
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Reads a draft saved by [`ImportDraft::to_json`].
+    ///
+    /// # Errors
+    ///
+    /// - [`DraftError::Corrupt`] for damaged JSON, a missing version, or a
+    ///   session whose parts do not fit together.
+    /// - [`DraftError::NewerVersion`] or [`DraftError::UnknownVersion`] for
+    ///   another format.
+    pub fn from_json(json: &str) -> Result<Self, DraftError> {
+        let corrupt = |e: serde_json::Error| DraftError::Corrupt(e.to_string());
+        let DraftVersion { version } = serde_json::from_str(json).map_err(corrupt)?;
+        match version {
+            Self::VERSION => serde_json::from_str(json).map_err(corrupt),
+            newer if newer > Self::VERSION => Err(DraftError::NewerVersion(newer)),
+            unknown => Err(DraftError::UnknownVersion(unknown)),
+        }
+    }
+
+    /// Re-reads [`ImportDraft::source`] with [`ImportDraft::options`], e.g.
+    /// to show the mapping again or after the user changes an option.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_csv`].
+    pub fn table(&self) -> Result<CsvTable, ImportError> {
+        read_csv(&self.source, &self.options)
+    }
+
+    /// Status after restoring: `Restored unfinished import of "bank.csv" (12
+    /// rows, 2 need fixing)`. Rows count bad rows too; without a session
+    /// there are no counts.
+    #[must_use]
+    pub fn restored_message(&self) -> String {
+        // `file_name` may be a full path (the terminal app keeps one so it
+        // can suggest saving a copy beside the original); show just the
+        // name. Split by hand on both separators: core may run on wasm.
+        let name = self
+            .file_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&self.file_name);
+        let restored = format!("Restored unfinished import of \"{name}\"");
+        let Some(session) = &self.session else {
+            return restored;
+        };
+        let bad = session.bad_rows.len();
+        let rows = plural(session.rows.len() + bad, "row");
+        match bad {
+            0 => format!("{restored} ({rows})"),
+            1 => format!("{restored} ({rows}, 1 needs fixing)"),
+            _ => format!("{restored} ({rows}, {bad} need fixing)"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1398,16 +2206,10 @@ mod tests {
         }
 
         #[test]
-        fn same_account_on_both_sides_blocks_the_import() {
+        fn default_matching_the_other_side_leaves_the_account_to_answer() {
             let mut s = session("Date,Description,Amount,To\n11/3/2026,Move,-5,checking\n");
             s.set_default_account("Checking");
-            assert_eq!(
-                s.plan(&[]),
-                Err(ImportError::BadRows(vec![RowError {
-                    line: 2,
-                    message: "from and to must be different accounts".into()
-                }]))
-            );
+            assert_eq!(s.plan(&[]), Err(ImportError::Unanswered(1)));
         }
 
         #[test]
@@ -1450,6 +2252,1060 @@ mod tests {
             let batch = answered().plan(&[]).unwrap().batch;
             let json = serde_json::to_string(&batch).unwrap();
             assert_eq!(serde_json::from_str::<ImportBatch>(&json).unwrap(), batch);
+        }
+
+        #[test]
+        fn is_refused_while_bad_rows_remain() {
+            let mut s = table("Date,Description,Amount\n11/3/2026,A,-1\nsoon,B,-2\n")
+                .session(&auto("Date,Description,Amount\n"))
+                .unwrap();
+            s.set_default_account("Checking");
+            s.skip_all();
+            assert_eq!(
+                s.plan(&[]),
+                Err(ImportError::BadRows(vec![RowError {
+                    line: 3,
+                    message: "\"soon\" is not a date".into()
+                }]))
+            );
+        }
+    }
+
+    /// Reads `csv` with the default options (header on, nothing skipped).
+    fn table(csv: &str) -> CsvTable {
+        read_csv(csv, &CsvOptions::default()).unwrap()
+    }
+
+    /// The mapping detected from `csv`'s header.
+    fn auto(csv: &str) -> ColumnMap {
+        table(csv).detect_columns()
+    }
+
+    /// A session over `csv` with auto-detected columns, keeping bad rows.
+    fn loaded(csv: &str) -> ImportSession {
+        let t = table(csv);
+        t.session(&t.detect_columns()).unwrap()
+    }
+
+    mod field {
+        use super::*;
+
+        #[test]
+        fn from_header_knows_aliases_ignoring_case() {
+            let found: Vec<Option<Field>> = [" Posted Date ", "MEMO", "to account", "Balance"]
+                .iter()
+                .map(|h| Field::from_header(h))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    Some(Field::Date),
+                    Some(Field::Description),
+                    Some(Field::To),
+                    None
+                ]
+            );
+        }
+
+        #[test]
+        fn labels_follow_the_order_of_all() {
+            let labels: Vec<&str> = Field::ALL.iter().map(|f| f.label()).collect();
+            assert_eq!(
+                labels,
+                ["Date", "Description", "Amount", "Category", "From", "To"]
+            );
+        }
+
+        #[test]
+        fn date_description_and_amount_are_required() {
+            let required: Vec<Field> = Field::ALL.into_iter().filter(|f| f.is_required()).collect();
+            assert_eq!(required, [Field::Date, Field::Description, Field::Amount]);
+        }
+    }
+
+    mod column_map {
+        use super::*;
+
+        #[test]
+        fn set_column_is_returned_by_get() {
+            let mut map = ColumnMap::default();
+            map.set(Field::Amount, Some(4));
+            assert_eq!(map.get(Field::Amount), Some(4));
+        }
+
+        #[test]
+        fn assigning_a_taken_column_clears_the_other_field() {
+            let mut map = ColumnMap::default();
+            map.set(Field::From, Some(2));
+            map.set(Field::To, Some(2));
+            assert_eq!(map.get(Field::From), None);
+        }
+
+        #[test]
+        fn field_of_names_the_field_using_a_column() {
+            let mut map = ColumnMap::default();
+            map.set(Field::Category, Some(3));
+            assert_eq!(map.field_of(3), Some(Field::Category));
+        }
+
+        #[test]
+        fn unmapped_column_has_no_field() {
+            assert_eq!(ColumnMap::default().field_of(0), None);
+        }
+
+        #[test]
+        fn clearing_a_field_unmaps_it() {
+            let mut map = auto(BANK);
+            map.set(Field::Date, None);
+            assert_eq!(map.missing_required(), ["Date"]);
+        }
+
+        #[test]
+        fn empty_map_misses_every_required_field() {
+            assert_eq!(
+                ColumnMap::default().missing_required(),
+                ["Date", "Description", "Amount"]
+            );
+        }
+
+        #[test]
+        fn detected_from_header_names() {
+            let map = auto("Amount,Ignored,Memo,Date,To\n");
+            let columns = Field::ALL.map(|f| map.get(f));
+            assert_eq!(columns, [Some(3), Some(2), Some(0), None, None, Some(4)]);
+        }
+
+        #[test]
+        fn first_matching_header_wins() {
+            assert_eq!(
+                auto("Posted Date,Date,Description,Amount\n").get(Field::Date),
+                Some(0)
+            );
+        }
+    }
+
+    mod read {
+        use super::*;
+
+        const PREAMBLE: &str = "Date,Description,Amount\n\
+            Opening statement,,\n\
+            Exported by bank,,\n\
+            11/3/2026,A,-1\n";
+
+        fn headless(csv: &str) -> CsvTable {
+            read_csv(
+                csv,
+                &CsvOptions {
+                    has_header: false,
+                    skip_rows: 0,
+                },
+            )
+            .unwrap()
+        }
+
+        fn skipping(csv: &str, skip_rows: usize) -> CsvTable {
+            read_csv(
+                csv,
+                &CsvOptions {
+                    has_header: true,
+                    skip_rows,
+                },
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn default_options_have_a_header_and_skip_nothing() {
+            assert_eq!(
+                CsvOptions::default(),
+                CsvOptions {
+                    has_header: true,
+                    skip_rows: 0
+                }
+            );
+        }
+
+        #[test]
+        fn header_names_the_columns() {
+            assert_eq!(
+                table(BANK).column_names(),
+                ["Date", "Description", "Amount", "Balance"]
+            );
+        }
+
+        #[test]
+        fn columns_are_numbered_without_a_header() {
+            assert_eq!(
+                headless("11/3/2026,A,-1\n").column_names(),
+                ["Column 1", "Column 2", "Column 3"]
+            );
+        }
+
+        #[test]
+        fn blank_header_cells_are_numbered() {
+            assert_eq!(
+                table("Date,,Amount\n").column_names(),
+                ["Date", "Column 2", "Amount"]
+            );
+        }
+
+        #[test]
+        fn column_count_is_the_widest_record() {
+            assert_eq!(table("Date,Amount\n1,2,3,4\n5\n").column_count(), 4);
+        }
+
+        #[test]
+        fn names_cover_columns_wider_than_the_header() {
+            assert_eq!(
+                table("Date,Amount\n1,2,3\n").column_names(),
+                ["Date", "Amount", "Column 3"]
+            );
+        }
+
+        #[test]
+        fn without_a_header_the_first_record_is_data() {
+            assert_eq!(headless("11/3/2026,A,-1\n").records()[0].line, 1);
+        }
+
+        #[test]
+        fn without_a_header_nothing_is_detected() {
+            assert_eq!(headless(BANK).detect_columns(), ColumnMap::default());
+        }
+
+        #[test]
+        fn records_keep_trimmed_raw_cells() {
+            assert_eq!(
+                table(BANK).records()[1].cells,
+                ["11/4/2026", "PAYROLL", "1,500.00", "1600.00"]
+            );
+        }
+
+        #[test]
+        fn skip_drops_records_after_the_header() {
+            assert_eq!(skipping(PREAMBLE, 2).records()[0].cells[1], "A");
+        }
+
+        #[test]
+        fn skipped_files_keep_real_line_numbers() {
+            assert_eq!(skipping(PREAMBLE, 2).records()[0].line, 4);
+        }
+
+        #[test]
+        fn skip_without_a_header_drops_leading_records() {
+            let t = read_csv(
+                PREAMBLE,
+                &CsvOptions {
+                    has_header: false,
+                    skip_rows: 3,
+                },
+            )
+            .unwrap();
+            assert_eq!(t.records()[0].line, 4);
+        }
+
+        #[test]
+        fn skipping_more_than_the_file_leaves_no_records() {
+            assert_eq!(skipping(PREAMBLE, 10).records(), []);
+        }
+
+        #[test]
+        fn blank_records_are_dropped_and_not_counted_by_skip() {
+            let t = skipping("Date,Description,Amount\n,,\nJunk,,\n11/3/2026,A,1\n", 1);
+            assert_eq!(t.records()[0].line, 4);
+        }
+
+        #[test]
+        fn line_numbers_count_quoted_line_breaks() {
+            let t = table("Date,Description,Amount\n11/3/2026,\"two\nlines\",1\n11/4/2026,B,2\n");
+            assert_eq!(t.records()[1].line, 4);
+        }
+
+        #[test]
+        fn preview_shows_the_first_records() {
+            let lines: Vec<usize> = table(BANK).preview(1).iter().map(|r| r.line).collect();
+            assert_eq!(lines, [2]);
+        }
+
+        #[test]
+        fn preview_longer_than_the_file_shows_everything() {
+            assert_eq!(table(BANK).preview(10).len(), 2);
+        }
+
+        #[test]
+        fn strips_byte_order_mark_from_the_header() {
+            assert_eq!(
+                table("\u{feff}Date,Description,Amount\n").column_names()[0],
+                "Date"
+            );
+        }
+
+        #[test]
+        fn empty_file_is_empty() {
+            assert_eq!(
+                read_csv("", &CsvOptions::default()),
+                Err(ImportError::Empty)
+            );
+        }
+
+        #[test]
+        fn blank_header_row_is_empty() {
+            assert_eq!(
+                read_csv(",,\n11/3/2026,A,1\n", &CsvOptions::default()),
+                Err(ImportError::Empty)
+            );
+        }
+
+        #[test]
+        fn headless_file_of_blank_rows_is_empty() {
+            assert_eq!(
+                read_csv(
+                    ",,\n\n",
+                    &CsvOptions {
+                        has_header: false,
+                        skip_rows: 0
+                    }
+                ),
+                Err(ImportError::Empty)
+            );
+        }
+    }
+
+    mod table_session {
+        use super::*;
+
+        const MIXED: &str = "Date,Description,Amount\n\
+            11/3/2026,A,-1\n\
+            13/45/2026,B,abc\n\
+            11/5/2026,C,0\n\
+            11/6/2026,D,-4\n";
+
+        #[test]
+        fn unmapped_required_fields_are_missing_columns() {
+            assert_eq!(
+                table(BANK).session(&ColumnMap::default()),
+                Err(ImportError::MissingColumns(vec![
+                    "Date",
+                    "Description",
+                    "Amount"
+                ]))
+            );
+        }
+
+        #[test]
+        fn explicit_mapping_reads_a_headless_file() {
+            let t = read_csv(
+                "Rent,-500,11/3/2026,Landlord\n",
+                &CsvOptions {
+                    has_header: false,
+                    skip_rows: 0,
+                },
+            )
+            .unwrap();
+            let mut map = ColumnMap::default();
+            map.set(Field::Description, Some(0));
+            map.set(Field::Amount, Some(1));
+            map.set(Field::Date, Some(2));
+            map.set(Field::To, Some(3));
+            assert_eq!(
+                t.session(&map).unwrap().rows()[0],
+                ImportRow {
+                    line: 1,
+                    date: date(2026, 11, 3),
+                    memo: "Rent".into(),
+                    amount: Money::from_cents(-50_000),
+                    category: String::new(),
+                    from: None,
+                    to: Some("Landlord".into()),
+                }
+            );
+        }
+
+        #[test]
+        fn mapping_a_column_past_a_short_record_reads_blank() {
+            let t = table("Date,Description,Amount,To\n11/3/2026,A,-1\n");
+            assert_eq!(t.session(&t.detect_columns()).unwrap().rows()[0].to, None);
+        }
+
+        #[test]
+        fn good_rows_load_despite_bad_ones() {
+            let lines: Vec<usize> = loaded(MIXED).rows().iter().map(|r| r.line).collect();
+            assert_eq!(lines, [2, 5]);
+        }
+
+        #[test]
+        fn bad_rows_keep_their_text_as_typed() {
+            assert_eq!(
+                loaded(MIXED).bad_rows()[0].form,
+                RowForm {
+                    date: "13/45/2026".into(),
+                    memo: "B".into(),
+                    amount: "abc".into(),
+                    category: String::new(),
+                    from: String::new(),
+                    to: String::new(),
+                }
+            );
+        }
+
+        #[test]
+        fn bad_rows_name_each_failing_field() {
+            assert_eq!(
+                loaded(MIXED).bad_rows()[0].problems,
+                [
+                    RowProblem {
+                        field: Field::Date,
+                        message: "\"13/45/2026\" is not a date".into()
+                    },
+                    RowProblem {
+                        field: Field::Amount,
+                        message: "\"abc\" is not an amount".into()
+                    }
+                ]
+            );
+        }
+
+        #[test]
+        fn zero_amount_is_an_amount_problem() {
+            assert!(loaded(MIXED).bad_rows()[1].has_problem(Field::Amount));
+        }
+
+        #[test]
+        fn bad_row_reads_as_one_line() {
+            assert_eq!(
+                loaded(MIXED).bad_rows()[0].to_string(),
+                "Row 3: \"13/45/2026\" is not a date; \"abc\" is not an amount"
+            );
+        }
+
+        #[test]
+        fn only_bad_rows_still_make_a_session() {
+            assert_eq!(
+                loaded("Date,Description,Amount\nx,A,1\n").bad_rows().len(),
+                1
+            );
+        }
+
+        #[test]
+        fn header_only_has_no_rows() {
+            let t = table("Date,Description,Amount\n");
+            assert_eq!(t.session(&t.detect_columns()), Err(ImportError::NoRows));
+        }
+
+        #[test]
+        fn new_session_has_no_bad_rows() {
+            assert_eq!(session(BANK).bad_rows(), []);
+        }
+    }
+
+    mod bad_rows {
+        use super::*;
+
+        const MIXED: &str = "Date,Description,Amount\n\
+            11/3/2026,STARBUCKS,-5.40\n\
+            soon,PAYROLL,1500\n\
+            11/5/2026,RENT,-500\n";
+
+        fn fixed_form() -> RowForm {
+            RowForm {
+                date: "11/4/2026".into(),
+                memo: "PAYROLL".into(),
+                amount: "1500".into(),
+                ..RowForm::default()
+            }
+        }
+
+        #[test]
+        fn error_counts_rows_not_problems() {
+            let err = parse_csv("Date,Description,Amount\nsoon,PAYROLL,abc\n").unwrap_err();
+            assert_eq!(err.to_string(), "1 row can't be imported");
+        }
+
+        #[test]
+        fn fixed_row_joins_the_rows_in_file_order() {
+            let mut s = loaded(MIXED);
+            s.fix_bad_row(0, &fixed_form()).unwrap();
+            let memos: Vec<&str> = s.rows().iter().map(|r| r.memo.as_str()).collect();
+            assert_eq!(memos, ["STARBUCKS", "PAYROLL", "RENT"]);
+        }
+
+        #[test]
+        fn fixing_returns_the_new_row_index() {
+            let mut s = loaded(MIXED);
+            assert_eq!(s.fix_bad_row(0, &fixed_form()), Ok(1));
+        }
+
+        #[test]
+        fn fixed_row_leaves_the_bad_rows() {
+            let mut s = loaded(MIXED);
+            s.fix_bad_row(0, &fixed_form()).unwrap();
+            assert_eq!(s.bad_rows(), []);
+        }
+
+        #[test]
+        fn fixed_row_keeps_its_file_line() {
+            let mut s = loaded(MIXED);
+            s.fix_bad_row(0, &fixed_form()).unwrap();
+            assert_eq!(s.rows()[1].line, 3);
+        }
+
+        #[test]
+        fn fixed_row_is_asked_about_its_accounts() {
+            let mut s = loaded(MIXED);
+            s.set_default_account("Checking");
+            s.fix_bad_row(0, &fixed_form()).unwrap();
+            assert_eq!(s.next_question(), Some((0, Side::To)));
+        }
+
+        #[test]
+        fn fixed_row_gets_an_answer_slot() {
+            let mut s = loaded(MIXED);
+            s.set_default_account("Checking");
+            s.fix_bad_row(0, &fixed_form()).unwrap();
+            assert_eq!(s.account(1, Side::From), Filled::Missing);
+        }
+
+        #[test]
+        fn accounts_typed_in_a_fix_count_as_named_in_the_file() {
+            let mut s = loaded(MIXED);
+            let form = RowForm {
+                from: " Employer ".into(),
+                ..fixed_form()
+            };
+            s.fix_bad_row(0, &form).unwrap();
+            assert_eq!(s.account(1, Side::From), Filled::File("Employer".into()));
+        }
+
+        #[test]
+        fn failed_fix_reports_the_remaining_problems() {
+            let mut s = loaded(MIXED);
+            let form = RowForm {
+                amount: "0".into(),
+                ..fixed_form()
+            };
+            assert_eq!(
+                s.fix_bad_row(0, &form),
+                Err(vec![RowProblem {
+                    field: Field::Amount,
+                    message: "the amount is zero".into()
+                }])
+            );
+        }
+
+        #[test]
+        fn failed_fix_keeps_the_newly_typed_text() {
+            let mut s = loaded(MIXED);
+            let form = RowForm {
+                amount: "0".into(),
+                ..fixed_form()
+            };
+            let _ = s.fix_bad_row(0, &form);
+            assert_eq!(s.bad_rows()[0].form, form);
+        }
+
+        #[test]
+        fn failed_fix_updates_the_stored_problems() {
+            let mut s = loaded(MIXED);
+            let form = RowForm {
+                amount: "0".into(),
+                ..fixed_form()
+            };
+            let _ = s.fix_bad_row(0, &form);
+            assert!(!s.bad_rows()[0].has_problem(Field::Date));
+        }
+
+        #[test]
+        fn removed_bad_row_is_gone() {
+            let mut s = loaded(MIXED);
+            s.remove_bad_row(0);
+            assert_eq!(s.bad_rows(), []);
+        }
+
+        #[test]
+        fn removing_returns_the_bad_row() {
+            let mut s = loaded(MIXED);
+            assert_eq!(s.remove_bad_row(0).line, 3);
+        }
+
+        #[test]
+        fn plan_works_once_bad_rows_are_removed() {
+            let mut s = loaded(MIXED);
+            s.remove_bad_row(0);
+            s.set_default_account("Checking");
+            s.skip_all();
+            assert_eq!(s.plan(&[]).map(|p| p.batch.transactions.len()), Ok(2));
+        }
+
+        #[test]
+        fn parse_csv_still_refuses_files_with_bad_rows() {
+            assert_eq!(parse_csv(MIXED).unwrap_err().rows().len(), 1);
+        }
+    }
+
+    mod to_csv {
+        use super::*;
+
+        const HEADER: &str = "Date,Description,Amount,Category,From,To";
+
+        fn lines(s: &ImportSession) -> Vec<String> {
+            s.to_csv().lines().map(str::to_owned).collect()
+        }
+
+        #[test]
+        fn writes_the_header_first() {
+            assert_eq!(lines(&session(BANK))[0], HEADER);
+        }
+
+        #[test]
+        fn writes_effective_accounts() {
+            let mut s = session(BANK);
+            s.set_default_account("Checking");
+            s.answer(0, Side::To, Answer::Account("Cafe".into()))
+                .unwrap();
+            assert_eq!(lines(&s)[1], "11/3/2026,STARBUCKS,-5.40,,Checking,Cafe");
+        }
+
+        #[test]
+        fn skipped_accounts_are_written_as_the_description() {
+            let mut s = session(BANK);
+            s.set_default_account("Checking");
+            s.skip_all();
+            assert_eq!(lines(&s)[2], "11/4/2026,PAYROLL,1500.00,,PAYROLL,Checking");
+        }
+
+        #[test]
+        fn unanswered_accounts_are_blank() {
+            assert_eq!(lines(&session(BANK))[1], "11/3/2026,STARBUCKS,-5.40,,,");
+        }
+
+        #[test]
+        fn bad_rows_are_written_as_typed_in_file_order() {
+            let s = loaded("Date,Description,Amount\nsoon,A,-1\n11/4/2026,B,-2\n");
+            assert_eq!(lines(&s)[1..], ["soon,A,-1,,,", "11/4/2026,B,-2.00,,,"]);
+        }
+
+        #[test]
+        fn cells_with_commas_and_quotes_are_quoted() {
+            let s = session("Date,Description,Amount\n11/3/2026,\"Say \"\"hi\"\", Bob\",-1\n");
+            assert_eq!(lines(&s)[1], "11/3/2026,\"Say \"\"hi\"\", Bob\",-1.00,,,");
+        }
+
+        #[test]
+        fn rereading_gives_back_the_same_rows_and_accounts() {
+            let mut s = loaded(
+                "Date,Description,Amount,Category,To\n\
+                11/3/2026,\"Cafe, Main St\",-5.40,Coffee,\n\
+                11/4/2026,PAYROLL,1500,,\n\
+                11/5/2026,Rent,-500,Housing,Landlord\n",
+            );
+            s.set_default_account("Checking");
+            s.answer(0, Side::To, Answer::Account("Cafe".into()))
+                .unwrap();
+            s.skip_all();
+            let again = loaded(&s.to_csv());
+            let view = |s: &ImportSession| -> Vec<(NaiveDate, String, Money, String, RowForm)> {
+                s.rows()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        (
+                            r.date,
+                            r.memo.clone(),
+                            r.amount,
+                            r.category.clone(),
+                            s.row_form(i),
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(view(&again), view(&s));
+        }
+
+        #[test]
+        fn rereading_keeps_bad_rows_bad_with_their_text() {
+            let s = loaded("Date,Description,Amount\nsoon,A,abc\n11/4/2026,B,-2\n");
+            assert_eq!(loaded(&s.to_csv()).bad_rows()[0].form, s.bad_rows()[0].form);
+        }
+    }
+
+    mod same_account {
+        use super::*;
+
+        const HEADER: &str = "Date,Description,Amount,From,To\n";
+
+        fn csv(body: &str) -> String {
+            format!("{HEADER}{body}")
+        }
+
+        // ---- rows named that way in the file ------------------------------
+
+        #[test]
+        fn file_row_with_matching_accounts_is_a_bad_row() {
+            let s = loaded(&csv(
+                "11/3/2026,MOVE,-5.40,Checking,checking \n11/4/2026,OK,-1,A,B\n",
+            ));
+            assert_eq!((s.rows().len(), s.bad_rows().len()), (1, 1));
+        }
+
+        #[test]
+        fn bad_row_highlights_from_and_to() {
+            let s = loaded(&csv("11/3/2026,MOVE,-5.40,Checking,Checking\n"));
+            let bad = &s.bad_rows()[0];
+            assert_eq!(
+                (bad.has_problem(Field::From), bad.has_problem(Field::To)),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn bad_row_message_names_the_account_once() {
+            let s = loaded(&csv("11/3/2026,MOVE,-5.40,Checking,Checking\n"));
+            assert_eq!(
+                s.bad_rows()[0].to_string(),
+                "Row 2: From and To are both \"Checking\""
+            );
+        }
+
+        #[test]
+        fn bad_row_lists_one_error_for_the_pair() {
+            let s = loaded(&csv("11/3/2026,MOVE,-5.40,Checking,Checking\n"));
+            assert_eq!(s.bad_rows()[0].errors().len(), 1);
+        }
+
+        #[test]
+        fn same_accounts_block_plan_as_bad_rows() {
+            let s = loaded(&csv("11/3/2026,MOVE,-5.40,Checking,Checking\n"));
+            assert_eq!(
+                s.plan(&[]).unwrap_err().to_string(),
+                "1 row can't be imported"
+            );
+        }
+
+        #[test]
+        fn fix_keeps_a_row_with_matching_accounts_bad() {
+            let mut s = loaded(&csv("soon,MOVE,-5.40,,\n"));
+            let form = RowForm {
+                date: "11/3/2026".into(),
+                memo: "MOVE".into(),
+                amount: "-5.40".into(),
+                from: "Checking".into(),
+                to: "CHECKING".into(),
+                ..RowForm::default()
+            };
+            let problems = s.fix_bad_row(0, &form).unwrap_err();
+            let fields: Vec<Field> = problems.iter().map(|p| p.field).collect();
+            assert_eq!(fields, [Field::From, Field::To]);
+        }
+
+        // ---- the default account -------------------------------------------
+
+        /// A payment from the file's To account (`Chase`), with From blank:
+        /// the default account takes From on negative amounts.
+        fn payment() -> ImportSession {
+            loaded(&csv("11/3/2026,PAYMENT,-50,,Chase\n"))
+        }
+
+        #[test]
+        fn default_is_not_used_when_it_matches_the_other_side() {
+            let mut s = payment();
+            s.set_default_account("chase");
+            assert_eq!(s.account(0, Side::From), Filled::Missing);
+        }
+
+        #[test]
+        fn default_is_used_when_it_differs() {
+            let mut s = payment();
+            s.set_default_account("Checking");
+            assert_eq!(s.account(0, Side::From), Filled::Default("Checking".into()));
+        }
+
+        #[test]
+        fn blocked_default_question_says_why() {
+            let mut s = payment();
+            s.set_default_account("Chase");
+            assert!(
+                s.question(0, Side::From)
+                    .ends_with("; the default account \"Chase\" is already its To account")
+            );
+        }
+
+        #[test]
+        fn blocked_default_falls_back_to_an_answer() {
+            let mut s = payment();
+            s.answer(0, Side::From, Answer::Account("Checking".into()))
+                .unwrap();
+            s.set_default_account("Chase");
+            assert_eq!(s.account(0, Side::From), Filled::Typed("Checking".into()));
+        }
+
+        // ---- answers -------------------------------------------------------
+
+        #[test]
+        fn answer_matching_the_other_side_is_rejected() {
+            let mut s = payment();
+            assert_eq!(
+                s.answer(0, Side::From, Answer::Account(" CHASE ".into())),
+                Err(ValidationError::SameAccount)
+            );
+        }
+
+        #[test]
+        fn rejected_answer_leaves_the_question_open() {
+            let mut s = payment();
+            let _ = s.answer(0, Side::From, Answer::Account("Chase".into()));
+            assert_eq!(s.next_question(), Some((0, Side::From)));
+        }
+
+        #[test]
+        fn skip_matching_the_other_side_is_rejected() {
+            let mut s = loaded(&csv("11/3/2026,Chase,-50,,Chase\n"));
+            assert_eq!(
+                s.answer(0, Side::From, Answer::Memo),
+                Err(ValidationError::SameAccount)
+            );
+        }
+
+        #[test]
+        fn answer_does_not_fill_alike_rows_it_would_clash_with() {
+            let mut s = loaded(&csv(
+                "11/3/2026,COFFEE,-3,,Cafe\n11/4/2026,COFFEE,-3,,Bank\n",
+            ));
+            s.answer(0, Side::From, Answer::Account("Bank".into()))
+                .unwrap();
+            assert_eq!(s.account(1, Side::From), Filled::Missing);
+        }
+
+        #[test]
+        fn answer_still_fills_alike_rows_without_a_clash() {
+            let mut s = loaded(&csv(
+                "11/3/2026,COFFEE,-3,,Cafe\n11/4/2026,COFFEE,-3,,Bank\n",
+            ));
+            s.answer(1, Side::From, Answer::Account("Wallet".into()))
+                .unwrap();
+            assert_eq!(s.account(0, Side::From), Filled::Typed("Wallet".into()));
+        }
+
+        // ---- skip all ------------------------------------------------------
+
+        #[test]
+        fn skip_all_does_not_use_a_description_matching_the_other_side() {
+            let mut s = loaded(&csv("11/3/2026,Chase,-50,,Chase\n"));
+            s.skip_all();
+            assert_eq!(s.account(0, Side::From), Filled::Missing);
+        }
+
+        #[test]
+        fn skip_all_fills_only_one_side_of_a_row_with_neither() {
+            let mut s = loaded(&csv("11/3/2026,COFFEE,-3,,\n"));
+            s.skip_all();
+            assert_eq!(
+                [Side::From, Side::To].map(|side| s.account(0, side)),
+                [Filled::Memo("COFFEE".into()), Filled::Missing]
+            );
+        }
+
+        // ---- editing a row --------------------------------------------------
+
+        #[test]
+        fn edit_to_matching_accounts_is_rejected() {
+            let mut s = loaded(&csv("11/3/2026,MOVE,-5,A,B\n"));
+            let mut form = s.row_form(0);
+            form.to = "a".into();
+            assert_eq!(
+                s.edit_row(0, &form).map_err(|e| e.message),
+                Err("From and To are both \"A\"".to_owned())
+            );
+        }
+
+        #[test]
+        fn rejected_edit_leaves_the_row_unchanged() {
+            let mut s = loaded(&csv("11/3/2026,MOVE,-5,A,B\n"));
+            let mut form = s.row_form(0);
+            form.memo = "CHANGED".into();
+            form.to = "A".into();
+            let _ = s.edit_row(0, &form);
+            assert_eq!(s.row_form(0).memo, "MOVE");
+        }
+
+        // ---- the invariant ---------------------------------------------------
+
+        #[test]
+        fn renaming_a_skipped_description_onto_the_other_side_reopens_it() {
+            let mut s = loaded(&csv("11/3/2026,COFFEE,-3,,Cafe\n"));
+            s.answer(0, Side::From, Answer::Memo).unwrap();
+            let rename = DescriptionRename {
+                pattern: "COFFEE".into(),
+                description: "Cafe".into(),
+            };
+            s.rename_memos(&rename).unwrap();
+            assert_eq!(s.account(0, Side::From), Filled::Missing);
+        }
+    }
+
+    mod draft {
+        use super::*;
+
+        const FILE: &str = "Date,Description,Amount\n\
+            11/3/2026,STARBUCKS,-5.40\n\
+            soon,PAYROLL,1500\n\
+            11/5/2026,RENT,-500\n";
+
+        fn draft() -> ImportDraft {
+            let t = table(FILE);
+            let columns = t.detect_columns();
+            let mut s = t.session(&columns).unwrap();
+            s.set_default_account("Checking");
+            s.answer(0, Side::To, Answer::Account("Cafe".into()))
+                .unwrap();
+            s.answer(1, Side::To, Answer::Memo).unwrap();
+            ImportDraft::new("bank.csv", FILE, CsvOptions::default(), columns, Some(s))
+        }
+
+        #[test]
+        fn restored_message_shows_only_the_file_name_of_a_windows_path() {
+            let d = ImportDraft::new(
+                r"C:\Users\me\bank.csv",
+                FILE,
+                CsvOptions::default(),
+                auto(FILE),
+                None,
+            );
+            assert_eq!(
+                d.restored_message(),
+                "Restored unfinished import of \"bank.csv\""
+            );
+        }
+
+        #[test]
+        fn restored_message_shows_only_the_file_name_of_a_unix_path() {
+            let d = ImportDraft::new(
+                "/home/me/bank.csv",
+                FILE,
+                CsvOptions::default(),
+                auto(FILE),
+                None,
+            );
+            assert_eq!(
+                d.restored_message(),
+                "Restored unfinished import of \"bank.csv\""
+            );
+        }
+
+        #[test]
+        fn round_trips_through_json() {
+            let d = draft();
+            assert_eq!(ImportDraft::from_json(&d.to_json()), Ok(d));
+        }
+
+        #[test]
+        fn draft_without_a_session_round_trips() {
+            let d = ImportDraft::new("bank.csv", FILE, CsvOptions::default(), auto(FILE), None);
+            assert_eq!(ImportDraft::from_json(&d.to_json()), Ok(d));
+        }
+
+        #[test]
+        fn records_the_current_version() {
+            assert_eq!(draft().version, ImportDraft::VERSION);
+        }
+
+        #[test]
+        fn json_carries_the_version() {
+            let json: serde_json::Value = serde_json::from_str(&draft().to_json()).unwrap();
+            assert_eq!(json["version"], 1);
+        }
+
+        #[test]
+        fn newer_version_is_refused() {
+            let json = draft().to_json().replace("\"version\":1", "\"version\":2");
+            assert_eq!(
+                ImportDraft::from_json(&json),
+                Err(DraftError::NewerVersion(2))
+            );
+        }
+
+        #[test]
+        fn unknown_older_version_is_refused() {
+            let json = draft().to_json().replace("\"version\":1", "\"version\":0");
+            assert_eq!(
+                ImportDraft::from_json(&json),
+                Err(DraftError::UnknownVersion(0))
+            );
+        }
+
+        #[test]
+        fn newer_version_message_explains() {
+            assert_eq!(
+                DraftError::NewerVersion(2).to_string(),
+                "the unfinished import was saved by a newer version of the app (format 2)"
+            );
+        }
+
+        #[test]
+        fn corrupt_json_is_an_error() {
+            assert!(matches!(
+                ImportDraft::from_json("{\"version\":1,"),
+                Err(DraftError::Corrupt(_))
+            ));
+        }
+
+        #[test]
+        fn missing_version_is_corrupt() {
+            assert!(matches!(
+                ImportDraft::from_json("{}"),
+                Err(DraftError::Corrupt(_))
+            ));
+        }
+
+        #[test]
+        fn mismatched_answers_are_corrupt_not_a_panic() {
+            let json = draft()
+                .to_json()
+                .replace("\"answers\":[", "\"answers\":[[null,null],");
+            assert!(matches!(
+                ImportDraft::from_json(&json),
+                Err(DraftError::Corrupt(_))
+            ));
+        }
+
+        #[test]
+        fn table_rereads_the_source_with_the_saved_options() {
+            assert_eq!(draft().table().map(|t| t.records().len()), Ok(3));
+        }
+
+        #[test]
+        fn restored_message_counts_rows_and_bad_rows() {
+            assert_eq!(
+                draft().restored_message(),
+                "Restored unfinished import of \"bank.csv\" (3 rows, 1 needs fixing)"
+            );
+        }
+
+        #[test]
+        fn restored_message_without_bad_rows_only_counts_rows() {
+            let mut d = draft();
+            if let Some(s) = d.session.as_mut() {
+                s.remove_bad_row(0);
+            }
+            assert_eq!(
+                d.restored_message(),
+                "Restored unfinished import of \"bank.csv\" (2 rows)"
+            );
+        }
+
+        #[test]
+        fn restored_message_before_choosing_columns_has_no_counts() {
+            let d = ImportDraft::new("bank.csv", FILE, CsvOptions::default(), auto(FILE), None);
+            assert_eq!(
+                d.restored_message(),
+                "Restored unfinished import of \"bank.csv\""
+            );
+        }
+
+        #[test]
+        fn exported_message_names_the_file() {
+            assert_eq!(
+                import_exported(3, "copy.csv"),
+                "Saved 3 rows of the unfinished import to \"copy.csv\""
+            );
         }
     }
 }

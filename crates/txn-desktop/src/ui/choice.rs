@@ -7,6 +7,8 @@ use gpui_kit::component::select::SelectItem;
 use txn_core::schedule::Interval;
 use txn_core::{Account, AccountId, Category, CategoryId, MONTH_NAMES};
 
+use crate::ui::app::Page;
+
 /// A dropdown entry: the value it selects and the text shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice<V> {
@@ -74,6 +76,17 @@ pub fn month_choices() -> Vec<Choice<u32>> {
         .collect()
 }
 
+/// Every page in tab order, for the Settings page's start page.
+pub fn page_choices() -> Vec<Choice<Page>> {
+    Page::ALL
+        .into_iter()
+        .map(|page| Choice {
+            value: page,
+            title: page.label().into(),
+        })
+        .collect()
+}
+
 /// One entry per year in `years`, oldest first.
 pub fn year_choices(years: RangeInclusive<i32>) -> Vec<Choice<i32>> {
     years
@@ -128,6 +141,18 @@ mod tests {
                 })
             )
         );
+    }
+
+    #[test]
+    fn page_choices_list_every_page_in_tab_order() {
+        let values: Vec<Page> = page_choices().iter().map(|c| c.value).collect();
+        assert_eq!(values, Page::ALL);
+    }
+
+    #[test]
+    fn page_choices_show_tab_labels() {
+        let titles: Vec<String> = page_choices().iter().map(|c| c.title.to_string()).collect();
+        assert_eq!(titles, Page::ALL.map(|p| p.label().to_owned()));
     }
 
     #[test]

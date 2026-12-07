@@ -1,10 +1,13 @@
 //! Application state and global key routing.
 
+use std::path::PathBuf;
+
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use txn_core::{BalanceSheet, Snapshot};
 
 use crate::command::{Command, Completion};
+use crate::draft::DraftStore;
 use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::accounts::AccountsPage;
 use crate::pages::bills::BillsPage;
@@ -15,11 +18,12 @@ use crate::pages::settings::SettingsPage;
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
+use crate::settings::Settings;
 
 /// A page of the top navigation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
-    /// Start and end balances of a chosen month; shown on launch.
+    /// Start and end balances of a chosen month; shown on launch by default.
     #[default]
     Summary,
     /// Income and debit per category for a month, its year and all time.
@@ -36,7 +40,7 @@ pub enum Page {
     Transactions,
     /// CSV import.
     Import,
-    /// Deleting all data.
+    /// Startup tab and deleting all data.
     Settings,
 }
 
@@ -72,6 +76,37 @@ impl Page {
     /// Position in [`Page::ALL`].
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
+
+    /// Stable lower-case name stored in the settings file.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Details => "details",
+            Self::Entry => "entry",
+            Self::Bills => "bills",
+            Self::Categories => "categories",
+            Self::Accounts => "accounts",
+            Self::Transactions => "transactions",
+            Self::Import => "import",
+            Self::Settings => "settings",
+        }
+    }
+
+    /// Parses a settings-file value (case-insensitive); `None` if unknown.
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|page| page.key().eq_ignore_ascii_case(value))
+    }
+
+    /// The next page in navigation order (`forward`) or the previous one,
+    /// wrapping around at either end.
+    #[must_use]
+    pub fn cycled(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let step = if forward { 1 } else { len - 1 };
+        Self::ALL[(self.index() + step) % len]
     }
 }
 
@@ -135,10 +170,16 @@ pub struct App {
     pub import: ImportPage,
     /// Settings page.
     pub settings: SettingsPage,
+    /// Preferences from the settings file.
+    pub preferences: Settings,
+    /// Where [`App::preferences`] are saved; `None` if the OS has no config
+    /// directory.
+    pub settings_file: Option<PathBuf>,
 }
 
 impl App {
-    /// An empty app on the Summary page; call [`App::complete`] with a
+    /// An empty app on the Summary page with default settings (see
+    /// [`App::with_settings`]); call [`App::complete`] with a
     /// [`Command::Reload`] result to load data.
     pub fn new(today: NaiveDate) -> Self {
         Self {
@@ -157,7 +198,34 @@ impl App {
             transactions: TransactionsPage::default(),
             import: ImportPage::default(),
             settings: SettingsPage::default(),
+            preferences: Settings::default(),
+            settings_file: None,
         }
+    }
+
+    /// Applies the saved `preferences` (opening on their startup tab) and
+    /// remembers `file` for saving changes.
+    #[must_use]
+    pub fn with_settings(mut self, preferences: Settings, file: Option<PathBuf>) -> Self {
+        self.page = preferences.start_page;
+        self.preferences = preferences;
+        self.settings_file = file;
+        self
+    }
+
+    /// Keeps the unfinished import in `dir` (`None`: nowhere), restoring the
+    /// one saved there and reporting the outcome in the status line.
+    #[must_use]
+    pub fn with_import_drafts(mut self, dir: Option<PathBuf>) -> Self {
+        let Some(dir) = dir else {
+            return self;
+        };
+        match self.import.attach_drafts(DraftStore::new(dir)) {
+            Ok(None) => {}
+            Ok(Some(message)) => self.status = Some(Status::info(message)),
+            Err(message) => self.status = Some(Status::error(message)),
+        }
+        self
     }
 
     /// Replaces the data and recomputes everything derived from it.
@@ -207,7 +275,7 @@ impl App {
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
             Page::Import => self.import.handle_key(&key, &self.data),
-            Page::Settings => self.settings.handle_key(&key),
+            Page::Settings => self.settings.handle_key(&key, self.preferences.start_page),
         };
         match reaction {
             Reaction::Ignored if key.code == KeyCode::Char('q') && key.modifiers.is_empty() => {
@@ -227,7 +295,25 @@ impl App {
                 self.status = Some(Status::info(message));
                 None
             }
+            Reaction::SetStartPage(page) => {
+                self.set_start_page(page);
+                None
+            }
         }
+    }
+
+    /// Changes the startup tab and saves the settings file, reporting the
+    /// outcome in the status line.
+    fn set_start_page(&mut self, page: Page) {
+        self.preferences.start_page = page;
+        let saved = match &self.settings_file {
+            Some(path) => self.preferences.save(path).map_err(|e| e.to_string()),
+            None => Err("this system has no config directory".to_owned()),
+        };
+        self.status = Some(match saved {
+            Ok(()) => Status::info(format!("Startup tab set to {}", page.title())),
+            Err(error) => Status::error(format!("Could not save settings: {error}")),
+        });
     }
 
     fn answer_confirmation(&mut self, key: &KeyEvent) -> Option<Command> {
@@ -269,7 +355,11 @@ impl App {
             }
             Command::RenameAccount(..) | Command::MergeAccounts(..) => self.accounts.prompt = None,
             Command::RenameAccounts(_) => self.accounts.rename = None,
-            Command::ImportTransactions { .. } => self.import.imported(),
+            Command::ImportTransactions { .. } => {
+                if let Err(message) = self.import.imported() {
+                    self.status = Some(Status::error(message));
+                }
+            }
             Command::ResetAll => self.settings.reset_done(),
             Command::Quit
             | Command::Reload
@@ -454,6 +544,159 @@ mod tests {
                 KeyEventKind::Release,
             ));
             assert_eq!(app.page, Page::Entry);
+        }
+    }
+
+    mod page_keys {
+        use super::*;
+
+        #[test]
+        fn keys_are_lowercase_titles() {
+            assert!(
+                Page::ALL
+                    .iter()
+                    .all(|page| page.key() == page.title().to_lowercase())
+            );
+        }
+
+        #[test]
+        fn every_key_parses_back() {
+            assert!(
+                Page::ALL
+                    .iter()
+                    .all(|page| Page::from_key(page.key()) == Some(*page))
+            );
+        }
+
+        #[test]
+        fn keys_parse_case_insensitively() {
+            assert_eq!(Page::from_key("ENTRY"), Some(Page::Entry));
+        }
+
+        #[test]
+        fn unknown_key_is_none() {
+            assert_eq!(Page::from_key("home"), None);
+        }
+
+        #[test]
+        fn cycling_forward_moves_to_the_next_page() {
+            assert_eq!(Page::Summary.cycled(true), Page::Details);
+        }
+
+        #[test]
+        fn cycling_forward_wraps_to_the_first_page() {
+            assert_eq!(Page::Settings.cycled(true), Page::Summary);
+        }
+
+        #[test]
+        fn cycling_back_wraps_to_the_last_page() {
+            assert_eq!(Page::Summary.cycled(false), Page::Settings);
+        }
+    }
+
+    mod startup_tab {
+        use std::path::PathBuf;
+
+        use super::*;
+        use crate::settings::Settings;
+        use crate::settings::tests::temp_settings_path;
+
+        fn saved(start_page: Page) -> Settings {
+            Settings { start_page }
+        }
+
+        /// Settings page backed by a settings file at `path`.
+        fn on_settings(path: Option<PathBuf>) -> App {
+            let mut app = App::new(today()).with_settings(Settings::default(), path);
+            app.set_data(data());
+            app.page = Page::Settings;
+            app
+        }
+
+        #[test]
+        fn opens_on_the_saved_page() {
+            let app = App::new(today()).with_settings(saved(Page::Entry), None);
+            assert_eq!(app.page, Page::Entry);
+        }
+
+        #[test]
+        fn remembers_the_saved_settings() {
+            let app = App::new(today()).with_settings(saved(Page::Bills), None);
+            assert_eq!(app.preferences.start_page, Page::Bills);
+        }
+
+        #[test]
+        fn right_arrow_picks_the_next_page() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_settings(Some(path));
+            app.handle_key(key(KeyCode::Right));
+            assert_eq!(app.preferences.start_page, Page::Details);
+        }
+
+        #[test]
+        fn left_arrow_wraps_to_the_last_page() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_settings(Some(path));
+            app.handle_key(key(KeyCode::Left));
+            assert_eq!(app.preferences.start_page, Page::Settings);
+        }
+
+        #[test]
+        fn change_is_saved_to_the_file() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_settings(Some(path.clone()));
+            app.handle_key(key(KeyCode::Right));
+            app.handle_key(key(KeyCode::Right));
+            assert_eq!(Settings::load(&path).unwrap(), saved(Page::Entry));
+        }
+
+        #[test]
+        fn change_is_reported_in_status() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_settings(Some(path));
+            app.handle_key(key(KeyCode::Right));
+            assert_eq!(app.status, Some(Status::info("Startup tab set to Details")));
+        }
+
+        #[test]
+        fn change_does_not_leave_the_page() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_settings(Some(path));
+            app.handle_key(key(KeyCode::Right));
+            assert_eq!(app.page, Page::Settings);
+        }
+
+        #[test]
+        fn change_runs_no_command() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_settings(Some(path));
+            assert_eq!(app.handle_key(key(KeyCode::Right)), None);
+        }
+
+        #[test]
+        fn failed_save_shows_an_error() {
+            let (_dir, blocker) = temp_settings_path();
+            Settings::default().save(&blocker).unwrap();
+            let mut app = on_settings(Some(blocker.join("settings.toml")));
+            app.handle_key(key(KeyCode::Right));
+            assert!(
+                app.status
+                    .is_some_and(|s| s.is_error && s.text.starts_with("Could not save settings"))
+            );
+        }
+
+        #[test]
+        fn missing_config_dir_shows_an_error() {
+            let mut app = on_settings(None);
+            app.handle_key(key(KeyCode::Right));
+            assert!(app.status.is_some_and(|s| s.is_error));
+        }
+
+        #[test]
+        fn failed_save_still_changes_the_setting_for_this_run() {
+            let mut app = on_settings(None);
+            app.handle_key(key(KeyCode::Right));
+            assert_eq!(app.preferences.start_page, Page::Details);
         }
     }
 
@@ -862,10 +1105,12 @@ mod tests {
             let mut app = loaded();
             app.page = Page::Import;
             app.import.load_text(
+                "bank.csv",
                 "Date,Description,Amount
 11/3/2026,A,-1
 ",
             );
+            app.import.load_rows();
             let command = Command::ImportTransactions {
                 batch: txn_core::import::ImportBatch::default(),
                 duplicates: 2,
@@ -890,13 +1135,67 @@ mod tests {
         }
 
         #[test]
-        fn failed_import_keeps_the_file() {
-            let mut app = loaded();
-            app.import.load_text(
+        fn launch_restores_the_unfinished_import() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut first = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            first.page = Page::Import;
+            first.import.load_text(
+                "bank.csv",
                 "Date,Description,Amount
 11/3/2026,A,-1
 ",
             );
+            first.handle_key(ctrl('l'));
+            let app = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            assert_eq!(
+                (app.import.session.is_some(), app.status),
+                (
+                    true,
+                    Some(Status::info(
+                        "Restored unfinished import of \"bank.csv\" (1 row)"
+                    ))
+                )
+            );
+        }
+
+        #[test]
+        fn damaged_draft_is_an_error_at_launch() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(crate::draft::FILE_NAME), "{").unwrap();
+            let app = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            assert!(app.status.is_some_and(|s| s.is_error));
+        }
+
+        #[test]
+        fn finished_import_deletes_the_draft() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            app.page = Page::Import;
+            app.import.load_text(
+                "bank.csv",
+                "Date,Description,Amount
+11/3/2026,A,-1
+",
+            );
+            app.handle_key(ctrl('l'));
+            let command = Command::ImportTransactions {
+                batch: txn_core::import::ImportBatch::default(),
+                duplicates: 0,
+            };
+            app.complete(&command, Ok(completion()));
+            assert!(!dir.path().join(crate::draft::FILE_NAME).exists());
+        }
+
+        #[test]
+        fn failed_import_keeps_the_file() {
+            let mut app = loaded();
+            app.import.load_text(
+                "bank.csv",
+                "Date,Description,Amount
+11/3/2026,A,-1
+",
+            );
+            app.import.load_rows();
             let command = Command::ImportTransactions {
                 batch: txn_core::import::ImportBatch::default(),
                 duplicates: 0,

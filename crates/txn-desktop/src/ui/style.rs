@@ -4,23 +4,23 @@
 //! The light "Google Sheet" colours are used as-is in light mode. In dark
 //! mode header cells and title bars switch to the theme's secondary colours;
 //! the pastel money/tint cells keep their light backgrounds and dark
-//! [`SHEET_TEXT`], so they stay readable on either background.
+//! [`SHEET_TEXT`], so they stay readable on either background. Money and
+//! balance cells use the user's Good/Neutral/Bad colours (see
+//! [`crate::ui::palette`]) with text chosen to read on them.
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     App, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div,
     prelude::FluentBuilder as _, px, rgb,
 };
+use txn_core::colors::Palette;
 use txn_core::{Money, Tone};
 
 use crate::grid::Align;
+use crate::ui::palette::{
+    CellColors, active_palette, cell_colors, change_role, to_hsla, tone_role,
+};
 
-/// Background of positive amounts, matching the Google Sheet.
-const POSITIVE_BG: u32 = 0x00b7_e1cd;
-/// Background of negative amounts, matching the Google Sheet.
-const NEGATIVE_BG: u32 = 0x00e9_9a9a;
-/// Background of a month-end balance that did not change, matching the Google Sheet.
-const UNCHANGED_BG: u32 = 0x00fc_e8b2;
 /// Grey of header cells.
 const HEADER_BG: u32 = 0x00ef_efef;
 /// Text drawn on the light red/green/grey sheet backgrounds.
@@ -64,31 +64,29 @@ pub fn success_color(cx: &App) -> Hsla {
     }
 }
 
-/// Background colour for a money cell, `None` for zero.
-pub fn tone_background(tone: Tone) -> Option<Rgba> {
-    match tone {
-        Tone::Positive => Some(rgb(POSITIVE_BG)),
-        Tone::Negative => Some(rgb(NEGATIVE_BG)),
-        Tone::Zero => None,
-    }
+/// Colours of a money cell in `palette`: Good when positive, Bad when
+/// negative, `None` for zero.
+pub fn tone_background(tone: Tone, palette: &Palette) -> Option<CellColors> {
+    tone_role(tone).map(|role| cell_colors(palette, role))
 }
 
-/// Background of a month-end balance by how it moved: green up, red down,
-/// yellow unchanged.
-pub fn change_background(tone: Tone) -> Rgba {
-    match tone {
-        Tone::Positive => rgb(POSITIVE_BG),
-        Tone::Negative => rgb(NEGATIVE_BG),
-        Tone::Zero => rgb(UNCHANGED_BG),
-    }
+/// Colours of a month-end balance by how it moved: Good up, Bad down,
+/// Neutral unchanged.
+pub fn change_background(tone: Tone, palette: &Palette) -> CellColors {
+    cell_colors(palette, change_role(tone))
 }
 
-/// A money cell coloured by [`change_background`] of `tone`.
-pub fn change_cell(amount: Money, tone: Tone, width: Option<f32>) -> Div {
-    cell_base(width, Align::Right)
-        .bg(change_background(tone))
-        .text_color(rgb(SHEET_TEXT))
-        .child(amount.to_string())
+/// `cell` with the background and text of `colors`.
+pub fn paint_cell<E: Styled>(cell: E, colors: CellColors) -> E {
+    cell.bg(to_hsla(colors.background))
+        .text_color(to_hsla(colors.text))
+}
+
+/// A money cell coloured by [`change_background`] of `tone` in the active
+/// palette.
+pub fn change_cell(amount: Money, tone: Tone, width: Option<f32>, cx: &App) -> Div {
+    let colors = change_background(tone, &active_palette(cx));
+    paint_cell(cell_base(width, Align::Right), colors).child(amount.to_string())
 }
 
 /// Thin cell border colour from the theme.
@@ -134,17 +132,15 @@ pub fn text_cell(text: impl Into<SharedString>, width: Option<f32>, align: Align
     cell_base(width, align).child(text.into())
 }
 
-/// A money cell, coloured red/green when `toned`.
-pub fn money_cell(amount: Money, width: Option<f32>, toned: bool) -> Div {
-    let background = if toned {
-        tone_background(amount.tone())
+/// A money cell, coloured Good/Bad from the active palette when `toned`.
+pub fn money_cell(amount: Money, width: Option<f32>, toned: bool, cx: &App) -> Div {
+    let colors = if toned {
+        tone_background(amount.tone(), &active_palette(cx))
     } else {
         None
     };
     cell_base(width, Align::Right)
-        .when_some(background, |cell, bg| {
-            cell.bg(bg).text_color(rgb(SHEET_TEXT))
-        })
+        .when_some(colors, paint_cell)
         .child(amount.to_string())
 }
 
@@ -296,27 +292,47 @@ mod tests {
     }
 
     mod change_background {
+        use txn_core::colors::{ColorRole, Palette, Rgb};
+
         use super::*;
 
         #[test]
-        fn unchanged_is_yellow() {
-            assert_eq!(change_background(Tone::Zero), rgb(UNCHANGED_BG));
+        fn unchanged_keeps_sheet_yellow() {
+            assert_eq!(
+                change_background(Tone::Zero, &Palette::default()).background,
+                Rgb::from_u32(0x00fc_e8b2)
+            );
         }
 
         #[test]
         fn rise_matches_positive_money_colour() {
+            let palette = Palette::default();
             assert_eq!(
-                Some(change_background(Tone::Positive)),
-                tone_background(Tone::Positive)
+                Some(change_background(Tone::Positive, &palette)),
+                tone_background(Tone::Positive, &palette)
             );
         }
 
         #[test]
         fn fall_matches_negative_money_colour() {
+            let palette = Palette::default();
             assert_eq!(
-                Some(change_background(Tone::Negative)),
-                tone_background(Tone::Negative)
+                Some(change_background(Tone::Negative, &palette)),
+                tone_background(Tone::Negative, &palette)
             );
+        }
+
+        #[test]
+        fn custom_neutral_replaces_yellow() {
+            let maroon = Rgb::from_u32(0x006e_2b2b);
+            let mut palette = Palette::default();
+            palette.set(ColorRole::Neutral, Some(maroon));
+            assert_eq!(change_background(Tone::Zero, &palette).background, maroon);
+        }
+
+        #[test]
+        fn zero_money_is_not_toned() {
+            assert_eq!(tone_background(Tone::Zero, &Palette::default()), None);
         }
     }
 }

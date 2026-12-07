@@ -118,13 +118,13 @@ impl EntryPage {
                 .child(
                     sheet_row(cx)
                         .child(text_cell("Balance", None, Align::Left))
-                        .child(money_cell(found.balance, Some(120.), true)),
+                        .child(money_cell(found.balance, Some(120.), true, cx)),
                 )
                 .child(
                     sheet_row(cx)
                         .font_weight(FontWeight::BOLD)
                         .child(text_cell("Difference", None, Align::Left))
-                        .child(money_cell(found.difference, Some(120.), true)),
+                        .child(money_cell(found.difference, Some(120.), true, cx)),
                 )
                 .child(div().text_xs().text_color(muted).child(found.note())),
             None => body.child(div().text_xs().text_color(muted).child(format!(
@@ -174,7 +174,7 @@ impl EntryPage {
             body = body.child(
                 sheet_row(cx)
                     .child(text_cell(account.name.clone(), None, Align::Left))
-                    .child(money_cell(*balance, Some(120.), true)),
+                    .child(money_cell(*balance, Some(120.), true, cx)),
             );
         }
         body = body.child(
@@ -185,6 +185,7 @@ impl EntryPage {
                     row.map_or(Money::ZERO, |r| r.total),
                     Some(120.),
                     true,
+                    cx,
                 )),
         );
         panel(format!("Balances ({})", format_date(today())), cx)
@@ -207,7 +208,7 @@ fn transaction_list(id: &'static str, rows: &[&Transaction], cx: &App) -> Div {
         sheet_row(cx)
             .child(text_cell(format_date(txn.date), Some(95.), Align::Left))
             .child(text_cell(txn.memo.clone(), None, Align::Left))
-            .child(money_cell(txn.amount, Some(95.), false))
+            .child(money_cell(txn.amount, Some(95.), false, cx))
             .child(text_cell(
                 txn.category.name.clone(),
                 Some(115.),

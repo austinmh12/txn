@@ -1,4 +1,4 @@
-use txn_core::import::{Filled, Side};
+use txn_core::import::{Field, Filled, ImportDraft, Side};
 
 use super::*;
 use crate::state::api::Method;
@@ -8,13 +8,37 @@ const BANK: &str = "Date,Description,Amount,Balance\n\
     11/3/2026,STARBUCKS,-5.40,100.00\n\
     11/4/2026,PAYROLL,1500.00,1600.00\n";
 
-fn load(state: &mut ImportState, text: &str) {
-    state
-        .apply(ImportAction::Loaded {
+/// Line 3 has an unreadable date, line 4 an unreadable amount.
+const MESSY: &str = "Date,Description,Amount\n\
+    11/3/2026,STARBUCKS,-5.40\n\
+    soon,LUNCH,-12.00\n\
+    11/5/2026,BOOKS,abc\n";
+
+fn apply(state: &mut ImportState, action: ImportAction) {
+    state.apply(action).unwrap();
+}
+
+fn picked(text: &str) -> ImportState {
+    let mut state = ImportState::default();
+    apply(
+        &mut state,
+        ImportAction::Loaded {
             name: "bank.csv".into(),
             text: text.into(),
-        })
-        .unwrap();
+        },
+    );
+    state
+}
+
+fn load(state: &mut ImportState, text: &str) {
+    apply(
+        state,
+        ImportAction::Loaded {
+            name: "bank.csv".into(),
+            text: text.into(),
+        },
+    );
+    apply(state, ImportAction::LoadRows);
 }
 
 fn loaded() -> ImportState {
@@ -23,126 +47,522 @@ fn loaded() -> ImportState {
     state
 }
 
+fn messy() -> ImportState {
+    let mut state = ImportState::default();
+    load(&mut state, MESSY);
+    state
+}
+
 fn missing(state: &ImportState) -> Option<usize> {
     state.session.as_ref().map(ImportSession::missing_count)
 }
 
-#[test]
-fn loading_a_file_starts_a_session() {
-    let state = loaded();
-    assert_eq!(
-        (state.file_name.as_deref(), missing(&state)),
-        (Some("bank.csv"), Some(4))
-    );
-}
-
-#[test]
-fn file_without_required_columns_lists_problems() {
-    let mut state = ImportState::default();
-    load(&mut state, "Date,Amount\n11/3/2026,1\n");
-    assert_eq!((state.session.is_none(), state.problems.len()), (true, 1));
-}
-
-#[test]
-fn unreadable_file_is_reported() {
-    let mut state = ImportState::default();
+fn bad_lines(state: &ImportState) -> Vec<usize> {
     state
-        .apply(ImportAction::ReadFailed {
-            name: "x.csv".into(),
-            error: "denied".into(),
-        })
-        .unwrap();
-    assert_eq!(state.problems, ["Could not read \"x.csv\": denied"]);
+        .session
+        .as_ref()
+        .map(|s| s.bad_rows().iter().map(|b| b.line).collect())
+        .unwrap_or_default()
 }
 
-#[test]
-fn default_account_typed_before_loading_still_applies() {
-    let mut state = ImportState::default();
+fn memos(state: &ImportState) -> Vec<String> {
     state
-        .apply(ImportAction::SetDefault("Checking".into()))
-        .unwrap();
-    load(&mut state, BANK);
-    assert_eq!(missing(&state), Some(2));
+        .session
+        .as_ref()
+        .map(|s| s.rows().iter().map(|r| r.memo.clone()).collect())
+        .unwrap_or_default()
 }
 
-#[test]
-fn use_answer_fills_the_current_question_and_clears_the_box() {
-    let mut state = loaded();
-    state
-        .apply(ImportAction::SetAnswer("Checking".into()))
-        .unwrap();
-    state.apply(ImportAction::UseAnswer).unwrap();
-    let filled = state.session.as_ref().unwrap().account(0, Side::From);
-    assert_eq!(
-        (filled, state.answer.as_str()),
-        (Filled::Typed("Checking".into()), "")
-    );
+mod choosing_a_file {
+    use super::*;
+
+    #[test]
+    fn picking_a_file_shows_the_mapping_before_loading_rows() {
+        let state = picked(BANK);
+        assert_eq!(
+            (
+                state.file_name.as_deref(),
+                state.table.is_some(),
+                state.session.is_none()
+            ),
+            (Some("bank.csv"), true, true)
+        );
+    }
+
+    #[test]
+    fn picking_a_file_with_a_header_detects_columns() {
+        let state = picked(BANK);
+        assert_eq!(state.columns.get(Field::Amount), Some(2));
+    }
+
+    #[test]
+    fn unreadable_csv_is_shown_as_a_file_error() {
+        let state = picked("");
+        assert_eq!(
+            (state.file_error.as_deref(), state.table.is_none()),
+            (Some("The file is empty"), true)
+        );
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_reported() {
+        let mut state = ImportState::default();
+        apply(
+            &mut state,
+            ImportAction::ReadFailed {
+                name: "x.csv".into(),
+                error: "denied".into(),
+            },
+        );
+        assert_eq!(state.problems, ["Could not read \"x.csv\": denied"]);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_current_import() {
+        let mut state = loaded();
+        apply(
+            &mut state,
+            ImportAction::ReadFailed {
+                name: "x.csv".into(),
+                error: "denied".into(),
+            },
+        );
+        assert_eq!(
+            (state.file_name.as_deref(), state.session.is_some()),
+            (Some("bank.csv"), true)
+        );
+    }
+
+    #[test]
+    fn picking_another_file_asks_first() {
+        assert!(loaded().replace_prompt().is_some());
+    }
+
+    #[test]
+    fn picking_the_first_file_does_not_ask() {
+        assert_eq!(ImportState::default().replace_prompt(), None);
+    }
 }
 
-#[test]
-fn blank_answer_is_an_error() {
-    assert_eq!(
-        loaded().apply(ImportAction::UseAnswer),
-        Err("Account is required".into())
-    );
+mod options {
+    use super::*;
+
+    #[test]
+    fn header_is_on_by_default() {
+        assert!(ImportState::default().options.has_header);
+    }
+
+    #[test]
+    fn turning_the_header_off_keeps_the_mapping() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetHeader(false));
+        assert_eq!(
+            (state.columns.get(Field::Date), state.options.has_header),
+            (Some(0), false)
+        );
+    }
+
+    #[test]
+    fn turning_the_header_off_names_columns_by_number() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetHeader(false));
+        assert_eq!(
+            state.table.map(|t| t.column_names()[0].clone()),
+            Some("Column 1".into())
+        );
+    }
+
+    #[test]
+    fn turning_the_header_on_detects_columns_again() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetColumn(Field::Date, Some(3)));
+        apply(&mut state, ImportAction::SetHeader(false));
+        apply(&mut state, ImportAction::SetHeader(true));
+        assert_eq!(state.columns.get(Field::Date), Some(0));
+    }
+
+    #[test]
+    fn skip_rows_skips_records_after_the_header() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetSkip("1".into()));
+        assert_eq!(state.table.map(|t| t.records().len()), Some(1));
+    }
+
+    #[test]
+    fn blank_skip_rows_means_zero() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetSkip("1".into()));
+        apply(&mut state, ImportAction::SetSkip(" ".into()));
+        assert_eq!((state.options.skip_rows, state.skip_error()), (0, None));
+    }
+
+    #[test]
+    fn invalid_skip_rows_shows_an_error() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetSkip("-1".into()));
+        assert_eq!(
+            state.skip_error(),
+            Some("Skip rows must be a whole number (0 or more)".into())
+        );
+    }
+
+    #[test]
+    fn invalid_skip_rows_keeps_the_last_valid_count() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetSkip("1".into()));
+        apply(&mut state, ImportAction::SetSkip("x".into()));
+        assert_eq!(state.options.skip_rows, 1);
+    }
+
+    #[test]
+    fn mapping_a_column_moves_it_from_another_field() {
+        let mut state = picked(BANK);
+        apply(
+            &mut state,
+            ImportAction::SetColumn(Field::Category, Some(1)),
+        );
+        assert_eq!(
+            (
+                state.columns.get(Field::Category),
+                state.columns.get(Field::Description)
+            ),
+            (Some(1), None)
+        );
+    }
 }
 
-#[test]
-fn skip_uses_the_description() {
-    let mut state = loaded();
-    state.apply(ImportAction::Skip).unwrap();
-    assert_eq!(
-        state.session.unwrap().account(0, Side::From),
-        Filled::Memo("STARBUCKS".into())
-    );
+mod loading_rows {
+    use super::*;
+
+    #[test]
+    fn load_rows_starts_a_session() {
+        let state = loaded();
+        assert_eq!(missing(&state), Some(4));
+    }
+
+    #[test]
+    fn missing_required_columns_are_shown_inline() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetColumn(Field::Amount, None));
+        apply(&mut state, ImportAction::LoadRows);
+        assert_eq!(
+            (state.mapping_error.is_some(), state.session.is_none()),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn a_file_without_rows_is_shown_inline() {
+        let mut state = picked("Date,Description,Amount\n");
+        apply(&mut state, ImportAction::LoadRows);
+        assert_eq!(
+            state.mapping_error.as_deref(),
+            Some("The file has no transactions")
+        );
+    }
+
+    #[test]
+    fn unreadable_rows_become_bad_rows() {
+        assert_eq!(bad_lines(&messy()), [3, 4]);
+    }
+
+    #[test]
+    fn default_account_typed_before_loading_still_applies() {
+        let mut state = ImportState::default();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        load(&mut state, BANK);
+        assert_eq!(missing(&state), Some(2));
+    }
+
+    #[test]
+    fn rows_loaded_is_false_before_load_rows() {
+        assert!(!picked(BANK).rows_loaded());
+    }
+
+    #[test]
+    fn changing_options_after_loading_reloads_the_rows() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SkipAll);
+        apply(&mut state, ImportAction::SetSkip("1".into()));
+        assert_eq!(
+            (memos(&state), missing(&state)),
+            (vec!["PAYROLL".to_owned()], Some(2))
+        );
+    }
+
+    #[test]
+    fn unmapping_a_required_column_after_loading_drops_the_rows() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SetColumn(Field::Date, None));
+        assert_eq!(
+            (state.session.is_none(), state.mapping_error.is_some()),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn changing_options_before_loading_does_not_load() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetSkip("1".into()));
+        assert!(state.session.is_none());
+    }
 }
 
-#[test]
-fn skip_all_answers_everything() {
-    let mut state = loaded();
-    state.apply(ImportAction::SkipAll).unwrap();
-    assert_eq!(missing(&state), Some(0));
+mod bad_rows {
+    use super::*;
+
+    fn editing_first_bad() -> ImportState {
+        let mut state = messy();
+        apply(&mut state, ImportAction::EditBadRow(0));
+        state
+    }
+
+    #[test]
+    fn editing_a_bad_row_loads_its_text() {
+        assert_eq!(
+            editing_first_bad()
+                .editing_bad
+                .map(|(i, form)| (i, form.date)),
+            Some((0, "soon".into()))
+        );
+    }
+
+    #[test]
+    fn a_fixed_row_joins_the_rows_in_file_order() {
+        let mut state = editing_first_bad();
+        apply(
+            &mut state,
+            ImportAction::BadRowField(RowField::Date, "11/4/2026".into()),
+        );
+        apply(&mut state, ImportAction::SaveBadRow);
+        assert_eq!(
+            (
+                memos(&state),
+                bad_lines(&state),
+                state.editing_bad.is_none()
+            ),
+            (vec!["STARBUCKS".into(), "LUNCH".into()], vec![4], true)
+        );
+    }
+
+    #[test]
+    fn a_still_bad_row_stays_in_edit_with_its_problems() {
+        let mut state = editing_first_bad();
+        apply(
+            &mut state,
+            ImportAction::BadRowField(RowField::Amount, "lots".into()),
+        );
+        let result = state.apply(ImportAction::SaveBadRow);
+        let problems = state.session.as_ref().map(|s| {
+            let bad = &s.bad_rows()[0];
+            (bad.has_problem(Field::Date), bad.has_problem(Field::Amount))
+        });
+        assert_eq!(
+            (result, state.editing_bad.is_some(), problems),
+            (
+                Err("Row 3: \"soon\" is not a date; \"lots\" is not an amount".into()),
+                true,
+                Some((true, true))
+            )
+        );
+    }
+
+    #[test]
+    fn removing_a_bad_row_drops_it() {
+        let mut state = messy();
+        apply(&mut state, ImportAction::RemoveBadRow(0));
+        assert_eq!(bad_lines(&state), [4]);
+    }
+
+    #[test]
+    fn removing_an_earlier_bad_row_keeps_editing_the_same_row() {
+        let mut state = messy();
+        apply(&mut state, ImportAction::EditBadRow(1));
+        apply(&mut state, ImportAction::RemoveBadRow(0));
+        assert_eq!(state.editing_bad.map(|(i, _)| i), Some(0));
+    }
+
+    #[test]
+    fn removing_the_bad_row_being_edited_stops_editing() {
+        let mut state = editing_first_bad();
+        apply(&mut state, ImportAction::RemoveBadRow(0));
+        assert_eq!(state.editing_bad, None);
+    }
+
+    #[test]
+    fn cancel_keeps_the_bad_row_as_it_was() {
+        let mut state = editing_first_bad();
+        apply(
+            &mut state,
+            ImportAction::BadRowField(RowField::Date, "11/4/2026".into()),
+        );
+        apply(&mut state, ImportAction::CancelBadRow);
+        assert_eq!(bad_lines(&state), [3, 4]);
+    }
+
+    #[test]
+    fn fixing_a_row_before_the_edited_row_keeps_editing_it() {
+        // Row 0 is STARBUCKS on line 2; the fixed line 3 lands after it.
+        let mut state = messy();
+        apply(&mut state, ImportAction::EditRow(0));
+        apply(&mut state, ImportAction::EditBadRow(0));
+        apply(
+            &mut state,
+            ImportAction::BadRowField(RowField::Date, "11/4/2026".into()),
+        );
+        apply(&mut state, ImportAction::SaveBadRow);
+        assert_eq!(state.editing_row.map(|(i, _)| i), Some(0));
+    }
+
+    #[test]
+    fn fixing_a_row_that_lands_before_the_edited_row_shifts_it() {
+        let mut state = ImportState::default();
+        load(
+            &mut state,
+            "Date,Description,Amount\nsoon,LUNCH,-1\n11/3/2026,STARBUCKS,-5\n",
+        );
+        apply(&mut state, ImportAction::EditRow(0));
+        apply(&mut state, ImportAction::EditBadRow(0));
+        apply(
+            &mut state,
+            ImportAction::BadRowField(RowField::Date, "11/2/2026".into()),
+        );
+        apply(&mut state, ImportAction::SaveBadRow);
+        assert_eq!(state.editing_row.map(|(i, _)| i), Some(1));
+    }
+
+    #[test]
+    fn the_page_says_how_many_rows_need_fixing() {
+        assert_eq!(
+            messy().bad_rows_note(),
+            Some("2 rows need fixing before importing".into())
+        );
+    }
+
+    #[test]
+    fn one_bad_row_needs_fixing() {
+        let mut state = messy();
+        apply(&mut state, ImportAction::RemoveBadRow(0));
+        assert_eq!(
+            state.bad_rows_note(),
+            Some("1 row needs fixing before importing".into())
+        );
+    }
+
+    #[test]
+    fn import_is_refused_while_bad_rows_remain() {
+        let mut state = messy();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        apply(&mut state, ImportAction::SkipAll);
+        assert_eq!(
+            state.import_request(&data()).map(|(_, d)| d),
+            Err("2 rows can't be imported".into())
+        );
+    }
 }
 
-#[test]
-fn import_request_posts_the_batch() {
-    let mut state = loaded();
-    state
-        .apply(ImportAction::SetDefault("Checking".into()))
-        .unwrap();
-    state.apply(ImportAction::SkipAll).unwrap();
-    let (request, duplicates) = state.import_request(&data()).unwrap();
-    let request = request.unwrap();
-    assert_eq!(
-        (request.method, request.path.as_str(), duplicates),
-        (Method::Post, "/api/transactions/import", 0)
-    );
+mod accounts {
+    use super::*;
+
+    #[test]
+    fn use_answer_fills_the_current_question_and_clears_the_box() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SetAnswer("Checking".into()));
+        apply(&mut state, ImportAction::UseAnswer);
+        let filled = state.session.as_ref().unwrap().account(0, Side::From);
+        assert_eq!(
+            (filled, state.answer.as_str()),
+            (Filled::Typed("Checking".into()), "")
+        );
+    }
+
+    #[test]
+    fn blank_answer_is_an_error() {
+        assert_eq!(
+            loaded().apply(ImportAction::UseAnswer),
+            Err("Account is required".into())
+        );
+    }
+
+    #[test]
+    fn skip_uses_the_description() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::Skip);
+        assert_eq!(
+            state.session.unwrap().account(0, Side::From),
+            Filled::Memo("STARBUCKS".into())
+        );
+    }
+
+    #[test]
+    fn skip_all_fills_one_side_of_rows_without_accounts() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SkipAll);
+        // From and To can't both be the description, so To is still asked.
+        assert_eq!(missing(&state), Some(2));
+    }
+
+    #[test]
+    fn skip_all_with_a_default_answers_everything() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        apply(&mut state, ImportAction::SkipAll);
+        assert_eq!(missing(&state), Some(0));
+    }
 }
 
-#[test]
-fn import_request_with_missing_accounts_is_refused() {
-    let mut state = loaded();
-    assert_eq!(
-        state.import_request(&data()).map(|(_, d)| d),
-        Err("4 rows still need an account".into())
-    );
-}
+mod importing {
+    use super::*;
 
-#[test]
-fn import_without_a_file_is_refused() {
-    assert_eq!(
-        ImportState::default()
-            .import_request(&data())
-            .map(|(_, d)| d),
-        Err("Choose a CSV file first".into())
-    );
-}
+    #[test]
+    fn import_request_posts_the_batch() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        apply(&mut state, ImportAction::SkipAll);
+        let (request, duplicates) = state.import_request(&data()).unwrap();
+        let request = request.unwrap();
+        assert_eq!(
+            (request.method, request.path.as_str(), duplicates),
+            (Method::Post, "/api/transactions/import", 0)
+        );
+    }
 
-#[test]
-fn imported_clears_the_file() {
-    let mut state = loaded();
-    state.apply(ImportAction::Imported).unwrap();
-    assert_eq!((state.session, state.file_name), (None, None));
+    #[test]
+    fn import_request_with_missing_accounts_is_refused() {
+        let mut state = loaded();
+        assert_eq!(
+            state.import_request(&data()).map(|(_, d)| d),
+            Err("4 rows still need an account".into())
+        );
+    }
+
+    #[test]
+    fn import_without_a_file_is_refused() {
+        assert_eq!(
+            ImportState::default()
+                .import_request(&data())
+                .map(|(_, d)| d),
+            Err("Choose a CSV file first".into())
+        );
+    }
+
+    #[test]
+    fn imported_clears_the_file() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::Imported);
+        assert_eq!(
+            (state.session, state.file_name, state.source),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn imported_keeps_the_default_account() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        apply(&mut state, ImportAction::Imported);
+        assert_eq!(state.default_account, "Checking");
+    }
 }
 
 mod editing_rows {
@@ -150,10 +570,8 @@ mod editing_rows {
 
     fn editing_first() -> ImportState {
         let mut state = loaded();
-        state
-            .apply(ImportAction::SetDefault("Checking".into()))
-            .unwrap();
-        state.apply(ImportAction::EditRow(0)).unwrap();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        apply(&mut state, ImportAction::EditRow(0));
         state
     }
 
@@ -169,10 +587,11 @@ mod editing_rows {
     #[test]
     fn saving_a_typed_account_fills_the_row() {
         let mut state = editing_first();
-        state
-            .apply(ImportAction::RowField(RowField::To, "Starbucks".into()))
-            .unwrap();
-        state.apply(ImportAction::SaveRow).unwrap();
+        apply(
+            &mut state,
+            ImportAction::RowField(RowField::To, "Starbucks".into()),
+        );
+        apply(&mut state, ImportAction::SaveRow);
         assert_eq!(
             (
                 state.editing_row.is_none(),
@@ -185,9 +604,10 @@ mod editing_rows {
     #[test]
     fn bad_date_is_an_error_and_editing_continues() {
         let mut state = editing_first();
-        state
-            .apply(ImportAction::RowField(RowField::Date, "soon".into()))
-            .unwrap();
+        apply(
+            &mut state,
+            ImportAction::RowField(RowField::Date, "soon".into()),
+        );
         assert_eq!(
             (
                 state.apply(ImportAction::SaveRow),
@@ -200,14 +620,12 @@ mod editing_rows {
     #[test]
     fn cancel_keeps_the_row() {
         let mut state = editing_first();
-        state
-            .apply(ImportAction::RowField(RowField::Memo, "Changed".into()))
-            .unwrap();
-        state.apply(ImportAction::CancelRow).unwrap();
-        assert_eq!(
-            state.session.map(|s| s.rows()[0].memo.clone()),
-            Some("STARBUCKS".into())
+        apply(
+            &mut state,
+            ImportAction::RowField(RowField::Memo, "Changed".into()),
         );
+        apply(&mut state, ImportAction::CancelRow);
+        assert_eq!(memos(&state)[0], "STARBUCKS");
     }
 }
 
@@ -227,7 +645,7 @@ mod renaming_rows {
             ImportAction::RenamePattern(pattern.into()),
             ImportAction::RenameDescription("Amazon".into()),
         ] {
-            state.apply(action).unwrap();
+            apply(&mut state, action);
         }
         state
     }
@@ -246,13 +664,8 @@ mod renaming_rows {
     fn renaming_changes_rows_and_closes_the_panel() {
         let mut state = typed("amazon.*");
         let message = state.rename_rows();
-        let memos: Vec<String> = state
-            .session
-            .as_ref()
-            .map(|s| s.rows().iter().map(|r| r.memo.clone()).collect())
-            .unwrap_or_default();
         assert_eq!(
-            (message, memos, state.renaming),
+            (message, memos(&state), state.renaming),
             (
                 Ok("Changed the description of 2 rows to \"Amazon\"".into()),
                 vec!["Amazon".into(), "Amazon".into(), "Coffee".into()],
@@ -268,5 +681,233 @@ mod renaming_rows {
             (state.rename_rows(), state.renaming.is_some()),
             (Err("No description matches the pattern".into()), true)
         );
+    }
+}
+
+mod drafts {
+    use super::*;
+
+    #[test]
+    fn storage_key_is_namespaced() {
+        assert_eq!(IMPORT_DRAFT_STORAGE_KEY, "txn-web.import-draft");
+    }
+
+    #[test]
+    fn no_file_means_no_draft() {
+        assert_eq!(ImportState::default().draft(), None);
+    }
+
+    #[test]
+    fn draft_before_loading_rows_has_no_session() {
+        let draft = picked(BANK).draft();
+        assert_eq!(
+            draft.map(|d| (d.file_name, d.session.is_none())),
+            Some(("bank.csv".into(), true))
+        );
+    }
+
+    #[test]
+    fn draft_keeps_the_options() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetSkip("1".into()));
+        assert_eq!(state.draft().map(|d| d.options.skip_rows), Some(1));
+    }
+
+    #[test]
+    fn restoring_a_draft_gives_the_same_session() {
+        let mut state = messy();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        apply(&mut state, ImportAction::Skip);
+        let json = state.draft().unwrap().to_json();
+        let (restored, _) = ImportState::restore(&json).unwrap();
+        assert_eq!(restored.session, state.session);
+    }
+
+    #[test]
+    fn restoring_a_draft_brings_back_the_default_account() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        let json = state.draft().unwrap().to_json();
+        let (restored, _) = ImportState::restore(&json).unwrap();
+        assert_eq!(restored.default_account, "Checking");
+    }
+
+    #[test]
+    fn restoring_a_draft_before_loading_shows_the_mapping() {
+        let mut state = picked(BANK);
+        apply(&mut state, ImportAction::SetHeader(false));
+        apply(&mut state, ImportAction::SetSkip("1".into()));
+        let json = state.draft().unwrap().to_json();
+        let (restored, _) = ImportState::restore(&json).unwrap();
+        assert_eq!(
+            (
+                restored.table.map(|t| t.records().len()),
+                restored.columns,
+                restored.skip_text
+            ),
+            (Some(2), state.columns, "1".to_owned())
+        );
+    }
+
+    #[test]
+    fn restoring_says_what_was_restored() {
+        let json = messy().draft().unwrap().to_json();
+        assert_eq!(
+            ImportState::restore(&json).map(|(_, message)| message),
+            Ok("Restored unfinished import of \"bank.csv\" (3 rows, 2 need fixing)".into())
+        );
+    }
+
+    #[test]
+    fn a_damaged_draft_is_an_error() {
+        assert!(ImportState::restore("{nope").is_err());
+    }
+
+    #[test]
+    fn a_damaged_draft_error_is_capitalised() {
+        let draft = ImportDraft::new(
+            "bank.csv",
+            BANK,
+            CsvOptions::default(),
+            ColumnMap::default(),
+            None,
+        );
+        let newer = draft.to_json().replace("\"version\":1", "\"version\":99");
+        assert_eq!(
+            ImportState::restore(&newer).map(|(_, m)| m),
+            Err("The unfinished import was saved by a newer version of the app (format 99)".into())
+        );
+    }
+
+    #[test]
+    fn storage_failure_warns_once() {
+        let mut state = loaded();
+        let first = state.storage_failed();
+        let second = state.storage_failed();
+        assert_eq!((first.is_some(), second), (true, None));
+    }
+
+    #[test]
+    fn storage_failure_warns_again_for_a_new_import() {
+        let mut state = loaded();
+        let _ = state.storage_failed();
+        apply(&mut state, ImportAction::Discard);
+        load(&mut state, BANK);
+        assert!(state.storage_failed().is_some());
+    }
+
+    #[test]
+    fn choosing_a_file_saves_the_draft() {
+        assert_eq!(
+            ImportAction::Loaded {
+                name: String::new(),
+                text: String::new()
+            }
+            .draft_change(),
+            DraftChange::Save
+        );
+    }
+
+    #[test]
+    fn fixing_a_row_saves_the_draft() {
+        assert_eq!(ImportAction::SaveBadRow.draft_change(), DraftChange::Save);
+    }
+
+    #[test]
+    fn typing_in_the_row_editor_does_not_save() {
+        assert_eq!(
+            ImportAction::RowField(RowField::Date, String::new()).draft_change(),
+            DraftChange::Keep
+        );
+    }
+
+    #[test]
+    fn importing_removes_the_draft() {
+        assert_eq!(ImportAction::Imported.draft_change(), DraftChange::Remove);
+    }
+
+    #[test]
+    fn discarding_removes_the_draft() {
+        assert_eq!(ImportAction::Discard.draft_change(), DraftChange::Remove);
+    }
+}
+
+mod closing {
+    use super::*;
+
+    #[test]
+    fn close_opens_the_choice() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::Close);
+        assert!(state.closing);
+    }
+
+    #[test]
+    fn cancel_keeps_the_import() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::Close);
+        apply(&mut state, ImportAction::CancelClose);
+        assert_eq!((state.closing, state.session.is_some()), (false, true));
+    }
+
+    #[test]
+    fn discard_resets_the_page() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::Close);
+        apply(&mut state, ImportAction::Discard);
+        assert_eq!(
+            (state.closing, state.file_name, state.table.is_none()),
+            (false, None, true)
+        );
+    }
+
+    #[test]
+    fn saved_copy_resets_the_page() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SavedCopy);
+        assert_eq!(state.source, None);
+    }
+
+    #[test]
+    fn copy_is_named_after_the_file() {
+        assert_eq!(copy_file_name("bank.csv"), "bank (unfinished).csv");
+    }
+
+    #[test]
+    fn copy_of_a_file_without_extension_gets_one() {
+        assert_eq!(copy_file_name("export"), "export (unfinished).csv");
+    }
+
+    #[test]
+    fn copy_of_a_hidden_file_keeps_its_name() {
+        assert_eq!(copy_file_name(".csv"), ".csv (unfinished).csv");
+    }
+
+    #[test]
+    fn copy_after_loading_rows_is_the_session_csv() {
+        let state = messy();
+        let copy = state.export_copy().unwrap();
+        assert_eq!(copy.text, state.session.unwrap().to_csv());
+    }
+
+    #[test]
+    fn copy_before_loading_rows_is_the_original_file() {
+        assert_eq!(
+            picked(BANK).export_copy().map(|c| c.text),
+            Some(BANK.into())
+        );
+    }
+
+    #[test]
+    fn copy_message_counts_rows_and_bad_rows() {
+        assert_eq!(
+            messy().export_copy().map(|c| c.message),
+            Some("Saved 3 rows of the unfinished import to \"bank (unfinished).csv\"".into())
+        );
+    }
+
+    #[test]
+    fn no_copy_without_a_file() {
+        assert_eq!(ImportState::default().export_copy(), None);
     }
 }

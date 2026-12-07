@@ -56,6 +56,16 @@ impl Theme {
             .find(|theme| Some(theme.value()) == value)
             .unwrap_or_default()
     }
+
+    /// Whether the dark palette shows, given whether the browser
+    /// `prefers_dark`.
+    pub const fn is_dark(self, prefers_dark: bool) -> bool {
+        match self {
+            Self::Light => false,
+            Self::Dark => true,
+            Self::System => prefers_dark,
+        }
+    }
 }
 
 /// CSS defining `--series-0` .. `--series-7` (the chart line colours) from
