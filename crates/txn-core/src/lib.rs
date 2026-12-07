@@ -57,8 +57,9 @@ pub use forms::{
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY, Transaction,
-    TransactionDraft, TransactionId, ValidationError, names_match, require_name,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY,
+    START_CATEGORY, Transaction, TransactionDraft, TransactionId, ValidationError, names_match,
+    require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use snapshot::{CategoryUsage, Snapshot, total};

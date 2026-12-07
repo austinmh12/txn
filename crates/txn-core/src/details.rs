@@ -128,6 +128,7 @@ pub struct Section {
     /// Which section this is.
     pub flow: Flow,
     /// Every category with at least one transaction of this flow, by name.
+    /// The built-in "Start" category is never listed.
     pub lines: Vec<CategoryLine>,
     /// Sum of all lines.
     pub total: Totals,
@@ -157,7 +158,11 @@ impl Section {
     fn build(flow: Flow, transactions: &[Transaction], month: Month, today: NaiveDate) -> Self {
         let mut lines: Vec<CategoryLine> = Vec::new();
         let mut total = Totals::default();
-        for txn in transactions.iter().filter(|t| Flow::of(t) == flow) {
+        // Starting balances are not income, spending or transfers.
+        let counted = transactions
+            .iter()
+            .filter(|t| !t.category.is_start() && Flow::of(t) == flow);
+        for txn in counted {
             let i = if let Some(i) = lines.iter().position(|l| l.category.id == txn.category.id) {
                 i
             } else {
@@ -439,6 +444,22 @@ mod tests {
         #[test]
         fn transfers_total_their_own_section() {
             assert_eq!(cents(november().transfers.total.month), 40_000);
+        }
+
+        #[test]
+        fn start_transactions_are_left_out_of_every_section() {
+            let opening = untracked(5, "Opening Balance");
+            let mut start = transaction(
+                20,
+                date(2026, 11, 1),
+                "x",
+                100_000,
+                &opening,
+                &account(1, "Checking"),
+            );
+            start.category = category(2, crate::model::START_CATEGORY);
+            let details = Details::build(&[start], Month::new(2026, 11).unwrap(), today());
+            assert!(details.sections().iter().all(|s| s.lines.is_empty()));
         }
 
         #[test]

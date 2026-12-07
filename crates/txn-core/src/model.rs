@@ -10,6 +10,12 @@ use crate::Money;
 /// Transactions and bills whose category is deleted are moved here.
 pub const OTHER_CATEGORY: &str = "Other";
 
+/// Name of the built-in category for starting balances, which cannot be
+/// edited or deleted.
+///
+/// Transactions in it count toward balances but are left off the Details page.
+pub const START_CATEGORY: &str = "Start";
+
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
@@ -51,8 +57,23 @@ pub struct Category {
     pub id: CategoryId,
     /// Display name, unique ignoring case.
     pub name: String,
-    /// `true` for the built-in [`OTHER_CATEGORY`], which cannot be edited or deleted.
+    /// `true` for the built-in [`OTHER_CATEGORY`] and [`START_CATEGORY`],
+    /// which cannot be edited or deleted.
     pub is_protected: bool,
+}
+
+impl Category {
+    /// Whether this is the built-in [`OTHER_CATEGORY`].
+    #[must_use]
+    pub fn is_other(&self) -> bool {
+        self.is_protected && self.name == OTHER_CATEGORY
+    }
+
+    /// Whether this is the built-in [`START_CATEGORY`] for starting balances.
+    #[must_use]
+    pub fn is_start(&self) -> bool {
+        self.is_protected && self.name == START_CATEGORY
+    }
 }
 
 /// A place money moves from or to: a bank account, card, loan or payee.
@@ -282,7 +303,7 @@ pub(crate) mod fixtures {
         Category {
             id: CategoryId(id),
             name: name.to_owned(),
-            is_protected: name == OTHER_CATEGORY,
+            is_protected: name == OTHER_CATEGORY || name == START_CATEGORY,
         }
     }
 
@@ -337,6 +358,38 @@ mod tests {
             category: "Subscription".into(),
             from_account: Some("Empower Checking".into()),
             to_account: None,
+        }
+    }
+
+    mod category_kind {
+        use super::super::fixtures::category;
+        use super::*;
+
+        #[test]
+        fn start_category_is_start() {
+            assert!(category(2, START_CATEGORY).is_start());
+        }
+
+        #[test]
+        fn other_category_is_not_start() {
+            assert!(!category(1, OTHER_CATEGORY).is_start());
+        }
+
+        #[test]
+        fn unprotected_category_named_start_is_not_start() {
+            let mut start = category(2, START_CATEGORY);
+            start.is_protected = false;
+            assert!(!start.is_start());
+        }
+
+        #[test]
+        fn other_category_is_other() {
+            assert!(category(1, OTHER_CATEGORY).is_other());
+        }
+
+        #[test]
+        fn start_category_is_not_other() {
+            assert!(!category(2, START_CATEGORY).is_other());
         }
     }
 

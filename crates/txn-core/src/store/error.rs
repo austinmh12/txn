@@ -22,8 +22,8 @@ pub enum StoreError {
         /// Conflicting name.
         name: String,
     },
-    /// Attempted to edit or delete the built-in "Other" category.
-    #[error("the \"Other\" category cannot be changed or deleted")]
+    /// Attempted to edit or delete a built-in category ("Other" or "Start").
+    #[error("the \"Other\" and \"Start\" categories cannot be changed or deleted")]
     ProtectedCategory,
     /// A migration failed to apply.
     #[error("database migration failed: {0}")]

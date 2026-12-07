@@ -447,7 +447,7 @@ mod bills {
         create_bill(&app, "Subscription").await;
         assert_eq!(
             category_names(&app).await,
-            [json!("Other"), json!("Subscription")]
+            [json!("Other"), json!("Start"), json!("Subscription")]
         );
     }
 
@@ -484,7 +484,10 @@ mod bills {
             Some(bill_body("Music")),
         )
         .await;
-        assert_eq!(category_names(&app).await, [json!("Music"), json!("Other")]);
+        assert_eq!(
+            category_names(&app).await,
+            [json!("Music"), json!("Other"), json!("Start")]
+        );
     }
 
     #[tokio::test]
@@ -608,7 +611,7 @@ mod transactions {
         create_transaction(&app, "Groceries").await;
         assert_eq!(
             category_names(&app).await,
-            [json!("Groceries"), json!("Other")]
+            [json!("Groceries"), json!("Other"), json!("Start")]
         );
     }
 
@@ -628,7 +631,7 @@ mod transactions {
         create_transaction(&app, "  groceries ").await;
         assert_eq!(
             category_names(&app).await,
-            [json!("Groceries"), json!("Other")]
+            [json!("Groceries"), json!("Other"), json!("Start")]
         );
     }
 
@@ -770,7 +773,7 @@ mod snapshot {
     }
 
     #[tokio::test]
-    async fn empty_database_has_only_other_category() {
+    async fn empty_database_has_only_built_in_categories() {
         let db = TestDb::new().await;
         let app = app(&db);
         let names: Vec<String> = snapshot(&app)
@@ -779,7 +782,7 @@ mod snapshot {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(names, ["Other"]);
+        assert_eq!(names, ["Other", "Start"]);
     }
 
     #[tokio::test]

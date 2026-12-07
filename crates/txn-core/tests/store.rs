@@ -9,8 +9,8 @@
 use chrono::NaiveDate;
 use txn_core::testing::TestDb;
 use txn_core::{
-    BillDraft, CategoryId, Money, OTHER_CATEGORY, Store, StoreError, TransactionDraft,
-    ValidationError,
+    BillDraft, CategoryId, Money, OTHER_CATEGORY, START_CATEGORY, Store, StoreError,
+    TransactionDraft, ValidationError,
 };
 
 fn date(d: u32) -> NaiveDate {
@@ -57,8 +57,18 @@ async fn category_names(store: &Store) -> Vec<String> {
 mod categories {
     use super::*;
 
+    async fn start_category(store: &Store) -> txn_core::Category {
+        store
+            .categories()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(txn_core::Category::is_start)
+            .unwrap()
+    }
+
     #[tokio::test]
-    async fn starts_with_protected_other() {
+    async fn starts_with_protected_other_and_start() {
         let db = TestDb::new().await;
         let store = db.store();
         let names: Vec<_> = store
@@ -68,7 +78,13 @@ mod categories {
             .into_iter()
             .map(|c| (c.name, c.is_protected))
             .collect();
-        assert_eq!(names, [(OTHER_CATEGORY.to_owned(), true)]);
+        assert_eq!(
+            names,
+            [
+                (OTHER_CATEGORY.to_owned(), true),
+                (START_CATEGORY.to_owned(), true)
+            ]
+        );
     }
 
     #[tokio::test]
@@ -76,6 +92,38 @@ mod categories {
         let db = TestDb::new().await;
         let other = db.store().other_category().await.unwrap();
         assert_eq!(other.name, OTHER_CATEGORY);
+    }
+
+    #[tokio::test]
+    async fn rename_rejects_start() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let start = start_category(&store).await;
+        let err = store
+            .rename_category(start.id, "Opening")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ProtectedCategory), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_start() {
+        let db = TestDb::new().await;
+        let store = db.store();
+        let start = start_category(&store).await;
+        let err = store.delete_category(start.id).await.unwrap_err();
+        assert!(matches!(err, StoreError::ProtectedCategory), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn start_matches_ignoring_case() {
+        let db = TestDb::new().await;
+        let saved = db
+            .store()
+            .create_transaction(&draft("start", "Opening Balance", "Checking"))
+            .await
+            .unwrap();
+        assert!(saved.category.is_start());
     }
 
     #[tokio::test]
@@ -92,7 +140,10 @@ mod categories {
             .into_iter()
             .map(|c| c.name)
             .collect();
-        assert_eq!(names, ["Automotive", "Groceries", "Other", "utilities"]);
+        assert_eq!(
+            names,
+            ["Automotive", "Groceries", "Other", "Start", "utilities"]
+        );
     }
 
     #[tokio::test]
@@ -304,7 +355,11 @@ mod transactions {
             (saved.category.name.as_str(), category_names(&store).await),
             (
                 "Car Insurance",
-                vec!["Car Insurance".to_owned(), OTHER_CATEGORY.to_owned()]
+                vec![
+                    "Car Insurance".to_owned(),
+                    OTHER_CATEGORY.to_owned(),
+                    START_CATEGORY.to_owned()
+                ]
             )
         );
     }
@@ -319,7 +374,7 @@ mod transactions {
             .unwrap();
         assert_eq!(
             (saved.category.id, category_names(&store).await.len()),
-            (id, 2)
+            (id, 3)
         );
     }
 
@@ -370,7 +425,10 @@ mod transactions {
                 store.accounts().await.unwrap().len(),
                 category_names(&store).await
             ),
-            (0, vec![OTHER_CATEGORY.to_owned()])
+            (
+                0,
+                vec![OTHER_CATEGORY.to_owned(), START_CATEGORY.to_owned()]
+            )
         );
     }
 
@@ -582,7 +640,7 @@ mod snapshot {
                 snap.bills.len(),
                 snap.transactions.len()
             ),
-            (2, 3, 1, 1)
+            (3, 3, 1, 1)
         );
     }
 }

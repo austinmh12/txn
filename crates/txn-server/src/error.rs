@@ -145,7 +145,7 @@ mod tests {
             let error = ApiError::from(StoreError::ProtectedCategory);
             assert_eq!(
                 body_of(error).await.1,
-                r#"{"error":"the \"Other\" category cannot be changed or deleted"}"#
+                r#"{"error":"the \"Other\" and \"Start\" categories cannot be changed or deleted"}"#
             );
         }
 

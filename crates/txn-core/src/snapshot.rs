@@ -36,7 +36,7 @@ impl Snapshot {
     /// The protected "Other" category, if loaded.
     #[must_use]
     pub fn other_category(&self) -> Option<&Category> {
-        self.categories.iter().find(|c| c.is_protected)
+        self.categories.iter().find(|c| c.is_other())
     }
 
     /// The category with `id`, or "Other" when `id` is `None` or unknown.
@@ -159,6 +159,14 @@ mod tests {
             snapshot().other_category().map(|c| c.id),
             Some(CategoryId(1))
         );
+    }
+
+    #[test]
+    fn other_category_skips_the_protected_start_category() {
+        let mut snap = snapshot();
+        snap.categories
+            .insert(0, category(3, crate::model::START_CATEGORY));
+        assert_eq!(snap.other_category().map(|c| c.id), Some(CategoryId(1)));
     }
 
     #[test]

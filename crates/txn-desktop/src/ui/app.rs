@@ -352,7 +352,10 @@ mod tests {
             let error = StoreError::ProtectedCategory;
             assert_eq!(
                 flatten::<u8>(Ok(Err(error))),
-                Err("the \"Other\" category cannot be changed or deleted".to_owned())
+                Err(
+                    "the \"Other\" and \"Start\" categories cannot be changed or deleted"
+                        .to_owned()
+                )
             );
         }
     }

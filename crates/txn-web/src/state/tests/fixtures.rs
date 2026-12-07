@@ -2,8 +2,8 @@
 
 use chrono::NaiveDate;
 use txn_core::{
-    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Snapshot,
-    Transaction, TransactionId,
+    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, START_CATEGORY,
+    Snapshot, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -14,7 +14,7 @@ pub fn category(id: i64, name: &str) -> Category {
     Category {
         id: CategoryId(id),
         name: name.to_owned(),
-        is_protected: name == OTHER_CATEGORY,
+        is_protected: name == OTHER_CATEGORY || name == START_CATEGORY,
     }
 }
 

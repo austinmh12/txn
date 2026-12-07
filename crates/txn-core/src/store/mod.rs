@@ -17,7 +17,7 @@ use crate::api::AccountUpdate;
 use crate::bulk::BulkEdit;
 use crate::import::ImportBatch;
 use crate::model::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Transaction,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY, Transaction,
     TransactionDraft, TransactionId, ValidationError, require_name,
 };
 use crate::snapshot::Snapshot;
@@ -92,8 +92,9 @@ impl Store {
     /// [`StoreError::Database`] on query failure or if migrations have not run.
     pub async fn other_category(&self) -> Result<Category> {
         let other = sqlx::query_as(
-            "SELECT id, name, is_protected FROM categories WHERE is_protected ORDER BY id LIMIT 1",
+            "SELECT id, name, is_protected FROM categories WHERE is_protected AND name = $1",
         )
+        .bind(OTHER_CATEGORY)
         .fetch_one(&self.pool)
         .await?;
         Ok(other)
@@ -118,7 +119,7 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`StoreError::ProtectedCategory`] for "Other", [`StoreError::NotFound`],
+    /// [`StoreError::ProtectedCategory`] for "Other" or "Start", [`StoreError::NotFound`],
     /// [`StoreError::Validation`] or [`StoreError::Duplicate`].
     pub async fn rename_category(&self, id: CategoryId, name: &str) -> Result<Category> {
         let name = require_name(name, "name")?;
@@ -139,7 +140,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`StoreError::ProtectedCategory`] for "Other" or [`StoreError::NotFound`].
+    /// [`StoreError::ProtectedCategory`] for "Other" or "Start", or
+    /// [`StoreError::NotFound`].
     pub async fn delete_category(&self, id: CategoryId) -> Result<u64> {
         self.ensure_editable_category(id).await?;
         let other = self.other_category().await?;
