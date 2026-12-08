@@ -15,6 +15,7 @@ use super::categories::CategoriesPage;
 use super::details::DetailsPage;
 use super::entry::EntryPage;
 use super::import::{ImportPage, load_draft};
+use super::lookahead::LookaheadPage;
 use super::settings::{
     SettingsPage, apply_palette, apply_theme, load_palette, load_start_page, load_theme,
     prefers_dark, store_palette, store_start_page, store_theme,
@@ -119,6 +120,7 @@ pub fn App() -> Html {
         Page::Summary => html! { <SummaryPage ctx={ctx} /> },
         Page::Details => html! { <DetailsPage ctx={ctx} /> },
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
+        Page::Lookahead => html! { <LookaheadPage ctx={ctx} /> },
         Page::Bills => html! { <BillsPage ctx={ctx} /> },
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },

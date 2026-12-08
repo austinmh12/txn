@@ -7,6 +7,7 @@ mod details;
 mod entry;
 mod form;
 mod import;
+mod lookahead;
 mod settings;
 mod summary;
 mod transactions;
@@ -55,6 +56,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         Page::Summary => summary::render(app, frame, body),
         Page::Details => details::render(app, frame, body),
         Page::Entry => entry::render(app, frame, body),
+        Page::Lookahead => lookahead::render(app, frame, body),
         Page::Bills => bills::render(app, frame, body),
         Page::Categories => categories::render(app, frame, body),
         Page::Accounts => accounts::render(app, frame, body),
@@ -76,7 +78,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     frame.render_widget(Paragraph::new(status_line), status);
 
-    let hints = format!("F1-F9/Alt+1-9 pages · {}", hints(app));
+    let hints = format!("F1-F10/Alt+1-0 pages · {}", hints(app));
     frame.render_widget(
         Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
         footer,
@@ -98,6 +100,10 @@ const DETAILS_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
     " · Tab month/year · ↑↓ scroll · q quit"
 );
+
+/// Footer hint of the Lookahead page.
+const LOOKAHEAD_HINT: &str =
+    "Type digits for days · Enter apply · Esc undo typing · ↑↓ PgUp/PgDn day · ←→ account · q quit";
 
 /// Context-sensitive key hints for the footer.
 fn hints(app: &App) -> &'static str {
@@ -131,6 +137,7 @@ fn hints(app: &App) -> &'static str {
                 "Tab/Shift-Tab field · Enter next · Ctrl+S save · Ctrl+L clear"
             }
         },
+        Page::Lookahead => LOOKAHEAD_HINT,
         Page::Bills if app.bills.editor.is_some() => FORM,
         Page::Bills => "↑↓ select · ←→ column · s sort · n new · e edit · d delete · q quit",
         Page::Categories if app.categories.prompt.is_some() => PROMPT,
@@ -564,7 +571,7 @@ mod tests {
 
         #[test]
         fn footer_shows_page_shortcuts() {
-            assert!(screen(&draw(&loaded())).contains("F1-F9/Alt+1-9"));
+            assert!(screen(&draw(&loaded())).contains("F1-F10/Alt+1-0"));
         }
 
         #[test]
@@ -789,7 +796,75 @@ mod tests {
 
         #[test]
         fn footer_shows_every_page_shortcut() {
-            assert!(screen(&draw(&on_page())).contains("F1-F9"));
+            assert!(screen(&draw(&on_page())).contains("F1-F10"));
+        }
+    }
+
+    mod lookahead {
+        use super::*;
+
+        fn on_page() -> App {
+            let mut app = loaded();
+            app.page = Page::Lookahead;
+            app
+        }
+
+        #[test]
+        fn tab_bar_names_the_page() {
+            assert!(lines(&draw(&loaded()))[0].contains("F4 Lookahead"));
+        }
+
+        #[test]
+        fn shows_the_days_input() {
+            assert!(screen(&draw(&on_page())).contains("Days: 14"));
+        }
+
+        #[test]
+        fn shows_tracked_account_columns() {
+            assert!(screen(&draw(&on_page())).contains("Ally Savings"));
+        }
+
+        #[test]
+        fn leaves_out_untracked_accounts() {
+            assert!(!screen(&draw(&on_page())).contains("Nat Grid"));
+        }
+
+        #[test]
+        fn has_no_total_column() {
+            assert!(!screen(&draw(&on_page())).contains("Total"));
+        }
+
+        #[test]
+        fn first_row_is_today() {
+            assert!(screen(&draw(&on_page())).contains("11/24/2026"));
+        }
+
+        #[test]
+        fn last_row_is_today_plus_days() {
+            assert!(screen(&draw(&on_page())).contains("12/8/2026"));
+        }
+
+        #[test]
+        fn shows_upcoming_balance() {
+            assert!(screen(&draw(&on_page())).contains("299.18"));
+        }
+
+        #[test]
+        fn negative_balance_is_red() {
+            assert_eq!(fg_at(&draw(&on_page()), "1,000.00"), Some(Color::Red));
+        }
+
+        #[test]
+        fn applied_days_change_the_rows() {
+            let mut app = on_page();
+            app.handle_key(key(KeyCode::Backspace));
+            app.handle_key(key(KeyCode::Enter));
+            assert!(!screen(&draw(&app)).contains("11/26/2026"));
+        }
+
+        #[test]
+        fn footer_explains_the_days_input() {
+            assert!(screen(&draw(&on_page())).contains("Enter apply"));
         }
     }
 
@@ -945,7 +1020,7 @@ mod tests {
 
         #[test]
         fn footer_shows_every_page_shortcut() {
-            assert!(screen(&draw(&on_page())).contains("F1-F9"));
+            assert!(screen(&draw(&on_page())).contains("F1-F10"));
         }
 
         const ONE_BAD: &str = "Date,Description,Amount
@@ -1326,7 +1401,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn tab_bar_names_the_page() {
-            assert!(lines(&draw(&loaded()))[0].contains("F9 Settings"));
+            assert!(lines(&draw(&loaded()))[0].contains("F10 Settings"));
         }
 
         #[test]

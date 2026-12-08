@@ -1,9 +1,13 @@
-//! Window-independent table models for the Accounts and Transactions pages.
+//! Window-independent table models for the Accounts, Lookahead and
+//! Transactions pages.
 //!
 //! The gpui table delegate only draws a [`Grid`]; everything about which
 //! columns and cells exist is decided (and unit tested) here.
 
-use txn_core::{BalanceSheet, Money, SortColumn, Tone, Transaction, TransactionView, format_date};
+use txn_core::lookahead::Lookahead;
+use txn_core::{
+    BalanceRow, BalanceSheet, Money, SortColumn, Tone, Transaction, TransactionView, format_date,
+};
 
 /// Horizontal alignment of a column's cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,31 +140,59 @@ fn money_column_width(name: &str) -> u16 {
     chars.saturating_mul(8).saturating_add(32).clamp(120, 320)
 }
 
-/// The Accounts page grid: Date, one column per account in the sheet, and Total.
-pub fn balance_grid(sheet: &BalanceSheet) -> Grid {
-    let money_column = |name: &str| GridColumn {
+/// A right-aligned balance column headed `name`.
+fn money_column(name: &str) -> GridColumn {
+    GridColumn {
         name: name.to_owned(),
         width: money_column_width(name),
         align: Align::Right,
-    };
-    let columns = std::iter::once(GridColumn {
+    }
+}
+
+/// The left-aligned Date column of the balance grids.
+fn date_column() -> GridColumn {
+    GridColumn {
         name: "Date".to_owned(),
         width: 110,
         align: Align::Left,
-    })
-    .chain(sheet.accounts.iter().map(|a| money_column(&a.name)))
-    .chain(std::iter::once(money_column("Total")))
-    .collect();
+    }
+}
+
+/// A balance-grid row: the date, then each balance coloured by its tone.
+fn balance_row(row: &BalanceRow, total: Option<Money>) -> GridRow {
+    GridRow {
+        id: 0,
+        cells: std::iter::once(GridCell::text(format_date(row.date)))
+            .chain(row.balances.iter().copied().map(GridCell::money))
+            .chain(total.map(GridCell::money))
+            .collect(),
+    }
+}
+
+/// The Accounts page grid: Date, one column per account in the sheet, and Total.
+pub fn balance_grid(sheet: &BalanceSheet) -> Grid {
+    let columns = std::iter::once(date_column())
+        .chain(sheet.accounts.iter().map(|a| money_column(&a.name)))
+        .chain(std::iter::once(money_column("Total")))
+        .collect();
     let rows = sheet
         .rows
         .iter()
-        .map(|row| GridRow {
-            id: 0,
-            cells: std::iter::once(GridCell::text(format_date(row.date)))
-                .chain(row.balances.iter().copied().map(GridCell::money))
-                .chain(std::iter::once(GridCell::money(row.total)))
-                .collect(),
-        })
+        .map(|row| balance_row(row, Some(row.total)))
+        .collect();
+    Grid { columns, rows }
+}
+
+/// The Lookahead page grid: Date and one column per tracked account (no
+/// Total), one row per day from today, oldest first.
+pub fn lookahead_grid(lookahead: &Lookahead) -> Grid {
+    let columns = std::iter::once(date_column())
+        .chain(lookahead.accounts.iter().map(|a| money_column(&a.name)))
+        .collect();
+    let rows = lookahead
+        .rows
+        .iter()
+        .map(|row| balance_row(row, None))
         .collect();
     Grid { columns, rows }
 }
@@ -332,6 +364,72 @@ mod tests {
         fn leaves_date_cells_uncoloured() {
             let grid = balance_grid(&sheet());
             assert_eq!(grid.rows[0].cells[0].tone, None);
+        }
+    }
+
+    mod lookahead_grid {
+        use super::*;
+
+        /// Checking gets $100 on 12/9 and pays the card $30 on 12/10;
+        /// the employer is untracked.
+        fn lookahead(days: u32) -> Lookahead {
+            let checking = account(1, "Checking", true);
+            let card = account(2, "Card", true);
+            let employer = account(3, "Employer", false);
+            let txns = vec![
+                txn(1, date(2026, 12, 9), 10_000, &employer, &checking),
+                txn(2, date(2026, 12, 10), 3_000, &checking, &card),
+            ];
+            Lookahead::build(&[checking, card, employer], &txns, date(2026, 12, 8), days)
+        }
+
+        #[test]
+        fn has_date_and_tracked_account_columns_without_total() {
+            assert_eq!(
+                names(&lookahead_grid(&lookahead(2))),
+                ["Date", "Checking", "Card"]
+            );
+        }
+
+        #[test]
+        fn has_one_row_per_day_from_today_oldest_first() {
+            let grid = lookahead_grid(&lookahead(2));
+            let dates: Vec<&str> = grid.rows.iter().map(|r| r.cells[0].text.as_str()).collect();
+            assert_eq!(dates, ["12/8/2026", "12/9/2026", "12/10/2026"]);
+        }
+
+        #[test]
+        fn shows_each_days_end_balances() {
+            let grid = lookahead_grid(&lookahead(2));
+            assert_eq!(texts(&grid.rows[0]), ["12/8/2026", "$0.00", "$0.00"]);
+            assert_eq!(texts(&grid.rows[1]), ["12/9/2026", "$100.00", "$0.00"]);
+            assert_eq!(texts(&grid.rows[2]), ["12/10/2026", "$70.00", "$30.00"]);
+        }
+
+        #[test]
+        fn colours_balances_by_tone() {
+            let grid = lookahead_grid(&lookahead(2));
+            assert_eq!(grid.rows[2].cells[1].tone, Some(Tone::Positive));
+            assert_eq!(grid.rows[0].cells[1].tone, Some(Tone::Zero));
+        }
+
+        #[test]
+        fn leaves_date_cells_uncoloured() {
+            let grid = lookahead_grid(&lookahead(2));
+            assert_eq!(grid.rows[0].cells[0].tone, None);
+        }
+
+        #[test]
+        fn right_aligns_balance_columns() {
+            let grid = lookahead_grid(&lookahead(2));
+            assert_eq!(grid.columns[0].align, Align::Left);
+            assert_eq!(grid.columns[1].align, Align::Right);
+        }
+
+        #[test]
+        fn rows_are_not_records() {
+            let grid = lookahead_grid(&lookahead(1));
+            assert!(grid.rows.iter().all(|r| r.id == 0));
         }
     }
 }

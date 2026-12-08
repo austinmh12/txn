@@ -39,9 +39,9 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
 | `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/` (theme, start page, colours). Lenient parser |
 | `dates.rs` | chrono ↔ jiff conversion (the gpui-component date picker uses `jiff`) |
 | `fixtures.rs` | Test builders |
-| `ui/app.rs` | `TxnApp` root view: tabs (`Page` enum, 9 pages), status bar, runs commands, reloads |
+| `ui/app.rs` | `TxnApp` root view: tabs (`Page` enum, 10 pages), status bar, runs commands, reloads |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-bill-7`) |
-| `ui/*_page.rs` | One view per page: summary, details, entry, transactions, bills, categories, accounts, import (largest), settings |
+| `ui/*_page.rs` | One view per page: summary, details, entry, lookahead (Days applies on Enter/blur; grid from `grid::lookahead_grid`), transactions, bills, categories, accounts, import (largest), settings |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs |
 | `ui/table.rs` | `DataTable` delegate that draws a `Grid` (sheet styling, sortable headers, Edit/Delete) |
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark |

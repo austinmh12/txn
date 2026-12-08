@@ -12,6 +12,7 @@
 //! - [`table`]: sorting and (regex) filtering of the transactions and bills tables.
 //! - [`accounts`]: Track/Untrack All and merging renamed accounts.
 //! - [`balances`]: running per-day account balances.
+//! - [`lookahead`]: tracked accounts' balances for today and the next N days.
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
 //! - [`details`]: income and debit per category by month, year and all time (Details page).
@@ -38,6 +39,7 @@ pub mod dates;
 pub mod details;
 pub mod forms;
 pub mod import;
+pub mod lookahead;
 pub mod matching;
 pub mod messages;
 pub mod model;

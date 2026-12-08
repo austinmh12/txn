@@ -8,6 +8,7 @@ pub mod categories;
 pub mod details;
 pub mod entry;
 pub mod import;
+pub mod lookahead;
 pub mod month_picker;
 pub mod settings;
 pub mod summary;

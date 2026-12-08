@@ -9,6 +9,7 @@ pub mod choice;
 pub mod details_page;
 pub mod entry_page;
 pub mod import_page;
+pub mod lookahead_page;
 pub mod month_picker;
 pub mod name_input;
 pub mod palette;

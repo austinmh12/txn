@@ -1,4 +1,4 @@
-//! The window's root view: tab navigation, the nine pages and the status bar.
+//! The window's root view: tab navigation, the ten pages and the status bar.
 //! It runs the pages' commands against the database and reloads afterwards.
 
 use std::path::PathBuf;
@@ -23,6 +23,7 @@ use crate::ui::categories_page::CategoriesPage;
 use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::import_page::ImportPage;
+use crate::ui::lookahead_page::LookaheadPage;
 use crate::ui::settings_page::SettingsPage;
 use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
@@ -38,6 +39,8 @@ pub enum Page {
     Details,
     /// New transaction form, balances, today's and upcoming transactions.
     Entry,
+    /// Tracked accounts' balances for today and the next few days.
+    Lookahead,
     /// Recurring bill templates.
     Bills,
     /// Category management.
@@ -54,10 +57,11 @@ pub enum Page {
 
 impl Page {
     /// Every page in tab order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
+        Self::Lookahead,
         Self::Bills,
         Self::Categories,
         Self::Accounts,
@@ -72,6 +76,7 @@ impl Page {
             Self::Summary => "Summary",
             Self::Details => "Details",
             Self::Entry => "Entry",
+            Self::Lookahead => "Lookahead",
             Self::Bills => "Bills",
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
@@ -87,6 +92,7 @@ impl Page {
             Self::Summary => "summary",
             Self::Details => "details",
             Self::Entry => "entry",
+            Self::Lookahead => "lookahead",
             Self::Bills => "bills",
             Self::Categories => "categories",
             Self::Accounts => "accounts",
@@ -131,6 +137,7 @@ pub struct TxnApp {
     summary: Entity<SummaryPage>,
     details: Entity<DetailsPage>,
     entry: Entity<EntryPage>,
+    lookahead: Entity<LookaheadPage>,
     bills: Entity<BillsPage>,
     categories: Entity<CategoriesPage>,
     accounts: Entity<AccountsPage>,
@@ -157,6 +164,7 @@ impl TxnApp {
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
         let details = cx.new(|cx| DetailsPage::new(window, cx));
         let entry = cx.new(|cx| EntryPage::new(window, cx));
+        let lookahead = cx.new(|cx| LookaheadPage::new(window, cx));
         let bills = cx.new(|cx| BillsPage::new(window, cx));
         let categories = cx.new(|cx| CategoriesPage::new(window, cx));
         let accounts = cx.new(|cx| AccountsPage::new(window, cx));
@@ -166,6 +174,7 @@ impl TxnApp {
         let subscriptions = vec![
             subscribe_page(&summary, window, cx),
             subscribe_page(&entry, window, cx),
+            subscribe_page(&lookahead, window, cx),
             subscribe_page(&bills, window, cx),
             subscribe_page(&categories, window, cx),
             subscribe_page(&accounts, window, cx),
@@ -180,6 +189,7 @@ impl TxnApp {
             summary,
             details,
             entry,
+            lookahead,
             bills,
             categories,
             accounts,
@@ -224,6 +234,8 @@ impl TxnApp {
         self.details
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.entry
+            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
+        self.lookahead
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.bills
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
@@ -299,6 +311,7 @@ impl TxnApp {
             Page::Summary => self.summary.clone().into_any_element(),
             Page::Details => self.details.clone().into_any_element(),
             Page::Entry => self.entry.clone().into_any_element(),
+            Page::Lookahead => self.lookahead.clone().into_any_element(),
             Page::Bills => self.bills.clone().into_any_element(),
             Page::Categories => self.categories.clone().into_any_element(),
             Page::Accounts => self.accounts.clone().into_any_element(),
@@ -385,6 +398,7 @@ mod tests {
                     "Summary",
                     "Details",
                     "Entry",
+                    "Lookahead",
                     "Bills",
                     "Categories",
                     "Accounts",
@@ -404,6 +418,7 @@ mod tests {
                     "summary",
                     "details",
                     "entry",
+                    "lookahead",
                     "bills",
                     "categories",
                     "accounts",
@@ -426,6 +441,18 @@ mod tests {
         #[test]
         fn from_key_ignores_case_and_spaces() {
             assert_eq!(Page::from_key(" Bills "), Some(Page::Bills));
+        }
+
+        #[test]
+        fn lookahead_sits_between_entry_and_bills() {
+            let at = |page| Page::ALL.iter().position(|p| *p == page);
+            assert_eq!(at(Page::Lookahead), at(Page::Entry).map(|i| i + 1));
+            assert_eq!(at(Page::Bills), at(Page::Lookahead).map(|i| i + 1));
+        }
+
+        #[test]
+        fn from_key_reads_lookahead() {
+            assert_eq!(Page::from_key("lookahead"), Some(Page::Lookahead));
         }
 
         #[test]

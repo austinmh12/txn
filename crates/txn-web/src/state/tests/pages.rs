@@ -9,6 +9,7 @@ fn navigation_order_matches_shared_layout() {
             "Summary",
             "Details",
             "Entry",
+            "Lookahead",
             "Bills",
             "Categories",
             "Accounts",
@@ -41,6 +42,7 @@ mod start_page {
                 "summary",
                 "details",
                 "entry",
+                "lookahead",
                 "bills",
                 "categories",
                 "accounts",
@@ -58,6 +60,26 @@ mod start_page {
             .map(|page| Page::from_key(Some(page.key())))
             .collect();
         assert_eq!(parsed, Page::ALL);
+    }
+
+    #[test]
+    fn lookahead_is_stored_as_lookahead() {
+        assert_eq!(Page::Lookahead.key(), "lookahead");
+    }
+
+    #[test]
+    fn from_key_reads_lookahead() {
+        assert_eq!(Page::from_key(Some("lookahead")), Page::Lookahead);
+    }
+
+    #[test]
+    fn from_key_still_reads_existing_values() {
+        let stored = ["summary", "entry", "bills", "settings"];
+        let parsed: Vec<Page> = stored.iter().map(|key| Page::from_key(Some(key))).collect();
+        assert_eq!(
+            parsed,
+            [Page::Summary, Page::Entry, Page::Bills, Page::Settings]
+        );
     }
 
     #[test]

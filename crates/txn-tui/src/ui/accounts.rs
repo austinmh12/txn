@@ -13,8 +13,10 @@ use txn_core::format_date;
 use crate::app::App;
 use crate::ui::{RenameKind, SELECTED, money_cell, panel, render_prompt, render_rename};
 
-const DATE_WIDTH: u16 = 10;
-const MONEY_WIDTH: u16 = 14;
+/// Width of the date column.
+pub(super) const DATE_WIDTH: u16 = 10;
+/// Width of each balance column.
+pub(super) const MONEY_WIDTH: u16 = 14;
 
 /// Draws the Accounts page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -147,7 +149,7 @@ fn render_top_line(app: &App, frame: &mut Frame, top_area: Rect) {
 }
 
 /// `name` cut to `width` characters, ending in "…" when shortened.
-fn truncate(name: &str, width: usize) -> Cow<'_, str> {
+pub(super) fn truncate(name: &str, width: usize) -> Cow<'_, str> {
     if name.chars().count() <= width {
         return Cow::Borrowed(name);
     }

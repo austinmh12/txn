@@ -133,7 +133,7 @@ mod tests {
         fn right_picks_the_next_page() {
             assert_eq!(
                 SettingsPage::default().handle_key(&key(KeyCode::Right), Page::Entry),
-                Reaction::SetStartPage(Page::Bills)
+                Reaction::SetStartPage(Page::Lookahead)
             );
         }
 

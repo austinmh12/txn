@@ -998,3 +998,19 @@ table.color-choice input[type="color"] {
   padding: 1px;
   cursor: pointer;
 }
+
+/* ---- lookahead ---------------------------------------------------------- */
+
+.lookahead label.days {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.lookahead label.days input {
+  width: 5em;
+}
+
+.lookahead label.days input.invalid {
+  outline: 2px solid var(--danger);
+}

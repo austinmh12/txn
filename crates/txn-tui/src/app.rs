@@ -14,6 +14,7 @@ use crate::pages::bills::BillsPage;
 use crate::pages::categories::CategoriesPage;
 use crate::pages::details::DetailsPage;
 use crate::pages::import::ImportPage;
+use crate::pages::lookahead::LookaheadPage;
 use crate::pages::settings::SettingsPage;
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
@@ -30,6 +31,8 @@ pub enum Page {
     Details,
     /// New transaction form, balances and today's/upcoming transactions.
     Entry,
+    /// Tracked accounts' end-of-day balances for today and the days ahead.
+    Lookahead,
     /// Recurring bill templates.
     Bills,
     /// Category list.
@@ -46,10 +49,11 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
+        Self::Lookahead,
         Self::Bills,
         Self::Categories,
         Self::Accounts,
@@ -64,6 +68,7 @@ impl Page {
             Self::Summary => "Summary",
             Self::Details => "Details",
             Self::Entry => "Entry",
+            Self::Lookahead => "Lookahead",
             Self::Bills => "Bills",
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
@@ -84,6 +89,7 @@ impl Page {
             Self::Summary => "summary",
             Self::Details => "details",
             Self::Entry => "entry",
+            Self::Lookahead => "lookahead",
             Self::Bills => "bills",
             Self::Categories => "categories",
             Self::Accounts => "accounts",
@@ -158,6 +164,8 @@ pub struct App {
     pub entry: EntryEditor,
     /// Tracked-account balances at the end of today, for the Entry page.
     pub balances: BalanceSheet,
+    /// Lookahead page.
+    pub lookahead: LookaheadPage,
     /// Bills page.
     pub bills: BillsPage,
     /// Categories page.
@@ -192,6 +200,7 @@ impl App {
             details: DetailsPage::new(today),
             entry: EntryEditor::new(today),
             balances: Snapshot::default().balances_on(today),
+            lookahead: LookaheadPage::default(),
             bills: BillsPage::default(),
             categories: CategoriesPage::default(),
             accounts: AccountsPage::default(),
@@ -241,7 +250,7 @@ impl App {
 
     /// Handles a key press and returns a command for the event loop, if any.
     ///
-    /// Ctrl+C always quits; F1–F9 / Alt+1–9 switch pages; Ctrl+L clears the
+    /// Ctrl+C always quits; F1–F10 / Alt+1–9, Alt+0 switch pages; Ctrl+L clears the
     /// Entry page form; `q` quits when the key is not used by the page
     /// (e.g. not typing in a field).
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
@@ -270,6 +279,10 @@ impl App {
                 Reaction::Cancel => Reaction::Handled,
                 other => other,
             },
+            Page::Lookahead => {
+                let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
+                self.lookahead.handle_key(&key, columns)
+            }
             Page::Bills => self.bills.handle_key(&key, &self.data),
             Page::Categories => self.categories.handle_key(&key, &self.data),
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
@@ -377,13 +390,15 @@ fn is_clear_key(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l')
 }
 
-/// The page selected by F1–F9 or Alt+1–9.
+/// The page selected by F1–F10, or Alt+1–9 and Alt+0 (the tenth page, as
+/// on a keyboard's number row).
 fn page_shortcut(key: &KeyEvent) -> Option<Page> {
     let index = match key.code {
         KeyCode::F(n) => usize::from(n).checked_sub(1)?,
-        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
-            usize::try_from(c.to_digit(10)?.checked_sub(1)?).ok()?
-        }
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => match c.to_digit(10)? {
+            0 => 9,
+            digit => usize::try_from(digit - 1).ok()?,
+        },
         _ => return None,
     };
     Page::ALL.get(index).copied()
@@ -442,37 +457,51 @@ mod tests {
         }
 
         #[test]
-        fn f4_opens_bills() {
+        fn f4_opens_lookahead() {
             let mut app = loaded();
             app.handle_key(key(KeyCode::F(4)));
+            assert_eq!(app.page, Page::Lookahead);
+        }
+
+        #[test]
+        fn alt_4_opens_lookahead() {
+            let mut app = loaded();
+            app.handle_key(alt('4'));
+            assert_eq!(app.page, Page::Lookahead);
+        }
+
+        #[test]
+        fn f5_opens_bills() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(5)));
             assert_eq!(app.page, Page::Bills);
         }
 
         #[test]
-        fn alt_7_opens_transactions() {
+        fn alt_8_opens_transactions() {
             let mut app = loaded();
-            app.handle_key(alt('7'));
+            app.handle_key(alt('8'));
             assert_eq!(app.page, Page::Transactions);
         }
 
         #[test]
-        fn f8_opens_import() {
+        fn f9_opens_import() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(8)));
+            app.handle_key(key(KeyCode::F(9)));
             assert_eq!(app.page, Page::Import);
         }
 
         #[test]
-        fn f9_opens_settings() {
+        fn f10_opens_settings() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(9)));
+            app.handle_key(key(KeyCode::F(10)));
             assert_eq!(app.page, Page::Settings);
         }
 
         #[test]
-        fn alt_9_opens_settings() {
+        fn alt_0_opens_settings() {
             let mut app = loaded();
-            app.handle_key(alt('9'));
+            app.handle_key(alt('0'));
             assert_eq!(app.page, Page::Settings);
         }
 
@@ -482,9 +511,18 @@ mod tests {
         }
 
         #[test]
-        fn f10_does_nothing() {
+        fn lookahead_comes_between_entry_and_bills() {
+            let at = Page::Lookahead.index();
+            assert_eq!(
+                (Page::ALL[at - 1], Page::ALL[at + 1]),
+                (Page::Entry, Page::Bills)
+            );
+        }
+
+        #[test]
+        fn f11_does_nothing() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(10)));
+            app.handle_key(key(KeyCode::F(11)));
             assert_eq!(app.page, Page::Entry);
         }
 
@@ -571,6 +609,21 @@ mod tests {
         #[test]
         fn keys_parse_case_insensitively() {
             assert_eq!(Page::from_key("ENTRY"), Some(Page::Entry));
+        }
+
+        #[test]
+        fn lookahead_key_is_lookahead() {
+            assert_eq!(Page::Lookahead.key(), "lookahead");
+        }
+
+        #[test]
+        fn lookahead_key_parses_back() {
+            assert_eq!(Page::from_key("lookahead"), Some(Page::Lookahead));
+        }
+
+        #[test]
+        fn cycling_forward_from_entry_reaches_lookahead() {
+            assert_eq!(Page::Entry.cycled(true), Page::Lookahead);
         }
 
         #[test]

@@ -119,6 +119,18 @@ pub mod tests {
         }
 
         #[test]
+        fn reads_lookahead_start_page() {
+            assert_eq!(
+                Settings::parse(
+                    "start_page = \"lookahead\"
+"
+                )
+                .start_page,
+                Page::Lookahead
+            );
+        }
+
+        #[test]
         fn reads_bare_value_case_insensitively() {
             assert_eq!(
                 Settings::parse("start_page=Transactions").start_page,
@@ -164,6 +176,18 @@ pub mod tests {
                 let settings = Settings { start_page };
                 assert_eq!(Settings::parse(&settings.render()), settings);
             }
+        }
+
+        #[test]
+        fn writes_lookahead_key() {
+            let settings = Settings {
+                start_page: Page::Lookahead,
+            };
+            assert_eq!(
+                settings.render(),
+                "start_page = \"lookahead\"
+"
+            );
         }
 
         #[test]

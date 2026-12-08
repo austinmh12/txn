@@ -17,7 +17,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
 
 - **`src/state/`**: all page logic and request building, with **no browser APIs**, so it
   runs in ordinary host tests. Each page has a state module (`entry`, `bills`,
-  `categories`, `accounts`, `transactions`, `import`, `summary`, `details`, `settings`,
+  `categories`, `accounts`, `transactions`, `import`, `summary`, `details`, `lookahead`, `settings`,
   plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`, `format`,
   `error`).
 - **`src/state/api.rs`**: `ApiRequest { method, path, body }` builders, one per route, as

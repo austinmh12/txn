@@ -28,6 +28,7 @@ of the other modules. Check with
 | `table` | Sorting and regex/text filtering for the transactions and bills tables (`TransactionView`, `BillView`, `TextSearch`) |
 | `accounts` | Track/Untrack all (`TrackAll`), merging an account into another (`AccountMerge`), regex bulk rename (`RenameAccounts`) |
 | `balances` | Per-day running balances (`BalanceSheet`) for the Accounts page |
+| `lookahead` | Lookahead page: `Lookahead::build(accounts, txns, today, days)`, tracked accounts × days from today through today + days; `parse_days`, `DEFAULT_DAYS` (14), `MAX_DAYS` (365) |
 | `summary` | `Month`, start and end balances per tracked account (`MonthSummary`), month picker helpers |
 | `chart` | Summary chart: which accounts are plotted (max `MAX_SERIES` = 8), stable colour slots, y axis and labels |
 | `details` | Details page: money moved per category split into Income, Debit and Transfers for a month, year to date, all time and Jan–Dec |

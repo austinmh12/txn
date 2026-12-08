@@ -258,6 +258,29 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn reads_lookahead_key() {
+            assert_eq!(
+                Settings::parse("start_page = \"lookahead\"").start_page,
+                Page::Lookahead
+            );
+        }
+
+        #[test]
+        fn writes_lookahead_key() {
+            let settings = Settings {
+                start_page: Page::Lookahead,
+                ..Settings::default()
+            };
+            assert!(settings.render().contains("start_page = \"lookahead\"\n"));
+        }
+
+        #[test]
+        fn existing_files_still_load() {
+            let text = "theme = \"dark\"\nstart_page = \"bills\"\n";
+            assert_eq!(Settings::parse(text).start_page, Page::Bills);
+        }
+
+        #[test]
         fn unknown_page_falls_back_to_summary() {
             assert_eq!(
                 Settings::parse("start_page = \"Nowhere\"").start_page,

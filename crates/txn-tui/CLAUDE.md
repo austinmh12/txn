@@ -24,10 +24,10 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
 | File | Purpose |
 |---|---|
 | `main.rs` | Loads `.env`, connects, loads settings and the import draft, runs the event loop |
-| `app.rs` | `App` (all page states + `Snapshot` + status + pending `Confirm`), the `Page` enum (Summary, Details, Entry, Bills, Categories, Accounts, Transactions, Import, Settings), global key routing, `complete` |
+| `app.rs` | `App` (all page states + `Snapshot` + status + pending `Confirm`), the `Page` enum (Summary, Details, Entry, Lookahead, Bills, Categories, Accounts, Transactions, Import, Settings), global key routing, `complete` |
 | `command.rs` | `Command` (Reload, Create/Update/Delete…, Merge/Rename accounts, ResetAll, Quit), `execute`, `Outcome`, `Completion`. Status text comes from `txn_core::messages` |
 | `reaction.rs` | `Reaction` and `Confirm` |
-| `pages/` | Per-page state and key handling: `summary`, `details`, `bills`, `categories`, `accounts`, `transactions`, `import` (the largest), `settings`, plus `month_picker` and `rename` (the regex description rename dialog shared by Transactions and Import). `pages/mod.rs` has `ListFilter` (`/` filter) and `move_selection` |
+| `pages/` | Per-page state and key handling: `summary`, `details`, `lookahead` (Days input, always active for digits), `bills`, `categories`, `accounts`, `transactions`, `import` (the largest), `settings`, plus `month_picker` and `rename` (the regex description rename dialog shared by Transactions and Import). `pages/mod.rs` has `ListFilter` (`/` filter) and `move_selection` |
 | `editor.rs` | `EntryEditor` (Entry page and Transactions edit dialog) and `BillEditor`, which wrap `txn_core::EntryForm`/`BillForm` behind the `FormEditor` trait |
 | `fields.rs` | Name autocomplete for category and account fields |
 | `text.rs` | Text and date input editing (cursor stays at the end; Backspace; Ctrl+U clears) |
@@ -40,7 +40,7 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
 ## Conventions
 
 - Key bindings are listed in the README's Behaviour notes (e.g. `/` filter, `R` rename,
-  Ctrl+B apply to matching, Ctrl+L clear, F9/Alt+9 Settings). Keep the README in step
+  Ctrl+B apply to matching, Ctrl+L clear, F1–F10 / Alt+1–9, Alt+0 pages). Keep the README in step
   when you add one.
 - Typing a printable character into a focused text field must win over single-letter
   shortcuts. Use `text::is_plain` and check whether a field is being edited before you

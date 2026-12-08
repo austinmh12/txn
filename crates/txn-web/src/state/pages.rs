@@ -15,6 +15,8 @@ pub enum Page {
     Details,
     /// New-transaction form with balances and today's/upcoming transactions.
     Entry,
+    /// Tracked accounts' end-of-day balances for today and the days ahead.
+    Lookahead,
     /// Recurring bill templates.
     Bills,
     /// Category management.
@@ -31,10 +33,11 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Summary,
         Self::Details,
         Self::Entry,
+        Self::Lookahead,
         Self::Bills,
         Self::Categories,
         Self::Accounts,
@@ -49,6 +52,7 @@ impl Page {
             Self::Summary => "Summary",
             Self::Details => "Details",
             Self::Entry => "Entry",
+            Self::Lookahead => "Lookahead",
             Self::Bills => "Bills",
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
@@ -66,6 +70,7 @@ impl Page {
             Self::Summary => "summary",
             Self::Details => "details",
             Self::Entry => "entry",
+            Self::Lookahead => "lookahead",
             Self::Bills => "bills",
             Self::Categories => "categories",
             Self::Accounts => "accounts",
