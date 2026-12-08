@@ -1,0 +1,55 @@
+# txn-tui
+
+Terminal interface built with ratatui 0.30 and crossterm. It talks to Postgres directly
+through `txn_core::Store` (feature `db`).
+
+## Architecture: pure key handling, commands executed outside
+
+```
+main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Option<Command>
+               → command::execute(&store, &command).await -> Result<Completion, StoreError>
+               → app.complete(&command, result)   (sets status, reloads the Snapshot, …)
+```
+
+- **State never touches the store.** Pages handle keys and return a `Reaction`
+  (`reaction.rs`): `Ignored`, `Handled`, `Run(Command)`, `Confirm{message, command}`,
+  `Error`, `Notice`, `Cancel` or `SetStartPage`. `App` turns a `Reaction` into a `Command`
+  or a y/N confirmation.
+- **Rendering never changes state.** Everything under `ui/` takes `&App`.
+- That split lets almost every behaviour be unit tested by sending `KeyEvent`s to `App`
+  or to a page and checking the state or the returned `Command`.
+
+## Files (`src/`)
+
+| File | Purpose |
+|---|---|
+| `main.rs` | Loads `.env`, connects, loads settings and the import draft, runs the event loop |
+| `app.rs` | `App` (all page states + `Snapshot` + status + pending `Confirm`), the `Page` enum (Summary, Details, Entry, Bills, Categories, Accounts, Transactions, Import, Settings), global key routing, `complete` |
+| `command.rs` | `Command` (Reload, Create/Update/Delete…, Merge/Rename accounts, ResetAll, Quit), `execute`, `Outcome`, `Completion`. Status text comes from `txn_core::messages` |
+| `reaction.rs` | `Reaction` and `Confirm` |
+| `pages/` | Per-page state and key handling: `summary`, `details`, `bills`, `categories`, `accounts`, `transactions`, `import` (the largest), `settings`, plus `month_picker` and `rename` (the regex description rename dialog shared by Transactions and Import). `pages/mod.rs` has `ListFilter` (`/` filter) and `move_selection` |
+| `editor.rs` | `EntryEditor` (Entry page and Transactions edit dialog) and `BillEditor`, which wrap `txn_core::EntryForm`/`BillForm` behind the `FormEditor` trait |
+| `fields.rs` | Name autocomplete for category and account fields |
+| `text.rs` | Text and date input editing (cursor stays at the end; Backspace; Ctrl+U clears) |
+| `prompt.rs` | One-line name prompt (add or rename a category, rename an account) |
+| `settings.rs` | `settings.toml` (start page) in `<config dir>/txn-tui/`. Lenient `key = "value"` parser |
+| `draft.rs` | Import draft persistence: `<config dir>/txn-tui/import-draft.json`; an unreadable file is moved to `.bad` |
+| `ui/` | ratatui drawing, one file per page plus `form.rs` (transaction and bill forms). `ui/mod.rs` has the shared layout, tabs, status line and dialogs |
+| `test_support.rs` | Unit-test fixtures: `key`/`ch`/`ctrl`/`alt` key events, `today`, sample `data()` snapshot |
+
+## Conventions
+
+- Key bindings are listed in the README's Behaviour notes (e.g. `/` filter, `R` rename,
+  Ctrl+B apply to matching, Ctrl+L clear, F9/Alt+9 Settings). Keep the README in step
+  when you add one.
+- Typing a printable character into a focused text field must win over single-letter
+  shortcuts. Use `text::is_plain` and check whether a field is being edited before you
+  treat a letter as a command.
+- Destructive actions go through `Reaction::Confirm`. Delete-all needs `DELETE` typed out.
+- Theme and colours are desktop and web only. The TUI settings page has only the start
+  page and Delete all data.
+
+## Tests
+
+`cargo test -p txn-tui` (also part of the root `cargo test`). These are unit tests only,
+with no database. File-based tests (settings, drafts) use `tempfile`.
