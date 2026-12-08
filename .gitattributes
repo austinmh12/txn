@@ -1,0 +1,4 @@
+# sqlx checksums migration files byte-for-byte, so line endings must never be
+# converted on checkout (core.autocrlf would otherwise turn them into CRLF and
+# break already-applied migrations).
+*.sql text eol=lf
