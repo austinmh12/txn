@@ -1,14 +1,21 @@
 //! The window's root view: tab navigation, the ten pages and the status bar.
 //! It runs the pages' commands against the database and reloads afterwards.
+//!
+//! It also syncs: the Sync button at the right of the tab bar reloads
+//! everything straight away, and a timer reloads every few minutes (the
+//! "Sync every" setting) so changes saved by the terminal or web app show up.
+//! Pages keep their in-progress state across a reload; only their data is
+//! replaced. The bookkeeping lives in [`crate::sync_state`].
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::component::button::Button;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
-    Render, Styled as _, Subscription, Window, div,
+    Render, Styled as _, Subscription, Task, Window, div,
 };
 use txn_core::{Snapshot, StoreError};
 
@@ -16,15 +23,17 @@ use crate::backend::Backend;
 use crate::command::Command;
 use crate::import_draft::DraftStore;
 use crate::settings::Settings;
+use crate::sync_state::{Reason, Report, SyncState, Ticket};
 use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
 use crate::ui::bills_page::BillsPage;
 use crate::ui::categories_page::CategoriesPage;
+use crate::ui::countdown::repeat_every;
 use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
-use crate::ui::settings_page::SettingsPage;
+use crate::ui::settings_page::{SettingsPage, SyncIntervalChanged};
 use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
 use crate::ui::transactions_page::TransactionsPage;
@@ -144,6 +153,10 @@ pub struct TxnApp {
     transactions: Entity<TransactionsPage>,
     import: Entity<ImportPage>,
     settings: Entity<SettingsPage>,
+    /// Sync interval, whether a Sync is loading, and reload ordering.
+    sync: SyncState,
+    /// The automatic sync timer; replacing it restarts the countdown.
+    auto_sync: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -160,6 +173,7 @@ impl TxnApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let start_page = settings.start_page;
+        let sync = SyncState::new(settings.sync_minutes);
         let settings = cx.new(|cx| SettingsPage::new(settings, settings_path, window, cx));
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
         let details = cx.new(|cx| DetailsPage::new(window, cx));
@@ -181,6 +195,14 @@ impl TxnApp {
             subscribe_page(&transactions, window, cx),
             subscribe_page(&import, window, cx),
             subscribe_page(&settings, window, cx),
+            cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event: &SyncIntervalChanged, window, cx| {
+                    this.sync.set_minutes(event.0);
+                    this.restart_auto_sync(window, cx);
+                },
+            ),
         ];
         let mut this = Self {
             backend,
@@ -196,36 +218,76 @@ impl TxnApp {
             transactions,
             import,
             settings,
+            sync,
+            auto_sync: Task::ready(()),
             _subscriptions: subscriptions,
         };
         // Shown instead of "Connected" once data loads.
         if let Some(event) = restored {
             this.on_page_event(&event, window, cx);
         }
-        this.reload(window, cx);
+        this.reload(Reason::Startup, window, cx);
+        this.restart_auto_sync(window, cx);
         this
     }
 
-    /// Loads fresh data in the background and hands it to every page.
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Syncs now, unless a Sync is already loading (the Sync button).
+    pub fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(Reason::Manual, window, cx);
+    }
+
+    /// Starts the countdown to the next automatic sync afresh.
+    fn restart_auto_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_sync = repeat_every(self.sync.interval(), window, cx, |this, window, cx| {
+            this.reload(Reason::Auto, window, cx);
+        });
+    }
+
+    /// Loads fresh data in the background and hands it to every page. A
+    /// Sync is skipped while another Sync is still loading.
+    fn reload(&mut self, reason: Reason, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ticket) = self.sync.begin(reason) else {
+            return;
+        };
         let load = self.backend.load();
         cx.spawn_in(window, async move |this, cx| {
             let result = flatten(load.await);
             // The update only fails if the window has closed; nothing to do then.
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(data) => {
-                    if matches!(this.status, Status::Info(_)) {
-                        this.status = Status::Success("Connected".to_owned());
-                    }
-                    this.set_data(Rc::new(data), window, cx);
-                }
-                Err(message) => {
-                    this.status = Status::Error(format!("Could not load data: {message}"));
-                    cx.notify();
-                }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.reloaded(ticket, result, window, cx);
             });
         })
         .detach();
+        // Shows the Sync button as busy.
+        cx.notify();
+    }
+
+    /// Shows a finished reload: its data (unless newer data is already
+    /// shown), its status message, and restarts the sync countdown.
+    fn reloaded(
+        &mut self,
+        ticket: Ticket,
+        result: Result<Snapshot, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let finished = self.sync.finish(ticket, result);
+        match finished.report {
+            Report::Keep => {
+                if finished.data.is_some() && matches!(self.status, Status::Info(_)) {
+                    self.status = Status::Success("Connected".to_owned());
+                }
+            }
+            Report::Success(message) => self.status = Status::Success(message),
+            Report::Error(message) => self.status = Status::Error(message),
+        }
+        if finished.restart_countdown {
+            self.restart_auto_sync(window, cx);
+        }
+        if let Some(data) = finished.data {
+            self.set_data(Rc::new(data), window, cx);
+        }
+        cx.notify();
     }
 
     fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
@@ -279,7 +341,7 @@ impl TxnApp {
                     }
                     Err(message) => this.status = Status::Error(message),
                 }
-                this.reload(window, cx);
+                this.reload(Reason::Command, window, cx);
                 cx.notify();
             });
         })
@@ -319,6 +381,20 @@ impl TxnApp {
             Page::Import => self.import.clone().into_any_element(),
             Page::Settings => self.settings.clone().into_any_element(),
         }
+    }
+
+    /// The Sync button, busy while a Sync is loading.
+    fn render_sync_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        let syncing = self.sync.is_syncing();
+        h_flex().h_full().px_2().child(
+            Button::new("sync")
+                .label(if syncing { "Syncing…" } else { "Sync" })
+                .small()
+                .outline()
+                .disabled(syncing)
+                .tooltip("Reload everything from the database")
+                .on_click(cx.listener(|this, _, window, cx| this.sync_now(window, cx))),
+        )
     }
 
     fn render_status(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -375,7 +451,8 @@ impl Render for TxnApp {
                             this.page = page;
                             cx.notify();
                         }
-                    })),
+                    }))
+                    .suffix(self.render_sync_button(cx)),
             )
             .child(div().flex_1().min_h_0().child(self.active_page()))
             .child(self.render_status(cx))

@@ -9,6 +9,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use txn_core::sync;
+
 use crate::app::Page;
 
 /// Directory (inside the OS config dir) holding the settings file.
@@ -17,12 +19,26 @@ pub const APP_DIR: &str = "txn-tui";
 const FILE_NAME: &str = "settings.toml";
 /// Key of the startup tab setting.
 const START_PAGE_KEY: &str = "start_page";
+/// Key of the minutes between automatic syncs.
+const SYNC_MINUTES_KEY: &str = "sync_minutes";
 
 /// Everything stored in the settings file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// The page shown on launch.
     pub start_page: Page,
+    /// Minutes between automatic syncs with the database
+    /// ([`sync::MIN_MINUTES`]..=[`sync::MAX_MINUTES`]).
+    pub sync_minutes: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            start_page: Page::default(),
+            sync_minutes: sync::DEFAULT_MINUTES,
+        }
+    }
 }
 
 impl Settings {
@@ -30,6 +46,7 @@ impl Settings {
     /// or unrecognised.
     pub fn parse(text: &str) -> Self {
         let mut settings = Self::default();
+        let mut sync_minutes = None;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -39,18 +56,27 @@ impl Settings {
                 continue;
             };
             let value = value.trim().trim_matches('"');
-            if key.trim() == START_PAGE_KEY
-                && let Some(page) = Page::from_key(value)
-            {
-                settings.start_page = page;
+            match key.trim() {
+                START_PAGE_KEY => {
+                    if let Some(page) = Page::from_key(value) {
+                        settings.start_page = page;
+                    }
+                }
+                SYNC_MINUTES_KEY => sync_minutes = Some(value),
+                _ => {}
             }
         }
+        settings.sync_minutes = sync::minutes_or_default(sync_minutes);
         settings
     }
 
     /// The file contents for these settings.
     pub fn render(self) -> String {
-        format!("{START_PAGE_KEY} = \"{}\"\n", self.start_page.key())
+        format!(
+            "{START_PAGE_KEY} = \"{}\"\n{SYNC_MINUTES_KEY} = \"{}\"\n",
+            self.start_page.key(),
+            self.sync_minutes
+        )
     }
 
     /// Loads settings from `path`; a missing file gives the defaults.
@@ -161,6 +187,70 @@ pub mod tests {
         }
 
         #[test]
+        fn default_sync_is_every_sixty_minutes() {
+            assert_eq!(Settings::default().sync_minutes, 60);
+        }
+
+        #[test]
+        fn reads_sync_minutes() {
+            assert_eq!(
+                Settings::parse(
+                    "sync_minutes = \"15\"
+"
+                )
+                .sync_minutes,
+                15
+            );
+        }
+
+        #[test]
+        fn reads_bare_sync_minutes() {
+            assert_eq!(Settings::parse("sync_minutes=5").sync_minutes, 5);
+        }
+
+        #[test]
+        fn old_file_without_sync_minutes_syncs_every_sixty() {
+            assert_eq!(
+                Settings::parse(
+                    "start_page = \"entry\"
+"
+                )
+                .sync_minutes,
+                60
+            );
+        }
+
+        #[test]
+        fn old_file_keeps_its_start_page() {
+            assert_eq!(
+                Settings::parse(
+                    "start_page = \"entry\"
+"
+                )
+                .start_page,
+                Page::Entry
+            );
+        }
+
+        #[test]
+        fn invalid_sync_minutes_uses_sixty() {
+            assert_eq!(Settings::parse("sync_minutes = \"soon\"").sync_minutes, 60);
+        }
+
+        #[test]
+        fn out_of_range_sync_minutes_uses_sixty() {
+            assert_eq!(Settings::parse("sync_minutes = \"0\"").sync_minutes, 60);
+        }
+
+        #[test]
+        fn bad_sync_minutes_keeps_the_start_page() {
+            let text = "start_page = \"bills\"
+sync_minutes = \"99\"
+";
+            assert_eq!(Settings::parse(text).start_page, Page::Bills);
+        }
+
+        #[test]
         fn later_bad_value_keeps_earlier_good_one() {
             let text = "start_page = \"bills\"\nstart_page = \"?\"\n";
             assert_eq!(Settings::parse(text).start_page, Page::Bills);
@@ -173,7 +263,10 @@ pub mod tests {
         #[test]
         fn round_trips_every_page() {
             for start_page in Page::ALL {
-                let settings = Settings { start_page };
+                let settings = Settings {
+                    start_page,
+                    ..Settings::default()
+                };
                 assert_eq!(Settings::parse(&settings.render()), settings);
             }
         }
@@ -182,20 +275,45 @@ pub mod tests {
         fn writes_lookahead_key() {
             let settings = Settings {
                 start_page: Page::Lookahead,
+                ..Settings::default()
             };
-            assert_eq!(
-                settings.render(),
+            assert!(settings.render().contains(
                 "start_page = \"lookahead\"
 "
-            );
+            ));
         }
 
         #[test]
         fn writes_quoted_lowercase_key() {
             let settings = Settings {
                 start_page: Page::Entry,
+                ..Settings::default()
             };
-            assert_eq!(settings.render(), "start_page = \"entry\"\n");
+            assert!(settings.render().contains(
+                "start_page = \"entry\"
+"
+            ));
+        }
+
+        #[test]
+        fn writes_sync_minutes() {
+            let settings = Settings {
+                sync_minutes: 15,
+                ..Settings::default()
+            };
+            assert!(settings.render().contains(
+                "sync_minutes = \"15\"
+"
+            ));
+        }
+
+        #[test]
+        fn round_trips_sync_minutes() {
+            let settings = Settings {
+                start_page: Page::Bills,
+                sync_minutes: 7,
+            };
+            assert_eq!(Settings::parse(&settings.render()), settings);
         }
     }
 
@@ -213,6 +331,7 @@ pub mod tests {
             let (_dir, path) = temp_settings_path();
             let settings = Settings {
                 start_page: Page::Accounts,
+                sync_minutes: 20,
             };
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap(), settings);

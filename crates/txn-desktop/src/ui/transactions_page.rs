@@ -842,6 +842,74 @@ mod tests {
         }
     }
 
+    /// A sync pushes fresh data while the user is filtering or editing.
+    mod sync_mid_edit {
+        use super::*;
+
+        fn sync(page: &Entity<TransactionsPage>, cx: &mut VisualTestContext) {
+            page.update_in(cx, |page, window, cx| {
+                let mut fresh = (*data()).clone();
+                let mut added = fresh.transactions[0].clone();
+                added.id = TransactionId(50);
+                fresh.transactions.push(added);
+                page.set_data(Rc::new(fresh), window, cx);
+            });
+            cx.run_until_parked();
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_search_filter(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.search
+                    .update(cx, |input, cx| input.replace_all("wegmans", window, cx));
+            });
+            cx.run_until_parked();
+            sync(&page, cx);
+            let state = page.read_with(cx, |page, cx| {
+                (page.search.read(cx).value().to_string(), page.row_count(cx))
+            });
+            assert_eq!(state, ("wegmans".to_owned(), 1));
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_sort(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            page.update_in(cx, |page, _, cx| page.toggle_sort(2, cx));
+            sync(&page, cx);
+            assert_eq!(first_header(&page, cx), "Amount ▲");
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_open_edit_and_its_changes(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            let changed = page.update_in(cx, |page, window, cx| {
+                page.edit(TransactionId(2), window, cx);
+                let mut form = page.edit_form.read(cx).form().clone();
+                form.memo = "Half typed".into();
+                page.edit_form
+                    .update(cx, |edit, cx| edit.load(form.clone(), window, cx));
+                form
+            });
+            sync(&page, cx);
+            let state = page.read_with(cx, |page, cx| {
+                (page.editing, page.edit_form.read(cx).form().clone())
+            });
+            assert_eq!(state, (Some(TransactionId(2)), changed));
+        }
+
+        #[gpui_kit::test]
+        fn edit_dialog_stays_open(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.edit(TransactionId(2), window, cx);
+            });
+            cx.run_until_parked();
+            sync(&page, cx);
+            assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog));
+        }
+    }
+
     #[gpui_kit::test]
     fn regex_search_narrows_the_rows(cx: &mut TestAppContext) {
         let (page, _, cx) = mount(cx);

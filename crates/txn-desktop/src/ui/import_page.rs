@@ -2399,6 +2399,54 @@ mod tests {
         }
     }
 
+    /// A sync pushes fresh data part way through an import.
+    mod sync_mid_import {
+        use super::*;
+        use crate::fixtures::account;
+
+        fn sync(page: &Entity<ImportPage>, cx: &mut VisualTestContext) {
+            page.update_in(cx, |page, window, cx| {
+                let fresh = Snapshot {
+                    accounts: vec![account(1, "Added Elsewhere", true)],
+                    ..Snapshot::default()
+                };
+                page.set_data(Rc::new(fresh), window, cx);
+            });
+            cx.run_until_parked();
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_opened_file_and_mapping(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            open(&page, cx, BANK);
+            sync(&page, cx);
+            let amount = page.read_with(cx, |page, cx| page.selected_column(Field::Amount, cx));
+            assert_eq!(amount, Some(2));
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_loaded_rows(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            load(&page, cx, BANK);
+            sync(&page, cx);
+            assert_eq!(missing(&page, cx), Some(4));
+        }
+
+        #[gpui_kit::test]
+        fn keeps_a_change_waiting_for_confirmation(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            load(&page, cx, BANK);
+            page.update_in(cx, |page, window, cx| {
+                page.stage_change(OptionChange::Skip(1), window, cx);
+            });
+            sync(&page, cx);
+            assert_eq!(
+                page.read_with(cx, |page, _| page.pending),
+                Some(OptionChange::Skip(1))
+            );
+        }
+    }
+
     mod column_choices {
         use super::*;
 

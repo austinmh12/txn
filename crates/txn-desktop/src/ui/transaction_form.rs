@@ -514,6 +514,54 @@ mod tests {
         }
     }
 
+    /// A sync pushes fresh data while the user is half way through the form.
+    mod sync_mid_edit {
+        use super::*;
+
+        /// Types a half-filled transaction, leaving the caret in the amount.
+        fn half_filled(cx: &mut TestAppContext) -> Harness<'_> {
+            let mut h = mount(cx);
+            h.type_into(memo, "Groceries");
+            h.type_into(from, "Cash");
+            h.type_into(amount, "12");
+            h
+        }
+
+        fn sync(h: &mut Harness<'_>) {
+            let mut fresh = data();
+            fresh.accounts.push(account(30, "Added Elsewhere", false));
+            h.form.update(h.cx, |form, cx| form.set_data(&fresh, cx));
+            h.draw();
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_typed_inputs(cx: &mut TestAppContext) {
+            let mut h = half_filled(cx);
+            sync(&mut h);
+            assert_eq!(
+                (h.value(memo), h.value(from), h.value(amount)),
+                ("Groceries".to_owned(), "Cash".to_owned(), "12".to_owned())
+            );
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_form_state(cx: &mut TestAppContext) {
+            let mut h = half_filled(cx);
+            let before = h.form_state();
+            sync(&mut h);
+            assert_eq!(h.form_state(), before);
+        }
+
+        #[gpui_kit::test]
+        fn keeps_focus_so_typing_carries_on(cx: &mut TestAppContext) {
+            let mut h = half_filled(cx);
+            sync(&mut h);
+            h.cx.simulate_input(".50");
+            h.draw();
+            assert_eq!(h.value(amount), "12.50");
+        }
+    }
+
     mod typing_fields {
         use super::*;
 

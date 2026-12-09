@@ -1,7 +1,8 @@
 //! User preferences kept between runs, stored as a tiny `key = "value"` file
 //! (`settings.toml`) in the OS config directory, e.g.
 //! `%APPDATA%\txn-desktop\settings.toml` on Windows or
-//! `~/.config/txn-desktop/settings.toml` on Linux.
+//! `~/.config/txn-desktop/settings.toml` on Linux. It holds the theme, start
+//! page, minutes between automatic syncs (`sync_minutes`) and colours.
 //!
 //! Parsing is lenient: unknown keys, comments and unreadable values fall back
 //! to the defaults, so a hand-edited or outdated file never stops the app.
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::ThemeMode;
 use txn_core::colors::{ColorRole, Palette, Rgb};
+use txn_core::sync::{DEFAULT_MINUTES, minutes_or_default};
 
 use crate::ui::app::Page;
 
@@ -23,6 +25,8 @@ const FILE_NAME: &str = "settings.toml";
 const THEME_KEY: &str = "theme";
 /// Key of the page shown at launch.
 const START_PAGE_KEY: &str = "start_page";
+/// Key of the minutes between automatic syncs.
+const SYNC_MINUTES_KEY: &str = "sync_minutes";
 /// Prefix of the colour keys, e.g. `color.good`.
 const COLOR_PREFIX: &str = "color.";
 
@@ -85,7 +89,7 @@ impl fmt::Display for ThemeChoice {
 }
 
 /// Everything stored in the settings file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     /// Light, dark or follow the OS.
     pub theme: ThemeChoice,
@@ -93,6 +97,19 @@ pub struct Settings {
     pub start_page: Page,
     /// Colour overrides; unset roles use the theme default.
     pub colors: Palette,
+    /// Minutes between automatic syncs (1 to 60).
+    pub sync_minutes: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            start_page: Page::default(),
+            colors: Palette::default(),
+            sync_minutes: DEFAULT_MINUTES,
+        }
+    }
 }
 
 impl Settings {
@@ -123,6 +140,8 @@ impl Settings {
             if let Some(page) = Page::from_key(value) {
                 self.start_page = page;
             }
+        } else if key == SYNC_MINUTES_KEY {
+            self.sync_minutes = minutes_or_default(Some(value));
         } else if let Some(role) = color_role(key)
             && let Ok(color) = value.parse::<Rgb>()
         {
@@ -130,13 +149,14 @@ impl Settings {
         }
     }
 
-    /// The file contents for these settings: theme, start page, then one
-    /// line per colour override.
+    /// The file contents for these settings: theme, start page, sync
+    /// minutes, then one line per colour override.
     pub fn render(self) -> String {
         let mut text = format!(
-            "{THEME_KEY} = \"{}\"\n{START_PAGE_KEY} = \"{}\"\n",
+            "{THEME_KEY} = \"{}\"\n{START_PAGE_KEY} = \"{}\"\n{SYNC_MINUTES_KEY} = {}\n",
             self.theme.key(),
-            self.start_page.key()
+            self.start_page.key(),
+            self.sync_minutes
         );
         for role in ColorRole::ALL {
             if let Some(color) = self.colors.get(role) {
@@ -300,6 +320,59 @@ pub(crate) mod tests {
         }
     }
 
+    mod sync_minutes {
+        use super::*;
+
+        #[test]
+        fn defaults_to_sixty() {
+            assert_eq!(Settings::default().sync_minutes, 60);
+        }
+
+        #[test]
+        fn old_files_without_the_key_load_sixty() {
+            let text = "theme = \"dark\"\nstart_page = \"bills\"\n";
+            assert_eq!(Settings::parse(text).sync_minutes, 60);
+        }
+
+        #[test]
+        fn reads_the_saved_minutes() {
+            assert_eq!(Settings::parse("sync_minutes = 15").sync_minutes, 15);
+        }
+
+        #[test]
+        fn reads_quoted_minutes() {
+            assert_eq!(Settings::parse("sync_minutes = \"5\"").sync_minutes, 5);
+        }
+
+        #[test]
+        fn out_of_range_falls_back_to_sixty() {
+            assert_eq!(Settings::parse("sync_minutes = 0").sync_minutes, 60);
+        }
+
+        #[test]
+        fn unreadable_falls_back_to_sixty() {
+            assert_eq!(Settings::parse("sync_minutes = soon").sync_minutes, 60);
+        }
+
+        #[test]
+        fn writes_the_minutes() {
+            let settings = Settings {
+                sync_minutes: 10,
+                ..Settings::default()
+            };
+            assert!(settings.render().contains("sync_minutes = 10\n"));
+        }
+
+        #[test]
+        fn round_trips() {
+            let settings = Settings {
+                sync_minutes: 1,
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+    }
+
     mod colors {
         use super::*;
 
@@ -350,7 +423,7 @@ pub(crate) mod tests {
             };
             assert_eq!(
                 settings.render(),
-                "theme = \"system\"\nstart_page = \"summary\"\ncolor.neutral = \"#b7e1cd\"\n"
+                "theme = \"system\"\nstart_page = \"summary\"\nsync_minutes = 60\ncolor.neutral = \"#b7e1cd\"\n"
             );
         }
 
@@ -390,7 +463,7 @@ pub(crate) mod tests {
             };
             assert_eq!(
                 settings.render(),
-                "theme = \"dark\"\nstart_page = \"summary\"\n"
+                "theme = \"dark\"\nstart_page = \"summary\"\nsync_minutes = 60\n"
             );
         }
     }
@@ -414,6 +487,7 @@ pub(crate) mod tests {
                     bad: Some(Rgb::from_u32(0x0012_3456)),
                     ..Palette::default()
                 },
+                sync_minutes: 5,
             };
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap(), settings);

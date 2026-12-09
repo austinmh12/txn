@@ -13,6 +13,7 @@ mod grid;
 mod import_draft;
 mod import_flow;
 mod settings;
+mod sync_state;
 mod ui;
 
 use std::cell::RefCell;

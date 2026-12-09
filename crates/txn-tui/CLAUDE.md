@@ -32,7 +32,8 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
 | `fields.rs` | Name autocomplete for category and account fields |
 | `text.rs` | Text and date input editing (cursor stays at the end; Backspace; Ctrl+U clears) |
 | `prompt.rs` | One-line name prompt (add or rename a category, rename an account) |
-| `settings.rs` | `settings.toml` (start page) in `<config dir>/txn-tui/`. Lenient `key = "value"` parser |
+| `settings.rs` | `settings.toml` (`start_page`, `sync_minutes`) in `<config dir>/txn-tui/`. Lenient `key = "value"` parser |
+| `autosync.rs` | `SyncTimer`: pure auto-sync scheduling (takes `now: Instant`); `main.rs` polls with `timer.wait(now)` and runs `Command::Reload` when due |
 | `draft.rs` | Import draft persistence: `<config dir>/txn-tui/import-draft.json`; an unreadable file is moved to `.bad` |
 | `ui/` | ratatui drawing, one file per page plus `form.rs` (transaction and bill forms). `ui/mod.rs` has the shared layout, tabs, status line and dialogs |
 | `test_support.rs` | Unit-test fixtures: `key`/`ch`/`ctrl`/`alt` key events, `today`, sample `data()` snapshot |
@@ -46,8 +47,12 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   shortcuts. Use `text::is_plain` and check whether a field is being edited before you
   treat a letter as a command.
 - Destructive actions go through `Reaction::Confirm`. Delete-all needs `DELETE` typed out.
-- Theme and colours are desktop and web only. The TUI settings page has only the start
-  page and Delete all data.
+- Theme and colours are desktop and web only. The TUI settings page has the start page,
+  Sync every N minutes and Delete all data.
+- F12 (`app::SYNC_KEY`) is checked before dialogs and pages and returns `Command::Sync`
+  (reports `txn_core::sync::SYNCED`). `Command::Reload` is the silent version used at
+  launch and for auto sync. A reload only calls `set_data`, which must never close forms
+  or dialogs, only clamp selections.
 
 ## Tests
 

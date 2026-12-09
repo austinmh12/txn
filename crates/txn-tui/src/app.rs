@@ -43,7 +43,7 @@ pub enum Page {
     Transactions,
     /// CSV import.
     Import,
-    /// Startup tab and deleting all data.
+    /// Startup tab, sync interval and deleting all data.
     Settings,
 }
 
@@ -217,6 +217,7 @@ impl App {
     #[must_use]
     pub fn with_settings(mut self, preferences: Settings, file: Option<PathBuf>) -> Self {
         self.page = preferences.start_page;
+        self.settings.show_sync_minutes(preferences.sync_minutes);
         self.preferences = preferences;
         self.settings_file = file;
         self
@@ -246,19 +247,26 @@ impl App {
         self.bills.clamp(self.data.bills.len());
         self.categories.clamp(&self.data);
         self.transactions.clamp(&self.data);
+        let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
+        self.lookahead.column = self.lookahead.column.min(columns.saturating_sub(1));
     }
 
     /// Handles a key press and returns a command for the event loop, if any.
     ///
-    /// Ctrl+C always quits; F1–F10 / Alt+1–9, Alt+0 switch pages; Ctrl+L clears the
-    /// Entry page form; `q` quits when the key is not used by the page
-    /// (e.g. not typing in a field).
+    /// Ctrl+C always quits; F12 syncs with the database from anywhere (even
+    /// with a question or dialog open, which the sync leaves open); F1–F10 /
+    /// Alt+1–9, Alt+0 switch pages; Ctrl+L clears the Entry page form; `q`
+    /// quits when the key is not used by the page (e.g. not typing in a
+    /// field).
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Command::Quit);
+        }
+        if key.code == SYNC_KEY {
+            return Some(Command::Sync);
         }
         if self.confirm.is_some() {
             return self.answer_confirmation(&key);
@@ -288,7 +296,7 @@ impl App {
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
             Page::Import => self.import.handle_key(&key, &self.data),
-            Page::Settings => self.settings.handle_key(&key, self.preferences.start_page),
+            Page::Settings => self.settings.handle_key(&key, self.preferences),
         };
         match reaction {
             Reaction::Ignored if key.code == KeyCode::Char('q') && key.modifiers.is_empty() => {
@@ -312,6 +320,29 @@ impl App {
                 self.set_start_page(page);
                 None
             }
+            Reaction::SetSyncMinutes(minutes) => {
+                self.set_sync_minutes(minutes);
+                None
+            }
+        }
+    }
+
+    /// Changes how often the data is synced and saves the settings file,
+    /// reporting the outcome in the status line. The event loop picks up the
+    /// new interval straight away.
+    fn set_sync_minutes(&mut self, minutes: u32) {
+        self.preferences.sync_minutes = minutes;
+        self.status = Some(match self.save_preferences() {
+            Ok(()) => Status::info(txn_core::sync::interval_set(minutes)),
+            Err(error) => Status::error(format!("Could not save settings: {error}")),
+        });
+    }
+
+    /// Writes [`App::preferences`] to the settings file.
+    fn save_preferences(&self) -> Result<(), String> {
+        match &self.settings_file {
+            Some(path) => self.preferences.save(path).map_err(|e| e.to_string()),
+            None => Err("this system has no config directory".to_owned()),
         }
     }
 
@@ -319,11 +350,7 @@ impl App {
     /// outcome in the status line.
     fn set_start_page(&mut self, page: Page) {
         self.preferences.start_page = page;
-        let saved = match &self.settings_file {
-            Some(path) => self.preferences.save(path).map_err(|e| e.to_string()),
-            None => Err("this system has no config directory".to_owned()),
-        };
-        self.status = Some(match saved {
+        self.status = Some(match self.save_preferences() {
             Ok(()) => Status::info(format!("Startup tab set to {}", page.title())),
             Err(error) => Status::error(format!("Could not save settings: {error}")),
         });
@@ -376,6 +403,7 @@ impl App {
             Command::ResetAll => self.settings.reset_done(),
             Command::Quit
             | Command::Reload
+            | Command::Sync
             | Command::DeleteTransaction(_)
             | Command::DeleteBill(_)
             | Command::DeleteCategory(_)
@@ -384,6 +412,10 @@ impl App {
         }
     }
 }
+
+/// The key that syncs with the database from every page. F11 is left alone
+/// because many terminals use it for full screen.
+pub const SYNC_KEY: KeyCode = KeyCode::F(12);
 
 /// Ctrl+L, which clears the Entry page form.
 fn is_clear_key(key: &KeyEvent) -> bool {
@@ -655,7 +687,10 @@ mod tests {
         use crate::settings::tests::temp_settings_path;
 
         fn saved(start_page: Page) -> Settings {
-            Settings { start_page }
+            Settings {
+                start_page,
+                ..Settings::default()
+            }
         }
 
         /// Settings page backed by a settings file at `path`.
@@ -750,6 +785,553 @@ mod tests {
             let mut app = on_settings(None);
             app.handle_key(key(KeyCode::Right));
             assert_eq!(app.preferences.start_page, Page::Details);
+        }
+    }
+
+    mod syncing {
+        use txn_core::sync::SYNCED;
+
+        use super::*;
+        use crate::reaction::Confirm;
+
+        fn f12() -> KeyEvent {
+            key(KeyCode::F(12))
+        }
+
+        /// The Entry page with "Gro" typed into the description.
+        fn typing_on_entry() -> App {
+            let mut app = loaded();
+            for c in "Gro".chars() {
+                app.handle_key(ch(c));
+            }
+            app
+        }
+
+        #[test]
+        fn f12_syncs_from_every_page() {
+            for page in Page::ALL {
+                let mut app = loaded();
+                app.page = page;
+                assert_eq!(app.handle_key(f12()), Some(Command::Sync), "{page:?}");
+            }
+        }
+
+        #[test]
+        fn f12_stays_on_the_page() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(f12());
+            assert_eq!(app.page, Page::Bills);
+        }
+
+        #[test]
+        fn f12_syncs_while_typing_in_a_field() {
+            assert_eq!(typing_on_entry().handle_key(f12()), Some(Command::Sync));
+        }
+
+        #[test]
+        fn f12_is_not_typed_into_the_field() {
+            let mut app = typing_on_entry();
+            app.handle_key(f12());
+            assert_eq!(app.entry.form.memo, "Gro");
+        }
+
+        #[test]
+        fn f12_syncs_while_typing_lookahead_days() {
+            let mut app = loaded();
+            app.page = Page::Lookahead;
+            app.handle_key(ch('4'));
+            assert_eq!(app.handle_key(f12()), Some(Command::Sync));
+        }
+
+        #[test]
+        fn f12_keeps_the_typed_lookahead_days() {
+            let mut app = loaded();
+            app.page = Page::Lookahead;
+            app.handle_key(ctrl('u'));
+            app.handle_key(ch('4'));
+            app.handle_key(f12());
+            assert_eq!(app.lookahead.input, "4");
+        }
+
+        #[test]
+        fn f12_syncs_while_typing_the_import_path() {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app.handle_key(ch('b'));
+            assert_eq!(app.handle_key(f12()), Some(Command::Sync));
+        }
+
+        #[test]
+        fn f12_keeps_the_import_path() {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app.handle_key(ch('b'));
+            app.handle_key(f12());
+            assert_eq!(app.import.path, "b");
+        }
+
+        #[test]
+        fn f12_syncs_while_confirming() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(ch('d'));
+            assert_eq!(app.handle_key(f12()), Some(Command::Sync));
+        }
+
+        #[test]
+        fn f12_keeps_the_confirmation_open() {
+            let mut app = loaded();
+            app.page = Page::Bills;
+            app.handle_key(ch('d'));
+            app.handle_key(f12());
+            assert!(app.confirm.is_some());
+        }
+
+        #[test]
+        fn f12_syncs_in_the_delete_all_dialog() {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app.handle_key(ch('d'));
+            assert_eq!(app.handle_key(f12()), Some(Command::Sync));
+        }
+
+        #[test]
+        fn f12_release_is_ignored() {
+            let mut app = loaded();
+            let release =
+                KeyEvent::new_with_kind(KeyCode::F(12), KeyModifiers::NONE, KeyEventKind::Release);
+            assert_eq!(app.handle_key(release), None);
+        }
+
+        #[test]
+        fn manual_sync_reports_synced() {
+            let mut app = loaded();
+            app.complete(
+                &Command::Sync,
+                Ok(Completion {
+                    data: data(),
+                    outcome: Outcome::Synced,
+                }),
+            );
+            assert_eq!(app.status, Some(Status::info(SYNCED)));
+        }
+
+        #[test]
+        fn automatic_sync_keeps_the_status_line() {
+            let mut app = loaded();
+            app.status = Some(Status::info("Saved bill"));
+            app.complete(&Command::Reload, Ok(completion()));
+            assert_eq!(app.status, Some(Status::info("Saved bill")));
+        }
+
+        #[test]
+        fn failed_automatic_sync_shows_the_error() {
+            let mut app = loaded();
+            app.complete(&Command::Reload, Err("connection refused".into()));
+            assert_eq!(app.status, Some(Status::error("connection refused")));
+        }
+
+        #[test]
+        fn failed_manual_sync_shows_the_error() {
+            let mut app = loaded();
+            app.complete(&Command::Sync, Err("connection refused".into()));
+            assert_eq!(app.status, Some(Status::error("connection refused")));
+        }
+
+        #[test]
+        fn sync_completion_keeps_a_pending_confirmation() {
+            let mut app = loaded();
+            app.confirm = Some(Confirm {
+                message: "Delete?".into(),
+                command: Command::ResetAll,
+            });
+            app.complete(&Command::Sync, Ok(completion()));
+            assert!(app.confirm.is_some());
+        }
+    }
+
+    /// A sync (automatic [`Command::Reload`] or manual [`Command::Sync`])
+    /// in the middle of some work must leave that work alone.
+    mod sync_keeps_work {
+        use super::*;
+        use crate::reaction::Confirm;
+
+        /// `app` after an automatic sync bringing back `fresh` data.
+        fn synced_with(mut app: App, fresh: Snapshot) -> App {
+            app.complete(
+                &Command::Reload,
+                Ok(Completion {
+                    data: fresh,
+                    outcome: Outcome::Reloaded,
+                }),
+            );
+            app
+        }
+
+        /// `app` after a manual sync bringing back the same data.
+        fn synced(mut app: App) -> App {
+            app.complete(
+                &Command::Sync,
+                Ok(Completion {
+                    data: data(),
+                    outcome: Outcome::Synced,
+                }),
+            );
+            app
+        }
+
+        /// The data plus one transaction added by another app.
+        fn with_new_transaction() -> Snapshot {
+            let mut fresh = data();
+            let mut added = fresh.transactions[0].clone();
+            added.id = txn_core::TransactionId(99);
+            added.memo = "From the web".into();
+            fresh.transactions.push(added);
+            fresh
+        }
+
+        /// An app with work in progress on every page.
+        fn busy() -> App {
+            let mut app = loaded();
+            for c in "Gro".chars() {
+                app.handle_key(ch(c));
+            }
+            app.page = Page::Summary;
+            app.handle_key(key(KeyCode::Left));
+            app.page = Page::Details;
+            app.handle_key(key(KeyCode::Left));
+            app.page = Page::Lookahead;
+            app.handle_key(ctrl('u'));
+            app.handle_key(ch('4'));
+            app.page = Page::Categories;
+            app.handle_key(ch('n'));
+            app.handle_key(ch('G'));
+            app.page = Page::Bills;
+            app.handle_key(ch('n'));
+            app.handle_key(ch('N'));
+            app.page = Page::Transactions;
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(ch('e'));
+            app.page = Page::Import;
+            app.import.load_text(
+                "bank.csv",
+                "Date,Description,Amount
+11/3/2026,A,-1
+",
+            );
+            app.import.load_rows();
+            app.page = Page::Settings;
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(ctrl('u'));
+            app.handle_key(ch('9'));
+            app.confirm = Some(Confirm {
+                message: "Delete?".into(),
+                command: Command::ResetAll,
+            });
+            app.status = Some(Status::info("Working"));
+            app
+        }
+
+        #[test]
+        fn manual_sync_mid_work_reports_synced() {
+            assert_eq!(
+                synced(busy()).status,
+                Some(Status::info(txn_core::sync::SYNCED))
+            );
+        }
+
+        #[test]
+        fn automatic_sync_with_the_same_data_changes_nothing() {
+            let app = busy();
+            assert_eq!(synced_with(app.clone(), data()), app);
+        }
+
+        #[test]
+        fn manual_sync_keeps_everything_but_the_status() {
+            let app = busy();
+            let mut after = synced(app.clone());
+            after.status = app.status.clone();
+            assert_eq!(after, app);
+        }
+
+        #[test]
+        fn new_data_shows_up() {
+            let app = synced_with(busy(), with_new_transaction());
+            assert!(
+                app.data
+                    .transactions
+                    .iter()
+                    .any(|t| t.memo == "From the web")
+            );
+        }
+
+        #[test]
+        fn keeps_the_entry_form() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.entry, before.entry);
+        }
+
+        #[test]
+        fn keeps_the_transactions_edit_dialog() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert!(
+                after.transactions.editor.is_some()
+                    && after.transactions.editor == before.transactions.editor
+            );
+        }
+
+        #[test]
+        fn keeps_the_transactions_selection() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.transactions.selected, before.transactions.selected);
+        }
+
+        #[test]
+        fn keeps_the_bill_form() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert!(after.bills.editor.is_some() && after.bills.editor == before.bills.editor);
+        }
+
+        #[test]
+        fn keeps_the_category_prompt() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert!(
+                after.categories.prompt.is_some()
+                    && after.categories.prompt == before.categories.prompt
+            );
+        }
+
+        #[test]
+        fn keeps_the_lookahead_days() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.lookahead, before.lookahead);
+        }
+
+        #[test]
+        fn keeps_the_summary_and_details_months() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(
+                (after.summary.picker.month, after.details.picker.month),
+                (before.summary.picker.month, before.details.picker.month)
+            );
+        }
+
+        #[test]
+        fn keeps_the_import_session() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert!(after.import.session.is_some() && after.import == before.import);
+        }
+
+        #[test]
+        fn keeps_the_settings_page() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.settings, before.settings);
+        }
+
+        #[test]
+        fn keeps_the_confirmation() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.confirm, before.confirm);
+        }
+
+        #[test]
+        fn keeps_the_page() {
+            let after = synced_with(busy(), with_new_transaction());
+            assert_eq!(after.page, Page::Settings);
+        }
+
+        #[test]
+        fn keeps_the_category_filter() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            app.handle_key(ch('/'));
+            app.handle_key(ch('g'));
+            let filter = app.categories.filter.clone();
+            assert_eq!(synced_with(app, data()).categories.filter, filter);
+        }
+
+        #[test]
+        fn clamps_the_transactions_selection_when_rows_disappear() {
+            let mut app = loaded();
+            app.transactions.selected = 2;
+            let mut fewer = data();
+            fewer.transactions.truncate(1);
+            assert_eq!(synced_with(app, fewer).transactions.selected, 0);
+        }
+
+        #[test]
+        fn clamps_the_bills_selection_when_bills_disappear() {
+            let mut app = loaded();
+            app.bills.selected = 1;
+            let mut fewer = data();
+            fewer.bills.clear();
+            assert_eq!(synced_with(app, fewer).bills.selected, 0);
+        }
+
+        #[test]
+        fn clamps_the_lookahead_column_when_accounts_are_untracked() {
+            let mut app = loaded();
+            app.lookahead.column = 1;
+            let mut fewer = data();
+            for account in &mut fewer.accounts {
+                account.tracked = false;
+            }
+            assert_eq!(synced_with(app, fewer).lookahead.column, 0);
+        }
+    }
+
+    mod sync_setting {
+        use std::path::PathBuf;
+
+        use txn_core::sync::MinutesError;
+
+        use super::*;
+        use crate::settings::tests::temp_settings_path;
+
+        /// Sync item of the Settings page, backed by a settings file at `path`.
+        fn on_sync_item(path: Option<PathBuf>) -> App {
+            let mut app = App::new(today()).with_settings(Settings::default(), path);
+            app.set_data(data());
+            app.page = Page::Settings;
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// Types `text` over the sync input and presses Enter.
+        fn enter(app: &mut App, text: &str) -> Option<Command> {
+            app.handle_key(ctrl('u'));
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+            app.handle_key(key(KeyCode::Enter))
+        }
+
+        #[test]
+        fn saved_minutes_are_shown() {
+            let saved = Settings {
+                sync_minutes: 15,
+                ..Settings::default()
+            };
+            let app = App::new(today()).with_settings(saved, None);
+            assert_eq!(app.settings.sync_input, "15");
+        }
+
+        #[test]
+        fn saved_minutes_are_remembered() {
+            let saved = Settings {
+                sync_minutes: 15,
+                ..Settings::default()
+            };
+            let app = App::new(today()).with_settings(saved, None);
+            assert_eq!(app.preferences.sync_minutes, 15);
+        }
+
+        #[test]
+        fn enter_changes_the_interval() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path));
+            enter(&mut app, "15");
+            assert_eq!(app.preferences.sync_minutes, 15);
+        }
+
+        #[test]
+        fn change_is_saved_to_the_file() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path.clone()));
+            enter(&mut app, "15");
+            assert_eq!(Settings::load(&path).unwrap().sync_minutes, 15);
+        }
+
+        #[test]
+        fn change_keeps_the_saved_startup_tab() {
+            let (_dir, path) = temp_settings_path();
+            let saved = Settings {
+                start_page: Page::Bills,
+                ..Settings::default()
+            };
+            let mut app = App::new(today()).with_settings(saved, Some(path.clone()));
+            app.page = Page::Settings;
+            app.handle_key(key(KeyCode::Down));
+            enter(&mut app, "15");
+            assert_eq!(Settings::load(&path).unwrap().start_page, Page::Bills);
+        }
+
+        #[test]
+        fn change_is_reported_in_status() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path));
+            enter(&mut app, "15");
+            assert_eq!(
+                app.status,
+                Some(Status::info("Syncing with the database every 15 minutes"))
+            );
+        }
+
+        #[test]
+        fn one_minute_is_singular() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path));
+            enter(&mut app, "1");
+            assert_eq!(
+                app.status,
+                Some(Status::info("Syncing with the database every 1 minute"))
+            );
+        }
+
+        #[test]
+        fn change_runs_no_command() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path));
+            assert_eq!(enter(&mut app, "15"), None);
+        }
+
+        #[test]
+        fn invalid_value_shows_the_error() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path));
+            enter(&mut app, "0");
+            assert_eq!(app.status, Some(Status::error(MinutesError.to_string())));
+        }
+
+        #[test]
+        fn invalid_value_keeps_the_old_interval() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path));
+            enter(&mut app, "61");
+            assert_eq!(app.preferences.sync_minutes, 60);
+        }
+
+        #[test]
+        fn invalid_value_is_not_saved() {
+            let (_dir, path) = temp_settings_path();
+            let mut app = on_sync_item(Some(path.clone()));
+            enter(&mut app, "61");
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn failed_save_shows_an_error() {
+            let mut app = on_sync_item(None);
+            enter(&mut app, "15");
+            assert!(app.status.is_some_and(|s| s.is_error));
+        }
+
+        #[test]
+        fn failed_save_still_changes_the_interval_for_this_run() {
+            let mut app = on_sync_item(None);
+            enter(&mut app, "15");
+            assert_eq!(app.preferences.sync_minutes, 15);
         }
     }
 

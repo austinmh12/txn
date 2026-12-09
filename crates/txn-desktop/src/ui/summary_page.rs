@@ -458,4 +458,27 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(page.read_with(cx, |page, _| page.month()), month(2020, 4));
     }
+
+    #[gpui_kit::test]
+    fn sync_keeps_the_picked_month_and_chart(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        let picker = page.read_with(cx, |page, _| page.picker.clone());
+        picker.update_in(cx, |picker, window, cx| {
+            picker.choose(month(2020, 4), window, cx);
+        });
+        page.update_in(cx, |page, _, cx| page.toggle_chart(AccountId(1), cx));
+        cx.run_until_parked();
+        let before = charted(&page, cx);
+        let fresh = page.read_with(cx, |page, _| (*page.data).clone());
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(Rc::new(fresh), window, cx);
+        });
+        cx.run_until_parked();
+        let state = (
+            page.read_with(cx, |page, _| page.month()),
+            picker.read_with(cx, |picker, _| picker.month()),
+            charted(&page, cx),
+        );
+        assert_eq!(state, (month(2020, 4), month(2020, 4), before));
+    }
 }

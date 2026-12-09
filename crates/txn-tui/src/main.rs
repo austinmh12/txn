@@ -6,11 +6,17 @@
 //! [`command::Command`]s that are executed against the store; the results
 //! are fed back with [`app::App::complete`].
 //!
+//! While waiting for a key the loop also watches the clock: every
+//! "Sync every … minutes" (a saved setting) it reloads the data on its own
+//! through [`autosync::SyncTimer`], so changes made in the desktop or web app
+//! show up. F12 syncs straight away.
+//!
 //! Preferences such as the startup tab are read from
 //! [`settings::default_path`] before the terminal UI starts, and an
 //! unfinished import is restored from [`draft::default_dir`].
 
 mod app;
+mod autosync;
 mod command;
 mod draft;
 mod editor;
@@ -25,6 +31,8 @@ mod ui;
 #[cfg(test)]
 mod test_support;
 
+use std::time::Instant;
+
 use anyhow::Context;
 use chrono::Local;
 use ratatui::DefaultTerminal;
@@ -32,6 +40,7 @@ use ratatui::crossterm::event::{self, Event};
 use txn_core::Store;
 
 use crate::app::App;
+use crate::autosync::SyncTimer;
 use crate::command::{Command, execute};
 use crate::settings::Settings;
 
@@ -75,20 +84,35 @@ fn load_settings(path: Option<&std::path::Path>) -> Settings {
     })
 }
 
-/// Draws, waits for a key and runs the resulting command until the user quits.
+/// Draws, waits for a key (or the next automatic sync) and runs the
+/// resulting command until the user quits.
 async fn run(mut terminal: DefaultTerminal, app: &mut App, store: &Store) -> anyhow::Result<()> {
+    // The data was just loaded by `main`.
+    let mut timer = SyncTimer::new(app.preferences.sync_minutes, Instant::now());
     loop {
         terminal.draw(|frame| ui::render(app, frame))?;
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        let Some(command) = app.handle_key(key) else {
-            continue;
+        // A changed "Sync every" setting takes effect straight away.
+        timer.set_minutes(app.preferences.sync_minutes);
+        let command = if timer.is_due(Instant::now()) {
+            // Silent on success; a failure shows in the status line.
+            Command::Reload
+        } else {
+            if !event::poll(timer.wait(Instant::now()))? {
+                continue;
+            }
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            let Some(command) = app.handle_key(key) else {
+                continue;
+            };
+            command
         };
         if command == Command::Quit {
             return Ok(());
         }
         let result = execute(store, &command).await;
+        timer.after(&command, result.is_ok(), Instant::now());
         app.complete(&command, result.map_err(|e| e.to_string()));
     }
 }

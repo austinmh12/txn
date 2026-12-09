@@ -345,4 +345,24 @@ mod tests {
         type_check(&page, cx, "nowhere", "125");
         assert_eq!(compared(&page, cx), None);
     }
+
+    #[gpui_kit::test]
+    fn sync_keeps_the_typed_check_and_form(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        type_check(&page, cx, "checking", "125");
+        let form = page.read_with(cx, |page, cx| page.form.read(cx).form().clone());
+        let fresh = page.read_with(cx, |page, _| (*page.data).clone());
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(Rc::new(fresh), window, cx);
+        });
+        cx.run_until_parked();
+        let state = page.read_with(cx, |page, cx| {
+            (
+                page.check_account.input.read(cx).value().to_string(),
+                page.check_amount.read(cx).value().to_string(),
+                page.form.read(cx).form().clone(),
+            )
+        });
+        assert_eq!(state, ("checking".to_owned(), "125".to_owned(), form));
+    }
 }

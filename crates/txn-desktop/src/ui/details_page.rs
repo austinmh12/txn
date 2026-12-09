@@ -319,4 +319,24 @@ mod tests {
         let flows = page.read_with(cx, |page, _| page.details().sections().map(|s| s.flow));
         assert_eq!(flows, [Flow::Income, Flow::Debit, Flow::Transfer]);
     }
+
+    #[gpui_kit::test]
+    fn sync_keeps_the_picked_month(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        let picker = page.read_with(cx, |page, _| page.picker.clone());
+        picker.update_in(cx, |picker, window, cx| {
+            picker.choose(month(2020, 3), window, cx);
+        });
+        cx.run_until_parked();
+        let fresh = page.read_with(cx, |page, _| (*page.data).clone());
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(Rc::new(fresh), window, cx);
+        });
+        cx.run_until_parked();
+        let state = (
+            page.read_with(cx, |page, _| page.details().month),
+            picker.read_with(cx, |picker, _| picker.month()),
+        );
+        assert_eq!(state, (month(2020, 3), month(2020, 3)));
+    }
 }

@@ -1,4 +1,5 @@
-//! Settings page: the startup tab, what is stored and the delete-all dialog.
+//! Settings page: the startup tab, the sync interval, what is stored and
+//! the delete-all dialog.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -6,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use txn_core::messages::plural;
+use txn_core::sync::{MAX_MINUTES, MIN_MINUTES};
 
 use crate::app::App;
 use crate::pages::settings::{CONFIRM_WORD, RESET_WARNING, SettingsItem};
@@ -31,6 +33,13 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             "    ←→ choose the page shown when the app starts",
             dim,
         )),
+        Line::default(),
+        item_line(
+            selected == SettingsItem::SyncMinutes,
+            format!("Sync every [{}] minutes", app.settings.sync_input),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(sync_note(app), dim)),
         Line::default(),
         item_line(
             selected == SettingsItem::DeleteAll,
@@ -65,6 +74,21 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
 
     if let Some(text) = &app.settings.confirm {
         render_dialog(frame, area, text);
+    }
+}
+
+/// The line under the sync item: the allowed range, or that typed minutes
+/// still need Enter.
+fn sync_note(app: &App) -> String {
+    if app.settings.is_sync_pending(app.preferences.sync_minutes) {
+        format!(
+            "    Enter to apply (now every {} minutes)",
+            app.preferences.sync_minutes
+        )
+    } else {
+        format!(
+            "    F12 syncs now; synced automatically, {MIN_MINUTES} to {MAX_MINUTES} minutes apart"
+        )
     }
 }
 

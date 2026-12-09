@@ -1014,3 +1014,27 @@ table.color-choice input[type="color"] {
 .lookahead label.days input.invalid {
   outline: 2px solid var(--danger);
 }
+
+/* ---- sync ----------------------------------------------------------------- */
+
+nav button.sync {
+  margin: 0 0 4px auto;
+  border-bottom: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+nav button.sync:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+
+label.sync-minutes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+label.sync-minutes input {
+  width: 5em;
+}

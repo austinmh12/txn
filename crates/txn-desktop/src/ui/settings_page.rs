@@ -1,12 +1,16 @@
 //! Settings page: the light, dark or system theme, the page shown at
-//! launch, the accent/good/neutral/bad colours (all saved between runs) and
-//! deleting all data.
+//! launch, the minutes between automatic syncs, the accent/good/neutral/bad
+//! colours (all saved between runs) and deleting all data.
+//!
+//! "Sync every" applies like the Lookahead page's Days box: on Enter or when
+//! the box loses focus, checked by [`txn_core::sync::parse_minutes`].
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
@@ -19,6 +23,7 @@ use gpui_kit::{
 };
 use txn_core::colors::{ColorRole, Rgb};
 use txn_core::messages::plural;
+use txn_core::sync::{interval_set, parse_minutes};
 use txn_core::{OTHER_CATEGORY, START_CATEGORY, Snapshot};
 
 use crate::command::Command;
@@ -44,10 +49,22 @@ pub struct SettingsPage {
     start_page: Entity<PageSelect>,
     /// One picker per [`ColorRole::ALL`], in that order.
     pickers: Vec<(ColorRole, Entity<ColorPickerState>)>,
+    /// The "Sync every … minutes" box.
+    sync_input: Entity<InputState>,
+    /// The "Sync every" text last applied or rejected, so Enter followed by
+    /// the box losing focus acts (and reports an error) only once.
+    sync_committed: String,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<PageEvent> for SettingsPage {}
+
+/// The user set a new number of minutes between automatic syncs; the app
+/// reschedules its timer straight away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncIntervalChanged(pub u32);
+
+impl EventEmitter<SyncIntervalChanged> for SettingsPage {}
 
 impl SettingsPage {
     /// Creates the page and applies the saved theme and colours to the app.
@@ -98,13 +115,45 @@ impl SettingsPage {
             ));
             pickers.push((role, picker));
         }
+        let sync_committed = settings.sync_minutes.to_string();
+        let initial = sync_committed.clone();
+        let sync_input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+        subscriptions.push(cx.subscribe_in(
+            &sync_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => this.apply_sync_minutes(cx),
+                InputEvent::Change | InputEvent::Focus => {}
+            },
+        ));
         Self {
             data: Rc::default(),
             settings,
             path,
+            sync_input,
+            sync_committed,
             start_page,
             pickers,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Applies the typed "Sync every" minutes: saves them and tells the app
+    /// to reschedule, or keeps the old value and reports why the text was
+    /// refused.
+    pub fn apply_sync_minutes(&mut self, cx: &mut Context<Self>) {
+        let text = self.sync_input.read(cx).value().to_string();
+        if text == self.sync_committed {
+            return;
+        }
+        self.sync_committed.clone_from(&text);
+        match parse_minutes(&text) {
+            Ok(minutes) => {
+                self.settings.sync_minutes = minutes;
+                cx.emit(SyncIntervalChanged(minutes));
+                self.save_and_report(interval_set(minutes), cx);
+            }
+            Err(error) => cx.emit(PageEvent::Error(error.to_string())),
         }
     }
 
@@ -244,6 +293,31 @@ impl SettingsPage {
         )
     }
 
+    fn render_sync(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        panel("Sync", cx).w(px(PANEL_WIDTH)).child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child("Sync every"),
+                        )
+                        .child(div().w(px(70.)).child(Input::new(&self.sync_input).small()))
+                        .child(div().text_sm().child("minutes")),
+                )
+                .child(note(
+                    "Reloads data saved by the other apps (1 to 60 minutes). Applies on Enter or when \
+                     the box loses focus. The Sync button reloads straight away.",
+                    cx,
+                )),
+        )
+    }
+
     fn render_colors(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.pickers.iter().map(|(role, picker)| {
             let role = *role;
@@ -321,6 +395,7 @@ impl Render for SettingsPage {
                     .items_start()
                     .child(self.render_theme(cx))
                     .child(self.render_startup(cx))
+                    .child(self.render_sync(cx))
                     .child(self.render_colors(cx))
                     .child(Self::render_danger(cx)),
             )
@@ -633,6 +708,177 @@ mod tests {
             events.borrow().as_slice(),
             [PageEvent::Notice("Accent colour reset to default".into())]
         );
+    }
+
+    mod sync_every {
+        use gpui_kit::Focusable as _;
+
+        use super::*;
+
+        /// Listens for the page's sync interval changes.
+        fn intervals(
+            page: &Entity<SettingsPage>,
+            cx: &mut VisualTestContext,
+        ) -> Rc<RefCell<Vec<u32>>> {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(page, move |_, event: &SyncIntervalChanged, _| {
+                    sink.borrow_mut().push(event.0);
+                })
+                .detach();
+            });
+            seen
+        }
+
+        fn draw(cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+
+        /// Focuses the "Sync every" box, replaces its text with `text`.
+        fn type_minutes(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, text: &str) {
+            let input = page.read_with(cx, |page, _| page.sync_input.clone());
+            cx.update(|window, _| window.activate_window());
+            // Focus and blur events are derived from a drawn frame.
+            draw(cx);
+            cx.update(|window, cx| input.focus_handle(cx).focus(window, cx));
+            draw(cx);
+            cx.simulate_keystrokes("ctrl-a backspace");
+            cx.simulate_input(text);
+            draw(cx);
+        }
+
+        fn press_enter(cx: &mut VisualTestContext) {
+            cx.simulate_keystrokes("enter");
+            draw(cx);
+        }
+
+        fn input_text(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String {
+            let input = page.read_with(cx, |page, _| page.sync_input.clone());
+            input.read_with(cx, |input, _| input.value().to_string())
+        }
+
+        fn every(minutes: u32) -> Settings {
+            Settings {
+                sync_minutes: minutes,
+                ..Settings::default()
+            }
+        }
+
+        #[gpui_kit::test]
+        fn shows_the_saved_minutes(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, every(15), None);
+            assert_eq!(input_text(&page, cx), "15");
+        }
+
+        #[gpui_kit::test]
+        fn typing_does_not_apply_until_enter(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, Settings::default(), None);
+            let seen = intervals(&page, cx);
+            type_minutes(&page, cx, "5");
+            assert!(seen.borrow().is_empty());
+        }
+
+        #[gpui_kit::test]
+        fn enter_tells_the_app_at_once(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, Settings::default(), None);
+            let seen = intervals(&page, cx);
+            type_minutes(&page, cx, "5");
+            press_enter(cx);
+            assert_eq!(seen.borrow().as_slice(), [5]);
+        }
+
+        #[gpui_kit::test]
+        fn enter_saves_the_minutes(cx: &mut TestAppContext) {
+            let (_dir, path) = temp_settings_path();
+            let (page, _, cx) = mount(cx, Settings::default(), Some(path.clone()));
+            type_minutes(&page, cx, "15");
+            press_enter(cx);
+            assert_eq!(Settings::load(&path).unwrap().sync_minutes, 15);
+        }
+
+        #[gpui_kit::test]
+        fn enter_reports_the_change(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, Settings::default(), None);
+            type_minutes(&page, cx, "15");
+            press_enter(cx);
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Notice(
+                    "Syncing with the database every 15 minutes".into()
+                )]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn one_minute_is_singular(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, Settings::default(), None);
+            type_minutes(&page, cx, "1");
+            press_enter(cx);
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Notice(
+                    "Syncing with the database every 1 minute".into()
+                )]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn blur_applies_too(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, Settings::default(), None);
+            let seen = intervals(&page, cx);
+            type_minutes(&page, cx, "30");
+            page.update_in(cx, |page, _, cx| page.apply_sync_minutes(cx));
+            assert_eq!(seen.borrow().as_slice(), [30]);
+        }
+
+        #[gpui_kit::test]
+        fn invalid_minutes_are_reported(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, Settings::default(), None);
+            type_minutes(&page, cx, "61");
+            press_enter(cx);
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Error(
+                    "Sync every must be a whole number of minutes from 1 to 60".into()
+                )]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn invalid_minutes_keep_the_old_value(cx: &mut TestAppContext) {
+            let (_dir, path) = temp_settings_path();
+            let (page, _, cx) = mount(cx, every(20), Some(path.clone()));
+            let seen = intervals(&page, cx);
+            type_minutes(&page, cx, "0");
+            press_enter(cx);
+            let kept = page.read_with(cx, |page, _| page.settings.sync_minutes);
+            assert_eq!((kept, seen.borrow().len(), path.exists()), (20, 0, false));
+        }
+
+        #[gpui_kit::test]
+        fn enter_then_blur_reports_once(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, Settings::default(), None);
+            type_minutes(&page, cx, "abc");
+            press_enter(cx);
+            page.update_in(cx, |page, _, cx| page.apply_sync_minutes(cx));
+            assert_eq!(events.borrow().len(), 1);
+        }
+
+        #[gpui_kit::test]
+        fn reload_keeps_half_typed_minutes(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, Settings::default(), None);
+            type_minutes(&page, cx, "4");
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::default(), window, cx);
+            });
+            assert_eq!(input_text(&page, cx), "4");
+        }
     }
 
     mod confirm_reset {

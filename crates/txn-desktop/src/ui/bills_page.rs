@@ -82,7 +82,12 @@ impl BillsPage {
     }
 
     /// Shows freshly loaded data.
-    pub fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// The form's inputs are left alone: they already show the form, and
+    /// rewriting them would move the caret and clear undo history while the
+    /// user is typing (a sync can arrive at any moment). If the bill being
+    /// edited was deleted elsewhere, the typed form stays as a new bill.
+    pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
         self.category.set_items(&data.categories, cx);
         self.from.set_items(&data.accounts, cx);
         self.to.set_items(&data.accounts, cx);
@@ -92,7 +97,7 @@ impl BillsPage {
             self.editing = None;
         }
         self.data = data;
-        self.sync_inputs(window, cx);
+        cx.notify();
     }
 
     /// Resets the form after a bill was saved, or after the edited bill was deleted.
@@ -572,6 +577,97 @@ mod tests {
             assert_eq!(
                 page.read_with(cx, |page, _| page.memos()),
                 ["Spotify", "amazon"]
+            );
+        }
+    }
+
+    /// A sync pushes fresh data while the user is half way through a bill.
+    mod sync_mid_edit {
+        use gpui_kit::Focusable as _;
+
+        use super::*;
+
+        fn draw(cx: &mut VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+
+        /// Focuses `input` and types `text` at the caret.
+        fn type_into(cx: &mut VisualTestContext, input: &Entity<InputState>, text: &str) {
+            cx.update(|window, _| window.activate_window());
+            draw(cx);
+            cx.update(|window, cx| input.focus_handle(cx).focus(window, cx));
+            draw(cx);
+            cx.simulate_input(text);
+            draw(cx);
+        }
+
+        fn memo_input(page: &Entity<BillsPage>, cx: &mut VisualTestContext) -> Entity<InputState> {
+            page.read_with(cx, |page, _| page.memo.clone())
+        }
+
+        fn memo_text(page: &Entity<BillsPage>, cx: &mut VisualTestContext) -> String {
+            let input = memo_input(page, cx);
+            input.read_with(cx, |input, _| input.value().to_string())
+        }
+
+        /// Fresh data with a bill another interface added.
+        fn sync(page: &Entity<BillsPage>, cx: &mut VisualTestContext) {
+            page.update_in(cx, |page, window, cx| {
+                let mut fresh = (*data()).clone();
+                let mut water = spotify_bill();
+                water.id = BillId(9);
+                water.memo = "Water".into();
+                fresh.bills.push(water);
+                page.set_data(Rc::new(fresh), window, cx);
+            });
+            draw(cx);
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_typed_memo(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            let input = memo_input(&page, cx);
+            type_into(cx, &input, "Rent");
+            sync(&page, cx);
+            assert_eq!(memo_text(&page, cx), "Rent");
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_caret_where_the_user_left_it(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            let input = memo_input(&page, cx);
+            type_into(cx, &input, "Rnt");
+            cx.simulate_keystrokes("left left");
+            sync(&page, cx);
+            cx.simulate_input("e");
+            draw(cx);
+            assert_eq!(memo_text(&page, cx), "Rent");
+        }
+
+        #[gpui_kit::test]
+        fn keeps_editing_the_same_bill(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| page.edit(BillId(7), window, cx));
+            let input = memo_input(&page, cx);
+            type_into(cx, &input, " Family");
+            sync(&page, cx);
+            let state = page.read_with(cx, |page, _| (page.editing(), page.form.memo.clone()));
+            assert_eq!(state, (Some(BillId(7)), "Spotify Family".to_owned()));
+        }
+
+        #[gpui_kit::test]
+        fn keeps_the_sort(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            page.update_in(cx, |page, _, cx| page.toggle_sort(BillColumn::Memo, cx));
+            sync(&page, cx);
+            assert_eq!(
+                page.read_with(cx, |page, _| page.memos()),
+                ["Water", "Spotify"]
             );
         }
     }

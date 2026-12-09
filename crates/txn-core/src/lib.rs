@@ -18,6 +18,7 @@
 //! - [`details`]: income and debit per category by month, year and all time (Details page).
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
+//! - [`sync`]: the Sync action's message and the auto-sync interval setting.
 //! - [`dates`]: date parsing and display.
 //! - [`import`]: reading CSV exports and filling in their missing accounts.
 //! - [`bulk`]: matching transactions by description, copying one edit to all
@@ -49,6 +50,7 @@ pub mod snapshot;
 #[cfg(feature = "db")]
 pub mod store;
 pub mod summary;
+pub mod sync;
 pub mod table;
 #[cfg(feature = "testing")]
 pub mod testing;

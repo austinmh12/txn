@@ -109,3 +109,25 @@ mod table {
         assert!(table.accounts.iter().all(|account| account.tracked));
     }
 }
+
+mod reload {
+    use super::*;
+    use crate::state::tests::fixtures::account;
+
+    #[test]
+    fn typed_days_are_kept_for_a_reloaded_snapshot() {
+        let state = typed("3");
+        let mut reloaded = data();
+        reloaded.accounts.push(account(9, "Savings", true));
+        assert_eq!(state.table(&reloaded, date(2026, 11, 25)).rows.len(), 4);
+    }
+
+    #[test]
+    fn reloaded_snapshot_shows_new_accounts() {
+        let state = typed("3");
+        let mut reloaded = data();
+        reloaded.accounts.push(account(9, "Savings", true));
+        let table = state.table(&reloaded, date(2026, 11, 25));
+        assert!(table.accounts.iter().any(|a| a.name == "Savings"));
+    }
+}

@@ -34,6 +34,7 @@ of the other modules. Check with
 | `details` | Details page: money moved per category split into Income, Debit and Transfers for a month, year to date, all time and Jan–Dec |
 | `snapshot` | `Snapshot`: everything a UI loads at once, plus Entry-page views (today, upcoming, totals) and `CategoryUsage` |
 | `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording |
+| `sync` | Sync action + auto-sync interval: `SYNCED` and `interval_set(n)` messages, `parse_minutes` (1–60), `minutes_or_default` (60), `interval` → `Duration` |
 | `dates` | `parse_date` / `format_date` for user-typed dates |
 | `colors` | User colour `Palette` (accent, good, neutral, bad) as `#rrggbb`; each UI maps it to its own types |
 | `import` | CSV import pipeline (the largest module, see below) |

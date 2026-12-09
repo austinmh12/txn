@@ -1,5 +1,5 @@
-//! Settings page: colour theme, start page, custom colours and deleting all
-//! data.
+//! Settings page: colour theme, start page, sync interval, custom colours
+//! and deleting all data.
 //!
 //! Also reads, stores and applies these choices for the app shell. Browser
 //! storage can be missing or refuse access (private windows, blocked site
@@ -8,6 +8,7 @@
 
 use txn_core::api::DataReset;
 use txn_core::colors::{ColorRole, Palette, Rgb};
+use txn_core::sync::{MAX_MINUTES, MIN_MINUTES};
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
@@ -18,6 +19,7 @@ use crate::state::colors::{
 };
 use crate::state::pages::{Page, START_PAGE_STORAGE_KEY};
 use crate::state::settings::reset_prompt;
+use crate::state::sync::{SYNC_MINUTES_STORAGE_KEY, SyncSetting};
 use crate::state::theme::{THEME_STORAGE_KEY, Theme};
 
 /// The theme saved in browser storage, or [`Theme::System`].
@@ -48,6 +50,17 @@ pub fn load_palette() -> Palette {
 /// Saves `palette` in browser storage, if available.
 pub fn store_palette(palette: &Palette) {
     store(COLORS_STORAGE_KEY, &palette_json(palette));
+}
+
+/// The sync interval saved in browser storage, or the default.
+pub fn load_sync_setting() -> SyncSetting {
+    SyncSetting::loaded(stored(SYNC_MINUTES_STORAGE_KEY).as_deref())
+}
+
+/// Saves the minutes between automatic syncs in browser storage, if
+/// available.
+pub fn store_sync_minutes(minutes: u32) {
+    store(SYNC_MINUTES_STORAGE_KEY, &minutes.to_string());
 }
 
 /// Sets `<html data-theme="...">`, which selects the palette in `style.css`.
@@ -118,6 +131,10 @@ pub struct SettingsProps {
     pub start_page: Page,
     /// Chooses the start page.
     pub on_start_page: Callback<Page>,
+    /// The "Sync every … minutes" input and the minutes in use.
+    pub sync: SyncSetting,
+    /// Text typed in the "Sync every … minutes" input.
+    pub on_sync_minutes: Callback<String>,
     /// The custom colours.
     pub palette: Palette,
     /// Sets a role's colour, or with `None` resets it to the theme default.
@@ -145,6 +162,10 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
     let on_start_page = props
         .on_start_page
         .reform(|event: Event| Page::from_key(Some(&select_value(&event))));
+    let on_sync_minutes = props
+        .on_sync_minutes
+        .reform(|event: InputEvent| input_value(&event));
+    let sync_error = props.sync.error_text();
     let colors = ColorRole::ALL.iter().map(|&role| color_row(props, role));
     let delete_all = {
         let ctx = props.ctx.clone();
@@ -173,6 +194,23 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                     { "Open on " }
                     <select onchange={on_start_page}>{ for start_options }</select>
                 </label>
+            </section>
+            <section class="panel">
+                <h2>{ "Sync" }</h2>
+                <p class="note">
+                    { "Reloads everything from the database, so changes made in the other apps show up.                        Sync in the tab bar reloads now." }
+                </p>
+                <label class="sync-minutes">
+                    { "Sync every " }
+                    <input type="number" min={MIN_MINUTES.to_string()} max={MAX_MINUTES.to_string()}
+                        step="1" class={classes!(sync_error.is_some().then_some("invalid"))}
+                        aria-invalid={sync_error.is_some().to_string()}
+                        value={props.sync.text.clone()} oninput={on_sync_minutes} />
+                    { " minutes" }
+                </label>
+                if let Some(error) = sync_error {
+                    <p class="note error">{ error }</p>
+                }
             </section>
             <section class="panel">
                 <h2>{ "Colours" }</h2>

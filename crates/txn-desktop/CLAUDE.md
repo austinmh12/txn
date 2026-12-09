@@ -38,6 +38,7 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
 | `import_draft.rs` | `DraftStore`: `<config dir>/txn-desktop/import-draft.json`, `.bad` on corruption |
 | `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/` (theme, start page, colours). Lenient parser |
 | `dates.rs` | chrono ↔ jiff conversion (the gpui-component date picker uses `jiff`) |
+| `sync_state.rs` | `SyncState`: one manual/auto Sync at a time, `Ticket`s so a stale reload never replaces newer data, which `Reason` (Startup/Command/Manual/Auto) reports what |
 | `fixtures.rs` | Test builders |
 | `ui/app.rs` | `TxnApp` root view: tabs (`Page` enum, 10 pages), status bar, runs commands, reloads |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-bill-7`) |
@@ -47,6 +48,7 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark |
 | `ui/palette.rs` | User `Palette` as gpui colours, stored in a gpui `Global`. Pure functions plus thin `App` helpers |
 | `ui/name_input.rs` | Text input with autocomplete for account and category names |
+| `ui/countdown.rs` | `repeat_every(period, …) -> Task`: the auto-sync timer; replacing the stored `Task` restarts it |
 | `ui/month_picker.rs` | ◀ Month Year ▶ / "This month", shared by Summary and Details |
 | `ui/choice.rs` | Item types for `Select` dropdowns |
 
@@ -58,6 +60,9 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
   and balance cells use the user's Good, Neutral and Bad colours, with text contrast
   picked automatically.
 - Repeated per-row controls need unique ids from `ui::row_id`.
+- A page's `set_data` runs on every reload, including auto sync. It may replace data and
+  suggestion lists but must never rewrite inputs the user is editing, close dialogs or
+  reset sorts, filters or the chosen month.
 
 ## Tests
 

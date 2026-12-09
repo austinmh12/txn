@@ -71,3 +71,17 @@ fn toggle_past_the_limit_is_an_error() {
         Err(ChartFull)
     );
 }
+
+mod reload {
+    use super::*;
+
+    #[test]
+    fn chosen_month_is_kept_for_a_reloaded_snapshot() {
+        let mut state = SummaryState::new(date(2026, 11, 25));
+        let _ = state.apply(SummaryAction::Month(MonthAction::Previous), &data());
+        let mut reloaded = data();
+        reloaded.transactions.clear();
+        let _ = state.apply(SummaryAction::ResetChart, &reloaded);
+        assert_eq!(state.month, month(2026, 10));
+    }
+}

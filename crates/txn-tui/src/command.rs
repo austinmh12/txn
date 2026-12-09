@@ -10,7 +10,7 @@ use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::{
     Account, AccountId, Bill, BillDraft, BillId, Category, Snapshot, Store, StoreError,
-    Transaction, TransactionDraft, TransactionId, messages,
+    Transaction, TransactionDraft, TransactionId, messages, sync,
 };
 
 /// An action for the event loop.
@@ -21,8 +21,12 @@ use txn_core::{
 pub enum Command {
     /// Leave the application.
     Quit,
-    /// Reload all data.
+    /// Reload all data without a status message: at launch and for the
+    /// automatic sync.
     Reload,
+    /// Reload all data because the user asked to sync, reporting
+    /// [`txn_core::sync::SYNCED`].
+    Sync,
     /// Save a new transaction.
     CreateTransaction(TransactionDraft),
     /// Save a repeating transaction: one draft per date.
@@ -87,6 +91,8 @@ pub enum Command {
 pub enum Outcome {
     /// Data was reloaded; nothing to report.
     Reloaded,
+    /// The user synced with the database.
+    Synced,
     /// A transaction was created.
     TransactionCreated(Transaction),
     /// A repeating transaction was saved as these drafts.
@@ -172,6 +178,7 @@ impl Outcome {
     pub fn message(&self) -> Option<String> {
         let text = match self {
             Self::Reloaded => return None,
+            Self::Synced => sync::SYNCED.to_owned(),
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
             Self::TransactionsCreated(drafts) => messages::transactions_created(drafts),
             Self::DescriptionsRenamed {
@@ -233,6 +240,7 @@ pub struct Completion {
 pub async fn execute(store: &Store, command: &Command) -> Result<Completion, StoreError> {
     let outcome = match command {
         Command::Quit | Command::Reload => Outcome::Reloaded,
+        Command::Sync => Outcome::Synced,
         Command::CreateTransaction(draft) => {
             Outcome::TransactionCreated(store.create_transaction(draft).await?)
         }
@@ -329,6 +337,14 @@ mod tests {
     #[test]
     fn reload_has_no_message() {
         assert_eq!(Outcome::Reloaded.message(), None);
+    }
+
+    #[test]
+    fn sync_says_synced() {
+        assert_eq!(
+            Outcome::Synced.message(),
+            Some(txn_core::sync::SYNCED.into())
+        );
     }
 
     #[test]

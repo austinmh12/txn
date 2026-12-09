@@ -19,6 +19,7 @@ pub mod rename;
 pub mod settings;
 pub mod status;
 pub mod summary;
+pub mod sync;
 pub mod theme;
 pub mod transactions;
 
