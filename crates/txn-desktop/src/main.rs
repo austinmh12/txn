@@ -1,8 +1,8 @@
 //! Desktop (GPUI) interface for the transaction budgeting app.
 //!
-//! Starts a tokio runtime for the database, then opens a gpui window on the
-//! sign-in page. Signing in connects to Postgres on that runtime, and the
-//! views send database work back to it.
+//! Starts a tokio runtime for the HTTP client, then opens a gpui window on
+//! the sign-in page. Signing in talks to `txn-server` on that runtime, and
+//! the views send server calls back to it.
 
 mod backend;
 mod command;
@@ -13,6 +13,7 @@ mod fixtures;
 mod grid;
 mod import_draft;
 mod import_flow;
+mod save_queue;
 mod settings;
 mod sync_state;
 mod ui;
@@ -26,7 +27,7 @@ use anyhow::Context as _;
 use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 fn main() -> anyhow::Result<()> {
-    // sqlx needs tokio; gpui runs its own executor on the main thread. The
+    // reqwest needs tokio; gpui runs its own executor on the main thread. The
     // runtime lives for the whole program and gpui tasks await its JoinHandles.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -35,7 +36,7 @@ fn main() -> anyhow::Result<()> {
         .context("failed to start the tokio runtime")?;
     let runtime_handle = runtime.handle().clone();
 
-    // Preferences (theme, remembered sign-in) live in the OS config dir; an unreadable file only
+    // The remembered sign-in and cached theme live in the OS config dir; an unreadable file only
     // costs the saved choice, so fall back to the defaults.
     let settings_path = settings::default_path();
     let settings = match settings_path.as_deref().map(Settings::load) {
@@ -68,7 +69,7 @@ fn main() -> anyhow::Result<()> {
                         runtime_handle,
                         settings,
                         settings_path,
-                        import_draft::default_path(),
+                        settings::app_dir(),
                         window,
                         cx,
                     )

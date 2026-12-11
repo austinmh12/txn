@@ -2,3 +2,6 @@
 # converted on checkout (core.autocrlf would otherwise turn them into CRLF and
 # break already-applied migrations).
 *.sql text eol=lf
+
+# Shell scripts run inside Linux containers (docker/postgres/init); CRLF breaks them.
+*.sh text eol=lf

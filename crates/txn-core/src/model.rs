@@ -48,6 +48,21 @@ id_type!(
     /// Database id of a [`Transaction`].
     TransactionId
 );
+id_type!(
+    /// Database id of a [`User`].
+    UserId
+);
+
+/// An app account. Every transaction, bill, account and category belongs to
+/// one user, and users never see each other's data.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "db", derive(sqlx::FromRow))]
+pub struct User {
+    /// Database id.
+    pub id: UserId,
+    /// Sign-in name, unique ignoring case.
+    pub username: String,
+}
 
 /// A label used to group transactions, e.g. "Groceries".
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,9 +1,12 @@
-//! The sign-in page: server address, username, password and "Remember me".
+//! The sign-in page: username, password and "Remember me". There is no
+//! server field: the app signs in to the server that served it.
 //!
 //! The logic lives in [`crate::state::signin`]. On success the server has
-//! set the session cookie; the remembered address and username are saved
-//! (or forgotten) and the app is shown.
+//! set the session cookie; the remembered username is saved (or forgotten),
+//! the user's settings are loaded and the app is shown.
 
+use txn_core::api::SessionResponse;
+use txn_core::settings::UserSettings;
 use txn_core::{Credentials, SignInField, SignInFocus};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
@@ -12,7 +15,7 @@ use yew::prelude::*;
 use super::settings::{forget, store, stored};
 use super::{input_checked, input_value};
 use crate::http;
-use crate::state::api::ApiRequest;
+use crate::state::api::{ApiError, ApiRequest};
 use crate::state::signin::{
     SIGN_IN_STORAGE_KEY, SignInEdit, SignInState, parse_remembered, remembered_json,
 };
@@ -23,8 +26,18 @@ use crate::state::status::Status;
 pub struct SignInProps {
     /// Why the page is showing ("Signed out", "Not signed in"), if known.
     pub notice: Option<Status>,
-    /// Called with the credentials once the server accepted them.
-    pub on_signed_in: Callback<Credentials>,
+    /// Called with the username (as the server knows it) and the user's
+    /// settings once the server accepted the credentials.
+    pub on_signed_in: Callback<(String, UserSettings)>,
+}
+
+/// Signs in with the form's credentials, then loads the user's settings.
+/// Failing to load them fails the sign-in, so the app never runs (and
+/// saves) on settings that aren't the user's.
+async fn sign_in(credentials: &Credentials) -> Result<(String, UserSettings), ApiError> {
+    let session: SessionResponse = http::fetch_json(&ApiRequest::sign_in(credentials)?).await?;
+    let settings = http::fetch_json(&ApiRequest::settings()).await?;
+    Ok((session.username, settings))
 }
 
 /// The sign-in page.
@@ -34,19 +47,17 @@ pub fn SignInPage(props: &SignInProps) -> Html {
         let remembered = parse_remembered(stored(SIGN_IN_STORAGE_KEY).as_deref());
         SignInState::new(remembered, props.notice.clone())
     });
-    let host_ref = use_node_ref();
     let username_ref = use_node_ref();
     let password_ref = use_node_ref();
     {
-        // Start in the first blank field (Password when the rest is
-        // remembered).
-        let refs = (host_ref.clone(), username_ref.clone(), password_ref.clone());
-        let focus = state.form.first_empty_field();
+        // Start in the username, or the password when the username is
+        // remembered.
+        let refs = (username_ref.clone(), password_ref.clone());
+        let focus = state.first_focus();
         use_effect_with((), move |()| {
             let target = match focus {
-                SignInFocus::Host => &refs.0,
-                SignInFocus::Username => &refs.1,
-                SignInFocus::Password | SignInFocus::Remember => &refs.2,
+                SignInFocus::Server | SignInFocus::Username => &refs.0,
+                SignInFocus::Password | SignInFocus::Remember => &refs.1,
             };
             if let Some(input) = target.cast::<HtmlInputElement>() {
                 // Failing to focus only costs a click.
@@ -76,17 +87,13 @@ pub fn SignInPage(props: &SignInProps) -> Html {
             };
             let (state, on_signed_in) = (state.clone(), on_signed_in.clone());
             spawn_local(async move {
-                let result = match ApiRequest::sign_in(&credentials) {
-                    Ok(request) => http::execute(&request).await,
-                    Err(error) => Err(error),
-                };
-                match result {
-                    Ok(()) => {
-                        match remembered_json(&next.form, &credentials) {
+                match sign_in(&credentials).await {
+                    Ok(signed_in) => {
+                        match remembered_json(&next.form) {
                             Some(json) => store(SIGN_IN_STORAGE_KEY, &json),
                             None => forget(SIGN_IN_STORAGE_KEY),
                         }
-                        on_signed_in.emit(credentials);
+                        on_signed_in.emit(signed_in);
                     }
                     Err(error) => {
                         next.failed(&error);
@@ -111,13 +118,6 @@ pub fn SignInPage(props: &SignInProps) -> Html {
             <form class="panel sign-in-panel" {onsubmit} novalidate=true>
                 <h2>{ "Sign in" }</h2>
                 <fieldset disabled={state.busy}>
-                    <label for="sign-in-host">{ "Server" }</label>
-                    <input id="sign-in-host" type="text" ref={host_ref}
-                        placeholder="localhost" autocomplete="url" spellcheck="false"
-                        class={classes!(invalid(SignInField::Host).then_some("invalid"))}
-                        aria-invalid={invalid(SignInField::Host).to_string()}
-                        value={form.host.clone()}
-                        oninput={edit.reform(|e: InputEvent| SignInEdit::Host(input_value(&e)))} />
                     <label for="sign-in-username">{ "Username" }</label>
                     <input id="sign-in-username" type="text" ref={username_ref}
                         autocomplete="username" spellcheck="false"
@@ -128,6 +128,8 @@ pub fn SignInPage(props: &SignInProps) -> Html {
                     <label for="sign-in-password">{ "Password" }</label>
                     <input id="sign-in-password" type="password" ref={password_ref}
                         autocomplete="current-password"
+                        class={classes!(invalid(SignInField::Password).then_some("invalid"))}
+                        aria-invalid={invalid(SignInField::Password).to_string()}
                         value={form.password.clone()}
                         oninput={edit.reform(|e: InputEvent| SignInEdit::Password(input_value(&e)))} />
                     <label class="remember">
@@ -135,7 +137,7 @@ pub fn SignInPage(props: &SignInProps) -> Html {
                             onchange={edit.reform(|e: Event| SignInEdit::Remember(input_checked(&e)))} />
                         { "Remember me" }
                     </label>
-                    <p class="note">{ "Remembers the server and username, never the password." }</p>
+                    <p class="note">{ "Remembers the username on this browser, never the password." }</p>
                     if let Some(error) = state.error_text() {
                         <p class="note error" role="alert">{ error }</p>
                     }

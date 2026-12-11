@@ -1,0 +1,512 @@
+//! Tests of [`txn_client::Client`] against the real `txn-server` router,
+//! served on a free local port over a throwaway [`TestDb`] (never the real
+//! `transactions` database).
+
+#![expect(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
+
+use chrono::NaiveDate;
+use txn_client::{Client, ClientError};
+use txn_core::api::AccountUpdate;
+use txn_core::bulk::BulkEdit;
+use txn_core::import::ImportBatch;
+use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, server_unreachable};
+use txn_core::testing::{TEST_PASSWORD, TestDb};
+use txn_core::{
+    BillDraft, Credentials, Money, ServerUrl, StartPage, Theme, TransactionDraft, UserSettings,
+};
+
+/// A running server over its own test database. Keep it alive for the test.
+struct Server {
+    db: TestDb,
+    url: ServerUrl,
+}
+
+impl Server {
+    /// Starts `txn_server::router` on `127.0.0.1:0` with users "alice" and
+    /// "bob".
+    async fn start() -> Self {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        db.user("bob").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = ServerUrl::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let app = txn_server::router(db.store());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Self { db, url }
+    }
+
+    async fn sign_in(&self, username: &str) -> Client {
+        Client::sign_in(&self.url, &credentials(username, TEST_PASSWORD))
+            .await
+            .unwrap()
+    }
+}
+
+fn credentials(username: &str, password: &str) -> Credentials {
+    Credentials {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    }
+}
+
+fn date(day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 11, day).unwrap()
+}
+
+fn txn_draft(memo: &str, category: &str) -> TransactionDraft {
+    TransactionDraft {
+        date: date(24),
+        memo: memo.to_owned(),
+        amount: Money::from_cents(2_500),
+        category: category.to_owned(),
+        from_account: "Checking".to_owned(),
+        to_account: "Grocer".to_owned(),
+    }
+}
+
+fn bill_draft(memo: &str) -> BillDraft {
+    BillDraft {
+        memo: memo.to_owned(),
+        amount: Money::from_cents(1_099),
+        category: "Subscriptions".to_owned(),
+        from_account: Some("Checking".to_owned()),
+        to_account: None,
+    }
+}
+
+fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+
+#[test]
+fn client_is_send_sync_and_clone() {
+    assert_send_sync_clone::<Client>();
+}
+
+mod sign_in {
+    use super::*;
+
+    #[tokio::test]
+    async fn keeps_the_stored_username_and_server() {
+        let server = Server::start().await;
+        let client = Client::sign_in(&server.url, &credentials("ALICE", TEST_PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!((client.username(), client.server()), ("alice", &server.url));
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_bad_login() {
+        let server = Server::start().await;
+        let error = Client::sign_in(&server.url, &credentials("alice", "wrong-password"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::BadLogin), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn bad_login_reads_wrong_username_or_password() {
+        let server = Server::start().await;
+        let error = Client::sign_in(&server.url, &credentials("nobody", TEST_PASSWORD))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), BAD_LOGIN);
+    }
+
+    #[tokio::test]
+    async fn closed_port_is_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = ServerUrl::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let error = Client::sign_in(&url, &credentials("alice", TEST_PASSWORD))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (
+                matches!(error, ClientError::Unreachable { .. }),
+                error.to_string()
+            ),
+            (true, server_unreachable(url.as_str()))
+        );
+    }
+}
+
+mod session {
+    use super::*;
+
+    #[tokio::test]
+    async fn sign_out_makes_other_clones_unauthorized() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let clone = client.clone();
+        client.sign_out().await.unwrap();
+        let error = clone.snapshot().await.unwrap_err();
+        assert!(matches!(error, ClientError::Unauthorized), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn unauthorized_reads_not_signed_in() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client.clone().sign_out().await.unwrap();
+        assert_eq!(
+            client.categories().await.unwrap_err().to_string(),
+            NOT_SIGNED_IN
+        );
+    }
+}
+
+mod settings {
+    use super::*;
+
+    #[tokio::test]
+    async fn default_before_saving() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        assert_eq!(client.settings().await.unwrap(), UserSettings::default());
+    }
+
+    #[tokio::test]
+    async fn saved_settings_round_trip() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let saved = UserSettings {
+            start_page: StartPage::Bills,
+            sync_minutes: 15,
+            theme: Theme::Light,
+            ..UserSettings::default()
+        };
+        client.save_settings(&saved).await.unwrap();
+        assert_eq!(client.settings().await.unwrap(), saved);
+    }
+}
+
+mod password {
+    use super::*;
+
+    #[tokio::test]
+    async fn change_lets_the_user_sign_in_with_the_new_password() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client
+            .change_password(TEST_PASSWORD, "a-new-password")
+            .await
+            .unwrap();
+        let again = Client::sign_in(&server.url, &credentials("alice", "a-new-password")).await;
+        assert!(again.is_ok());
+    }
+
+    #[tokio::test]
+    async fn wrong_current_password_is_bad_login_not_unauthorized() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let error = client
+            .change_password("not-it-at-all", "a-new-password")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::BadLogin), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn too_short_is_a_server_error_with_status_422() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let error = client
+            .change_password(TEST_PASSWORD, "short")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::Server { status: 422, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn change_keeps_this_client_signed_in() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client
+            .change_password(TEST_PASSWORD, "a-new-password")
+            .await
+            .unwrap();
+        assert!(client.snapshot().await.is_ok());
+    }
+}
+
+mod categories {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_rename_list_and_delete() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let food = client.create_category("Food").await.unwrap();
+        let renamed = client.rename_category(food.id, "Groceries").await.unwrap();
+        client
+            .create_transaction(&txn_draft("Shop", "Groceries"))
+            .await
+            .unwrap();
+        let moved = client.delete_category(renamed.id).await.unwrap();
+        let names: Vec<String> = client
+            .categories()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            (renamed.name.as_str(), moved, names),
+            ("Groceries", 1, vec!["Other".to_owned(), "Start".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_is_a_server_error_with_its_message() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client.create_category("Food").await.unwrap();
+        let error = client.create_category("food").await.unwrap_err();
+        assert_eq!(
+            (
+                matches!(error, ClientError::Server { status: 409, .. }),
+                error.to_string()
+            ),
+            (true, "category \"food\" already exists".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn users_are_isolated() {
+        let server = Server::start().await;
+        let alice = server.sign_in("alice").await;
+        let bob = server.sign_in("bob").await;
+        alice.create_category("Food").await.unwrap();
+        assert_eq!(bob.categories().await.unwrap().len(), 2);
+    }
+}
+
+mod accounts {
+    use super::*;
+
+    #[tokio::test]
+    async fn update_track_merge_and_rename() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        client
+            .create_transaction(&TransactionDraft {
+                to_account: "Grocer 2".to_owned(),
+                ..txn_draft("Shop", "Food")
+            })
+            .await
+            .unwrap();
+        let accounts = client.accounts().await.unwrap();
+        let id = |name: &str| accounts.iter().find(|a| a.name == name).unwrap().id;
+        let updated = client
+            .update_account(
+                id("Checking"),
+                &AccountUpdate {
+                    name: Some("Main".to_owned()),
+                    tracked: None,
+                },
+            )
+            .await
+            .unwrap();
+        let merged = client
+            .merge_accounts(id("Grocer 2"), id("Grocer"))
+            .await
+            .unwrap();
+        let renamed = client
+            .rename_accounts(&[id("Grocer")], "Supermarket")
+            .await
+            .unwrap();
+        let mut names: Vec<String> = client
+            .accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            (
+                updated.name.as_str(),
+                merged.moved,
+                renamed.account.name.as_str(),
+                names
+            ),
+            (
+                "Main",
+                1,
+                "Supermarket",
+                vec!["Main".to_owned(), "Supermarket".to_owned()]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn untracking_then_tracking_all_changes_each_account() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let ids: Vec<_> = client
+            .accounts()
+            .await
+            .unwrap()
+            .iter()
+            .map(|a| a.id)
+            .collect();
+        client.set_accounts_tracked(&ids, false).await.unwrap();
+        assert_eq!(client.set_accounts_tracked(&ids, true).await.unwrap(), 2);
+    }
+}
+
+mod bills {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_update_list_and_delete() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let bill = client.create_bill(&bill_draft("Spotify")).await.unwrap();
+        let updated = client
+            .update_bill(bill.id, &bill_draft("Spotify Family"))
+            .await
+            .unwrap();
+        let listed = client.bills().await.unwrap();
+        client.delete_bill(bill.id).await.unwrap();
+        assert_eq!(
+            (
+                updated.memo.as_str(),
+                listed.len(),
+                client.bills().await.unwrap().len()
+            ),
+            ("Spotify Family", 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_missing_bill_is_404() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let bill = client.create_bill(&bill_draft("Spotify")).await.unwrap();
+        client.delete_bill(bill.id).await.unwrap();
+        let error = client.delete_bill(bill.id).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::Server { status: 404, .. }),
+            "{error:?}"
+        );
+    }
+}
+
+mod transactions {
+    use super::*;
+
+    #[tokio::test]
+    async fn create_update_list_and_delete() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let txn = client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let updated = client
+            .update_transaction(txn.id, &txn_draft("Market", "Food"))
+            .await
+            .unwrap();
+        let listed = client.transactions().await.unwrap();
+        client.delete_transaction(txn.id).await.unwrap();
+        assert_eq!(
+            (
+                updated.memo.as_str(),
+                listed.len(),
+                client.transactions().await.unwrap().len()
+            ),
+            ("Market", 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_import_bulk_and_matching() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let created = client
+            .create_transactions(&[txn_draft("Shop", "Food"), txn_draft("Shop", "Food")])
+            .await
+            .unwrap();
+        let imported = client
+            .import_transactions(&ImportBatch {
+                transactions: vec![txn_draft("Imported", "Food")],
+                untracked_accounts: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let ids: Vec<_> = client
+            .transactions()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|t| t.memo == "Shop")
+            .map(|t| t.id)
+            .collect();
+        let changed = client
+            .bulk_edit(&BulkEdit {
+                ids: ids.clone(),
+                memo: Some("Store".to_owned()),
+                ..BulkEdit::default()
+            })
+            .await
+            .unwrap();
+        let (saved, matching) = client
+            .update_transaction_with_matching(
+                ids[0],
+                &txn_draft("Corner Store", "Food"),
+                &BulkEdit {
+                    ids: vec![ids[1]],
+                    memo: Some("Corner Store".to_owned()),
+                    ..BulkEdit::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (created, imported, changed, saved.memo.as_str(), matching),
+            (2, 1, 2, "Corner Store", 1)
+        );
+    }
+}
+
+mod data {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_and_reset_all() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let before = client.snapshot().await.unwrap();
+        let reset = client.reset_all().await.unwrap();
+        let after = client.snapshot().await.unwrap();
+        assert_eq!(
+            (
+                before.transactions.len(),
+                reset.transactions,
+                after.transactions.len()
+            ),
+            (1, 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_test_database_is_used() {
+        let server = Server::start().await;
+        assert!(server.db.name().starts_with("txn_test_"));
+    }
+}

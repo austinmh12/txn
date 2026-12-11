@@ -1,21 +1,23 @@
 //! The sign-in page and which screen the app shows.
 //!
-//! The app opens on the sign-in page ([`Screen::SignIn`]). Its fields mirror
-//! [`SignInForm`]; on success the browser holds a session cookie and the
-//! app shows the start page ([`Screen::App`]). Signing out, or any request
-//! answered 401 (the server forgot the session), goes back to the sign-in
-//! page.
+//! The app opens on the sign-in page ([`Screen::SignIn`]). It asks for a
+//! username and password only: the server is the one that served the page.
+//! Its fields mirror [`SignInForm`] (whose `server` stays empty). On success
+//! the browser holds a session cookie, the user's settings are loaded and
+//! the app shows their start page ([`Screen::App`]). Signing out, or any
+//! request answered 401 (the session ended), goes back to the sign-in page.
 //!
-//! "Remember me" keeps the server address and username (never the password)
-//! in browser storage under [`SIGN_IN_STORAGE_KEY`] as JSON [`Remembered`].
+//! "Remember me" keeps the username (never the password) in browser storage
+//! under [`SIGN_IN_STORAGE_KEY`] as JSON [`Remembered`].
 
 use txn_core::messages::{NOT_SIGNED_IN, SIGNED_OUT, SIGNING_IN, signed_in};
-use txn_core::{Credentials, Remembered, SignInError, SignInField, SignInForm};
+use txn_core::settings::UserSettings;
+use txn_core::{Credentials, Remembered, SignInError, SignInField, SignInFocus, SignInForm};
 
 use super::api::ApiError;
 use super::status::{Status, StatusKind};
 
-/// Browser storage key holding the remembered address and username.
+/// Browser storage key holding the remembered username.
 pub const SIGN_IN_STORAGE_KEY: &str = "txn-web.sign-in";
 
 /// What the app shows: the sign-in page or the signed-in app.
@@ -26,10 +28,15 @@ pub enum Screen {
         /// "Signed out", "Not signed in", or nothing on first load.
         notice: Option<Status>,
     },
-    /// The app, opening on the start page with `status` in the status line.
+    /// The app, opening on the user's start page with `status` in the
+    /// status line.
     App {
         /// The first status line message.
         status: Status,
+        /// The signed-in user's name, as the server knows it.
+        username: String,
+        /// The user's settings, loaded from the server after signing in.
+        settings: UserSettings,
     },
 }
 
@@ -40,11 +47,11 @@ impl Default for Screen {
 }
 
 impl Screen {
-    /// The app after signing in with `credentials`. A message about an
-    /// unfinished import restored from storage is added to the status line
-    /// (which then takes that message's kind).
-    pub fn signed_in(credentials: &Credentials, restored: Option<Status>) -> Self {
-        let signed = signed_in(credentials);
+    /// The app after `username` signed in and their `settings` loaded. A
+    /// message about an unfinished import restored from storage is added to
+    /// the status line (which then takes that message's kind).
+    pub fn signed_in(username: &str, settings: UserSettings, restored: Option<Status>) -> Self {
+        let signed = signed_in(username);
         let status = match restored {
             Some(Status { kind, text }) => Status {
                 kind,
@@ -52,7 +59,11 @@ impl Screen {
             },
             None => Status::success(signed),
         };
-        Self::App { status }
+        Self::App {
+            status,
+            username: username.to_owned(),
+            settings,
+        }
     }
 
     /// Back to the sign-in page because the server no longer knows the
@@ -86,8 +97,6 @@ impl Screen {
 /// A change typed on the sign-in page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInEdit {
-    /// Server address.
-    Host(String),
     /// Username.
     Username(String),
     /// Password.
@@ -111,10 +120,14 @@ pub struct SignInState {
 }
 
 impl SignInState {
-    /// The page as it opens, filled from `remembered`.
+    /// The page as it opens, filled from `remembered`. A server address
+    /// remembered by an older version is ignored: the web always signs in
+    /// to the server that served it.
     pub fn new(remembered: Option<Remembered>, notice: Option<Status>) -> Self {
+        let mut form = SignInForm::new(remembered);
+        form.server.clear();
         Self {
-            form: SignInForm::new(remembered),
+            form,
             busy: false,
             invalid: None,
             notice,
@@ -124,7 +137,6 @@ impl SignInState {
     /// Applies a typed change and clears any validation error.
     pub fn edit(&mut self, edit: SignInEdit) {
         match edit {
-            SignInEdit::Host(host) => self.form.host = host,
             SignInEdit::Username(username) => self.form.username = username,
             SignInEdit::Password(password) => self.form.password = password,
             SignInEdit::Remember(remember) => self.form.remember = remember,
@@ -139,7 +151,7 @@ impl SignInState {
         if self.busy {
             return None;
         }
-        match self.form.submit() {
+        match self.form.credentials() {
             Ok(credentials) => {
                 self.busy = true;
                 self.invalid = None;
@@ -160,6 +172,18 @@ impl SignInState {
         self.notice = Some(Status::error(error));
     }
 
+    /// The field the cursor should start in: Password when the username is
+    /// remembered, otherwise Username. The page has no Server field, so
+    /// [`SignInForm::first_empty_field`] (which asks for the server first)
+    /// is not used.
+    pub fn first_focus(&self) -> SignInFocus {
+        if self.form.username.trim().is_empty() {
+            SignInFocus::Username
+        } else {
+            SignInFocus::Password
+        }
+    }
+
     /// Whether `field` should be highlighted.
     pub fn is_invalid(&self, field: SignInField) -> bool {
         self.invalid.is_some_and(|error| error.field() == field)
@@ -172,14 +196,14 @@ impl SignInState {
 }
 
 /// The JSON to store under [`SIGN_IN_STORAGE_KEY`] after signing in with
-/// `credentials`, or `None` to remove what is stored ("Remember me" off).
-pub fn remembered_json(form: &SignInForm, credentials: &Credentials) -> Option<String> {
-    form.to_remember(credentials)
+/// `form`, or `None` to remove what is stored ("Remember me" off).
+pub fn remembered_json(form: &SignInForm) -> Option<String> {
+    form.to_remember()
         .and_then(|remembered| serde_json::to_string(&remembered).ok())
 }
 
-/// The remembered address and username from storage; nothing stored or a
-/// damaged value gives `None`.
+/// The remembered username from storage; nothing stored or a damaged value
+/// gives `None`.
 pub fn parse_remembered(stored: Option<&str>) -> Option<Remembered> {
     serde_json::from_str(stored?).ok()
 }

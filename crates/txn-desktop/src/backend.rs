@@ -1,13 +1,16 @@
-//! Bridge between gpui's executor and the tokio runtime `sqlx` needs.
+//! Bridge between gpui's executor and the tokio runtime the HTTP client
+//! (`reqwest`) needs.
 //!
-//! Database work is spawned on tokio; the returned [`JoinHandle`] is an
+//! Server calls are spawned on tokio; the returned [`JoinHandle`] is an
 //! ordinary future, so a gpui task can await it and then update entities.
 
 use std::future::Future;
 
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
-use txn_core::{Snapshot, Store, StoreError};
+use txn_client::{Client, ClientError};
+use txn_core::api::PasswordChange;
+use txn_core::{Snapshot, UserSettings};
 
 use crate::command::{Command, Outcome};
 
@@ -22,36 +25,53 @@ where
     runtime.spawn(future)
 }
 
-/// Database access for the UI: a [`Store`] plus the runtime it runs on.
+/// Server access for the UI: a signed-in [`Client`] plus the runtime it runs on.
 #[derive(Debug, Clone)]
 pub struct Backend {
     runtime: Handle,
-    store: Store,
+    client: Client,
 }
 
 impl Backend {
-    /// Wraps a connected store. `runtime` must outlive the app.
-    pub fn new(runtime: Handle, store: Store) -> Self {
-        Self { runtime, store }
+    /// Wraps a signed-in client. `runtime` must outlive the app.
+    pub fn new(runtime: Handle, client: Client) -> Self {
+        Self { runtime, client }
     }
 
     /// Loads a fresh [`Snapshot`] in the background.
-    pub fn load(&self) -> JoinHandle<Result<Snapshot, StoreError>> {
-        let store = self.store.clone();
-        spawn_on(&self.runtime, async move { store.snapshot().await })
+    pub fn load(&self) -> JoinHandle<Result<Snapshot, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.snapshot().await })
     }
 
-    /// Closes every connection in the background (Sign out). Later loads
-    /// and commands on this backend fail.
-    pub fn close(&self) -> JoinHandle<()> {
-        let store = self.store.clone();
-        spawn_on(&self.runtime, async move { store.close().await })
+    /// Ends the session in the background (Sign out). Later loads and
+    /// commands on this backend fail with [`ClientError::Unauthorized`].
+    pub fn sign_out(&self) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.sign_out().await })
     }
 
     /// Runs `command` in the background.
-    pub fn run(&self, command: Command) -> JoinHandle<Result<Outcome, StoreError>> {
-        let store = self.store.clone();
-        spawn_on(&self.runtime, async move { command.execute(&store).await })
+    pub fn run(&self, command: Command) -> JoinHandle<Result<Outcome, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { command.execute(&client).await })
+    }
+
+    /// Saves the user's settings on the server in the background.
+    pub fn save_settings(&self, settings: UserSettings) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.save_settings(&settings).await
+        })
+    }
+
+    /// Changes the user's password in the background. A wrong current
+    /// password gives [`ClientError::BadLogin`]; the session stays valid.
+    pub fn change_password(&self, change: PasswordChange) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.change_password(&change.current, &change.new).await
+        })
     }
 }
 

@@ -7,13 +7,13 @@ use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
     AccountUpdate, CreatedResponse, DataReset, DeleteCategoryResponse, ImportResponse,
-    MergeRequest, NameRequest, TrackedResponse,
+    MergeRequest, NameRequest, PasswordChange, SessionResponse, TrackedResponse,
 };
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, Snapshot,
-    Transaction, TransactionDraft, TransactionId,
+    Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath};
@@ -24,35 +24,51 @@ type Created<T> = (StatusCode, Json<T>);
 
 // ---- session --------------------------------------------------------------
 
-/// Signs in: connects with the credentials and starts a new session, ending
-/// the browser's previous one (if any) only once the new one works.
+/// Signs in: checks the username and password, starts a session and returns
+/// its token (also set as the session cookie). A session the request already
+/// carried is ended once the new one exists. Expired sessions are purged on
+/// the way.
 pub async fn sign_in(
     State(state): State<AppState>,
     headers: HeaderMap,
     ApiJson(credentials): ApiJson<Credentials>,
 ) -> ApiResult<Response> {
-    let (host, username) = (credentials.host.clone(), credentials.username.clone());
-    let store = state.connector().connect(credentials).await?;
-    let id = state.insert(store).map_err(internal)?;
-    let cookie = session::set_cookie(&id).map_err(internal)?;
-    if let Some(old) = session::session_id(&headers) {
-        state.remove(old).await;
+    let store = state.store();
+    store.delete_expired_sessions().await?;
+    let user = match store
+        .authenticate(&credentials.username, &credentials.password)
+        .await
+    {
+        Ok(user) => user,
+        Err(error) => {
+            tracing::warn!(username = %credentials.username, "sign-in refused");
+            return Err(error.into());
+        }
+    };
+    let token = store.create_session(user.id).await?.into_string();
+    let cookie = session::set_cookie(&token, state.secure_cookies()).map_err(internal)?;
+    if let Some(old) = session::session_token(&headers) {
+        store.delete_session(old).await?;
     }
-    tracing::info!(%host, %username, "signed in");
-    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
+    tracing::info!(username = %user.username, "signed in");
+    let body = SessionResponse {
+        token,
+        username: user.username,
+    };
+    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
 }
 
-/// Signs out: closes the session's connections and clears the cookie. Also
-/// succeeds when there is no session.
-pub async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(id) = session::session_id(&headers) {
-        state.remove(id).await;
+/// Signs out: deletes the request's session (if any) and clears the cookie.
+/// Also succeeds when there is no session.
+pub async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    if let Some(token) = session::session_token(&headers) {
+        state.store().delete_session(token).await?;
     }
-    (
+    Ok((
         StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, session::clear_cookie())],
     )
-        .into_response()
+        .into_response())
 }
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
@@ -62,26 +78,56 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
     }
 }
 
+// ---- settings and password ------------------------------------------------
+
+pub async fn settings(Session { store, .. }: Session) -> ApiResult<Json<UserSettings>> {
+    Ok(Json(store.settings().await?))
+}
+
+pub async fn save_settings(
+    Session { store, .. }: Session,
+    ApiJson(settings): ApiJson<UserSettings>,
+) -> ApiResult<StatusCode> {
+    store.save_settings(&settings).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Changes the signed-in user's password and ends their other sessions; the
+/// one making the change stays signed in.
+pub async fn change_password(
+    State(state): State<AppState>,
+    Session { user, token, .. }: Session,
+    ApiJson(change): ApiJson<PasswordChange>,
+) -> ApiResult<StatusCode> {
+    let store = state.store();
+    store
+        .change_password(user.id, &change.current, &change.new)
+        .await?;
+    store.delete_other_sessions(user.id, &token).await?;
+    tracing::info!(username = %user.username, "password changed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- snapshot -------------------------------------------------------------
 
-pub async fn snapshot(Session(store): Session) -> ApiResult<Json<Snapshot>> {
+pub async fn snapshot(Session { store, .. }: Session) -> ApiResult<Json<Snapshot>> {
     Ok(Json(store.snapshot().await?))
 }
 
 // ---- reset ----------------------------------------------------------------
 
-pub async fn reset_all(Session(store): Session) -> ApiResult<Json<DataReset>> {
+pub async fn reset_all(Session { store, .. }: Session) -> ApiResult<Json<DataReset>> {
     Ok(Json(store.reset_all().await?))
 }
 
 // ---- categories -----------------------------------------------------------
 
-pub async fn list_categories(Session(store): Session) -> ApiResult<Json<Vec<Category>>> {
+pub async fn list_categories(Session { store, .. }: Session) -> ApiResult<Json<Vec<Category>>> {
     Ok(Json(store.categories().await?))
 }
 
 pub async fn create_category(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(body): ApiJson<NameRequest>,
 ) -> ApiResult<Created<Category>> {
     let category = store.create_category(&body.name).await?;
@@ -89,7 +135,7 @@ pub async fn create_category(
 }
 
 pub async fn rename_category(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<CategoryId>,
     ApiJson(body): ApiJson<NameRequest>,
 ) -> ApiResult<Json<Category>> {
@@ -97,7 +143,7 @@ pub async fn rename_category(
 }
 
 pub async fn delete_category(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<CategoryId>,
 ) -> ApiResult<Json<DeleteCategoryResponse>> {
     let moved = store.delete_category(id).await?;
@@ -106,14 +152,14 @@ pub async fn delete_category(
 
 // ---- accounts -------------------------------------------------------------
 
-pub async fn list_accounts(Session(store): Session) -> ApiResult<Json<Vec<Account>>> {
+pub async fn list_accounts(Session { store, .. }: Session) -> ApiResult<Json<Vec<Account>>> {
     Ok(Json(store.accounts().await?))
 }
 
 /// Applies the rename and/or tracked flag in one atomic update. An empty body
 /// is a no-op that returns the account as is.
 pub async fn update_account(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<AccountId>,
     ApiJson(update): ApiJson<AccountUpdate>,
 ) -> ApiResult<Json<Account>> {
@@ -122,12 +168,12 @@ pub async fn update_account(
 
 // ---- bills ----------------------------------------------------------------
 
-pub async fn list_bills(Session(store): Session) -> ApiResult<Json<Vec<Bill>>> {
+pub async fn list_bills(Session { store, .. }: Session) -> ApiResult<Json<Vec<Bill>>> {
     Ok(Json(store.bills().await?))
 }
 
 pub async fn create_bill(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(draft): ApiJson<BillDraft>,
 ) -> ApiResult<Created<Bill>> {
     let bill = store.create_bill(&draft).await?;
@@ -135,7 +181,7 @@ pub async fn create_bill(
 }
 
 pub async fn update_bill(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<BillId>,
     ApiJson(draft): ApiJson<BillDraft>,
 ) -> ApiResult<Json<Bill>> {
@@ -143,7 +189,7 @@ pub async fn update_bill(
 }
 
 pub async fn delete_bill(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<BillId>,
 ) -> ApiResult<StatusCode> {
     store.delete_bill(id).await?;
@@ -152,12 +198,14 @@ pub async fn delete_bill(
 
 // ---- transactions ---------------------------------------------------------
 
-pub async fn list_transactions(Session(store): Session) -> ApiResult<Json<Vec<Transaction>>> {
+pub async fn list_transactions(
+    Session { store, .. }: Session,
+) -> ApiResult<Json<Vec<Transaction>>> {
     Ok(Json(store.transactions().await?))
 }
 
 pub async fn create_transaction(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(draft): ApiJson<TransactionDraft>,
 ) -> ApiResult<Created<Transaction>> {
     let txn = store.create_transaction(&draft).await?;
@@ -165,7 +213,7 @@ pub async fn create_transaction(
 }
 
 pub async fn import_transactions(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(batch): ApiJson<ImportBatch>,
 ) -> ApiResult<Created<ImportResponse>> {
     let imported = store.import_transactions(&batch).await?;
@@ -173,7 +221,7 @@ pub async fn import_transactions(
 }
 
 pub async fn update_transaction(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<TransactionId>,
     ApiJson(draft): ApiJson<TransactionDraft>,
 ) -> ApiResult<Json<Transaction>> {
@@ -181,7 +229,7 @@ pub async fn update_transaction(
 }
 
 pub async fn update_transaction_with_matching(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<TransactionId>,
     ApiJson(body): ApiJson<UpdateWithMatching>,
 ) -> ApiResult<Json<UpdatedWithMatching>> {
@@ -195,7 +243,7 @@ pub async fn update_transaction_with_matching(
 }
 
 pub async fn delete_transaction(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<TransactionId>,
 ) -> ApiResult<StatusCode> {
     store.delete_transaction(id).await?;
@@ -221,7 +269,7 @@ pub async fn method_not_allowed() -> ApiError {
 // ---- accounts: track all and merge -----------------------------------------
 
 pub async fn track_accounts(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(body): ApiJson<TrackAll>,
 ) -> ApiResult<Json<TrackedResponse>> {
     let changed = store.set_accounts_tracked(&body.ids, body.tracked).await?;
@@ -229,7 +277,7 @@ pub async fn track_accounts(
 }
 
 pub async fn merge_account(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiPath(id): ApiPath<AccountId>,
     ApiJson(body): ApiJson<MergeRequest>,
 ) -> ApiResult<Json<AccountMerge>> {
@@ -239,7 +287,7 @@ pub async fn merge_account(
 // ---- transactions: repeating entries and bulk edits ------------------------
 
 pub async fn create_transactions(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(drafts): ApiJson<Vec<TransactionDraft>>,
 ) -> ApiResult<Created<CreatedResponse>> {
     let created = store.create_transactions(&drafts).await?;
@@ -247,7 +295,7 @@ pub async fn create_transactions(
 }
 
 pub async fn bulk_edit_transactions(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(bulk): ApiJson<BulkEdit>,
 ) -> ApiResult<Json<BulkEdited>> {
     let changed = store.bulk_edit(&bulk).await?;
@@ -255,7 +303,7 @@ pub async fn bulk_edit_transactions(
 }
 
 pub async fn rename_accounts(
-    Session(store): Session,
+    Session { store, .. }: Session,
     ApiJson(body): ApiJson<RenameAccounts>,
 ) -> ApiResult<Json<AccountsRenamed>> {
     Ok(Json(store.rename_accounts(&body.ids, &body.name).await?))

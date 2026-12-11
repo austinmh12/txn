@@ -3,10 +3,10 @@
 //! Each test creates a throwaway, migrated database with
 //! [`txn_core::testing::TestDb`] on the test server (never the real
 //! `transactions` database) and keeps it alive for the whole test; it is
-//! dropped afterwards. The router gets a test [`Connector`] that opens that
-//! database when the password is [`PASSWORD`]; [`app`] signs in once and
-//! sends the session cookie with every later request. Requests go straight
-//! to the router via `tower::ServiceExt::oneshot`.
+//! dropped afterwards. Users are made with [`TestDb::user`] (password
+//! [`TEST_PASSWORD`]) and sign in through `POST /api/session`; [`app`] does
+//! that once and sends the bearer token with every later request. Requests
+//! go straight to the router via `tower::ServiceExt::oneshot`.
 
 #![expect(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 
@@ -15,27 +15,23 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use tower_http::set_header::SetRequestHeaderLayer;
-use txn_core::testing::TestDb;
-use txn_core::{ConnectError, Store};
-use txn_server::{Connector, router};
+use txn_core::testing::{TEST_PASSWORD, TestDb};
+use txn_server::{AppState, router, router_with};
 
-/// The password the test connector accepts.
-const PASSWORD: &str = "right";
-
-/// Sends a request and returns the raw response.
-async fn respond(
+/// Sends a request with optional JSON body and extra headers and returns the
+/// raw response.
+async fn respond_with(
     app: &Router,
     method: Method,
     uri: &str,
     body: Option<Value>,
-    cookie: Option<&str>,
+    headers: &[(header::HeaderName, &str)],
 ) -> axum::response::Response {
     let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
+    for (name, value) in headers {
+        builder = builder.header(name, *value);
     }
     let request = match body {
         Some(json) => builder
@@ -45,6 +41,32 @@ async fn respond(
     }
     .unwrap();
     app.clone().oneshot(request).await.unwrap()
+}
+
+/// Sends a request, with `cookie` as the `Cookie` header if given.
+async fn respond(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    cookie: Option<&str>,
+) -> axum::response::Response {
+    match cookie {
+        Some(cookie) => respond_with(app, method, uri, body, &[(header::COOKIE, cookie)]).await,
+        None => respond_with(app, method, uri, body, &[]).await,
+    }
+}
+
+/// Sends a request with `Authorization: Bearer <token>`.
+async fn respond_bearer(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    token: &str,
+) -> axum::response::Response {
+    let auth = format!("Bearer {token}");
+    respond_with(app, method, uri, body, &[(header::AUTHORIZATION, &auth)]).await
 }
 
 /// Reads a response body as JSON (`Value::Null` for an empty body).
@@ -71,43 +93,28 @@ async fn get(app: &Router, uri: &str) -> Value {
     body
 }
 
-/// A connector that opens a fresh pool on `db` for the right password and
-/// refuses any other. Each sign-in gets its own pool, so closing one session
-/// leaves the others working.
-fn test_connector(db: &TestDb) -> Connector {
-    let options = (*db.pool().connect_options()).clone();
-    Connector::new(move |credentials| {
-        let options = options.clone();
-        async move {
-            if credentials.password == PASSWORD {
-                Ok(Store::new(
-                    PgPoolOptions::new()
-                        .max_connections(2)
-                        .connect_lazy_with(options),
-                ))
-            } else {
-                Err(ConnectError::BadLogin)
-            }
-        }
-    })
+fn credentials(username: &str, password: &str) -> Value {
+    json!({ "username": username, "password": password })
 }
 
-fn credentials(password: &str) -> Value {
-    json!({ "host": "localhost", "username": "postgres", "password": password })
-}
-
-/// Signs in on `app` and returns the `name=value` part of the session cookie.
-async fn sign_in(app: &Router) -> String {
-    let response = respond(
+/// Signs `username` in (password [`TEST_PASSWORD`]) and returns the raw
+/// response.
+async fn sign_in_response(app: &Router, username: &str) -> axum::response::Response {
+    respond(
         app,
         Method::POST,
         "/api/session",
-        Some(credentials(PASSWORD)),
+        Some(credentials(username, TEST_PASSWORD)),
         None,
     )
-    .await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    session_cookie(&response)
+    .await
+}
+
+/// Signs `username` in and returns the session token.
+async fn sign_in(app: &Router, username: &str) -> String {
+    let (status, body) = json_body(sign_in_response(app, username).await).await;
+    assert_eq!(status, StatusCode::OK, "sign in failed: {body}");
+    body["token"].as_str().unwrap().to_owned()
 }
 
 /// The `name=value` part of a response's `Set-Cookie` header.
@@ -122,55 +129,113 @@ fn set_cookie(response: &axum::response::Response) -> String {
         .to_owned()
 }
 
-/// A router over `db`, already signed in: every request carries the session
-/// cookie.
-async fn app(db: &TestDb) -> Router {
-    let app = router(test_connector(db));
-    let cookie = sign_in(&app).await;
+/// Layers `Authorization: Bearer <token>` onto every request to `app`.
+fn with_token(app: Router, token: &str) -> Router {
     app.layer(SetRequestHeaderLayer::overriding(
-        header::COOKIE,
-        HeaderValue::from_str(&cookie).unwrap(),
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
     ))
+}
+
+/// A router over `db` with user "alice" signed in: every request carries her
+/// bearer token.
+async fn app(db: &TestDb) -> Router {
+    db.user("alice").await;
+    let app = router(db.store());
+    let token = sign_in(&app, "alice").await;
+    with_token(app, &token)
 }
 
 mod session {
     use super::*;
-    use txn_core::messages::NOT_SIGNED_IN;
+    use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN};
 
     #[tokio::test]
-    async fn sign_in_sets_an_http_only_strict_cookie() {
+    async fn sign_in_returns_the_token_and_stored_username() {
         let db = TestDb::new().await;
-        let app = router(test_connector(&db));
+        db.user("Alice").await;
+        let app = router(db.store());
         let response = respond(
             &app,
             Method::POST,
             "/api/session",
-            Some(credentials(PASSWORD)),
+            Some(credentials("alice", TEST_PASSWORD)),
             None,
         )
         .await;
+        let (status, body) = json_body(response).await;
+        assert_eq!(
+            (
+                status,
+                &body["username"],
+                body["token"].as_str().map(str::len)
+            ),
+            (StatusCode::OK, &json!("Alice"), Some(64))
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_in_sets_an_http_only_strict_cookie() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let response = sign_in_response(&router(db.store()), "alice").await;
         let cookie = set_cookie(&response);
         assert!(
             cookie.starts_with("txn_session=")
                 && cookie.contains("HttpOnly")
                 && cookie.contains("SameSite=Strict")
-                && cookie.contains("Path=/"),
+                && cookie.contains("Path=/")
+                && !cookie.contains("Secure"),
             "{cookie}"
         );
     }
 
     #[tokio::test]
-    async fn signed_in_cookie_opens_the_snapshot() {
+    async fn secure_cookies_add_secure() {
         let db = TestDb::new().await;
-        let app = router(test_connector(&db));
-        let cookie = sign_in(&app).await;
+        db.user("alice").await;
+        let app = router_with(AppState::new(db.store()).with_secure_cookies(true));
+        let cookie = set_cookie(&sign_in_response(&app, "alice").await);
+        assert!(cookie.ends_with("; Secure"), "{cookie}");
+    }
+
+    #[tokio::test]
+    async fn cookie_holds_the_same_token_as_the_body() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let response = sign_in_response(&router(db.store()), "alice").await;
+        let cookie = session_cookie(&response);
+        let (_, body) = json_body(response).await;
+        assert_eq!(
+            cookie,
+            format!("txn_session={}", body["token"].as_str().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn bearer_token_opens_the_snapshot() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        let response = respond_bearer(&app, Method::GET, "/api/snapshot", None, &token).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn cookie_opens_the_snapshot() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let cookie = session_cookie(&sign_in_response(&app, "alice").await);
         let response = respond(&app, Method::GET, "/api/snapshot", None, Some(&cookie)).await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn routes_refuse_requests_without_a_session() {
-        let app = router(Connector::new(|_| async { Err(ConnectError::BadLogin) }));
+        let db = TestDb::new().await;
+        let app = router(db.store());
         let (status, body) = send(&app, Method::GET, "/api/snapshot", None).await;
         assert_eq!(
             (status, body),
@@ -179,8 +244,9 @@ mod session {
     }
 
     #[tokio::test]
-    async fn routes_refuse_an_unknown_session() {
-        let app = router(Connector::new(|_| async { Err(ConnectError::BadLogin) }));
+    async fn routes_refuse_an_unknown_cookie() {
+        let db = TestDb::new().await;
+        let app = router(db.store());
         let response = respond(
             &app,
             Method::POST,
@@ -193,12 +259,67 @@ mod session {
     }
 
     #[tokio::test]
-    async fn sign_out_ends_the_session() {
+    async fn routes_refuse_an_unknown_bearer_token() {
         let db = TestDb::new().await;
-        let app = router(test_connector(&db));
-        let cookie = sign_in(&app).await;
-        let out = respond(&app, Method::DELETE, "/api/session", None, Some(&cookie)).await;
+        let app = router(db.store());
+        let response = respond_bearer(&app, Method::GET, "/api/snapshot", None, "made-up").await;
+        assert_eq!(
+            json_body(response).await,
+            (StatusCode::UNAUTHORIZED, json!({ "error": NOT_SIGNED_IN }))
+        );
+    }
+
+    #[tokio::test]
+    async fn routes_refuse_an_expired_session() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        sqlx::query("UPDATE sessions SET last_used_at = now() - interval '31 days'")
+            .execute(&db.pool())
+            .await
+            .unwrap();
+        let response = respond_bearer(&app, Method::GET, "/api/snapshot", None, &token).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn sign_in_purges_expired_sessions() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        sign_in(&app, "alice").await;
+        sqlx::query("UPDATE sessions SET last_used_at = now() - interval '31 days'")
+            .execute(&db.pool())
+            .await
+            .unwrap();
+        sign_in(&app, "alice").await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(&db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn sign_out_invalidates_the_token() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        let out = respond_bearer(&app, Method::DELETE, "/api/session", None, &token).await;
         assert_eq!(out.status(), StatusCode::NO_CONTENT);
+        let after = respond_bearer(&app, Method::GET, "/api/snapshot", None, &token).await;
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn sign_out_by_cookie_ends_the_session() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let cookie = session_cookie(&sign_in_response(&app, "alice").await);
+        respond(&app, Method::DELETE, "/api/session", None, Some(&cookie)).await;
         let after = respond(&app, Method::GET, "/api/snapshot", None, Some(&cookie)).await;
         assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
     }
@@ -206,127 +327,324 @@ mod session {
     #[tokio::test]
     async fn sign_out_clears_the_cookie() {
         let db = TestDb::new().await;
-        let app = router(test_connector(&db));
-        let cookie = sign_in(&app).await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let cookie = session_cookie(&sign_in_response(&app, "alice").await);
         let out = respond(&app, Method::DELETE, "/api/session", None, Some(&cookie)).await;
-        let cleared = set_cookie(&out);
-        assert!(
-            cleared.starts_with("txn_session=;") && cleared.contains("Max-Age=0"),
-            "{cleared}"
-        );
+        assert!(set_cookie(&out).contains("Max-Age=0"));
     }
 
     #[tokio::test]
     async fn sign_out_without_a_session_still_succeeds() {
-        let app = router(Connector::new(|_| async { Err(ConnectError::BadLogin) }));
+        let db = TestDb::new().await;
+        let app = router(db.store());
         let (status, _) = send(&app, Method::DELETE, "/api/session", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
-    async fn bad_login_is_unauthorized_with_its_message() {
+    async fn wrong_password_is_unauthorized_with_bad_login() {
         let db = TestDb::new().await;
-        let app = router(test_connector(&db));
+        db.user("alice").await;
+        let app = router(db.store());
         let (status, body) = send(
             &app,
             Method::POST,
             "/api/session",
-            Some(credentials("wrong")),
+            Some(credentials("alice", "wrong-password")),
         )
         .await;
         assert_eq!(
             (status, body),
-            (
-                StatusCode::UNAUTHORIZED,
-                json!({ "error": "Wrong username or password" })
-            )
+            (StatusCode::UNAUTHORIZED, json!({ "error": BAD_LOGIN }))
         );
     }
 
     #[tokio::test]
-    async fn unreachable_server_is_bad_gateway_with_its_message() {
-        let app = router(Connector::new(
-            |credentials: txn_core::Credentials| async move {
-                Err(ConnectError::Unreachable {
-                    host: credentials.host,
-                })
-            },
-        ));
-        let (status, body) =
-            send(&app, Method::POST, "/api/session", Some(credentials("any"))).await;
+    async fn unknown_user_is_unauthorized_with_bad_login() {
+        let db = TestDb::new().await;
+        let app = router(db.store());
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/session",
+            Some(credentials("nobody", TEST_PASSWORD)),
+        )
+        .await;
         assert_eq!(
             (status, body),
-            (
-                StatusCode::BAD_GATEWAY,
-                json!({ "error": "Could not reach a Postgres server at localhost:5432" })
-            )
+            (StatusCode::UNAUTHORIZED, json!({ "error": BAD_LOGIN }))
         );
     }
 
     #[tokio::test]
     async fn sign_in_rejects_a_body_without_a_username() {
-        let app = router(Connector::new(|_| async { Err(ConnectError::BadLogin) }));
+        let db = TestDb::new().await;
+        let app = router(db.store());
         let (status, _) = send(
             &app,
             Method::POST,
             "/api/session",
-            Some(json!({ "host": "localhost" })),
+            Some(json!({ "password": TEST_PASSWORD })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]
-    async fn signing_in_again_ends_the_old_session() {
+    async fn signing_in_again_ends_the_old_cookie_session() {
         let db = TestDb::new().await;
-        let app = router(test_connector(&db));
-        let old = sign_in(&app).await;
-        let again = respond(
+        db.user("alice").await;
+        let app = router(db.store());
+        let old = session_cookie(&sign_in_response(&app, "alice").await);
+        respond(
             &app,
             Method::POST,
             "/api/session",
-            Some(credentials(PASSWORD)),
+            Some(credentials("alice", TEST_PASSWORD)),
             Some(&old),
         )
         .await;
-        assert_eq!(again.status(), StatusCode::NO_CONTENT);
         let after = respond(&app, Method::GET, "/api/snapshot", None, Some(&old)).await;
         assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn signing_in_again_gives_a_working_new_session() {
-        let db = TestDb::new().await;
-        let app = router(test_connector(&db));
-        let old = sign_in(&app).await;
-        let again = respond(
-            &app,
-            Method::POST,
-            "/api/session",
-            Some(credentials(PASSWORD)),
-            Some(&old),
-        )
-        .await;
-        let new = session_cookie(&again);
-        let after = respond(&app, Method::GET, "/api/snapshot", None, Some(&new)).await;
-        assert_eq!(after.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
     async fn failed_sign_in_keeps_the_old_session() {
         let db = TestDb::new().await;
-        let app = router(test_connector(&db));
-        let old = sign_in(&app).await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let old = session_cookie(&sign_in_response(&app, "alice").await);
         respond(
             &app,
             Method::POST,
             "/api/session",
-            Some(credentials("wrong")),
+            Some(credentials("alice", "wrong-password")),
             Some(&old),
         )
         .await;
         let after = respond(&app, Method::GET, "/api/snapshot", None, Some(&old)).await;
         assert_eq!(after.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sessions_survive_a_new_router_over_the_same_database() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let token = sign_in(&router(db.store()), "alice").await;
+        let restarted = router(db.store());
+        let response = respond_bearer(&restarted, Method::GET, "/api/snapshot", None, &token).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+mod isolation {
+    use super::*;
+
+    async fn two_users(db: &TestDb) -> (Router, Router) {
+        db.user("alice").await;
+        db.user("bob").await;
+        let app = router(db.store());
+        let alice = sign_in(&app, "alice").await;
+        let bob = sign_in(&app, "bob").await;
+        (with_token(app.clone(), &alice), with_token(app, &bob))
+    }
+
+    #[tokio::test]
+    async fn users_do_not_see_each_others_categories() {
+        let db = TestDb::new().await;
+        let (alice, bob) = two_users(&db).await;
+        create_category(&alice, "Groceries").await;
+        assert_eq!(category_names(&bob).await, [json!("Other"), json!("Start")]);
+    }
+
+    #[tokio::test]
+    async fn users_can_use_the_same_names() {
+        let db = TestDb::new().await;
+        let (alice, bob) = two_users(&db).await;
+        create_category(&alice, "Groceries").await;
+        let (status, _) = send(
+            &bob,
+            Method::POST,
+            "/api/categories",
+            Some(json!({ "name": "groceries" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn a_user_cannot_delete_anothers_transaction() {
+        let db = TestDb::new().await;
+        let (alice, bob) = two_users(&db).await;
+        let txn = create_transaction(&alice, "Food").await;
+        let uri = format!("/api/transactions/{}", txn["id"]);
+        let (status, _) = send(&bob, Method::DELETE, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_user_cannot_rename_anothers_category() {
+        let db = TestDb::new().await;
+        let (alice, bob) = two_users(&db).await;
+        let id = create_category(&alice, "Groceries").await;
+        let (status, _) = send(
+            &bob,
+            Method::PUT,
+            &format!("/api/categories/{id}"),
+            Some(json!({ "name": "Mine" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn resetting_data_leaves_other_users_alone() {
+        let db = TestDb::new().await;
+        let (alice, bob) = two_users(&db).await;
+        create_transaction(&alice, "Food").await;
+        send(&bob, Method::DELETE, "/api/data", None).await;
+        assert_eq!(
+            get(&alice, "/api/transactions")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+mod settings {
+    use super::*;
+    use txn_core::{StartPage, Theme, UserSettings};
+
+    #[tokio::test]
+    async fn defaults_when_never_saved() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let settings: UserSettings =
+            serde_json::from_value(get(&app, "/api/settings").await).unwrap();
+        assert_eq!(settings, UserSettings::default());
+    }
+
+    #[tokio::test]
+    async fn saved_settings_are_returned() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let saved = UserSettings {
+            start_page: StartPage::Lookahead,
+            sync_minutes: 5,
+            theme: Theme::Dark,
+            ..UserSettings::default()
+        };
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(serde_json::to_value(saved).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let loaded: UserSettings =
+            serde_json::from_value(get(&app, "/api/settings").await).unwrap();
+        assert_eq!(loaded, saved);
+    }
+
+    #[tokio::test]
+    async fn settings_need_a_session() {
+        let db = TestDb::new().await;
+        let (status, _) = send(&router(db.store()), Method::GET, "/api/settings", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+mod password {
+    use super::*;
+    use txn_core::messages::BAD_LOGIN;
+
+    fn change(current: &str, new: &str) -> Value {
+        json!({ "current": current, "new": new })
+    }
+
+    async fn put_password(app: &Router, token: &str, body: Value) -> (StatusCode, Value) {
+        json_body(respond_bearer(app, Method::PUT, "/api/password", Some(body), token).await).await
+    }
+
+    #[tokio::test]
+    async fn change_lets_the_user_sign_in_with_the_new_password() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        let (status, _) = put_password(&app, &token, change(TEST_PASSWORD, "brand-new-pw")).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/api/session",
+            Some(credentials("alice", "brand-new-pw")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn wrong_current_password_is_unauthorized() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        assert_eq!(
+            put_password(&app, &token, change("not-my-password", "brand-new-pw")).await,
+            (StatusCode::UNAUTHORIZED, json!({ "error": BAD_LOGIN }))
+        );
+    }
+
+    #[tokio::test]
+    async fn too_short_new_password_is_unprocessable() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        let (status, _) = put_password(&app, &token, change(TEST_PASSWORD, "short")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn change_ends_the_users_other_sessions() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let other = sign_in(&app, "alice").await;
+        let current = sign_in(&app, "alice").await;
+        put_password(&app, &current, change(TEST_PASSWORD, "brand-new-pw")).await;
+        let response = respond_bearer(&app, Method::GET, "/api/snapshot", None, &other).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn change_keeps_the_current_session() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let current = sign_in(&app, "alice").await;
+        put_password(&app, &current, change(TEST_PASSWORD, "brand-new-pw")).await;
+        let response = respond_bearer(&app, Method::GET, "/api/snapshot", None, &current).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn change_leaves_other_users_sessions_alone() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        db.user("bob").await;
+        let app = router(db.store());
+        let bob = sign_in(&app, "bob").await;
+        let alice = sign_in(&app, "alice").await;
+        put_password(&app, &alice, change(TEST_PASSWORD, "brand-new-pw")).await;
+        let response = respond_bearer(&app, Method::GET, "/api/snapshot", None, &bob).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
 

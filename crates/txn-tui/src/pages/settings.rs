@@ -1,12 +1,17 @@
-//! Settings page: the startup tab, how often to sync with the database,
-//! deleting all data behind a typed confirmation and signing out.
+//! Settings page: the startup tab, how often to sync with the server
+//! (both saved on the server as the user's [`UserSettings`]), changing the
+//! password, deleting all data behind a typed confirmation and signing out.
+
+use std::fmt;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::sync;
+use txn_core::api::PasswordChange;
+use txn_core::signin::{PasswordError, validate_new_password};
+use txn_core::{UserSettings, sync};
 
+use crate::app::Page;
 use crate::command::Command;
 use crate::reaction::Reaction;
-use crate::settings::Settings;
 use crate::text::{edit_text, is_plain};
 
 /// Word the user must type to confirm deleting all data.
@@ -26,19 +31,22 @@ pub enum SettingsItem {
     /// The page shown on launch.
     #[default]
     StartPage,
-    /// Minutes between automatic syncs with the database.
+    /// Minutes between automatic syncs with the server.
     SyncMinutes,
+    /// Changing the password.
+    ChangePassword,
     /// Deleting all data.
     DeleteAll,
-    /// Closing the connection and going back to the sign-in screen.
+    /// Ending the session and going back to the sign-in screen.
     SignOut,
 }
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::StartPage,
         Self::SyncMinutes,
+        Self::ChangePassword,
         Self::DeleteAll,
         Self::SignOut,
     ];
@@ -52,6 +60,117 @@ impl SettingsItem {
     }
 }
 
+/// A box of the Change password dialog, in tab order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PasswordField {
+    /// The password used now.
+    #[default]
+    Current,
+    /// The new password.
+    New,
+    /// The new password again.
+    Confirm,
+}
+
+impl PasswordField {
+    /// The next box, wrapping around.
+    const fn next(self) -> Self {
+        match self {
+            Self::Current => Self::New,
+            Self::New => Self::Confirm,
+            Self::Confirm => Self::Current,
+        }
+    }
+
+    /// The previous box, wrapping around.
+    const fn previous(self) -> Self {
+        match self {
+            Self::Current => Self::Confirm,
+            Self::New => Self::Current,
+            Self::Confirm => Self::New,
+        }
+    }
+}
+
+/// The open Change password dialog. `Debug` hides what was typed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PasswordDialog {
+    /// Current password as typed.
+    pub current: String,
+    /// New password as typed.
+    pub new: String,
+    /// Confirmation as typed.
+    pub confirm: String,
+    /// The box with the cursor.
+    pub focus: PasswordField,
+}
+
+impl fmt::Debug for PasswordDialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordDialog")
+            .field("current", &"***")
+            .field("new", &"***")
+            .field("confirm", &"***")
+            .field("focus", &self.focus)
+            .finish()
+    }
+}
+
+impl PasswordDialog {
+    /// The text of `field`.
+    pub fn text(&self, field: PasswordField) -> &str {
+        match field {
+            PasswordField::Current => &self.current,
+            PasswordField::New => &self.new,
+            PasswordField::Confirm => &self.confirm,
+        }
+    }
+
+    /// Handles a key: Tab/↓ and Shift+Tab/↑ move between the boxes, typing
+    /// edits the focused one (Backspace, Ctrl+U clears), Enter checks the
+    /// new password ([`validate_new_password`]) and asks the server to
+    /// change it, Esc closes the dialog.
+    fn handle_key(&mut self, key: &KeyEvent) -> Option<Reaction> {
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Enter => return Some(self.submit()),
+            KeyCode::Tab | KeyCode::Down => self.focus = self.focus.next(),
+            KeyCode::BackTab | KeyCode::Up => self.focus = self.focus.previous(),
+            _ => {
+                let text = match self.focus {
+                    PasswordField::Current => &mut self.current,
+                    PasswordField::New => &mut self.new,
+                    PasswordField::Confirm => &mut self.confirm,
+                };
+                edit_text(text, key);
+            }
+        }
+        Some(Reaction::Handled)
+    }
+
+    /// The change to send, or why it can't be sent (moving the cursor to
+    /// the box to fix).
+    fn submit(&mut self) -> Reaction {
+        if self.current.is_empty() {
+            self.focus = PasswordField::Current;
+            return Reaction::Error(txn_core::messages::MISSING_CURRENT_PASSWORD.to_owned());
+        }
+        match validate_new_password(&self.new, &self.confirm) {
+            Ok(()) => Reaction::Run(Command::ChangePassword(PasswordChange {
+                current: self.current.clone(),
+                new: self.new.clone(),
+            })),
+            Err(error) => {
+                self.focus = match error {
+                    PasswordError::TooShort => PasswordField::New,
+                    PasswordError::Mismatch => PasswordField::Confirm,
+                };
+                Reaction::Error(error.to_string())
+            }
+        }
+    }
+}
+
 /// State of the Settings page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsPage {
@@ -59,6 +178,8 @@ pub struct SettingsPage {
     pub selected: SettingsItem,
     /// Open "type DELETE to confirm" dialog: the text typed so far.
     pub confirm: Option<String>,
+    /// Open Change password dialog.
+    pub password: Option<PasswordDialog>,
     /// Text of the "Sync every … minutes" input as typed.
     pub sync_input: String,
 }
@@ -68,6 +189,7 @@ impl Default for SettingsPage {
         Self {
             selected: SettingsItem::default(),
             confirm: None,
+            password: None,
             sync_input: sync::DEFAULT_MINUTES.to_string(),
         }
     }
@@ -79,10 +201,19 @@ impl SettingsPage {
     /// sync item digits, Backspace and Ctrl+U edit the minutes, Enter applies
     /// them (an invalid value is reported and the saved one kept) and Esc
     /// puts back the saved value; `d`/Delete, or Enter on "Delete all data",
-    /// opens the delete-all dialog; `s`, or Enter on "Sign out", signs out. In the dialog, typing edits, Enter
-    /// confirms only when exactly [`CONFIRM_WORD`] was typed and Esc cancels.
-    pub fn handle_key(&mut self, key: &KeyEvent, preferences: &Settings) -> Reaction {
-        let start_page = preferences.start_page;
+    /// opens the delete-all dialog; `p`, or Enter on "Change password",
+    /// opens the password dialog ([`PasswordDialog::handle_key`]); `s`, or
+    /// Enter on "Sign out", signs out. In the delete-all dialog, typing
+    /// edits, Enter confirms only when exactly [`CONFIRM_WORD`] was typed
+    /// and Esc cancels.
+    pub fn handle_key(&mut self, key: &KeyEvent, preferences: &UserSettings) -> Reaction {
+        let start_page = Page::from(preferences.start_page);
+        if let Some(dialog) = &mut self.password {
+            return dialog.handle_key(key).unwrap_or_else(|| {
+                self.password = None;
+                Reaction::Handled
+            });
+        }
         if let Some(text) = &mut self.confirm {
             return match key.code {
                 KeyCode::Esc => {
@@ -106,6 +237,10 @@ impl SettingsPage {
             (KeyCode::Char('d') | KeyCode::Delete, _)
             | (KeyCode::Enter, SettingsItem::DeleteAll) => {
                 self.confirm = Some(String::new());
+                Reaction::Handled
+            }
+            (KeyCode::Char('p'), _) | (KeyCode::Enter, SettingsItem::ChangePassword) => {
+                self.password = Some(PasswordDialog::default());
                 Reaction::Handled
             }
             (KeyCode::Char('s'), _) | (KeyCode::Enter, SettingsItem::SignOut) => {
@@ -165,6 +300,11 @@ impl SettingsPage {
     pub fn reset_done(&mut self) {
         self.confirm = None;
     }
+
+    /// Closes the dialog after the password was changed.
+    pub fn password_changed(&mut self) {
+        self.password = None;
+    }
 }
 
 /// Error shown when Enter is pressed without the confirmation word.
@@ -175,20 +315,19 @@ fn mistyped_message() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Page;
     use crate::test_support::{ch, ctrl, key};
 
     /// Sends `key` to `page` with the default settings (Summary as the
     /// startup tab, syncing every 60 minutes).
     fn press(page: &mut SettingsPage, key: &KeyEvent) -> Reaction {
-        page.handle_key(key, &Settings::default())
+        page.handle_key(key, &UserSettings::default())
     }
 
     /// Settings with `start_page` as the startup tab.
-    fn starting_on(start_page: Page) -> Settings {
-        Settings {
-            start_page,
-            ..Settings::default()
+    fn starting_on(start_page: Page) -> UserSettings {
+        UserSettings {
+            start_page: start_page.into(),
+            ..UserSettings::default()
         }
     }
 
@@ -209,9 +348,16 @@ mod tests {
         page
     }
 
+    /// Page with "Change password" selected.
+    fn on_change_password() -> SettingsPage {
+        let mut page = on_sync();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Delete all data" selected.
     fn on_delete_all() -> SettingsPage {
-        let mut page = on_sync();
+        let mut page = on_change_password();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -317,10 +463,15 @@ mod tests {
         }
 
         #[test]
-        fn up_from_delete_all_selects_sync() {
+        fn up_from_delete_all_selects_change_password() {
             let mut page = on_delete_all();
             press(&mut page, &key(KeyCode::Up));
-            assert_eq!(page.selected, SettingsItem::SyncMinutes);
+            assert_eq!(page.selected, SettingsItem::ChangePassword);
+        }
+
+        #[test]
+        fn down_from_sync_selects_change_password() {
+            assert_eq!(on_change_password().selected, SettingsItem::ChangePassword);
         }
 
         #[test]
@@ -468,9 +619,9 @@ mod tests {
             let mut page = sync_typed("99");
             page.handle_key(
                 &key(KeyCode::Esc),
-                &Settings {
+                &UserSettings {
                     sync_minutes: 20,
-                    ..Settings::default()
+                    ..UserSettings::default()
                 },
             );
             assert_eq!(page.sync_input, "20");
@@ -492,6 +643,180 @@ mod tests {
         #[test]
         fn saved_value_is_not_pending() {
             assert!(!sync_typed("60").is_sync_pending(60));
+        }
+    }
+
+    mod change_password {
+        use super::*;
+
+        /// Page with the dialog open and each box filled in.
+        fn filled(current: &str, new: &str, confirm: &str) -> SettingsPage {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('p'));
+            for (text, last) in [(current, false), (new, false), (confirm, true)] {
+                for c in text.chars() {
+                    press(&mut page, &ch(c));
+                }
+                if !last {
+                    press(&mut page, &key(KeyCode::Tab));
+                }
+            }
+            page
+        }
+
+        fn dialog(page: &SettingsPage) -> &PasswordDialog {
+            page.password.as_ref().unwrap()
+        }
+
+        #[test]
+        fn p_opens_the_dialog() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('p'));
+            assert_eq!(page.password, Some(PasswordDialog::default()));
+        }
+
+        #[test]
+        fn enter_on_the_item_opens_the_dialog() {
+            let mut page = on_change_password();
+            press(&mut page, &key(KeyCode::Enter));
+            assert!(page.password.is_some());
+        }
+
+        #[test]
+        fn dialog_starts_on_the_current_password() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('p'));
+            assert_eq!(dialog(&page).focus, PasswordField::Current);
+        }
+
+        #[test]
+        fn typing_fills_each_box() {
+            let page = filled("old pass", "new pass", "new pass2");
+            let dialog = dialog(&page);
+            assert_eq!(
+                (
+                    dialog.current.as_str(),
+                    dialog.new.as_str(),
+                    dialog.confirm.as_str()
+                ),
+                ("old pass", "new pass", "new pass2")
+            );
+        }
+
+        #[test]
+        fn letters_are_typed_not_shortcuts() {
+            let mut page = filled("", "", "");
+            assert_eq!(
+                (press(&mut page, &ch('s')), press(&mut page, &ch('q'))),
+                (Reaction::Handled, Reaction::Handled)
+            );
+        }
+
+        #[test]
+        fn shift_tab_moves_back_and_wraps() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('p'));
+            press(&mut page, &key(KeyCode::BackTab));
+            assert_eq!(dialog(&page).focus, PasswordField::Confirm);
+        }
+
+        #[test]
+        fn up_moves_back() {
+            let mut page = filled("", "", "");
+            press(&mut page, &key(KeyCode::Up));
+            assert_eq!(dialog(&page).focus, PasswordField::New);
+        }
+
+        #[test]
+        fn esc_closes_the_dialog() {
+            let mut page = filled("a", "b", "c");
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.password, None);
+        }
+
+        #[test]
+        fn enter_changes_the_password() {
+            let mut page = filled("old pass", "new password", "new password");
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Run(Command::ChangePassword(PasswordChange {
+                    current: "old pass".into(),
+                    new: "new password".into(),
+                }))
+            );
+        }
+
+        #[test]
+        fn dialog_stays_open_while_saving() {
+            let mut page = filled("old pass", "new password", "new password");
+            press(&mut page, &key(KeyCode::Enter));
+            assert!(page.password.is_some());
+        }
+
+        #[test]
+        fn blank_current_password_is_refused() {
+            let mut page = filled("", "new password", "new password");
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Error(txn_core::messages::MISSING_CURRENT_PASSWORD.to_owned())
+            );
+        }
+
+        #[test]
+        fn blank_current_password_is_focused() {
+            let mut page = filled("", "new password", "new password");
+            press(&mut page, &key(KeyCode::Enter));
+            assert_eq!(dialog(&page).focus, PasswordField::Current);
+        }
+
+        #[test]
+        fn short_password_is_refused() {
+            let mut page = filled("old pass", "short", "short");
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Error(PasswordError::TooShort.to_string())
+            );
+        }
+
+        #[test]
+        fn short_password_focuses_the_new_box() {
+            let mut page = filled("old pass", "short", "short");
+            press(&mut page, &key(KeyCode::Enter));
+            assert_eq!(dialog(&page).focus, PasswordField::New);
+        }
+
+        #[test]
+        fn mismatch_is_refused() {
+            let mut page = filled("old pass", "new password", "new passwort");
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Error(PasswordError::Mismatch.to_string())
+            );
+        }
+
+        #[test]
+        fn mismatch_focuses_the_confirmation() {
+            let mut page = filled("old pass", "new password", "new passwort");
+            press(&mut page, &key(KeyCode::Down));
+            press(&mut page, &key(KeyCode::Enter));
+            assert_eq!(dialog(&page).focus, PasswordField::Confirm);
+        }
+
+        #[test]
+        fn password_changed_closes_the_dialog() {
+            let mut page = filled("old pass", "new password", "new password");
+            page.password_changed();
+            assert_eq!(page.password, None);
+        }
+
+        #[test]
+        fn debug_hides_what_was_typed() {
+            let page = filled("hunter22", "swordfish", "swordfish");
+            let text = format!("{page:?}");
+            assert!(
+                !text.contains("hunter22") && !text.contains("swordfish"),
+                "{text}"
+            );
         }
     }
 

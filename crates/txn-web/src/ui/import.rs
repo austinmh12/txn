@@ -6,8 +6,8 @@
 //! offered as a CSV download.
 //!
 //! The page state lives in the app shell so it survives switching pages,
-//! and is kept in browser storage (see [`load_draft`]) so it survives
-//! closing the page.
+//! and is kept in browser storage under the signed-in user's own key (see
+//! [`load_draft`]) so it survives closing the page.
 
 use txn_core::api::ImportResponse;
 use txn_core::export::ExportField;
@@ -24,26 +24,24 @@ use super::widgets::{account_input, category_input};
 use super::{Ctx, confirm, on_input};
 use crate::http;
 use crate::state::export::{ExportState, exported_message};
-use crate::state::import::{
-    DraftChange, IMPORT_DRAFT_STORAGE_KEY, ImportAction, ImportState, RELOAD_PROMPT, RowField,
-};
+use crate::state::import::{DraftChange, ImportAction, ImportState, RELOAD_PROMPT, RowField};
 use crate::state::status::Status;
 
 /// How many records the mapping step previews.
 const PREVIEW_RECORDS: usize = 5;
 
-/// The unfinished import saved in browser storage, and the status line
+/// The unfinished import saved in browser storage under `key` (see
+/// [`crate::state::import::draft_storage_key`]), and the status line
 /// message saying it was restored (or why it could not be; the damaged
 /// draft is then removed). A fresh page when nothing is stored.
-pub fn load_draft() -> (ImportState, Option<Status>) {
-    let Some(json) = storage().and_then(|s| s.get_item(IMPORT_DRAFT_STORAGE_KEY).ok().flatten())
-    else {
+pub fn load_draft(key: &str) -> (ImportState, Option<Status>) {
+    let Some(json) = storage().and_then(|s| s.get_item(key).ok().flatten()) else {
         return (ImportState::default(), None);
     };
     match ImportState::restore(&json) {
         Ok((state, message)) => (state, Some(Status::success(message))),
         Err(error) => {
-            remove_draft();
+            remove_draft(key);
             (ImportState::default(), Some(Status::error(&error)))
         }
     }
@@ -55,32 +53,29 @@ fn storage() -> Option<web_sys::Storage> {
 
 /// Stores `state`'s draft (or removes it without a file); `false` if
 /// storage is unavailable or full.
-fn store_draft(state: &ImportState) -> bool {
+fn store_draft(key: &str, state: &ImportState) -> bool {
     let Some(draft) = state.draft() else {
-        remove_draft();
+        remove_draft(key);
         return true;
     };
-    storage().is_some_and(|s| {
-        s.set_item(IMPORT_DRAFT_STORAGE_KEY, &draft.to_json())
-            .is_ok()
-    })
+    storage().is_some_and(|s| s.set_item(key, &draft.to_json()).is_ok())
 }
 
-fn remove_draft() {
+fn remove_draft(key: &str) {
     if let Some(storage) = storage() {
         // A leftover draft is only offered again on the next visit.
-        let _ = storage.remove_item(IMPORT_DRAFT_STORAGE_KEY);
+        let _ = storage.remove_item(key);
     }
 }
 
 /// Saves or removes the draft after a change, warning once per import when
 /// it can't be stored.
-fn persist(state: &mut ImportState, change: DraftChange, notify: &Callback<Status>) {
+fn persist(key: &str, state: &mut ImportState, change: DraftChange, notify: &Callback<Status>) {
     match change {
         DraftChange::Keep => {}
-        DraftChange::Remove => remove_draft(),
+        DraftChange::Remove => remove_draft(key),
         DraftChange::Save => {
-            if !store_draft(state)
+            if !store_draft(key, state)
                 && let Some(warning) = state.storage_failed()
             {
                 notify.emit(Status::error(&warning));
@@ -130,6 +125,8 @@ pub struct ImportProps {
     pub state: UseStateHandle<ImportState>,
     /// Export transactions' state, kept by the app shell.
     pub export: UseStateHandle<ExportState>,
+    /// Browser storage key of the signed-in user's unfinished import.
+    pub draft_key: AttrValue,
 }
 
 /// The Import page.
@@ -140,13 +137,14 @@ pub fn ImportPage(props: &ImportProps) -> Html {
     let send = {
         let state = state.clone();
         let notify = ctx.notify.clone();
+        let key = props.draft_key.clone();
         Callback::from(move |action: ImportAction| {
             let change = action.draft_change();
             let mut next = (*state).clone();
             if let Err(message) = next.apply(action) {
                 notify.emit(Status::error(&message));
             }
-            persist(&mut next, change, &notify);
+            persist(&key, &mut next, change, &notify);
             state.set(next);
         })
     };
@@ -180,13 +178,14 @@ pub fn ImportPage(props: &ImportProps) -> Html {
     let on_rename = {
         let state = state.clone();
         let notify = ctx.notify.clone();
+        let key = props.draft_key.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
             let mut next = (*state).clone();
             match next.rename_rows() {
                 Ok(message) => {
                     notify.emit(Status::success(message));
-                    persist(&mut next, DraftChange::Save, &notify);
+                    persist(&key, &mut next, DraftChange::Save, &notify);
                 }
                 Err(message) => notify.emit(Status::error(&message)),
             }
@@ -226,17 +225,18 @@ pub fn ImportPage(props: &ImportProps) -> Html {
     let on_import = {
         let state = state.clone();
         let ctx = ctx.clone();
+        let key = props.draft_key.clone();
         Callback::from(move |_: MouseEvent| {
             let mut next = (*state).clone();
             let result = next.import_request(&ctx.data);
             state.set(next);
             match result {
                 Ok((request, duplicates)) => {
-                    let state = state.clone();
+                    let (state, key) = (state.clone(), key.clone());
                     ctx.submit(request, move |response: ImportResponse| {
                         let mut done = (*state).clone();
                         let _ = done.apply(ImportAction::Imported);
-                        remove_draft();
+                        remove_draft(&key);
                         state.set(done);
                         import_finished(response.imported, duplicates)
                     });

@@ -1,11 +1,14 @@
-//! Settings page: the light, dark or system theme, the page shown at
-//! launch, the minutes between automatic syncs, the accent/good/neutral/bad
-//! colours (all saved between runs), signing out and deleting all data.
+//! Settings page: the light, dark or system theme, the page shown after
+//! signing in, the minutes between automatic syncs and the
+//! accent/good/neutral/bad colours (the user's [`UserSettings`], saved on the
+//! server), changing the password, signing out and deleting all data.
+//!
+//! Each change applies at once and emits [`SettingsChanged`] with the whole
+//! settings; the app saves them on the server and reports the result.
 //!
 //! "Sync every" applies like the Lookahead page's Days box: on Enter or when
 //! the box loses focus, checked by [`txn_core::sync::parse_minutes`].
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -14,20 +17,23 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, Theme, ThemeMode, WindowExt as _,
-    h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, Theme as GpuiTheme, ThemeMode,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
-use txn_core::colors::{ColorRole, Rgb};
+use txn_core::api::PasswordChange;
+use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::messages::plural;
 use txn_core::sync::{interval_set, parse_minutes};
-use txn_core::{OTHER_CATEGORY, START_CATEGORY, Snapshot};
+use txn_core::{
+    OTHER_CATEGORY, START_CATEGORY, Snapshot, Theme, UserSettings, validate_new_password,
+};
 
 use crate::command::Command;
-use crate::settings::{Settings, ThemeChoice};
+use crate::settings::{THEMES, theme_label, theme_mode};
 use crate::ui::app::Page;
 use crate::ui::choice::{Choice, page_choices};
 use crate::ui::palette::{apply_accent, from_hsla, set_active_palette, to_hsla};
@@ -43,9 +49,7 @@ type PageSelect = SelectState<Vec<Choice<Page>>>;
 /// The Settings page view.
 pub struct SettingsPage {
     data: Rc<Snapshot>,
-    settings: Settings,
-    /// Where settings are saved; `None` keeps them for this run only.
-    path: Option<PathBuf>,
+    settings: UserSettings,
     start_page: Entity<PageSelect>,
     /// One picker per [`ColorRole::ALL`], in that order.
     pickers: Vec<(ColorRole, Entity<ColorPickerState>)>,
@@ -54,6 +58,13 @@ pub struct SettingsPage {
     /// The "Sync every" text last applied or rejected, so Enter followed by
     /// the box losing focus acts (and reports an error) only once.
     sync_committed: String,
+    /// Change password: the current password, the new one and its
+    /// confirmation (all masked).
+    current_password: Entity<InputState>,
+    new_password: Entity<InputState>,
+    confirm_password: Entity<InputState>,
+    /// A password change is on its way to the server.
+    changing_password: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -73,24 +84,46 @@ pub struct SignOutRequested;
 
 impl EventEmitter<SignOutRequested> for SettingsPage {}
 
+/// The user changed a setting: the app saves `settings` on the server and
+/// shows `notice` once that worked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsChanged {
+    /// Every setting, as now chosen.
+    pub settings: UserSettings,
+    /// What changed, for the status bar.
+    pub notice: String,
+}
+
+impl EventEmitter<SettingsChanged> for SettingsPage {}
+
+/// The user asked to change their password (already checked with
+/// [`validate_new_password`]). The app answers with
+/// [`SettingsPage::password_change_finished`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangePasswordRequested(pub PasswordChange);
+
+impl EventEmitter<ChangePasswordRequested> for SettingsPage {}
+
 impl SettingsPage {
-    /// Creates the page and applies the saved theme and colours to the app.
-    pub fn new(
-        settings: Settings,
-        path: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// Creates the page and applies the user's theme and colours to the app.
+    pub fn new(settings: UserSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         set_active_palette(settings.colors, cx);
-        apply_appearance(&settings, false, window, cx);
+        apply_appearance(settings.theme, &settings.colors, false, window, cx);
         // Re-apply when the OS switches light/dark, for the "System" choice.
         let appearance = cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
-            if this.settings.theme == ThemeChoice::System {
-                apply_appearance(&this.settings, false, window, cx);
+            if this.settings.theme == Theme::System {
+                apply_appearance(
+                    this.settings.theme,
+                    &this.settings.colors,
+                    false,
+                    window,
+                    cx,
+                );
                 this.sync_picker(ColorRole::Accent, window, cx);
             }
         });
-        let selected = Page::ALL.iter().position(|p| *p == settings.start_page);
+        let start = Page::from(settings.start_page);
+        let selected = Page::ALL.iter().position(|p| *p == start);
         let start_page =
             cx.new(|cx| SelectState::new(page_choices(), selected.map(IndexPath::new), window, cx));
         let mut subscriptions = vec![
@@ -108,7 +141,7 @@ impl SettingsPage {
         ];
         let mut pickers = Vec::with_capacity(ColorRole::ALL.len());
         for role in ColorRole::ALL {
-            let shown = shown_color(&settings, role, cx);
+            let shown = shown_color(&settings.colors, role, cx);
             let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(shown));
             subscriptions.push(cx.subscribe_in(
                 &picker,
@@ -133,16 +166,79 @@ impl SettingsPage {
                 InputEvent::Change | InputEvent::Focus => {}
             },
         ));
+        let masked = |cx: &mut Context<Self>, window: &mut Window| {
+            cx.new(|cx| InputState::new(window, cx).masked(true))
+        };
+        let current_password = masked(cx, window);
+        let new_password = masked(cx, window);
+        let confirm_password = masked(cx, window);
+        for input in [&current_password, &new_password, &confirm_password] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.change_password(window, cx);
+                    }
+                },
+            ));
+        }
         Self {
             data: Rc::default(),
             settings,
-            path,
             sync_input,
             sync_committed,
             start_page,
             pickers,
+            current_password,
+            new_password,
+            confirm_password,
+            changing_password: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Checks the Change password boxes with [`validate_new_password`]: a
+    /// problem goes to the status bar, otherwise the app is asked to change
+    /// the password. Does nothing while a change is on its way.
+    pub fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changing_password {
+            return;
+        }
+        let read = |input: &Entity<InputState>, cx: &App| input.read(cx).value().to_string();
+        let current = read(&self.current_password, cx);
+        let new = read(&self.new_password, cx);
+        let confirm = read(&self.confirm_password, cx);
+        if let Err(error) = validate_new_password(&new, &confirm) {
+            cx.emit(PageEvent::Error(error.to_string()));
+            let input = &self.new_password;
+            input.update(cx, |input, cx| input.focus(window, cx));
+            return;
+        }
+        self.changing_password = true;
+        cx.emit(ChangePasswordRequested(PasswordChange { current, new }));
+        cx.notify();
+    }
+
+    /// The app finished changing the password. On success the boxes are
+    /// cleared; on failure they are kept so the user can correct them.
+    pub fn password_change_finished(
+        &mut self,
+        succeeded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.changing_password = false;
+        if succeeded {
+            for input in [
+                &self.current_password,
+                &self.new_password,
+                &self.confirm_password,
+            ] {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        cx.notify();
     }
 
     /// Applies the typed "Sync every" minutes: saves them and tells the app
@@ -164,8 +260,9 @@ impl SettingsPage {
         }
     }
 
-    /// The settings as last chosen (and saved).
-    pub fn settings(&self) -> &Settings {
+    /// The settings as last chosen.
+    #[cfg(test)]
+    pub fn settings(&self) -> &UserSettings {
         &self.settings
     }
 
@@ -181,17 +278,17 @@ impl SettingsPage {
     }
 
     /// Switches to `theme`, applies it (keeping the accent colour) and saves
-    /// it for the next run.
-    pub fn set_theme(&mut self, theme: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+    /// it.
+    pub fn set_theme(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.theme = theme;
-        apply_appearance(&self.settings, false, window, cx);
+        apply_appearance(theme, &self.settings.colors, false, window, cx);
         self.sync_picker(ColorRole::Accent, window, cx);
-        self.save_and_report(format!("Theme set to {theme}"), cx);
+        self.save_and_report(format!("Theme set to {}", theme_label(theme)), cx);
     }
 
-    /// Opens on `page` from the next launch, and saves that.
+    /// Opens on `page` after the next sign-in, and saves that.
     pub fn set_start_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.start_page = page;
+        self.settings.start_page = page.into();
         self.start_page.update(cx, |select, cx| {
             select.set_selected_value(&page, window, cx);
         });
@@ -211,7 +308,14 @@ impl SettingsPage {
         set_active_palette(self.settings.colors, cx);
         if role == ColorRole::Accent {
             // Clearing the accent needs the theme's own colours reloaded.
-            apply_appearance(&self.settings, color.is_none(), window, cx);
+            let settings = self.settings;
+            apply_appearance(
+                settings.theme,
+                &settings.colors,
+                color.is_none(),
+                window,
+                cx,
+            );
         }
         if color.is_none() {
             self.sync_picker(role, window, cx);
@@ -226,19 +330,18 @@ impl SettingsPage {
     /// Shows the colour in use for `role` in its picker, without reporting
     /// a change.
     fn sync_picker(&self, role: ColorRole, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = shown_color(&self.settings, role, cx);
+        let shown = shown_color(&self.settings.colors, role, cx);
         if let Some((_, picker)) = self.pickers.iter().find(|(r, _)| *r == role) {
             picker.update(cx, |picker, cx| picker.set_value(shown, window, cx));
         }
     }
 
-    /// Saves the settings, then reports `notice` (or the save error).
+    /// Asks the app to save the settings and then report `notice`.
     fn save_and_report(&self, notice: String, cx: &mut Context<Self>) {
-        let event = match self.path.as_deref().map(|path| self.settings.save(path)) {
-            Some(Err(error)) => PageEvent::Error(format!("Could not save settings: {error}")),
-            Some(Ok(())) | None => PageEvent::Notice(notice),
-        };
-        cx.emit(event);
+        cx.emit(SettingsChanged {
+            settings: self.settings,
+            notice,
+        });
         cx.notify();
     }
 
@@ -264,9 +367,9 @@ impl SettingsPage {
     }
 
     fn render_theme(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let buttons = ThemeChoice::ALL.into_iter().map(|choice| {
-            let button = Button::new(row_id("theme", choice.label()))
-                .label(choice.label())
+        let buttons = THEMES.into_iter().map(|choice| {
+            let button = Button::new(row_id("theme", theme_label(choice)))
+                .label(theme_label(choice))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_theme(choice, window, cx);
                 }));
@@ -306,7 +409,10 @@ impl SettingsPage {
                         )
                         .child(Select::new(&self.start_page).w(px(180.)).small()),
                 )
-                .child(note("The tab shown when the app starts.", cx)),
+                .child(note(
+                    "The tab shown after signing in, in every app you use.",
+                    cx,
+                )),
         )
     }
 
@@ -377,6 +483,59 @@ impl SettingsPage {
             )))
     }
 
+    fn render_password(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.changing_password;
+        let row = |label: &'static str, input: &Entity<InputState>| {
+            h_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(150.))
+                        .flex_shrink_0()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).mask_toggle().small().disabled(busy)),
+                )
+        };
+        panel("Change password", cx).w(px(PANEL_WIDTH)).child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(row("Current password", &self.current_password))
+                .child(row("New password", &self.new_password))
+                .child(row("Confirm new password", &self.confirm_password))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .justify_between()
+                        .child(div().flex_1().min_w_0().child(note(
+                            "At least 8 characters. Your other devices are signed out; \
+                             this one stays signed in.",
+                            cx,
+                        )))
+                        .child(
+                            Button::new("change-password")
+                                .flex_shrink_0()
+                                .label(if busy {
+                                    "Changing…"
+                                } else {
+                                    "Change password"
+                                })
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.change_password(window, cx);
+                                })),
+                        ),
+                ),
+        )
+    }
+
     fn render_account(cx: &mut Context<Self>) -> impl IntoElement {
         panel("Account", cx).w(px(PANEL_WIDTH)).child(
             h_flex()
@@ -388,7 +547,7 @@ impl SettingsPage {
                         .flex_1()
                         .min_w_0()
                         .text_sm()
-                        .child("Close the database connection and go back to the sign-in page."),
+                        .child("End this session and go back to the sign-in page."),
                 )
                 .child(
                     Button::new("sign-out")
@@ -439,6 +598,7 @@ impl Render for SettingsPage {
                     .child(self.render_startup(cx))
                     .child(self.render_sync(cx))
                     .child(self.render_colors(cx))
+                    .child(self.render_password(cx))
                     .child(Self::render_account(cx))
                     .child(Self::render_danger(cx)),
             )
@@ -454,22 +614,28 @@ fn note(text: &'static str, cx: &App) -> gpui_kit::Div {
         .child(text)
 }
 
-/// Shows `settings`' theme now (a fixed light/dark mode, or the window's
-/// current appearance for [`ThemeChoice::System`]) with its accent colour on
+/// Shows `theme` now (a fixed light/dark mode, or the window's current
+/// appearance for [`Theme::System`]) with the accent colour of `colors` on
 /// top. `reload` reloads the theme's own colours even if the mode is
 /// unchanged, which clearing the accent needs.
-pub fn apply_appearance(settings: &Settings, reload: bool, window: &mut Window, cx: &mut App) {
-    let mode = settings.theme.mode(ThemeMode::from(window.appearance()));
+pub fn apply_appearance(
+    theme: Theme,
+    colors: &Palette,
+    reload: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mode = theme_mode(theme, ThemeMode::from(window.appearance()));
     if reload || cx.theme().mode != mode {
-        Theme::change(mode, Some(window), cx);
+        GpuiTheme::change(mode, Some(window), cx);
     }
-    apply_accent(settings.colors.accent, cx);
+    apply_accent(colors.accent, cx);
 }
 
 /// The colour a picker shows for `role`: the user's colour, else the
 /// default (the theme's primary colour for the accent).
-fn shown_color(settings: &Settings, role: ColorRole, cx: &App) -> Hsla {
-    match (settings.colors.get(role), role) {
+fn shown_color(colors: &Palette, role: ColorRole, cx: &App) -> Hsla {
+    match (colors.get(role), role) {
         (Some(color), _) => to_hsla(color),
         (None, ColorRole::Accent) => cx.theme().primary,
         (None, _) => to_hsla(role.light_default()),
@@ -499,17 +665,15 @@ mod tests {
 
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
-    use txn_core::colors::Palette;
+    use txn_core::StartPage;
 
     use super::*;
     use crate::fixtures::{account, category, date, spotify_bill, txn};
-    use crate::settings::tests::temp_settings_path;
     use crate::ui::palette::active_palette;
 
     fn mount(
         cx: &mut TestAppContext,
-        settings: Settings,
-        path: Option<PathBuf>,
+        settings: UserSettings,
     ) -> (
         Entity<SettingsPage>,
         Rc<RefCell<Vec<PageEvent>>>,
@@ -517,7 +681,7 @@ mod tests {
     ) {
         cx.update(gpui_kit::init);
         let (page, cx) =
-            cx.add_window_view(move |window, cx| SettingsPage::new(settings, path, window, cx));
+            cx.add_window_view(move |window, cx| SettingsPage::new(settings, window, cx));
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink = events.clone();
         cx.update(|_, cx| {
@@ -529,47 +693,76 @@ mod tests {
         (page, events, cx)
     }
 
+    /// Listens for the page's [`SettingsChanged`] events.
+    fn changes(
+        page: &Entity<SettingsPage>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<RefCell<Vec<SettingsChanged>>> {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(page, move |_, event: &SettingsChanged, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        seen
+    }
+
+    /// The settings sent by the last [`SettingsChanged`].
+    fn last_saved(seen: &Rc<RefCell<Vec<SettingsChanged>>>) -> Option<UserSettings> {
+        seen.borrow().last().map(|change| change.settings)
+    }
+
+    /// The notices of every [`SettingsChanged`].
+    fn notices(seen: &Rc<RefCell<Vec<SettingsChanged>>>) -> Vec<String> {
+        seen.borrow()
+            .iter()
+            .map(|change| change.notice.clone())
+            .collect()
+    }
+
     fn is_dark(cx: &mut VisualTestContext) -> bool {
         cx.update(|_, cx| cx.theme().is_dark())
     }
 
-    fn dark() -> Settings {
-        Settings {
-            theme: ThemeChoice::Dark,
-            ..Settings::default()
+    fn dark() -> UserSettings {
+        UserSettings {
+            theme: Theme::Dark,
+            ..UserSettings::default()
         }
     }
 
     #[gpui_kit::test]
     fn saved_dark_theme_is_applied_on_open(cx: &mut TestAppContext) {
-        let (_, _, cx) = mount(cx, dark(), None);
+        let (_, _, cx) = mount(cx, dark());
         assert!(is_dark(cx));
     }
 
     #[gpui_kit::test]
     fn choosing_light_switches_back(cx: &mut TestAppContext) {
-        let (page, _, cx) = mount(cx, dark(), None);
+        let (page, _, cx) = mount(cx, dark());
         page.update_in(cx, |page, window, cx| {
-            page.set_theme(ThemeChoice::Light, window, cx);
+            page.set_theme(Theme::Light, window, cx);
         });
         assert!(!is_dark(cx));
     }
 
     #[gpui_kit::test]
     fn choosing_dark_is_saved(cx: &mut TestAppContext) {
-        let (_dir, path) = temp_settings_path();
-        let (page, _, cx) = mount(cx, Settings::default(), Some(path.clone()));
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
-            page.set_theme(ThemeChoice::Dark, window, cx);
+            page.set_theme(Theme::Dark, window, cx);
         });
-        assert_eq!(Settings::load(&path).unwrap(), dark());
+        assert_eq!(last_saved(&seen), Some(dark()));
     }
 
     #[gpui_kit::test]
     fn system_follows_window_appearance(cx: &mut TestAppContext) {
-        let (page, _, cx) = mount(cx, dark(), None);
+        let (page, _, cx) = mount(cx, dark());
         page.update_in(cx, |page, window, cx| {
-            page.set_theme(ThemeChoice::System, window, cx);
+            page.set_theme(Theme::System, window, cx);
         });
         let (mode, expected) =
             cx.update(|window, cx| (cx.theme().mode, ThemeMode::from(window.appearance())));
@@ -578,35 +771,28 @@ mod tests {
 
     #[gpui_kit::test]
     fn choosing_a_theme_reports_it(cx: &mut TestAppContext) {
-        let (page, events, cx) = mount(cx, Settings::default(), None);
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
-            page.set_theme(ThemeChoice::Dark, window, cx);
+            page.set_theme(Theme::Dark, window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(
-            events.borrow().as_slice(),
-            [PageEvent::Notice("Theme set to Dark".into())]
-        );
+        assert_eq!(notices(&seen), ["Theme set to Dark"]);
     }
 
     #[gpui_kit::test]
-    fn save_failure_is_reported(cx: &mut TestAppContext) {
-        let (_dir, blocker) = temp_settings_path();
-        Settings::default().save(&blocker).unwrap();
-        let (page, events, cx) = mount(cx, Settings::default(), Some(blocker.join("x.toml")));
+    fn choosing_a_theme_leaves_the_status_to_the_app(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx, UserSettings::default());
         page.update_in(cx, |page, window, cx| {
-            page.set_theme(ThemeChoice::Dark, window, cx);
+            page.set_theme(Theme::Dark, window, cx);
         });
         cx.run_until_parked();
-        assert!(matches!(
-            events.borrow().as_slice(),
-            [PageEvent::Error(message)] if message.starts_with("Could not save settings")
-        ));
+        assert!(events.borrow().is_empty());
     }
 
     #[gpui_kit::test]
     fn confirm_reset_emits_reset_all(cx: &mut TestAppContext) {
-        let (page, events, cx) = mount(cx, Settings::default(), None);
+        let (page, events, cx) = mount(cx, UserSettings::default());
         page.update_in(cx, |_, _, cx| SettingsPage::confirm_reset(cx));
         cx.run_until_parked();
         assert_eq!(
@@ -617,7 +803,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn sign_out_asks_the_app(cx: &mut TestAppContext) {
-        let (page, _, cx) = mount(cx, Settings::default(), None);
+        let (page, _, cx) = mount(cx, UserSettings::default());
         let seen = Rc::new(RefCell::new(0));
         let sink = seen.clone();
         cx.update(|_, cx| {
@@ -637,53 +823,71 @@ mod tests {
         cx.update(|_, cx| cx.theme().primary)
     }
 
-    fn with_accent(theme: ThemeChoice) -> Settings {
-        Settings {
+    fn with_accent(theme: Theme) -> UserSettings {
+        UserSettings {
             theme,
             colors: Palette {
                 accent: Some(MAROON),
                 ..Palette::default()
             },
-            ..Settings::default()
+            ..UserSettings::default()
         }
     }
 
     #[gpui_kit::test]
     fn choosing_start_page_is_saved(cx: &mut TestAppContext) {
-        let (_dir, path) = temp_settings_path();
-        let (page, _, cx) = mount(cx, Settings::default(), Some(path.clone()));
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
             page.set_start_page(Page::Entry, window, cx);
         });
-        assert_eq!(Settings::load(&path).unwrap().start_page, Page::Entry);
+        assert_eq!(
+            last_saved(&seen).map(|settings| settings.start_page),
+            Some(StartPage::Entry)
+        );
     }
 
     #[gpui_kit::test]
     fn choosing_start_page_reports_it(cx: &mut TestAppContext) {
-        let (page, events, cx) = mount(cx, Settings::default(), None);
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
             page.set_start_page(Page::Bills, window, cx);
         });
         cx.run_until_parked();
+        assert_eq!(notices(&seen), ["Start page set to Bills"]);
+    }
+
+    #[gpui_kit::test]
+    fn saved_start_page_is_selected(cx: &mut TestAppContext) {
+        let settings = UserSettings {
+            start_page: StartPage::Lookahead,
+            ..UserSettings::default()
+        };
+        let (page, _, cx) = mount(cx, settings);
+        let select = page.read_with(cx, |page, _| page.start_page.clone());
         assert_eq!(
-            events.borrow().as_slice(),
-            [PageEvent::Notice("Start page set to Bills".into())]
+            select.read_with(cx, |select, _| select.selected_value().copied()),
+            Some(Page::Lookahead)
         );
     }
 
     #[gpui_kit::test]
     fn choosing_colour_is_saved(cx: &mut TestAppContext) {
-        let (_dir, path) = temp_settings_path();
-        let (page, _, cx) = mount(cx, Settings::default(), Some(path.clone()));
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
             page.set_color(ColorRole::Good, Some(MAROON), window, cx);
         });
-        assert_eq!(Settings::load(&path).unwrap().colors.good, Some(MAROON));
+        assert_eq!(
+            last_saved(&seen).and_then(|settings| settings.colors.good),
+            Some(MAROON)
+        );
     }
 
     #[gpui_kit::test]
     fn choosing_colour_updates_active_palette(cx: &mut TestAppContext) {
-        let (page, _, cx) = mount(cx, Settings::default(), None);
+        let (page, _, cx) = mount(cx, UserSettings::default());
         page.update_in(cx, |page, window, cx| {
             page.set_color(ColorRole::Bad, Some(MAROON), window, cx);
         });
@@ -692,19 +896,19 @@ mod tests {
 
     #[gpui_kit::test]
     fn saved_palette_is_active_on_open(cx: &mut TestAppContext) {
-        let (_, _, cx) = mount(cx, with_accent(ThemeChoice::Light), None);
+        let (_, _, cx) = mount(cx, with_accent(Theme::Light));
         assert_eq!(cx.update(|_, cx| active_palette(cx).accent), Some(MAROON));
     }
 
     #[gpui_kit::test]
     fn saved_accent_is_applied_on_open(cx: &mut TestAppContext) {
-        let (_, _, cx) = mount(cx, with_accent(ThemeChoice::Dark), None);
+        let (_, _, cx) = mount(cx, with_accent(Theme::Dark));
         assert_eq!(primary(cx), to_hsla(MAROON));
     }
 
     #[gpui_kit::test]
     fn choosing_accent_applies_it_live(cx: &mut TestAppContext) {
-        let (page, _, cx) = mount(cx, Settings::default(), None);
+        let (page, _, cx) = mount(cx, UserSettings::default());
         page.update_in(cx, |page, window, cx| {
             page.set_color(ColorRole::Accent, Some(MAROON), window, cx);
         });
@@ -713,20 +917,18 @@ mod tests {
 
     #[gpui_kit::test]
     fn accent_survives_theme_switch(cx: &mut TestAppContext) {
-        let (page, _, cx) = mount(cx, with_accent(ThemeChoice::Light), None);
+        let (page, _, cx) = mount(cx, with_accent(Theme::Light));
         page.update_in(cx, |page, window, cx| {
-            page.set_theme(ThemeChoice::Dark, window, cx);
+            page.set_theme(Theme::Dark, window, cx);
         });
         assert_eq!(primary(cx), to_hsla(MAROON));
     }
 
     #[gpui_kit::test]
     fn resetting_accent_restores_theme_primary(cx: &mut TestAppContext) {
-        let (_, _, plain) = mount(cx, dark(), None);
+        let (_, _, plain) = mount(cx, dark());
         let expected = primary(plain);
-        let mut accented = with_accent(ThemeChoice::Dark);
-        accented.theme = ThemeChoice::Dark;
-        let (page, _, cx) = mount(cx, accented, None);
+        let (page, _, cx) = mount(cx, with_accent(Theme::Dark));
         page.update_in(cx, |page, window, cx| {
             page.set_color(ColorRole::Accent, None, window, cx);
         });
@@ -735,38 +937,34 @@ mod tests {
 
     #[gpui_kit::test]
     fn resetting_colour_is_saved(cx: &mut TestAppContext) {
-        let (_dir, path) = temp_settings_path();
-        let (page, _, cx) = mount(cx, with_accent(ThemeChoice::Light), Some(path.clone()));
+        let (page, _, cx) = mount(cx, with_accent(Theme::Light));
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
             page.set_color(ColorRole::Accent, None, window, cx);
         });
-        assert!(Settings::load(&path).unwrap().colors.is_default());
+        assert!(last_saved(&seen).is_some_and(|settings| settings.colors.is_default()));
     }
 
     #[gpui_kit::test]
     fn choosing_colour_reports_it(cx: &mut TestAppContext) {
-        let (page, events, cx) = mount(cx, Settings::default(), None);
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
             page.set_color(ColorRole::Neutral, Some(MAROON), window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(
-            events.borrow().as_slice(),
-            [PageEvent::Notice("Neutral colour set to #6e2b2b".into())]
-        );
+        assert_eq!(notices(&seen), ["Neutral colour set to #6e2b2b"]);
     }
 
     #[gpui_kit::test]
     fn resetting_colour_reports_it(cx: &mut TestAppContext) {
-        let (page, events, cx) = mount(cx, with_accent(ThemeChoice::Light), None);
+        let (page, _, cx) = mount(cx, with_accent(Theme::Light));
+        let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
             page.set_color(ColorRole::Accent, None, window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(
-            events.borrow().as_slice(),
-            [PageEvent::Notice("Accent colour reset to default".into())]
-        );
+        assert_eq!(notices(&seen), ["Accent colour reset to default"]);
     }
 
     mod sync_every {
@@ -822,22 +1020,22 @@ mod tests {
             input.read_with(cx, |input, _| input.value().to_string())
         }
 
-        fn every(minutes: u32) -> Settings {
-            Settings {
+        fn every(minutes: u32) -> UserSettings {
+            UserSettings {
                 sync_minutes: minutes,
-                ..Settings::default()
+                ..UserSettings::default()
             }
         }
 
         #[gpui_kit::test]
         fn shows_the_saved_minutes(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, every(15), None);
+            let (page, _, cx) = mount(cx, every(15));
             assert_eq!(input_text(&page, cx), "15");
         }
 
         #[gpui_kit::test]
         fn typing_does_not_apply_until_enter(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, Settings::default(), None);
+            let (page, _, cx) = mount(cx, UserSettings::default());
             let seen = intervals(&page, cx);
             type_minutes(&page, cx, "5");
             assert!(seen.borrow().is_empty());
@@ -845,7 +1043,7 @@ mod tests {
 
         #[gpui_kit::test]
         fn enter_tells_the_app_at_once(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, Settings::default(), None);
+            let (page, _, cx) = mount(cx, UserSettings::default());
             let seen = intervals(&page, cx);
             type_minutes(&page, cx, "5");
             press_enter(cx);
@@ -854,42 +1052,40 @@ mod tests {
 
         #[gpui_kit::test]
         fn enter_saves_the_minutes(cx: &mut TestAppContext) {
-            let (_dir, path) = temp_settings_path();
-            let (page, _, cx) = mount(cx, Settings::default(), Some(path.clone()));
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
             type_minutes(&page, cx, "15");
             press_enter(cx);
-            assert_eq!(Settings::load(&path).unwrap().sync_minutes, 15);
+            assert_eq!(
+                last_saved(&seen).map(|settings| settings.sync_minutes),
+                Some(15)
+            );
         }
 
         #[gpui_kit::test]
         fn enter_reports_the_change(cx: &mut TestAppContext) {
-            let (page, events, cx) = mount(cx, Settings::default(), None);
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
             type_minutes(&page, cx, "15");
             press_enter(cx);
             assert_eq!(
-                events.borrow().as_slice(),
-                [PageEvent::Notice(
-                    "Syncing with the database every 15 minutes".into()
-                )]
+                notices(&seen),
+                ["Syncing with the database every 15 minutes"]
             );
         }
 
         #[gpui_kit::test]
         fn one_minute_is_singular(cx: &mut TestAppContext) {
-            let (page, events, cx) = mount(cx, Settings::default(), None);
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
             type_minutes(&page, cx, "1");
             press_enter(cx);
-            assert_eq!(
-                events.borrow().as_slice(),
-                [PageEvent::Notice(
-                    "Syncing with the database every 1 minute".into()
-                )]
-            );
+            assert_eq!(notices(&seen), ["Syncing with the database every 1 minute"]);
         }
 
         #[gpui_kit::test]
         fn blur_applies_too(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, Settings::default(), None);
+            let (page, _, cx) = mount(cx, UserSettings::default());
             let seen = intervals(&page, cx);
             type_minutes(&page, cx, "30");
             page.update_in(cx, |page, _, cx| page.apply_sync_minutes(cx));
@@ -898,7 +1094,7 @@ mod tests {
 
         #[gpui_kit::test]
         fn invalid_minutes_are_reported(cx: &mut TestAppContext) {
-            let (page, events, cx) = mount(cx, Settings::default(), None);
+            let (page, events, cx) = mount(cx, UserSettings::default());
             type_minutes(&page, cx, "61");
             press_enter(cx);
             assert_eq!(
@@ -911,18 +1107,21 @@ mod tests {
 
         #[gpui_kit::test]
         fn invalid_minutes_keep_the_old_value(cx: &mut TestAppContext) {
-            let (_dir, path) = temp_settings_path();
-            let (page, _, cx) = mount(cx, every(20), Some(path.clone()));
+            let (page, _, cx) = mount(cx, every(20));
             let seen = intervals(&page, cx);
+            let saved = changes(&page, cx);
             type_minutes(&page, cx, "0");
             press_enter(cx);
-            let kept = page.read_with(cx, |page, _| page.settings.sync_minutes);
-            assert_eq!((kept, seen.borrow().len(), path.exists()), (20, 0, false));
+            let kept = page.read_with(cx, |page, _| page.settings().sync_minutes);
+            assert_eq!(
+                (kept, seen.borrow().len(), saved.borrow().len()),
+                (20, 0, 0)
+            );
         }
 
         #[gpui_kit::test]
         fn enter_then_blur_reports_once(cx: &mut TestAppContext) {
-            let (page, events, cx) = mount(cx, Settings::default(), None);
+            let (page, events, cx) = mount(cx, UserSettings::default());
             type_minutes(&page, cx, "abc");
             press_enter(cx);
             page.update_in(cx, |page, _, cx| page.apply_sync_minutes(cx));
@@ -931,12 +1130,156 @@ mod tests {
 
         #[gpui_kit::test]
         fn reload_keeps_half_typed_minutes(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, Settings::default(), None);
+            let (page, _, cx) = mount(cx, UserSettings::default());
             type_minutes(&page, cx, "4");
             page.update_in(cx, |page, window, cx| {
                 page.set_data(Rc::default(), window, cx);
             });
             assert_eq!(input_text(&page, cx), "4");
+        }
+    }
+
+    mod change_password {
+        use super::*;
+
+        fn fill(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, texts: [&str; 3]) {
+            let inputs = page.read_with(cx, |page, _| {
+                [
+                    page.current_password.clone(),
+                    page.new_password.clone(),
+                    page.confirm_password.clone(),
+                ]
+            });
+            for (input, text) in inputs.into_iter().zip(texts) {
+                input.update_in(cx, |input, window, cx| input.set_value(text, window, cx));
+            }
+        }
+
+        fn requests(
+            page: &Entity<SettingsPage>,
+            cx: &mut VisualTestContext,
+        ) -> Rc<RefCell<Vec<ChangePasswordRequested>>> {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(page, move |_, event: &ChangePasswordRequested, _| {
+                    sink.borrow_mut().push(event.clone());
+                })
+                .detach();
+            });
+            seen
+        }
+
+        fn submit(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) {
+            page.update_in(cx, SettingsPage::change_password);
+            cx.run_until_parked();
+        }
+
+        fn values(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> [String; 3] {
+            let inputs = page.read_with(cx, |page, _| {
+                [
+                    page.current_password.clone(),
+                    page.new_password.clone(),
+                    page.confirm_password.clone(),
+                ]
+            });
+            inputs.map(|input| input.read_with(cx, |input, _| input.value().to_string()))
+        }
+
+        #[gpui_kit::test]
+        fn boxes_are_masked(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let input = page.read_with(cx, |page, _| page.new_password.clone());
+            assert!(input.read_with(cx, |input, _| input.presentation().is_masked()));
+        }
+
+        #[gpui_kit::test]
+        fn valid_change_is_requested(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = requests(&page, cx);
+            fill(&page, cx, ["old-password", "new-password", "new-password"]);
+            submit(&page, cx);
+            assert_eq!(
+                seen.borrow().as_slice(),
+                [ChangePasswordRequested(PasswordChange {
+                    current: "old-password".into(),
+                    new: "new-password".into(),
+                })]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn short_password_is_reported(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, UserSettings::default());
+            fill(&page, cx, ["old-password", "short", "short"]);
+            submit(&page, cx);
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Error(
+                    txn_core::PasswordError::TooShort.to_string()
+                )]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn mismatch_is_reported_and_not_requested(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, UserSettings::default());
+            let seen = requests(&page, cx);
+            fill(&page, cx, ["old-password", "new-password", "new-passwort"]);
+            submit(&page, cx);
+            assert_eq!(
+                (events.borrow().clone(), seen.borrow().len()),
+                (
+                    vec![PageEvent::Error(
+                        txn_core::PasswordError::Mismatch.to_string()
+                    )],
+                    0
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn second_submit_waits_for_the_first(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = requests(&page, cx);
+            fill(&page, cx, ["old-password", "new-password", "new-password"]);
+            submit(&page, cx);
+            submit(&page, cx);
+            assert_eq!(seen.borrow().len(), 1);
+        }
+
+        #[gpui_kit::test]
+        fn success_clears_the_boxes(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            fill(&page, cx, ["old-password", "new-password", "new-password"]);
+            submit(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.password_change_finished(true, window, cx);
+            });
+            assert_eq!(
+                values(&page, cx),
+                [String::new(), String::new(), String::new()]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn failure_keeps_the_boxes_and_allows_a_retry(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = requests(&page, cx);
+            fill(
+                &page,
+                cx,
+                ["wrong-password", "new-password", "new-password"],
+            );
+            submit(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.password_change_finished(false, window, cx);
+            });
+            submit(&page, cx);
+            assert_eq!(
+                (values(&page, cx)[0].clone(), seen.borrow().len()),
+                ("wrong-password".to_owned(), 2)
+            );
         }
     }
 

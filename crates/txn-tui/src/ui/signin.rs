@@ -6,7 +6,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use txn_core::SignInFocus;
-use txn_core::signin::{DATABASE_NAME, PORT};
 
 use crate::signin::SignInScreen;
 use crate::ui::{SELECTED, panel, popup};
@@ -35,11 +34,11 @@ pub fn render(screen: &SignInScreen, frame: &mut Frame) {
     let dim = Style::new().fg(Color::DarkGray);
     let mut lines = vec![
         Line::from(Span::styled(
-            format!("Postgres server · port {PORT} · database {DATABASE_NAME}"),
+            "Server: e.g. https://budget.example.com or localhost:3000",
             dim,
         )),
         Line::default(),
-        field_line(screen, SignInFocus::Host, "Server", &form.host),
+        field_line(screen, SignInFocus::Server, "Server", &form.server),
         field_line(screen, SignInFocus::Username, "Username", &form.username),
         field_line(screen, SignInFocus::Password, "Password", &password),
         Line::default(),
@@ -79,7 +78,7 @@ pub fn render(screen: &SignInScreen, frame: &mut Frame) {
     frame.render_widget(Paragraph::new(Line::from(Span::styled(HINT, dim))), footer);
 
     if let Some((row, text)) = match screen.focus {
-        SignInFocus::Host => Some((2, form.host.as_str())),
+        SignInFocus::Server => Some((2, form.server.as_str())),
         SignInFocus::Username => Some((3, form.username.as_str())),
         SignInFocus::Password => Some((4, password.as_str())),
         SignInFocus::Remember => None,
@@ -128,7 +127,8 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
     use ratatui::crossterm::event::KeyCode;
-    use txn_core::{ConnectError, Remembered, SignInField};
+    use txn_client::ClientError;
+    use txn_core::{Remembered, SignInField};
 
     use super::*;
     use crate::test_support::{ch, key};
@@ -169,8 +169,8 @@ mod tests {
 
     fn remembered() -> SignInScreen {
         SignInScreen::new(Some(Remembered {
-            host: "db.local".into(),
-            username: "postgres".into(),
+            server: "https://db.local".into(),
+            username: "alice".into(),
         }))
     }
 
@@ -186,9 +186,10 @@ mod tests {
     }
 
     #[test]
-    fn names_the_port_and_database() {
+    fn gives_an_example_server_address() {
         assert!(
-            screen_text(&SignInScreen::new(None)).contains("port 5432 · database transactions")
+            screen_text(&SignInScreen::new(None))
+                .contains("e.g. https://budget.example.com or localhost:3000")
         );
     }
 
@@ -196,7 +197,7 @@ mod tests {
     fn shows_remembered_values_and_ticked_box() {
         let text = screen_text(&remembered());
         assert!(
-            text.contains("db.local") && text.contains("postgres") && text.contains("[x]"),
+            text.contains("https://db.local") && text.contains("alice") && text.contains("[x]"),
             "{text}"
         );
     }
@@ -217,14 +218,15 @@ mod tests {
     #[test]
     fn shows_signing_in() {
         let mut screen = remembered();
+        screen.handle_key(&ch('x'));
         screen.handle_key(&key(KeyCode::Enter));
         assert!(screen_text(&screen).contains(txn_core::messages::SIGNING_IN));
     }
 
     #[test]
-    fn connect_error_is_red() {
+    fn sign_in_error_is_red() {
         let mut screen = remembered();
-        screen.failed(&ConnectError::BadLogin);
+        screen.failed(&ClientError::BadLogin);
         assert_eq!(fg_of(&screen, "Wrong username"), Color::Red);
     }
 
@@ -238,6 +240,14 @@ mod tests {
     #[test]
     fn footer_explains_the_keys() {
         assert!(screen_text(&SignInScreen::new(None)).contains("Enter sign in"));
+    }
+
+    #[test]
+    fn ended_session_is_shown() {
+        assert!(
+            screen_text(&SignInScreen::session_ended(None))
+                .contains(txn_core::messages::NOT_SIGNED_IN)
+        );
     }
 
     #[test]

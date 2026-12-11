@@ -12,7 +12,8 @@ chrono.workspace = true
 dirs = "6"
 thiserror.workspace = true
 tokio.workspace = true
-txn-core = { workspace = true, features = ["db"] }
+txn-core.workspace = true
+txn-client.workspace = true
 gpui-kit = "0.11.0"
 # Date type used by gpui-component's date picker.
 jiff = "1.0"

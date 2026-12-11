@@ -19,23 +19,37 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   runs in ordinary host tests. Each page has a state module (`entry`, `bills`,
   `categories`, `accounts`, `transactions`, `import`, `export` (Import page's Export
   transactions: `ExportState` over core's `ExportForm`, keeps the last `ExportError` to
-  highlight its date box), `summary`, `details`, `lookahead`, `settings`,
-  `signin` (`SignInState` over core's `SignInForm`, `Screen` = sign-in page or app with the
-  transitions `signed_in`/`session_lost`/`after_sign_out`, remembered JSON),
+  highlight its date box), `summary`, `details`, `lookahead`,
+  `settings` (`SettingsEdit` + `edited` on the user's `UserSettings`, `appearance_cache`,
+  `PasswordForm` for Change password with `PasswordOutcome`, `LEGACY_STORAGE_KEYS`),
+  `signin` (`SignInState` over core's `SignInForm` with no Server field: `server` stays
+  empty and `first_focus` replaces `first_empty_field`; `Screen` = sign-in page or app
+  (`App { status, username, settings }`) with the transitions
+  `signed_in`/`session_lost`/`after_sign_out`, remembered JSON),
   `sync` (`SyncTracker` tickets so stale loads never overwrite newer data; `SyncKind`
   Manual/Auto/AfterSave decides the status message; `SyncSetting`),
   plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`, `format`,
   `error`).
-- **`src/state/api.rs`**: `ApiRequest { method, path, body }` builders, one per route, as
-  plain data that host tests can inspect (`sign_in`, `sign_out` for the session). It also
-  defines `ApiError` (`is_unauthorized()` = status 401).
+- **`src/state/api.rs`**: re-exports `ApiRequest`, `ApiError` and `Method` from
+  `txn_core::api::request` (shared with `txn-client`; the builders and their tests live
+  there). `ApiError::is_unauthorized()` = status 401; a 401 whose message is `BAD_LOGIN`
+  (wrong current password) is not a lost session.
 - **`src/http.rs`**: the only code that sends requests (gloo-net `fetch`). Keep it minimal.
 - **`src/ui/`**: thin yew function components that render state and forward events.
-  - `ui/app.rs`: `App` holds the `Screen`: the sign-in page (`ui/signin.rs`) until the
-    server accepts the credentials, then `SignedInApp`, the app shell (navigation, status
-    line, loads `Snapshot`, applies the theme and palette, holds Import and Export state so
-    they survive switching pages). `SignedInApp` is only mounted when signed in, so no load
-    or sync timer runs before that. Sign out (Settings) sends `DELETE /api/session`.
+  - `ui/signin.rs`: Username, Password, Remember me (same origin, so no Server field).
+    Submitting sends `POST /api/session` (`SessionResponse`), then `GET /api/settings`;
+    failing either fails the sign-in, so the app never runs on settings that aren't the
+    user's.
+  - `ui/app.rs`: `App` holds the `Screen`: the sign-in page until signed in, then
+    `SignedInApp`, the app shell (navigation, status line, loads `Snapshot`, applies the
+    theme and palette, holds Import and Export state so they survive switching pages).
+    `SignedInApp` is only mounted when signed in, so no load or sync timer runs before
+    that. It holds the user's `UserSettings` (a `use_mut_ref` as the source of truth plus
+    a `use_state` copy for rendering); Settings changes go through `on_edit` (apply and
+    `PUT /api/settings` the whole settings; `SETTINGS_SAVED` or the error in the status
+    line) or `on_preview` (apply only, used while a colour picker is open; its `change`
+    event saves). Sign out (Settings) sends `DELETE /api/session`.
+  - `ui/settings.rs`: the Settings page and `ChangePassword` (`PUT /api/password`).
   - `ui/mod.rs`: `Ctx { data: Rc<Snapshot>, today, notify, reload, session_lost }` passed
     to every page through `PageProps`. `Ctx::submit(request, on_success)` sends a request,
     then reports and reloads. `Ctx::failed` sends any 401 to `session_lost` (back to
@@ -52,11 +66,19 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
 
 ## Browser storage
 
-Stored in localStorage under these keys: `txn-web.theme`, `txn-web.colors`,
-`txn-web.start-page`, `txn-web.import-draft`, `txn-web.sync-minutes`, `txn-web.sign-in`
-(JSON `Remembered { host, username }` when "Remember me" is ticked, removed when it
-isn't; **never the password**). Storage helpers (`stored`, `store`, `forget`) are in
-`ui/settings.rs`.
+The user's settings live on the server; the browser keeps only these localStorage keys:
+
+- `txn-web.theme` and `txn-web.colors`: a **cache** of the user's theme and colours, written
+  whenever the settings load or change, read only by `index.html`'s pre-paint script.
+- `txn-web.sign-in`: JSON `Remembered { server: "", username }` when "Remember me" is
+  ticked, removed when it isn't; **never the password**. Older `{ host, username }` values
+  still read (the host is ignored).
+- `txn-web.import-draft.<username lowercased>` (`state::import::draft_storage_key`): each
+  user's unfinished import.
+
+`LEGACY_STORAGE_KEYS` (`txn-web.start-page`, `txn-web.sync-minutes`, the old shared
+`txn-web.import-draft`) are removed when the app starts. Storage helpers (`stored`, `store`,
+`forget`, `cache_appearance`, `forget_legacy_storage`) are in `ui/settings.rs`.
 
 All loading in `ui/app.rs` goes through one `sync: Callback<SyncKind>` (`ctx.reload` is
 `AfterSave`). A `gloo_timers` `Timeout` restarts after every finished load. Page state
@@ -71,8 +93,8 @@ access must fall back quietly to the default.
 ## Adding a feature
 
 1. Put the logic in `txn-core` if another UI needs it, otherwise in `state/<page>.rs`.
-2. Build the request in `state/api.rs` (the route must exist in `txn-server`; route list
-   in `txn_core::api`).
+2. Build the request with a `txn_core::api::request` builder (the route must exist in
+   `txn-server`; route list in `txn_core::api`).
 3. Render it in `ui/<page>.rs`. Keep logic out of components.
 4. Add tests in `src/state/tests/<page>.rs` (shared builders in `state/tests/fixtures.rs`).
 

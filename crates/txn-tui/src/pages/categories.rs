@@ -1,7 +1,7 @@
 //! Categories page: list, add, rename and delete categories.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::{Category, Snapshot, StoreError, filter_by_name, messages};
+use txn_core::{Category, Snapshot, filter_by_name, messages};
 
 use crate::command::Command;
 use crate::pages::{ListFilter, move_selection};
@@ -94,9 +94,9 @@ impl CategoriesPage {
     }
 }
 
-/// Status text explaining that "Other" is locked (same as the store's error).
+/// Status text explaining that "Other" and "Start" are locked.
 fn protected_message() -> String {
-    StoreError::ProtectedCategory.to_string()
+    txn_core::messages::PROTECTED_CATEGORY.to_owned()
 }
 
 #[cfg(test)]

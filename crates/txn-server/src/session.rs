@@ -1,136 +1,78 @@
-//! Per-browser sessions: each signed-in browser has its own [`Store`].
+//! Sessions: who is signed in on each request.
 //!
-//! `POST /api/session` connects through the [`Connector`] and hands the
-//! browser a random id in the [`SESSION_COOKIE`]. Every other route takes the
-//! store with the [`Session`] extractor, which answers 401
-//! [`NOT_SIGNED_IN`](txn_core::messages::NOT_SIGNED_IN) when the cookie is
-//! missing or unknown (for example after the server restarted, since sessions
-//! live only in memory).
+//! `POST /api/session` checks the username and password and starts a session
+//! in the database ([`Store::create_session`]). Its token goes back in the
+//! JSON body (terminal and desktop send it as `Authorization: Bearer <token>`)
+//! and in the `HttpOnly` [`SESSION_COOKIE`] (the web app). Sessions survive a
+//! server restart and end on sign out or after
+//! [`SESSION_IDLE_DAYS`](txn_core::SESSION_IDLE_DAYS) days unused.
+//!
+//! Every other route takes the [`Session`] extractor, which answers 401
+//! [`NOT_SIGNED_IN`](txn_core::messages::NOT_SIGNED_IN) when the token is
+//! missing, unknown or expired, and otherwise hands the handler a
+//! [`UserStore`] scoped to the signed-in user.
 
-use std::collections::HashMap;
-use std::fmt::{self, Write as _};
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::extract::FromRequestParts;
-use axum::http::header::COOKIE;
+use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use txn_core::api::SESSION_COOKIE;
-use txn_core::{ConnectError, Credentials, Store};
+use txn_core::{Store, User, UserStore};
 
 use crate::error::ApiError;
 
-/// Bytes of randomness in a session id (256 bits).
-const SESSION_ID_BYTES: usize = 32;
-
-/// The future a [`Connector`] returns.
-pub type ConnectFuture = Pin<Box<dyn Future<Output = Result<Store, ConnectError>> + Send>>;
-
-/// Opens a [`Store`] for a sign-in. Production uses [`Connector::sign_in`];
-/// tests inject one that never touches the real `transactions` database.
-#[derive(Clone)]
-pub struct Connector(Arc<dyn Fn(Credentials) -> ConnectFuture + Send + Sync>);
-
-impl Connector {
-    /// Wraps an async function from credentials to a store.
-    pub fn new<F, Fut>(connect: F) -> Self
-    where
-        F: Fn(Credentials) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Store, ConnectError>> + Send + 'static,
-    {
-        Self(Arc::new(move |credentials| Box::pin(connect(credentials))))
-    }
-
-    /// The real connector: [`Store::sign_in`] (the `transactions` database on
-    /// the given host, created if missing).
-    #[must_use]
-    pub fn sign_in() -> Self {
-        Self::new(|credentials: Credentials| async move { Store::sign_in(&credentials).await })
-    }
-
-    /// Connects with `credentials`.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the wrapped function reports.
-    pub async fn connect(&self, credentials: Credentials) -> Result<Store, ConnectError> {
-        (self.0)(credentials).await
-    }
-}
-
-impl fmt::Debug for Connector {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Connector")
-    }
-}
-
-/// Router state: the open sessions and how to open new ones.
+/// Router state: the database and how session cookies are written.
 #[derive(Debug, Clone)]
 pub struct AppState {
-    sessions: Arc<RwLock<HashMap<String, Store>>>,
-    connector: Connector,
+    store: Store,
+    secure_cookies: bool,
 }
 
 impl AppState {
-    /// No sessions yet; sign-ins go through `connector`.
+    /// State over `store`, with cookies not marked `Secure`.
     #[must_use]
-    pub fn new(connector: Connector) -> Self {
+    pub fn new(store: Store) -> Self {
         Self {
-            sessions: Arc::default(),
-            connector,
+            store,
+            secure_cookies: false,
         }
     }
 
-    /// The connector sign-ins go through.
+    /// Marks the session cookie `Secure` (only sent over HTTPS). Set it when
+    /// the server sits behind an HTTPS proxy (`TXN_SECURE_COOKIES=true`).
     #[must_use]
-    pub fn connector(&self) -> &Connector {
-        &self.connector
+    pub fn with_secure_cookies(mut self, secure: bool) -> Self {
+        self.secure_cookies = secure;
+        self
     }
 
-    /// The store of session `id`, if it is signed in.
+    /// The database.
     #[must_use]
-    pub fn store(&self, id: &str) -> Option<Store> {
-        self.sessions
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(id)
-            .cloned()
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
-    /// Adds a session for `store` and returns its new random id.
-    ///
-    /// # Errors
-    ///
-    /// If the operating system's random number generator fails.
-    pub fn insert(&self, store: Store) -> Result<String, getrandom::Error> {
-        let id = new_session_id()?;
-        self.sessions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), store);
-        Ok(id)
-    }
-
-    /// Removes session `id` and closes its connections. Unknown ids are
-    /// ignored.
-    pub async fn remove(&self, id: &str) {
-        let store = self
-            .sessions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-        if let Some(store) = store {
-            store.close().await;
-        }
+    /// Whether session cookies are marked `Secure`.
+    #[must_use]
+    pub fn secure_cookies(&self) -> bool {
+        self.secure_cookies
     }
 }
 
-/// The signed-in store of the request's session. Rejects with 401
-/// [`NOT_SIGNED_IN`](txn_core::messages::NOT_SIGNED_IN) when there is none.
+/// The signed-in user of a request, their data and the session token used.
+/// Rejects with 401 [`NOT_SIGNED_IN`](txn_core::messages::NOT_SIGNED_IN)
+/// when there is no live session.
 #[derive(Debug, Clone)]
-pub struct Session(pub Store);
+pub struct Session {
+    /// The signed-in user.
+    pub user: User,
+    /// The user's data.
+    pub store: UserStore,
+    /// The token the request was signed in with.
+    pub token: String,
+}
 
 impl FromRequestParts<AppState> for Session {
     type Rejection = ApiError;
@@ -139,18 +81,43 @@ impl FromRequestParts<AppState> for Session {
         parts: &mut Parts,
         state: &AppState,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        std::future::ready(
-            session_id(&parts.headers)
-                .and_then(|id| state.store(id))
-                .map(Session)
-                .ok_or(ApiError::NotSignedIn),
-        )
+        let token = session_token(&parts.headers).map(str::to_owned);
+        let store = state.store.clone();
+        async move {
+            let token = token.ok_or(ApiError::NotSignedIn)?;
+            let user = store
+                .session_user(&token)
+                .await?
+                .ok_or(ApiError::NotSignedIn)?;
+            Ok(Self {
+                store: store.for_user(user.id),
+                user,
+                token,
+            })
+        }
     }
+}
+
+/// The request's session token: the `Authorization: Bearer <token>` header
+/// if present, otherwise the [`SESSION_COOKIE`].
+#[must_use]
+pub fn session_token(headers: &HeaderMap) -> Option<&str> {
+    bearer_token(headers).or_else(|| cookie_token(headers))
+}
+
+/// The token of an `Authorization: Bearer <token>` header (scheme matched
+/// ignoring case).
+#[must_use]
+pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// The value of the [`SESSION_COOKIE`] in the request's `Cookie` headers.
 #[must_use]
-pub fn session_id(headers: &HeaderMap) -> Option<&str> {
+pub fn cookie_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get_all(COOKIE)
         .iter()
@@ -162,18 +129,22 @@ pub fn session_id(headers: &HeaderMap) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-/// `Set-Cookie` value that stores session `id` for this browser session.
+/// `Set-Cookie` value that stores session `token` for this browser session.
 ///
 /// `HttpOnly` keeps it away from scripts and `SameSite=Strict` stops other
-/// sites from using it. No `Secure`, since the server runs on plain
-/// `http://localhost`, and no `Max-Age`, so it ends when the browser closes.
+/// sites from using it. `Secure` is added when `secure` (behind HTTPS). No
+/// `Max-Age`, so it ends when the browser closes.
 ///
 /// # Errors
 ///
-/// If `id` contains characters not allowed in a header.
-pub fn set_cookie(id: &str) -> Result<HeaderValue, axum::http::header::InvalidHeaderValue> {
+/// If `token` contains characters not allowed in a header.
+pub fn set_cookie(
+    token: &str,
+    secure: bool,
+) -> Result<HeaderValue, axum::http::header::InvalidHeaderValue> {
+    let secure = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={id}; HttpOnly; SameSite=Strict; Path=/"
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{secure}"
     ))
 }
 
@@ -183,72 +154,88 @@ pub fn clear_cookie() -> HeaderValue {
     HeaderValue::from_static("txn_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
 }
 
-/// A new random session id: 256 bits from the OS CSPRNG, as lowercase hex.
-fn new_session_id() -> Result<String, getrandom::Error> {
-    let mut bytes = [0_u8; SESSION_ID_BYTES];
-    getrandom::fill(&mut bytes)?;
-    Ok(bytes.iter().fold(String::new(), |mut hex, byte| {
-        // Writing to a String never fails.
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn headers(cookies: &[&str]) -> HeaderMap {
+    fn headers(name: &axum::http::HeaderName, values: &[&str]) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        for cookie in cookies {
-            headers.append(COOKIE, HeaderValue::from_str(cookie).unwrap());
+        for value in values {
+            headers.append(name.clone(), HeaderValue::from_str(value).unwrap());
         }
         headers
     }
 
-    mod session_id {
+    mod cookie_token {
         use super::*;
 
         #[test]
         fn finds_the_session_among_other_cookies() {
-            let headers = headers(&["theme=dark; txn_session=abc123; other=1"]);
-            assert_eq!(session_id(&headers), Some("abc123"));
+            let headers = headers(&COOKIE, &["theme=dark; txn_session=abc123; other=1"]);
+            assert_eq!(cookie_token(&headers), Some("abc123"));
         }
 
         #[test]
         fn looks_through_every_cookie_header() {
-            let headers = headers(&["theme=dark", "txn_session=abc"]);
-            assert_eq!(session_id(&headers), Some("abc"));
+            let headers = headers(&COOKIE, &["theme=dark", "txn_session=abc"]);
+            assert_eq!(cookie_token(&headers), Some("abc"));
         }
 
         #[test]
         fn is_none_without_the_cookie() {
-            let headers = headers(&["txn_session_old=abc"]);
-            assert_eq!(session_id(&headers), None);
+            let headers = headers(&COOKIE, &["txn_session_old=abc"]);
+            assert_eq!(cookie_token(&headers), None);
         }
 
         #[test]
         fn is_none_for_an_empty_value() {
-            let headers = headers(&["txn_session="]);
-            assert_eq!(session_id(&headers), None);
+            let headers = headers(&COOKIE, &["txn_session="]);
+            assert_eq!(cookie_token(&headers), None);
         }
     }
 
-    mod new_session_id {
+    mod bearer_token {
         use super::*;
 
         #[test]
-        fn is_64_hex_digits() {
-            let id = new_session_id().unwrap();
-            assert!(
-                id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()),
-                "{id}"
-            );
+        fn reads_the_token() {
+            let headers = headers(&AUTHORIZATION, &["Bearer abc123"]);
+            assert_eq!(bearer_token(&headers), Some("abc123"));
         }
 
         #[test]
-        fn differs_each_time() {
-            assert_ne!(new_session_id().unwrap(), new_session_id().unwrap());
+        fn ignores_the_case_of_the_scheme() {
+            let headers = headers(&AUTHORIZATION, &["bearer abc"]);
+            assert_eq!(bearer_token(&headers), Some("abc"));
+        }
+
+        #[test]
+        fn ignores_other_schemes() {
+            let headers = headers(&AUTHORIZATION, &["Basic dXNlcjpwYXNz"]);
+            assert_eq!(bearer_token(&headers), None);
+        }
+
+        #[test]
+        fn is_none_for_an_empty_token() {
+            let headers = headers(&AUTHORIZATION, &["Bearer  "]);
+            assert_eq!(bearer_token(&headers), None);
+        }
+    }
+
+    mod session_token {
+        use super::*;
+
+        #[test]
+        fn prefers_the_bearer_token_over_the_cookie() {
+            let mut headers = headers(&COOKIE, &["txn_session=cookie"]);
+            headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer header"));
+            assert_eq!(session_token(&headers), Some("header"));
+        }
+
+        #[test]
+        fn falls_back_to_the_cookie() {
+            let headers = headers(&COOKIE, &["txn_session=cookie"]);
+            assert_eq!(session_token(&headers), Some("cookie"));
         }
     }
 
@@ -258,8 +245,16 @@ mod tests {
         #[test]
         fn set_cookie_is_http_only_strict_and_site_wide() {
             assert_eq!(
-                set_cookie("ab12").unwrap(),
+                set_cookie("ab12", false).unwrap(),
                 "txn_session=ab12; HttpOnly; SameSite=Strict; Path=/"
+            );
+        }
+
+        #[test]
+        fn set_cookie_adds_secure_when_asked() {
+            assert_eq!(
+                set_cookie("ab12", true).unwrap(),
+                "txn_session=ab12; HttpOnly; SameSite=Strict; Path=/; Secure"
             );
         }
 

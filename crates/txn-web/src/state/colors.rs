@@ -1,17 +1,19 @@
 //! Custom colours chosen on the Settings page.
 //!
-//! The user's [`Palette`] is stored in the browser under
-//! [`COLORS_STORAGE_KEY`] as JSON (only the roles that were changed, e.g.
-//! `{"good":"#b7e1cd"}`) and applied as CSS custom properties on `<html>`,
-//! overriding the theme defaults in `style.css`. A reset role's properties
-//! are removed so the light or dark theme default shows again.
+//! The user's [`Palette`] is part of their settings, kept on the server,
+//! and applied as CSS custom properties on `<html>`, overriding the theme
+//! defaults in `style.css`. A reset role's properties are removed so the
+//! light or dark theme default shows again. A copy is cached in the browser
+//! under [`COLORS_STORAGE_KEY`] as JSON (only the roles that were changed,
+//! e.g. `{"good":"#b7e1cd"}`) for `index.html`'s pre-paint script.
 //!
 //! `index.html` repeats [`palette_properties`] in its pre-paint script;
 //! keep the two in step.
 
 use txn_core::colors::{ColorRole, Palette, Rgb};
 
-/// Browser storage key holding the [`Palette`] as JSON.
+/// Browser storage key caching the [`Palette`] as JSON for the pre-paint
+/// script.
 pub const COLORS_STORAGE_KEY: &str = "txn-web.colors";
 
 /// Text colour of the light theme, used on light custom colours.
@@ -20,7 +22,9 @@ const DARK_TEXT: Rgb = Rgb::from_u32(0x0020_2124);
 const LIGHT_TEXT: Rgb = Rgb::from_u32(0x00e8_eaed);
 
 /// The palette stored as `json`; the default palette when nothing (or
-/// something unreadable) is stored.
+/// something unreadable) is stored. Only `index.html`'s pre-paint script
+/// reads the cached palette, so this exists to test the format it reads.
+#[cfg(test)]
 pub fn parse_palette(json: Option<&str>) -> Palette {
     json.and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or_default()

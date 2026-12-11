@@ -4,7 +4,6 @@
 use crate::api::DataReset;
 use crate::dates::format_date;
 use crate::model::{Account, Bill, Category, OTHER_CATEGORY, Transaction, TransactionDraft};
-use crate::signin::{Credentials, DATABASE_NAME};
 use crate::snapshot::CategoryUsage;
 
 /// `"1 transaction"`, `"3 transactions"`.
@@ -226,6 +225,13 @@ pub fn transactions_exported(count: usize, file_name: &str) -> String {
     )
 }
 
+/// Error when trying to rename or delete a built-in category.
+pub const PROTECTED_CATEGORY: &str =
+    "the \"Other\" and \"Start\" categories cannot be changed or deleted";
+
+/// Error when Change password is submitted without the current password.
+pub const MISSING_CURRENT_PASSWORD: &str = "Enter your current password";
+
 /// Shown on the sign-in page while connecting.
 pub const SIGNING_IN: &str = "Signing in…";
 
@@ -236,14 +242,35 @@ pub const SIGNED_OUT: &str = "Signed out";
 /// restarted and forgot the session).
 pub const NOT_SIGNED_IN: &str = "Not signed in. Sign in again.";
 
-/// Status after signing in: `"Signed in to transactions on localhost as
-/// postgres"`.
+/// Status after signing in: `"Signed in as alice"`.
 #[must_use]
-pub fn signed_in(credentials: &Credentials) -> String {
-    format!(
-        "Signed in to {DATABASE_NAME} on {} as {}",
-        credentials.host, credentials.username
-    )
+pub fn signed_in(username: &str) -> String {
+    format!("Signed in as {username}")
+}
+
+/// Error for a wrong username or password (sign-in, or the current password
+/// when changing it).
+pub const BAD_LOGIN: &str = "Wrong username or password";
+
+/// Status after changing the password in Settings.
+pub const PASSWORD_CHANGED: &str = "Password changed";
+
+/// Status after the Settings page's changes are saved on the server.
+pub const SETTINGS_SAVED: &str = "Settings saved";
+
+/// Error when nothing answers at the server address, e.g.
+/// `"Could not reach the server at https://budget.example.com"`.
+#[must_use]
+pub fn server_unreachable(server: &str) -> String {
+    format!("Could not reach the server at {server}")
+}
+
+/// Shown (by the server at startup, and to the admin) when the database is
+/// missing migrations this build needs.
+#[must_use]
+pub const fn schema_out_of_date() -> &'static str {
+    "The database schema is out of date. Ask the admin to run `txn-admin migrate` \
+     with the database owner's credentials, then start the server again."
 }
 
 #[cfg(test)]
@@ -260,16 +287,21 @@ mod tests {
     }
 
     #[test]
-    fn signed_in_names_database_host_and_user() {
-        let credentials = Credentials {
-            host: "localhost".into(),
-            username: "postgres".into(),
-            password: "pw".into(),
-        };
+    fn signed_in_names_the_user() {
+        assert_eq!(signed_in("alice"), "Signed in as alice");
+    }
+
+    #[test]
+    fn server_unreachable_names_the_server() {
         assert_eq!(
-            signed_in(&credentials),
-            "Signed in to transactions on localhost as postgres"
+            server_unreachable("https://budget.example.com"),
+            "Could not reach the server at https://budget.example.com"
         );
+    }
+
+    #[test]
+    fn schema_out_of_date_names_the_admin_command() {
+        assert!(schema_out_of_date().contains("txn-admin migrate"));
     }
 
     #[test]

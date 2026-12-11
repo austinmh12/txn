@@ -3,12 +3,13 @@
 //!
 //! Like the pages, key handling is pure: [`SignInScreen::handle_key`] edits
 //! the [`SignInForm`] and returns a [`SignInAction`] for the event loop,
-//! which connects with [`txn_core::Store::sign_in`] and reports a failure
+//! which signs in with [`txn_client::Client::sign_in`] and reports a failure
 //! back through [`SignInScreen::failed`].
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use txn_client::ClientError;
 use txn_core::{
-    ConnectError, Credentials, Remembered, SignInField, SignInFocus, SignInForm, messages,
+    Credentials, Remembered, ServerUrl, SignInError, SignInField, SignInFocus, SignInForm, messages,
 };
 
 use crate::app::Status;
@@ -17,9 +18,14 @@ use crate::text::{edit_text, is_plain};
 /// What the event loop should do after a key on the sign-in screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInAction {
-    /// Connect with these credentials ([`messages::SIGNING_IN`] is already
-    /// in the status line, so draw once before connecting).
-    Submit(Credentials),
+    /// Sign in to `server` ([`messages::SIGNING_IN`] is already in the
+    /// status line, so draw once before connecting).
+    Submit {
+        /// The server's checked address.
+        server: ServerUrl,
+        /// Username and password.
+        credentials: Credentials,
+    },
     /// Leave the application.
     Quit,
 }
@@ -59,6 +65,16 @@ impl SignInScreen {
         }
     }
 
+    /// The screen after the server ended the session (signed out elsewhere,
+    /// expired or the password was changed): like [`SignInScreen::new`],
+    /// saying [`messages::NOT_SIGNED_IN`].
+    pub fn session_ended(remembered: Option<Remembered>) -> Self {
+        Self {
+            status: Some(Status::error(messages::NOT_SIGNED_IN)),
+            ..Self::new(remembered)
+        }
+    }
+
     /// Handles a key: Tab/↓ and Shift+Tab/↑ move between fields, typing
     /// edits the focused text field (Backspace, Ctrl+U clears), Space ticks
     /// or unticks "Remember me", Enter signs in from any field and Esc or
@@ -84,61 +100,76 @@ impl SignInScreen {
     }
 
     /// Shows why signing in failed and moves the cursor to the field to fix.
-    pub fn failed(&mut self, error: &ConnectError) {
+    pub fn failed(&mut self, error: &ClientError) {
         self.status = Some(Status::error(error.to_string()));
         match error {
-            ConnectError::BadLogin => {
+            ClientError::BadLogin => {
                 self.invalid = None;
                 self.focus = SignInFocus::Password;
             }
-            ConnectError::Unreachable { .. } => {
-                self.invalid = Some(SignInField::Host);
-                self.focus = SignInFocus::Host;
+            ClientError::Unreachable { .. } => {
+                self.invalid = Some(SignInField::Server);
+                self.focus = SignInFocus::Server;
             }
-            ConnectError::CreateDatabase(_) | ConnectError::Store(_) => self.invalid = None,
+            ClientError::Unauthorized
+            | ClientError::Server { .. }
+            | ClientError::Encode(_)
+            | ClientError::Decode(_) => self.invalid = None,
         }
     }
 
     /// Whether `field` is drawn as needing a fix.
     pub fn is_invalid(&self, field: SignInFocus) -> bool {
-        matches!(
-            (self.invalid, field),
-            (Some(SignInField::Host), SignInFocus::Host)
-                | (Some(SignInField::Username), SignInFocus::Username)
-        )
+        self.invalid
+            .is_some_and(|invalid| focus_of(invalid) == field)
     }
 
     fn submit(&mut self) -> Option<SignInAction> {
-        match self.form.submit() {
-            Ok(credentials) => {
+        match self.checked() {
+            Ok((server, credentials)) => {
                 self.invalid = None;
                 self.status = Some(Status::info(messages::SIGNING_IN));
-                Some(SignInAction::Submit(credentials))
+                Some(SignInAction::Submit {
+                    server,
+                    credentials,
+                })
             }
             Err(error) => {
                 self.status = Some(Status::error(error.to_string()));
                 self.invalid = Some(error.field());
-                self.focus = match error.field() {
-                    SignInField::Host => SignInFocus::Host,
-                    SignInField::Username => SignInFocus::Username,
-                };
+                self.focus = focus_of(error.field());
                 None
             }
         }
+    }
+
+    /// The server address, then the username and password, checked in the
+    /// order the fields are shown.
+    fn checked(&self) -> Result<(ServerUrl, Credentials), SignInError> {
+        Ok((self.form.server_url()?, self.form.credentials()?))
     }
 
     /// Types into the focused text field; editing a field marked invalid
     /// clears the mark.
     fn edit(&mut self, key: &KeyEvent) {
         let (text, field) = match self.focus {
-            SignInFocus::Host => (&mut self.form.host, Some(SignInField::Host)),
-            SignInFocus::Username => (&mut self.form.username, Some(SignInField::Username)),
-            SignInFocus::Password => (&mut self.form.password, None),
+            SignInFocus::Server => (&mut self.form.server, SignInField::Server),
+            SignInFocus::Username => (&mut self.form.username, SignInField::Username),
+            SignInFocus::Password => (&mut self.form.password, SignInField::Password),
             SignInFocus::Remember => return,
         };
-        if edit_text(text, key) && field.is_some() && self.invalid == field {
+        if edit_text(text, key) && self.invalid == Some(field) {
             self.invalid = None;
         }
+    }
+}
+
+/// The input a field error is about.
+const fn focus_of(field: SignInField) -> SignInFocus {
+    match field {
+        SignInField::Server => SignInFocus::Server,
+        SignInField::Username => SignInFocus::Username,
+        SignInField::Password => SignInFocus::Password,
     }
 }
 
@@ -149,7 +180,7 @@ mod tests {
 
     fn remembered() -> Remembered {
         Remembered {
-            host: "db.local".into(),
+            server: "http://db.local:3000".into(),
             username: "me".into(),
         }
     }
@@ -160,24 +191,27 @@ mod tests {
         }
     }
 
-    /// A blank screen with `host`, `username` and `password` typed, focus
+    /// A blank screen with `server`, `username` and `password` typed, focus
     /// back on the server field.
-    fn filled(host: &str, username: &str, password: &str) -> SignInScreen {
+    fn filled(server: &str, username: &str, password: &str) -> SignInScreen {
         let mut screen = SignInScreen::new(None);
-        typed(&mut screen, host);
+        typed(&mut screen, server);
         screen.handle_key(&key(KeyCode::Tab));
         typed(&mut screen, username);
         screen.handle_key(&key(KeyCode::Tab));
         typed(&mut screen, password);
-        screen.focus = SignInFocus::Host;
+        screen.focus = SignInFocus::Server;
         screen
     }
 
-    fn credentials() -> Credentials {
-        Credentials {
-            host: "db.local".into(),
-            username: "me".into(),
-            password: "pw".into(),
+    /// What signing in with `filled("db.local", "me", "pw")` submits.
+    fn submitted() -> SignInAction {
+        SignInAction::Submit {
+            server: ServerUrl::parse("https://db.local").unwrap(),
+            credentials: Credentials {
+                username: "me".into(),
+                password: "pw".into(),
+            },
         }
     }
 
@@ -186,7 +220,7 @@ mod tests {
 
         #[test]
         fn blank_screen_starts_on_the_server() {
-            assert_eq!(SignInScreen::new(None).focus, SignInFocus::Host);
+            assert_eq!(SignInScreen::new(None).focus, SignInFocus::Server);
         }
 
         #[test]
@@ -202,11 +236,11 @@ mod tests {
             let screen = SignInScreen::new(Some(remembered()));
             assert_eq!(
                 (
-                    screen.form.host.as_str(),
+                    screen.form.server.as_str(),
                     screen.form.username.as_str(),
                     screen.form.remember
                 ),
-                ("db.local", "me", true)
+                ("http://db.local:3000", "me", true)
             );
         }
 
@@ -226,8 +260,24 @@ mod tests {
         #[test]
         fn after_sign_out_keeps_remembered_values() {
             assert_eq!(
-                SignInScreen::signed_out(Some(remembered())).form.host,
-                "db.local"
+                SignInScreen::signed_out(Some(remembered())).form.server,
+                "http://db.local:3000"
+            );
+        }
+
+        #[test]
+        fn after_the_session_ended_says_not_signed_in() {
+            assert_eq!(
+                SignInScreen::session_ended(Some(remembered())).status,
+                Some(Status::error(messages::NOT_SIGNED_IN))
+            );
+        }
+
+        #[test]
+        fn after_the_session_ended_asks_for_the_password() {
+            assert_eq!(
+                SignInScreen::session_ended(Some(remembered())).focus,
+                SignInFocus::Password
             );
         }
     }
@@ -269,7 +319,7 @@ mod tests {
             let mut release = key(KeyCode::Tab);
             release.kind = KeyEventKind::Release;
             screen.handle_key(&release);
-            assert_eq!(screen.focus, SignInFocus::Host);
+            assert_eq!(screen.focus, SignInFocus::Server);
         }
     }
 
@@ -280,7 +330,7 @@ mod tests {
         fn fills_the_server() {
             let mut screen = SignInScreen::new(None);
             typed(&mut screen, "localhost");
-            assert_eq!(screen.form.host, "localhost");
+            assert_eq!(screen.form.server, "localhost");
         }
 
         #[test]
@@ -301,7 +351,7 @@ mod tests {
             let mut screen = SignInScreen::new(None);
             typed(&mut screen, "dbx");
             screen.handle_key(&key(KeyCode::Backspace));
-            assert_eq!(screen.form.host, "db");
+            assert_eq!(screen.form.server, "db");
         }
 
         #[test]
@@ -343,20 +393,14 @@ mod tests {
         #[test]
         fn enter_signs_in_with_the_typed_values() {
             let mut screen = filled("db.local", "me", "pw");
-            assert_eq!(
-                screen.handle_key(&key(KeyCode::Enter)),
-                Some(SignInAction::Submit(credentials()))
-            );
+            assert_eq!(screen.handle_key(&key(KeyCode::Enter)), Some(submitted()));
         }
 
         #[test]
         fn enter_signs_in_from_remember_me() {
             let mut screen = filled("db.local", "me", "pw");
             screen.focus = SignInFocus::Remember;
-            assert_eq!(
-                screen.handle_key(&key(KeyCode::Enter)),
-                Some(SignInAction::Submit(credentials()))
-            );
+            assert_eq!(screen.handle_key(&key(KeyCode::Enter)), Some(submitted()));
         }
 
         #[test]
@@ -378,9 +422,7 @@ mod tests {
             screen.handle_key(&key(KeyCode::Enter));
             assert_eq!(
                 screen.status,
-                Some(Status::error(
-                    txn_core::SignInError::MissingHost.to_string()
-                ))
+                Some(Status::error(SignInError::MissingServer.to_string()))
             );
         }
 
@@ -416,14 +458,55 @@ mod tests {
         fn marked_field_is_invalid() {
             let mut screen = filled("", "me", "pw");
             screen.handle_key(&key(KeyCode::Enter));
-            assert!(screen.is_invalid(SignInFocus::Host));
+            assert!(screen.is_invalid(SignInFocus::Server));
         }
 
         #[test]
-        fn password_is_never_marked() {
+        fn other_fields_are_not_marked() {
             let mut screen = filled("", "me", "pw");
             screen.handle_key(&key(KeyCode::Enter));
             assert!(!screen.is_invalid(SignInFocus::Password));
+        }
+
+        #[test]
+        fn invalid_server_is_marked_and_focused() {
+            let mut screen = filled("db/path", "me", "pw");
+            screen.focus = SignInFocus::Password;
+            screen.handle_key(&key(KeyCode::Enter));
+            assert_eq!(
+                (screen.invalid, screen.focus),
+                (Some(SignInField::Server), SignInFocus::Server)
+            );
+        }
+
+        #[test]
+        fn invalid_server_is_explained() {
+            let mut screen = filled("db/path", "me", "pw");
+            screen.handle_key(&key(KeyCode::Enter));
+            assert_eq!(
+                screen.status,
+                Some(Status::error(SignInError::InvalidServer.to_string()))
+            );
+        }
+
+        #[test]
+        fn blank_password_is_marked_and_focused() {
+            let mut screen = filled("db", "me", "");
+            screen.handle_key(&key(KeyCode::Enter));
+            assert_eq!(
+                (screen.invalid, screen.focus),
+                (Some(SignInField::Password), SignInFocus::Password)
+            );
+        }
+
+        #[test]
+        fn server_is_normalised() {
+            let mut screen = filled("localhost:3000/", "me", "pw");
+            let Some(SignInAction::Submit { server, .. }) = screen.handle_key(&key(KeyCode::Enter))
+            else {
+                panic!("not submitted");
+            };
+            assert_eq!(server.as_str(), "http://localhost:3000");
         }
     }
 
@@ -451,31 +534,43 @@ mod tests {
         use super::*;
 
         #[test]
-        fn shows_the_connect_error() {
+        fn shows_the_client_error() {
             let mut screen = SignInScreen::new(Some(remembered()));
-            screen.failed(&ConnectError::BadLogin);
-            assert_eq!(
-                screen.status,
-                Some(Status::error(ConnectError::BadLogin.to_string()))
-            );
+            screen.failed(&ClientError::BadLogin);
+            assert_eq!(screen.status, Some(Status::error(messages::BAD_LOGIN)));
         }
 
         #[test]
         fn bad_login_focuses_the_password() {
             let mut screen = filled("db", "me", "pw");
-            screen.failed(&ConnectError::BadLogin);
+            screen.failed(&ClientError::BadLogin);
             assert_eq!(screen.focus, SignInFocus::Password);
         }
 
         #[test]
         fn unreachable_marks_the_server() {
             let mut screen = SignInScreen::new(Some(remembered()));
-            screen.failed(&ConnectError::Unreachable {
-                host: "db.local".into(),
+            screen.failed(&ClientError::Unreachable {
+                server: "https://db.local".into(),
+                reason: "refused".into(),
             });
             assert_eq!(
                 (screen.invalid, screen.focus),
-                (Some(SignInField::Host), SignInFocus::Host)
+                (Some(SignInField::Server), SignInFocus::Server)
+            );
+        }
+
+        #[test]
+        fn server_error_marks_nothing() {
+            let mut screen = filled("", "me", "pw");
+            screen.handle_key(&key(KeyCode::Enter));
+            screen.failed(&ClientError::Server {
+                status: 500,
+                message: "boom".into(),
+            });
+            assert_eq!(
+                (screen.invalid, screen.status),
+                (None, Some(Status::error("boom")))
             );
         }
     }

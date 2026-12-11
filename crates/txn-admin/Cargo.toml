@@ -1,0 +1,22 @@
+[package]
+name = "txn-admin"
+description = "Admin command line for the transaction budgeting app: migrations and user accounts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+txn-core = { workspace = true, features = ["db"] }
+anyhow.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+txn-core = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

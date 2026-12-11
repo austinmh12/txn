@@ -1,6 +1,6 @@
 //! The sign-in page the window opens on: server address, username, password
-//! (masked) and "Remember me". Field state lives in [`SignInForm`]; this view
-//! only mirrors it into gpui-component inputs.
+//! (masked, with a show/hide toggle) and "Remember me". Field state lives in
+//! [`SignInForm`]; this view only mirrors it into gpui-component inputs.
 //!
 //! Sign in (or Enter in any box) checks the form. A valid form emits
 //! [`SignInRequested`] and shows "Signing in…" until the owner calls
@@ -14,9 +14,9 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Window, div, px,
 };
+use txn_client::ClientError;
 use txn_core::messages::SIGNING_IN;
-use txn_core::signin::{DATABASE_NAME, PORT};
-use txn_core::{Credentials, Remembered, SignInField, SignInFocus, SignInForm};
+use txn_core::{Credentials, Remembered, ServerUrl, SignInField, SignInFocus, SignInForm};
 
 use crate::ui::app::Status;
 use crate::ui::style::{field, panel, success_color};
@@ -27,7 +27,9 @@ const PANEL_WIDTH: f32 = 380.;
 /// The user asked to sign in with a valid form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInRequested {
-    /// Who to connect as, and where.
+    /// The server to sign in to.
+    pub server: ServerUrl,
+    /// Who to sign in as.
     pub credentials: Credentials,
     /// What to store for next time (`None` forgets stored values).
     pub remember: Option<Remembered>,
@@ -36,7 +38,7 @@ pub struct SignInRequested {
 /// The sign-in page view.
 pub struct SignInView {
     form: SignInForm,
-    host: Entity<InputState>,
+    server: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
     /// A sign-in is in progress: the button is disabled and submits ignored.
@@ -53,25 +55,22 @@ impl SignInView {
     /// `notice` (e.g. "Signed out") until the user signs in.
     pub fn new(
         remembered: Option<Remembered>,
-        notice: Option<String>,
+        notice: Option<Status>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let form = SignInForm::new(remembered);
-        let host = cx.new(|cx| {
+        let server = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("localhost")
-                .default_value(form.host.clone())
+                .placeholder("https://budget.example.com")
+                .default_value(form.server.clone())
         });
-        let username = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("postgres")
-                .default_value(form.username.clone())
-        });
+        let username =
+            cx.new(|cx| InputState::new(window, cx).default_value(form.username.clone()));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let subscriptions = vec![
-            cx.subscribe_in(&host, window, |this, input, event, window, cx| {
-                this.on_input(input, event, |form, text| form.host = text, window, cx);
+            cx.subscribe_in(&server, window, |this, input, event, window, cx| {
+                this.on_input(input, event, |form, text| form.server = text, window, cx);
             }),
             cx.subscribe_in(&username, window, |this, input, event, window, cx| {
                 this.on_input(input, event, |form, text| form.username = text, window, cx);
@@ -82,11 +81,11 @@ impl SignInView {
         ];
         let this = Self {
             form,
-            host,
+            server,
             username,
             password,
             busy: false,
-            message: notice.map(Status::Success),
+            message: notice,
             _subscriptions: subscriptions,
         };
         this.focus(this.form.first_empty_field(), window, cx);
@@ -123,21 +122,26 @@ impl SignInView {
         if self.busy {
             return;
         }
-        match self.form.submit() {
-            Ok(credentials) => {
+        let checked = self
+            .form
+            .server_url()
+            .and_then(|server| Ok((server, self.form.credentials()?)));
+        match checked {
+            Ok((server, credentials)) => {
                 self.busy = true;
                 self.message = Some(Status::Info(SIGNING_IN.to_owned()));
-                let remember = self.form.to_remember(&credentials);
                 cx.emit(SignInRequested {
+                    server,
                     credentials,
-                    remember,
+                    remember: self.form.to_remember(),
                 });
             }
             Err(error) => {
                 self.message = Some(Status::Error(error.to_string()));
                 let focus = match error.field() {
-                    SignInField::Host => SignInFocus::Host,
+                    SignInField::Server => SignInFocus::Server,
                     SignInField::Username => SignInFocus::Username,
+                    SignInField::Password => SignInFocus::Password,
                 };
                 self.focus(focus, window, cx);
             }
@@ -145,11 +149,18 @@ impl SignInView {
         cx.notify();
     }
 
-    /// The sign-in failed with `message`: shows it and allows another try.
-    pub fn failed(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// The sign-in failed with `message`: shows it, puts the cursor in
+    /// `field` and allows another try.
+    pub fn failed(
+        &mut self,
+        message: String,
+        field: SignInFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = false;
         self.message = Some(Status::Error(message));
-        self.focus(SignInFocus::Password, window, cx);
+        self.focus(field, window, cx);
         cx.notify();
     }
 
@@ -176,7 +187,7 @@ impl SignInView {
     /// focuses Password).
     fn focus(&self, field: SignInFocus, window: &mut Window, cx: &mut Context<Self>) {
         let input = match field {
-            SignInFocus::Host => &self.host,
+            SignInFocus::Server => &self.server,
             SignInFocus::Username => &self.username,
             SignInFocus::Password | SignInFocus::Remember => &self.password,
         };
@@ -193,13 +204,28 @@ impl SignInView {
     }
 }
 
+/// Where to put the cursor after a failed sign-in: Server when nothing
+/// answered there (or something other than this app did), otherwise
+/// Password.
+pub fn failure_focus(error: &ClientError) -> SignInFocus {
+    match error {
+        ClientError::Unreachable { .. }
+        | ClientError::Decode(_)
+        | ClientError::Server { status: 404, .. } => SignInFocus::Server,
+        ClientError::BadLogin
+        | ClientError::Unauthorized
+        | ClientError::Server { .. }
+        | ClientError::Encode(_) => SignInFocus::Password,
+    }
+}
+
 impl Render for SignInView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy;
         let form = v_flex()
             .gap_3()
             .p_3()
-            .child(field("Server", Input::new(&self.host).disabled(busy)))
+            .child(field("Server", Input::new(&self.server).disabled(busy)))
             .child(field("Username", Input::new(&self.username).disabled(busy)))
             .child(field(
                 "Password",
@@ -228,11 +254,11 @@ impl Render for SignInView {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Connects to the \"{DATABASE_NAME}\" database on port {PORT}, creating \
-                         it if needed. Remember me keeps the server and username, never the \
-                         password."
-                    )),
+                    .child(
+                        "The server's address, e.g. https://budget.example.com or \
+                         localhost:3000. Remember me keeps the server and username, never the \
+                         password.",
+                    ),
             );
         div()
             .size_full()
@@ -315,7 +341,7 @@ mod tests {
     fn mount(
         cx: &mut TestAppContext,
         remembered: Option<Remembered>,
-        notice: Option<String>,
+        notice: Option<Status>,
     ) -> Harness<'_> {
         cx.update(gpui_kit::init);
         let (view, cx) =
@@ -336,13 +362,13 @@ mod tests {
 
     fn remembered() -> Remembered {
         Remembered {
-            host: "db.local".into(),
+            server: "https://budget.example.com".into(),
             username: "me".into(),
         }
     }
 
-    fn host(view: &SignInView) -> Entity<InputState> {
-        view.host.clone()
+    fn server(view: &SignInView) -> Entity<InputState> {
+        view.server.clone()
     }
 
     fn username(view: &SignInView) -> Entity<InputState> {
@@ -355,10 +381,19 @@ mod tests {
 
     fn filled(cx: &mut TestAppContext) -> Harness<'_> {
         let mut h = mount(cx, None, None);
-        h.type_into(host, "localhost");
-        h.type_into(username, "postgres");
+        h.type_into(server, "localhost:3000");
+        h.type_into(username, "alice");
         h.type_into(password, "secret");
         h
+    }
+
+    fn fail(h: &mut Harness<'_>, error: &ClientError) {
+        let focus = failure_focus(error);
+        let message = error.to_string();
+        h.view.update_in(h.cx, |view, window, cx| {
+            view.failed(message, focus, window, cx);
+        });
+        h.draw();
     }
 
     mod opening {
@@ -367,15 +402,19 @@ mod tests {
         #[gpui_kit::test]
         fn blank_starts_in_server(cx: &mut TestAppContext) {
             let mut h = mount(cx, None, None);
-            assert!(h.focused(host));
+            assert!(h.focused(server));
         }
 
         #[gpui_kit::test]
         fn remembered_values_are_filled_in(cx: &mut TestAppContext) {
             let mut h = mount(cx, Some(remembered()), None);
             assert_eq!(
-                (h.value(host), h.value(username), h.value(password)),
-                ("db.local".to_owned(), "me".to_owned(), String::new())
+                (h.value(server), h.value(username), h.value(password)),
+                (
+                    "https://budget.example.com".to_owned(),
+                    "me".to_owned(),
+                    String::new()
+                )
             );
         }
 
@@ -393,7 +432,7 @@ mod tests {
 
         #[gpui_kit::test]
         fn shows_the_notice(cx: &mut TestAppContext) {
-            let mut h = mount(cx, None, Some("Signed out".into()));
+            let mut h = mount(cx, None, Some(Status::Success("Signed out".into())));
             assert_eq!(h.message(), Some(Status::Success("Signed out".into())));
         }
 
@@ -411,11 +450,11 @@ mod tests {
         #[gpui_kit::test]
         fn blank_server_shows_the_validation_error(cx: &mut TestAppContext) {
             let mut h = mount(cx, None, None);
-            h.type_into(username, "postgres");
+            h.type_into(username, "alice");
             h.submit();
             assert_eq!(
                 h.message(),
-                Some(Status::Error("Enter the database server's address".into()))
+                Some(Status::Error("Enter the server's address".into()))
             );
         }
 
@@ -429,9 +468,28 @@ mod tests {
         #[gpui_kit::test]
         fn blank_username_focuses_username(cx: &mut TestAppContext) {
             let mut h = mount(cx, None, None);
-            h.type_into(host, "localhost");
+            h.type_into(server, "localhost");
             h.submit();
             assert!(h.focused(username));
+        }
+
+        #[gpui_kit::test]
+        fn invalid_server_focuses_server(cx: &mut TestAppContext) {
+            let mut h = mount(cx, None, None);
+            h.type_into(server, "ftp://x");
+            h.type_into(username, "alice");
+            h.type_into(password, "secret");
+            h.submit();
+            assert!(h.focused(server));
+        }
+
+        #[gpui_kit::test]
+        fn blank_password_focuses_password(cx: &mut TestAppContext) {
+            let mut h = mount(cx, None, None);
+            h.type_into(server, "localhost");
+            h.type_into(username, "alice");
+            h.submit();
+            assert!(h.focused(password));
         }
 
         #[gpui_kit::test]
@@ -441,9 +499,9 @@ mod tests {
             assert_eq!(
                 h.events.borrow().as_slice(),
                 [SignInRequested {
+                    server: ServerUrl::parse("http://localhost:3000").unwrap(),
                     credentials: Credentials {
-                        host: "localhost".into(),
-                        username: "postgres".into(),
+                        username: "alice".into(),
                         password: "secret".into(),
                     },
                     remember: None,
@@ -459,15 +517,15 @@ mod tests {
         }
 
         #[gpui_kit::test]
-        fn ticked_remember_me_remembers_host_and_username(cx: &mut TestAppContext) {
+        fn ticked_remember_me_remembers_server_and_username(cx: &mut TestAppContext) {
             let mut h = filled(cx);
             h.view.update(h.cx, |view, cx| view.set_remember(true, cx));
             h.submit();
             assert_eq!(
                 h.events.borrow()[0].remember,
                 Some(Remembered {
-                    host: "localhost".into(),
-                    username: "postgres".into(),
+                    server: "http://localhost:3000".into(),
+                    username: "alice".into(),
                 })
             );
         }
@@ -494,9 +552,7 @@ mod tests {
         fn failure_shows_the_error_and_allows_a_retry(cx: &mut TestAppContext) {
             let mut h = filled(cx);
             h.submit();
-            h.view.update_in(h.cx, |view, window, cx| {
-                view.failed("Wrong username or password".into(), window, cx);
-            });
+            fail(&mut h, &ClientError::BadLogin);
             h.submit();
             let busy = h.busy();
             assert_eq!(
@@ -510,13 +566,69 @@ mod tests {
         fn failure_message_is_shown(cx: &mut TestAppContext) {
             let mut h = filled(cx);
             h.submit();
-            h.view.update_in(h.cx, |view, window, cx| {
-                view.failed("Wrong username or password".into(), window, cx);
-            });
+            fail(&mut h, &ClientError::BadLogin);
             assert_eq!(
                 h.message(),
                 Some(Status::Error("Wrong username or password".into()))
             );
+        }
+
+        #[gpui_kit::test]
+        fn bad_login_focuses_password(cx: &mut TestAppContext) {
+            let mut h = filled(cx);
+            h.submit();
+            fail(&mut h, &ClientError::BadLogin);
+            assert!(h.focused(password));
+        }
+
+        #[gpui_kit::test]
+        fn unreachable_server_focuses_server(cx: &mut TestAppContext) {
+            let mut h = filled(cx);
+            h.submit();
+            fail(
+                &mut h,
+                &ClientError::Unreachable {
+                    server: "http://localhost:3000".into(),
+                    reason: "refused".into(),
+                },
+            );
+            assert!(h.focused(server));
+        }
+    }
+
+    mod failure_focus {
+        use super::*;
+
+        #[test]
+        fn bad_login_is_password() {
+            assert_eq!(failure_focus(&ClientError::BadLogin), SignInFocus::Password);
+        }
+
+        #[test]
+        fn unreachable_is_server() {
+            let error = ClientError::Unreachable {
+                server: String::new(),
+                reason: String::new(),
+            };
+            assert_eq!(failure_focus(&error), SignInFocus::Server);
+        }
+
+        #[test]
+        fn not_found_is_server() {
+            let error = ClientError::Server {
+                status: 404,
+                message: "Not Found".into(),
+            };
+            assert_eq!(failure_focus(&error), SignInFocus::Server);
+        }
+
+        #[test]
+        fn other_server_errors_are_password() {
+            let error = ClientError::Server {
+                status: 500,
+                message: "boom".into(),
+            };
+            assert_eq!(failure_focus(&error), SignInFocus::Password);
         }
     }
 }

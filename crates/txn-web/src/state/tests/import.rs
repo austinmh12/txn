@@ -688,8 +688,18 @@ mod drafts {
     use super::*;
 
     #[test]
-    fn storage_key_is_namespaced() {
-        assert_eq!(IMPORT_DRAFT_STORAGE_KEY, "txn-web.import-draft");
+    fn storage_key_is_namespaced_per_user() {
+        assert_eq!(draft_storage_key("alice"), "txn-web.import-draft.alice");
+    }
+
+    #[test]
+    fn storage_key_ignores_the_case_of_the_username() {
+        assert_eq!(draft_storage_key("Alice"), draft_storage_key("aLICE"));
+    }
+
+    #[test]
+    fn different_users_have_different_storage_keys() {
+        assert_ne!(draft_storage_key("alice"), draft_storage_key("bob"));
     }
 
     #[test]

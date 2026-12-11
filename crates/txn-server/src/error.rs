@@ -6,9 +6,9 @@ use axum::extract::FromRequestParts;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use txn_core::StoreError;
 use txn_core::api::ErrorResponse;
 use txn_core::messages::NOT_SIGNED_IN;
-use txn_core::{ConnectError, StoreError};
 
 /// Message sent instead of internal details for server-side failures.
 pub const INTERNAL_ERROR_MESSAGE: &str = "internal server error";
@@ -19,10 +19,6 @@ pub enum ApiError {
     /// The store rejected or failed the operation.
     #[error(transparent)]
     Store(#[from] StoreError),
-    /// Signing in failed. The message is shown on the sign-in page, even for
-    /// server-side failures, since it describes the user's own database.
-    #[error(transparent)]
-    Connect(#[from] ConnectError),
     /// The request has no signed-in session.
     #[error("{NOT_SIGNED_IN}")]
     NotSignedIn,
@@ -41,17 +37,19 @@ impl ApiError {
     #[must_use]
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::Store(StoreError::Validation(_)) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::Store(StoreError::NotFound { .. }) => StatusCode::NOT_FOUND,
+            Self::Store(StoreError::Validation(_) | StoreError::Password(_)) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::Store(StoreError::NotFound { .. } | StoreError::UserNotFound { .. }) => {
+                StatusCode::NOT_FOUND
+            }
             Self::Store(StoreError::Duplicate { .. }) => StatusCode::CONFLICT,
             Self::Store(StoreError::ProtectedCategory) => StatusCode::FORBIDDEN,
-            Self::Store(_) | Self::Connect(ConnectError::Store(_)) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-            Self::Connect(ConnectError::BadLogin) | Self::NotSignedIn => StatusCode::UNAUTHORIZED,
-            Self::Connect(ConnectError::Unreachable { .. } | ConnectError::CreateDatabase(_)) => {
-                StatusCode::BAD_GATEWAY
-            }
+            Self::Store(StoreError::BadLogin) | Self::NotSignedIn => StatusCode::UNAUTHORIZED,
+            Self::Store(StoreError::SchemaOutOfDate) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Store(
+                StoreError::Crypto(_) | StoreError::Migration(_) | StoreError::Database(_),
+            ) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Request { status, .. } => *status,
         }
     }
@@ -78,10 +76,10 @@ impl From<PathRejection> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
-        let error = if let Self::Connect(_) = self {
-            tracing::warn!(error = %self, "sign-in failed");
-            self.to_string()
-        } else if status.is_server_error() {
+        // Internal failures may hold database details, so only their
+        // status reaches the client. Other messages (including the 503 for
+        // an out-of-date schema) are meant for the user.
+        let error = if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!(error = %self, "request failed");
             INTERNAL_ERROR_MESSAGE.to_owned()
         } else {
@@ -106,6 +104,8 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use txn_core::ValidationError;
+    use txn_core::messages::BAD_LOGIN;
+    use txn_core::signin::PasswordError;
 
     async fn body_of(error: ApiError) -> (StatusCode, String) {
         let response = error.into_response();
@@ -154,29 +154,33 @@ mod tests {
 
         #[test]
         fn bad_login_is_unauthorized() {
-            let error = ApiError::from(ConnectError::BadLogin);
+            let error = ApiError::from(StoreError::BadLogin);
             assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
         }
 
         #[test]
-        fn unreachable_is_bad_gateway() {
-            let error = ApiError::from(ConnectError::Unreachable {
-                host: "nowhere".into(),
+        fn short_password_is_unprocessable() {
+            let error = ApiError::from(StoreError::from(PasswordError::TooShort));
+            assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        #[test]
+        fn unknown_user_is_404() {
+            let error = ApiError::from(StoreError::UserNotFound {
+                username: "bob".into(),
             });
-            assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(error.status(), StatusCode::NOT_FOUND);
         }
 
         #[test]
-        fn create_database_failure_is_bad_gateway() {
-            let error = ApiError::from(ConnectError::CreateDatabase(sqlx::Error::PoolClosed));
-            assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        fn schema_out_of_date_is_unavailable() {
+            let error = ApiError::from(StoreError::SchemaOutOfDate);
+            assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
 
         #[test]
-        fn connect_store_failure_is_internal() {
-            let error = ApiError::from(ConnectError::Store(StoreError::Database(
-                sqlx::Error::PoolClosed,
-            )));
+        fn crypto_failure_is_internal() {
+            let error = ApiError::from(StoreError::Crypto("no randomness".into()));
             assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
         }
 
@@ -208,14 +212,17 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn sign_in_failure_body_shows_its_message() {
-            let error = ApiError::from(ConnectError::Unreachable {
-                host: "nowhere".into(),
-            });
+        async fn bad_login_body_says_wrong_username_or_password() {
             assert_eq!(
-                body_of(error).await.1,
-                r#"{"error":"Could not reach a Postgres server at nowhere:5432"}"#
+                body_of(ApiError::from(StoreError::BadLogin)).await.1,
+                format!(r#"{{"error":"{BAD_LOGIN}"}}"#)
             );
+        }
+
+        #[tokio::test]
+        async fn schema_out_of_date_body_shows_its_message() {
+            let (_, body) = body_of(ApiError::from(StoreError::SchemaOutOfDate)).await;
+            assert!(body.contains("txn-admin migrate"), "{body}");
         }
 
         #[tokio::test]

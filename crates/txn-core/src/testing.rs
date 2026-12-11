@@ -8,7 +8,8 @@
 //! ```no_run
 //! # async fn demo() {
 //! let db = txn_core::testing::TestDb::new().await;
-//! let categories = db.store().categories().await.unwrap();
+//! let (alice, store) = db.user("alice").await;
+//! let categories = store.categories().await.unwrap();
 //! # }
 //! ```
 
@@ -26,7 +27,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, PgPool, Postgres};
 use tokio::sync::OnceCell;
 
-use crate::Store;
+use crate::{Store, User, UserStore};
 
 /// The test server, user and password, without a database.
 pub const TEST_SERVER_URL: &str = "postgres://postgres:postgres@localhost:5432";
@@ -34,6 +35,9 @@ pub const TEST_SERVER_URL: &str = "postgres://postgres:postgres@localhost:5432";
 /// The test server's admin database, used only to create and drop the
 /// per-test databases (created if missing).
 pub const TEST_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5432/transactionsTest";
+
+/// Password of every user made by [`TestDb::user`].
+pub const TEST_PASSWORD: &str = "password123";
 
 /// Prefix of every per-test database name, so leftovers are easy to spot.
 pub const DB_PREFIX: &str = "txn_test_";
@@ -56,6 +60,18 @@ impl TestDb {
     ///
     /// If the test server cannot be reached.
     pub async fn new() -> Self {
+        let db = Self::unmigrated().await;
+        db.store().migrate().await.expect("migrations failed");
+        db
+    }
+
+    /// Creates a new, empty database on the test server without running
+    /// migrations (for testing [`Store::check_migrations`]).
+    ///
+    /// # Panics
+    ///
+    /// If the test server cannot be reached.
+    pub async fn unmigrated() -> Self {
         ensure_admin_database().await;
         let admin = admin_options();
         let name = unique_name();
@@ -73,9 +89,7 @@ impl TestDb {
             .connect_with(admin.clone().database(&name))
             .await
             .expect("cannot connect to test database");
-        let db = Self { pool, admin, name };
-        db.store().migrate().await.expect("migrations failed");
-        db
+        Self { pool, admin, name }
     }
 
     /// A pool connected to this database.
@@ -90,6 +104,22 @@ impl TestDb {
         Store::new(self.pool())
     }
 
+    /// Creates user `name` with password [`TEST_PASSWORD`] and returns them
+    /// with their [`UserStore`].
+    ///
+    /// # Panics
+    ///
+    /// If the user can't be created (e.g. the name is taken).
+    pub async fn user(&self, name: &str) -> (User, UserStore) {
+        let store = self.store();
+        let user = store
+            .create_user(name, TEST_PASSWORD)
+            .await
+            .expect("cannot create test user");
+        let data = store.for_user(user.id);
+        (user, data)
+    }
+
     /// Name of the database, e.g. `txn_test_1234_1700000000_0`.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -100,48 +130,6 @@ impl TestDb {
 impl Drop for TestDb {
     fn drop(&mut self) {
         drop_database(&self.admin, std::mem::take(&mut self.name));
-    }
-}
-
-/// The name of a database that doesn't exist yet on the test server, for
-/// testing code that creates its own database. Dropped (if it was created)
-/// with this value.
-#[derive(Debug)]
-pub struct MissingDb {
-    name: String,
-}
-
-impl MissingDb {
-    /// A fresh `txn_test_*` name. Nothing is created.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            name: unique_name(),
-        }
-    }
-
-    /// Connection string for the database on the test server.
-    #[must_use]
-    pub fn url(&self) -> String {
-        format!("{TEST_SERVER_URL}/{}", self.name)
-    }
-
-    /// Name of the database.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-}
-
-impl Default for MissingDb {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for MissingDb {
-    fn drop(&mut self) {
-        drop_database(&admin_options(), std::mem::take(&mut self.name));
     }
 }
 
@@ -202,18 +190,6 @@ mod tests {
     #[test]
     fn test_url_never_names_the_real_database() {
         assert_eq!(admin_options().get_database(), Some("transactionsTest"));
-    }
-
-    #[test]
-    fn missing_db_url_is_on_the_test_server() {
-        let missing = MissingDb::new();
-        assert_eq!(
-            missing.url(),
-            format!(
-                "postgres://postgres:postgres@localhost:5432/{}",
-                missing.name()
-            )
-        );
     }
 
     #[test]

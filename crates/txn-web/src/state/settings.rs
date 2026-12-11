@@ -1,6 +1,72 @@
-//! Wording of the Settings page's "Delete all data" action.
+//! The Settings page: the user's settings (kept on the server), Change
+//! password, and the wording of "Delete all data".
+//!
+//! Theme, start page, sync interval and colours are one [`UserSettings`] on
+//! the server, shared with the terminal and desktop apps. Each change is
+//! made with [`edited`] and saved whole with `PUT /api/settings`. The
+//! browser keeps only a copy of the theme and colours ([`appearance_cache`])
+//! so `index.html` can apply them before the first paint.
 
+use std::fmt;
+
+use txn_core::api::PasswordChange;
+use txn_core::colors::{ColorRole, Rgb};
+use txn_core::messages::{BAD_LOGIN, PASSWORD_CHANGED};
 use txn_core::model::{OTHER_CATEGORY, START_CATEGORY};
+use txn_core::settings::UserSettings;
+use txn_core::{PasswordError, validate_new_password};
+
+use super::api::ApiError;
+use super::colors::{COLORS_STORAGE_KEY, palette_json};
+use super::pages::Page;
+use super::status::Status;
+use super::theme::{THEME_STORAGE_KEY, Theme};
+
+/// Browser storage keys used by earlier versions, which kept the start page
+/// and sync interval on the device and one import draft for everyone. They
+/// are removed when the app starts.
+pub const LEGACY_STORAGE_KEYS: [&str; 3] = [
+    "txn-web.start-page",
+    "txn-web.sync-minutes",
+    "txn-web.import-draft",
+];
+
+/// A change made on the Settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsEdit {
+    /// Colour theme.
+    Theme(Theme),
+    /// The page the app opens on.
+    StartPage(Page),
+    /// Minutes between automatic syncs (already checked).
+    SyncMinutes(u32),
+    /// A role's custom colour, or `None` for the theme default.
+    Color(ColorRole, Option<Rgb>),
+}
+
+/// `settings` with `edit` applied.
+pub fn edited(mut settings: UserSettings, edit: SettingsEdit) -> UserSettings {
+    match edit {
+        SettingsEdit::Theme(theme) => settings.theme = theme.into(),
+        SettingsEdit::StartPage(page) => settings.start_page = page.into(),
+        SettingsEdit::SyncMinutes(minutes) => settings.sync_minutes = minutes,
+        SettingsEdit::Color(role, color) => settings.colors.set(role, color),
+    }
+    settings
+}
+
+/// The browser storage entries `(key, value)` that let `index.html`'s
+/// pre-paint script apply `settings`' theme and colours. Only a cache: the
+/// server's settings replace it after every sign-in.
+pub fn appearance_cache(settings: &UserSettings) -> [(&'static str, String); 2] {
+    [
+        (
+            THEME_STORAGE_KEY,
+            Theme::from(settings.theme).value().to_owned(),
+        ),
+        (COLORS_STORAGE_KEY, palette_json(&settings.colors)),
+    ]
+}
 
 /// Confirmation question before deleting all data.
 pub fn reset_prompt() -> String {
@@ -9,6 +75,140 @@ pub fn reset_prompt() -> String {
          The built-in \"{OTHER_CATEGORY}\" and \"{START_CATEGORY}\" categories are kept. \
          This cannot be undone."
     )
+}
+
+/// A field of the Change password form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordField {
+    /// The password in use now.
+    Current,
+    /// The new password.
+    New,
+    /// The new password again.
+    Confirm,
+}
+
+/// A change typed in the Change password form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordEdit {
+    /// Current password.
+    Current(String),
+    /// New password.
+    New(String),
+    /// New password again.
+    Confirm(String),
+}
+
+/// What happened when changing the password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasswordOutcome {
+    /// Changed: show this in the status line. This session stays signed in.
+    Changed(Status),
+    /// Refused (e.g. a wrong current password): show this in the status
+    /// line and stay on the page.
+    Failed(Status),
+    /// The session ended: return to the sign-in page.
+    SessionLost,
+}
+
+/// State of the Change password form. `Debug` hides the passwords.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PasswordForm {
+    /// Current password as typed.
+    pub current: String,
+    /// New password as typed.
+    pub new: String,
+    /// New password again, as typed.
+    pub confirm: String,
+    /// Whether the change is in flight (the form is disabled).
+    pub busy: bool,
+    /// Why the new password was refused, if it was.
+    pub invalid: Option<PasswordError>,
+}
+
+impl fmt::Debug for PasswordForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordForm")
+            .field("current", &"***")
+            .field("new", &"***")
+            .field("confirm", &"***")
+            .field("busy", &self.busy)
+            .field("invalid", &self.invalid)
+            .finish()
+    }
+}
+
+impl PasswordForm {
+    /// Applies a typed change and clears any validation error.
+    pub fn edit(&mut self, edit: PasswordEdit) {
+        match edit {
+            PasswordEdit::Current(text) => self.current = text,
+            PasswordEdit::New(text) => self.new = text,
+            PasswordEdit::Confirm(text) => self.confirm = text,
+        }
+        self.invalid = None;
+    }
+
+    /// Checks the new password. Gives the change to send and marks the form
+    /// busy, or records why it was refused. `None` while a change is
+    /// already in flight.
+    pub fn submit(&mut self) -> Option<PasswordChange> {
+        if self.busy {
+            return None;
+        }
+        match validate_new_password(&self.new, &self.confirm) {
+            Ok(()) => {
+                self.busy = true;
+                self.invalid = None;
+                Some(PasswordChange {
+                    current: self.current.clone(),
+                    new: self.new.clone(),
+                })
+            }
+            Err(error) => {
+                self.invalid = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Records the server's answer to `PUT /api/password`. Success clears
+    /// the form. A wrong current password (401 [`BAD_LOGIN`]) is only an
+    /// error; any other 401 means the session ended.
+    pub fn finished(&mut self, result: Result<(), &ApiError>) -> PasswordOutcome {
+        self.busy = false;
+        match result {
+            Ok(()) => {
+                *self = Self::default();
+                PasswordOutcome::Changed(Status::success(PASSWORD_CHANGED))
+            }
+            Err(error) if error.is_unauthorized() && !is_bad_login(error) => {
+                PasswordOutcome::SessionLost
+            }
+            Err(error) => PasswordOutcome::Failed(Status::error(error)),
+        }
+    }
+
+    /// Whether `field` should be highlighted.
+    pub fn is_invalid(&self, field: PasswordField) -> bool {
+        let wrong = match self.invalid {
+            Some(PasswordError::TooShort) => PasswordField::New,
+            Some(PasswordError::Mismatch) => PasswordField::Confirm,
+            None => return false,
+        };
+        wrong == field
+    }
+
+    /// The validation message, if the new password was refused.
+    pub fn error_text(&self) -> Option<String> {
+        self.invalid.map(|error| error.to_string())
+    }
+}
+
+/// Whether the server refused a password as wrong (rather than the
+/// session having ended).
+fn is_bad_login(error: &ApiError) -> bool {
+    matches!(error, ApiError::Server { status: 401, message } if message == BAD_LOGIN)
 }
 
 #[cfg(test)]

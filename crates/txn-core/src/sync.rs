@@ -51,6 +51,13 @@ pub fn minutes_or_default(saved: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_MINUTES)
 }
 
+/// `minutes` brought into the allowed range, [`MIN_MINUTES`] to
+/// [`MAX_MINUTES`], for a stored number that may have been edited by hand.
+#[must_use]
+pub fn clamp_minutes(minutes: u32) -> u32 {
+    minutes.clamp(MIN_MINUTES, MAX_MINUTES)
+}
+
 /// Status line after the user saves a new interval, e.g.
 /// `"Syncing with the database every 15 minutes"`.
 #[must_use]
@@ -149,6 +156,25 @@ mod tests {
         #[test]
         fn defaults_when_out_of_range() {
             assert_eq!(minutes_or_default(Some("90")), DEFAULT_MINUTES);
+        }
+    }
+
+    mod clamp_minutes {
+        use super::*;
+
+        #[test]
+        fn keeps_a_value_in_range() {
+            assert_eq!(clamp_minutes(15), 15);
+        }
+
+        #[test]
+        fn raises_zero_to_the_minimum() {
+            assert_eq!(clamp_minutes(0), MIN_MINUTES);
+        }
+
+        #[test]
+        fn lowers_a_large_value_to_the_maximum() {
+            assert_eq!(clamp_minutes(600), MAX_MINUTES);
         }
     }
 

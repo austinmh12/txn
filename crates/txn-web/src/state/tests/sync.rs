@@ -9,42 +9,27 @@ fn offline() -> ApiError {
 }
 
 fn typed(text: &str) -> SyncSetting {
-    let mut setting = SyncSetting::loaded(Some("15"));
+    let mut setting = SyncSetting::new(15);
     setting.set_text(text.to_owned());
     setting
-}
-
-#[test]
-fn storage_key_is_namespaced() {
-    assert_eq!(SYNC_MINUTES_STORAGE_KEY, "txn-web.sync-minutes");
 }
 
 mod setting {
     use super::*;
 
     #[test]
-    fn loads_a_saved_value() {
-        assert_eq!(SyncSetting::loaded(Some("15")).minutes, 15);
+    fn starts_with_the_users_minutes() {
+        assert_eq!(SyncSetting::new(15).minutes, 15);
     }
 
     #[test]
-    fn loaded_text_matches_the_value() {
-        assert_eq!(SyncSetting::loaded(Some(" 15 ")).text, "15");
+    fn text_matches_the_minutes() {
+        assert_eq!(SyncSetting::new(15).text, "15");
     }
 
     #[test]
-    fn defaults_to_sixty_when_nothing_is_saved() {
-        assert_eq!(SyncSetting::loaded(None).minutes, DEFAULT_MINUTES);
-    }
-
-    #[test]
-    fn defaults_to_sixty_when_the_saved_value_is_invalid() {
-        assert_eq!(SyncSetting::loaded(Some("soon")).minutes, DEFAULT_MINUTES);
-    }
-
-    #[test]
-    fn no_error_when_loaded() {
-        assert_eq!(SyncSetting::loaded(Some("soon")).error_text(), None);
+    fn starts_without_an_error() {
+        assert_eq!(SyncSetting::new(15).error_text(), None);
     }
 
     #[test]
@@ -54,7 +39,7 @@ mod setting {
 
     #[test]
     fn valid_input_is_returned_for_saving() {
-        let mut setting = SyncSetting::loaded(None);
+        let mut setting = SyncSetting::new(DEFAULT_MINUTES);
         assert_eq!(setting.set_text("5".into()), Some(5));
     }
 
@@ -65,7 +50,7 @@ mod setting {
 
     #[test]
     fn invalid_input_is_not_saved() {
-        let mut setting = SyncSetting::loaded(None);
+        let mut setting = SyncSetting::new(DEFAULT_MINUTES);
         assert_eq!(setting.set_text("61".into()), None);
     }
 

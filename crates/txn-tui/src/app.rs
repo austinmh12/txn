@@ -1,12 +1,10 @@
 //! Application state and global key routing.
 
-use std::path::PathBuf;
-
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use txn_core::{BalanceSheet, Credentials, Remembered, Snapshot, messages};
+use txn_core::{BalanceSheet, Remembered, ServerUrl, Snapshot, StartPage, UserSettings, messages};
 
-use crate::command::{Command, Completion};
+use crate::command::{Command, Completion, SettingChange};
 use crate::draft::DraftStore;
 use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::accounts::AccountsPage;
@@ -19,7 +17,6 @@ use crate::pages::settings::SettingsPage;
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
-use crate::settings::Settings;
 
 /// A page of the top navigation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -43,7 +40,7 @@ pub enum Page {
     Transactions,
     /// CSV import.
     Import,
-    /// Startup tab, sync interval and deleting all data.
+    /// Startup tab, sync interval, password, deleting all data, sign out.
     Settings,
 }
 
@@ -83,29 +80,6 @@ impl Page {
         Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
     }
 
-    /// Stable lower-case name stored in the settings file.
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Summary => "summary",
-            Self::Details => "details",
-            Self::Entry => "entry",
-            Self::Lookahead => "lookahead",
-            Self::Bills => "bills",
-            Self::Categories => "categories",
-            Self::Accounts => "accounts",
-            Self::Transactions => "transactions",
-            Self::Import => "import",
-            Self::Settings => "settings",
-        }
-    }
-
-    /// Parses a settings-file value (case-insensitive); `None` if unknown.
-    pub fn from_key(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|page| page.key().eq_ignore_ascii_case(value))
-    }
-
     /// The next page in navigation order (`forward`) or the previous one,
     /// wrapping around at either end.
     #[must_use]
@@ -113,6 +87,40 @@ impl Page {
         let len = Self::ALL.len();
         let step = if forward { 1 } else { len - 1 };
         Self::ALL[(self.index() + step) % len]
+    }
+}
+
+impl From<StartPage> for Page {
+    fn from(page: StartPage) -> Self {
+        match page {
+            StartPage::Summary => Self::Summary,
+            StartPage::Details => Self::Details,
+            StartPage::Entry => Self::Entry,
+            StartPage::Lookahead => Self::Lookahead,
+            StartPage::Bills => Self::Bills,
+            StartPage::Categories => Self::Categories,
+            StartPage::Accounts => Self::Accounts,
+            StartPage::Transactions => Self::Transactions,
+            StartPage::Import => Self::Import,
+            StartPage::Settings => Self::Settings,
+        }
+    }
+}
+
+impl From<Page> for StartPage {
+    fn from(page: Page) -> Self {
+        match page {
+            Page::Summary => Self::Summary,
+            Page::Details => Self::Details,
+            Page::Entry => Self::Entry,
+            Page::Lookahead => Self::Lookahead,
+            Page::Bills => Self::Bills,
+            Page::Categories => Self::Categories,
+            Page::Accounts => Self::Accounts,
+            Page::Transactions => Self::Transactions,
+            Page::Import => Self::Import,
+            Page::Settings => Self::Settings,
+        }
     }
 }
 
@@ -178,11 +186,8 @@ pub struct App {
     pub import: ImportPage,
     /// Settings page.
     pub settings: SettingsPage,
-    /// Preferences from the settings file.
-    pub preferences: Settings,
-    /// Where [`App::preferences`] are saved; `None` if the OS has no config
-    /// directory.
-    pub settings_file: Option<PathBuf>,
+    /// The user's settings as last loaded from or saved on the server.
+    pub preferences: UserSettings,
     /// Server address and username signed in with (shown on the Settings
     /// page); `None` before [`App::with_session`].
     pub session: Option<Remembered>,
@@ -210,43 +215,44 @@ impl App {
             transactions: TransactionsPage::default(),
             import: ImportPage::default(),
             settings: SettingsPage::default(),
-            preferences: Settings::default(),
-            settings_file: None,
+            preferences: UserSettings::default(),
             session: None,
         }
     }
 
-    /// Records the sign-in with `credentials` (not the password) and says so
-    /// in the status line, unless something (such as a restored import)
-    /// already reported there.
+    /// Records the sign-in as `username` on `server` and says so in the
+    /// status line, unless something (such as a restored import or a failed
+    /// settings load) already reported there.
     #[must_use]
-    pub fn with_session(mut self, credentials: &Credentials) -> Self {
-        self.session = Some(credentials.remembered());
+    pub fn with_session(mut self, server: &ServerUrl, username: &str) -> Self {
+        self.session = Some(Remembered {
+            server: server.to_string(),
+            username: username.to_owned(),
+        });
         if self.status.is_none() {
-            self.status = Some(Status::info(messages::signed_in(credentials)));
+            self.status = Some(Status::info(messages::signed_in(username)));
         }
         self
     }
 
-    /// Applies the saved `preferences` (opening on their startup tab) and
-    /// remembers `file` for saving changes.
+    /// Applies the user's settings from the server, opening on their
+    /// startup tab.
     #[must_use]
-    pub fn with_settings(mut self, preferences: Settings, file: Option<PathBuf>) -> Self {
-        self.page = preferences.start_page;
+    pub fn with_settings(mut self, preferences: UserSettings) -> Self {
+        self.page = preferences.start_page.into();
         self.settings.show_sync_minutes(preferences.sync_minutes);
         self.preferences = preferences;
-        self.settings_file = file;
         self
     }
 
-    /// Keeps the unfinished import in `dir` (`None`: nowhere), restoring the
-    /// one saved there and reporting the outcome in the status line.
+    /// Keeps the unfinished import in `store` (`None`: nowhere), restoring
+    /// the one saved there and reporting the outcome in the status line.
     #[must_use]
-    pub fn with_import_drafts(mut self, dir: Option<PathBuf>) -> Self {
-        let Some(dir) = dir else {
+    pub fn with_import_drafts(mut self, store: Option<DraftStore>) -> Self {
+        let Some(store) = store else {
             return self;
         };
-        match self.import.attach_drafts(DraftStore::new(dir)) {
+        match self.import.attach_drafts(store) {
             Ok(None) => {}
             Ok(Some(message)) => self.status = Some(Status::info(message)),
             Err(message) => self.status = Some(Status::error(message)),
@@ -332,44 +338,21 @@ impl App {
                 self.status = Some(Status::info(message));
                 None
             }
-            Reaction::SetStartPage(page) => {
-                self.set_start_page(page);
-                None
-            }
-            Reaction::SetSyncMinutes(minutes) => {
-                self.set_sync_minutes(minutes);
-                None
-            }
+            Reaction::SetStartPage(page) => Some(Command::SaveSettings {
+                settings: UserSettings {
+                    start_page: page.into(),
+                    ..self.preferences
+                },
+                change: SettingChange::StartPage(page),
+            }),
+            Reaction::SetSyncMinutes(minutes) => Some(Command::SaveSettings {
+                settings: UserSettings {
+                    sync_minutes: minutes,
+                    ..self.preferences
+                },
+                change: SettingChange::SyncMinutes(minutes),
+            }),
         }
-    }
-
-    /// Changes how often the data is synced and saves the settings file,
-    /// reporting the outcome in the status line. The event loop picks up the
-    /// new interval straight away.
-    fn set_sync_minutes(&mut self, minutes: u32) {
-        self.preferences.sync_minutes = minutes;
-        self.status = Some(match self.save_preferences() {
-            Ok(()) => Status::info(txn_core::sync::interval_set(minutes)),
-            Err(error) => Status::error(format!("Could not save settings: {error}")),
-        });
-    }
-
-    /// Writes [`App::preferences`] to the settings file.
-    fn save_preferences(&self) -> Result<(), String> {
-        match &self.settings_file {
-            Some(path) => self.preferences.save(path).map_err(|e| e.to_string()),
-            None => Err("this system has no config directory".to_owned()),
-        }
-    }
-
-    /// Changes the startup tab and saves the settings file, reporting the
-    /// outcome in the status line.
-    fn set_start_page(&mut self, page: Page) {
-        self.preferences.start_page = page;
-        self.status = Some(match self.save_preferences() {
-            Ok(()) => Status::info(format!("Startup tab set to {}", page.title())),
-            Err(error) => Status::error(format!("Could not save settings: {error}")),
-        });
     }
 
     fn answer_confirmation(&mut self, key: &KeyEvent) -> Option<Command> {
@@ -383,8 +366,9 @@ impl App {
         }
     }
 
-    /// Applies the result of running `command`: new data and a status
-    /// message on success (closing the form that issued it), or the error.
+    /// Applies the result of running `command`: new data (if any) and a
+    /// status message on success (closing the form that issued it), or the
+    /// error. Saved settings take effect here, once the server has them.
     pub fn complete(&mut self, command: &Command, result: Result<Completion, String>) {
         let completion = match result {
             Ok(completion) => completion,
@@ -393,7 +377,9 @@ impl App {
                 return;
             }
         };
-        self.set_data(completion.data);
+        if let Some(data) = completion.data {
+            self.set_data(data);
+        }
         if let Some(message) = completion.outcome.message() {
             self.status = Some(Status::info(message));
         }
@@ -417,6 +403,8 @@ impl App {
                 }
             }
             Command::ResetAll => self.settings.reset_done(),
+            Command::SaveSettings { settings, .. } => self.preferences = *settings,
+            Command::ChangePassword(_) => self.settings.password_changed(),
             Command::Quit
             | Command::SignOut
             | Command::Reload
@@ -473,7 +461,7 @@ mod tests {
 
     fn completion() -> Completion {
         Completion {
-            data: data(),
+            data: Some(data()),
             outcome: Outcome::Reloaded,
         }
     }
@@ -634,50 +622,12 @@ mod tests {
         }
     }
 
-    mod page_keys {
+    mod page_order {
         use super::*;
-
-        #[test]
-        fn keys_are_lowercase_titles() {
-            assert!(
-                Page::ALL
-                    .iter()
-                    .all(|page| page.key() == page.title().to_lowercase())
-            );
-        }
-
-        #[test]
-        fn every_key_parses_back() {
-            assert!(
-                Page::ALL
-                    .iter()
-                    .all(|page| Page::from_key(page.key()) == Some(*page))
-            );
-        }
-
-        #[test]
-        fn keys_parse_case_insensitively() {
-            assert_eq!(Page::from_key("ENTRY"), Some(Page::Entry));
-        }
-
-        #[test]
-        fn lookahead_key_is_lookahead() {
-            assert_eq!(Page::Lookahead.key(), "lookahead");
-        }
-
-        #[test]
-        fn lookahead_key_parses_back() {
-            assert_eq!(Page::from_key("lookahead"), Some(Page::Lookahead));
-        }
 
         #[test]
         fn cycling_forward_from_entry_reaches_lookahead() {
             assert_eq!(Page::Entry.cycled(true), Page::Lookahead);
-        }
-
-        #[test]
-        fn unknown_key_is_none() {
-            assert_eq!(Page::from_key("home"), None);
         }
 
         #[test]
@@ -697,32 +647,25 @@ mod tests {
     }
 
     mod session {
-        use txn_core::{Credentials, Remembered, messages};
+        use txn_core::{Remembered, messages};
 
         use super::*;
 
-        fn credentials() -> Credentials {
-            Credentials {
-                host: "db.local".into(),
-                username: "me".into(),
-                password: "secret".into(),
-            }
+        fn server() -> ServerUrl {
+            ServerUrl::parse("localhost:3000").unwrap()
         }
 
         #[test]
-        fn signing_in_reports_where() {
-            let app = App::new(today()).with_session(&credentials());
-            assert_eq!(
-                app.status,
-                Some(Status::info(messages::signed_in(&credentials())))
-            );
+        fn signing_in_reports_who() {
+            let app = App::new(today()).with_session(&server(), "me");
+            assert_eq!(app.status, Some(Status::info(messages::signed_in("me"))));
         }
 
         #[test]
         fn signing_in_keeps_an_earlier_message() {
             let mut app = App::new(today());
             app.status = Some(Status::error("Could not restore the import"));
-            let app = app.with_session(&credentials());
+            let app = app.with_session(&server(), "me");
             assert_eq!(
                 app.status,
                 Some(Status::error("Could not restore the import"))
@@ -730,12 +673,12 @@ mod tests {
         }
 
         #[test]
-        fn session_keeps_host_and_username_only() {
-            let app = App::new(today()).with_session(&credentials());
+        fn session_keeps_server_and_username() {
+            let app = App::new(today()).with_session(&server(), "me");
             assert_eq!(
                 app.session,
                 Some(Remembered {
-                    host: "db.local".into(),
+                    server: "http://localhost:3000".into(),
                     username: "me".into()
                 })
             );
@@ -756,111 +699,227 @@ mod tests {
     }
 
     mod startup_tab {
-        use std::path::PathBuf;
-
         use super::*;
-        use crate::settings::Settings;
-        use crate::settings::tests::temp_settings_path;
+        use crate::command::{Outcome, SettingChange};
 
-        fn saved(start_page: Page) -> Settings {
-            Settings {
-                start_page,
-                ..Settings::default()
+        fn saved(start_page: Page) -> UserSettings {
+            UserSettings {
+                start_page: start_page.into(),
+                ..UserSettings::default()
             }
         }
 
-        /// Settings page backed by a settings file at `path`.
-        fn on_settings(path: Option<PathBuf>) -> App {
-            let mut app = App::new(today()).with_settings(Settings::default(), path);
+        /// Settings page with the default settings.
+        fn on_settings() -> App {
+            let mut app = App::new(today()).with_settings(UserSettings::default());
             app.set_data(data());
             app.page = Page::Settings;
             app
         }
 
+        /// What the server answers to saving settings.
+        fn saved_ok(change: SettingChange) -> Completion {
+            Completion {
+                data: None,
+                outcome: Outcome::SettingsSaved(change),
+            }
+        }
+
+        #[test]
+        fn every_page_maps_to_a_start_page_and_back() {
+            for page in Page::ALL {
+                assert_eq!(Page::from(StartPage::from(page)), page);
+            }
+        }
+
+        #[test]
+        fn pages_and_start_pages_share_an_order() {
+            assert!(
+                Page::ALL
+                    .iter()
+                    .zip(StartPage::ALL)
+                    .all(|(&page, start)| StartPage::from(page) == start)
+            );
+        }
+
         #[test]
         fn opens_on_the_saved_page() {
-            let app = App::new(today()).with_settings(saved(Page::Entry), None);
+            let app = App::new(today()).with_settings(saved(Page::Entry));
             assert_eq!(app.page, Page::Entry);
         }
 
         #[test]
         fn remembers_the_saved_settings() {
-            let app = App::new(today()).with_settings(saved(Page::Bills), None);
-            assert_eq!(app.preferences.start_page, Page::Bills);
+            let app = App::new(today()).with_settings(saved(Page::Bills));
+            assert_eq!(app.preferences, saved(Page::Bills));
         }
 
         #[test]
-        fn right_arrow_picks_the_next_page() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_settings(Some(path));
-            app.handle_key(key(KeyCode::Right));
-            assert_eq!(app.preferences.start_page, Page::Details);
-        }
-
-        #[test]
-        fn left_arrow_wraps_to_the_last_page() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_settings(Some(path));
-            app.handle_key(key(KeyCode::Left));
-            assert_eq!(app.preferences.start_page, Page::Settings);
-        }
-
-        #[test]
-        fn change_is_saved_to_the_file() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_settings(Some(path.clone()));
-            app.handle_key(key(KeyCode::Right));
-            app.handle_key(key(KeyCode::Right));
-            assert_eq!(Settings::load(&path).unwrap(), saved(Page::Entry));
-        }
-
-        #[test]
-        fn change_is_reported_in_status() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_settings(Some(path));
-            app.handle_key(key(KeyCode::Right));
-            assert_eq!(app.status, Some(Status::info("Startup tab set to Details")));
-        }
-
-        #[test]
-        fn change_does_not_leave_the_page() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_settings(Some(path));
-            app.handle_key(key(KeyCode::Right));
-            assert_eq!(app.page, Page::Settings);
-        }
-
-        #[test]
-        fn change_runs_no_command() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_settings(Some(path));
-            assert_eq!(app.handle_key(key(KeyCode::Right)), None);
-        }
-
-        #[test]
-        fn failed_save_shows_an_error() {
-            let (_dir, blocker) = temp_settings_path();
-            Settings::default().save(&blocker).unwrap();
-            let mut app = on_settings(Some(blocker.join("settings.toml")));
-            app.handle_key(key(KeyCode::Right));
-            assert!(
-                app.status
-                    .is_some_and(|s| s.is_error && s.text.starts_with("Could not save settings"))
+        fn right_arrow_saves_the_next_page() {
+            let mut app = on_settings();
+            assert_eq!(
+                app.handle_key(key(KeyCode::Right)),
+                Some(Command::SaveSettings {
+                    settings: saved(Page::Details),
+                    change: SettingChange::StartPage(Page::Details),
+                })
             );
         }
 
         #[test]
-        fn missing_config_dir_shows_an_error() {
-            let mut app = on_settings(None);
-            app.handle_key(key(KeyCode::Right));
-            assert!(app.status.is_some_and(|s| s.is_error));
+        fn left_arrow_wraps_to_the_last_page() {
+            let mut app = on_settings();
+            assert!(matches!(
+                app.handle_key(key(KeyCode::Left)),
+                Some(Command::SaveSettings {
+                    change: SettingChange::StartPage(Page::Settings),
+                    ..
+                })
+            ));
         }
 
         #[test]
-        fn failed_save_still_changes_the_setting_for_this_run() {
-            let mut app = on_settings(None);
+        fn saving_keeps_theme_and_colours() {
+            let mut app = on_settings();
+            app.preferences.theme = txn_core::Theme::Dark;
+            let Some(Command::SaveSettings { settings, .. }) = app.handle_key(key(KeyCode::Right))
+            else {
+                panic!("no save");
+            };
+            assert_eq!(settings.theme, txn_core::Theme::Dark);
+        }
+
+        #[test]
+        fn change_waits_for_the_server() {
+            let mut app = on_settings();
             app.handle_key(key(KeyCode::Right));
-            assert_eq!(app.preferences.start_page, Page::Details);
+            assert_eq!(app.preferences.start_page, StartPage::Summary);
+        }
+
+        #[test]
+        fn saved_change_takes_effect() {
+            let mut app = on_settings();
+            let command = app.handle_key(key(KeyCode::Right)).unwrap();
+            app.complete(
+                &command,
+                Ok(saved_ok(SettingChange::StartPage(Page::Details))),
+            );
+            assert_eq!(app.preferences.start_page, StartPage::Details);
+        }
+
+        #[test]
+        fn saved_change_is_reported_in_status() {
+            let mut app = on_settings();
+            let command = app.handle_key(key(KeyCode::Right)).unwrap();
+            app.complete(
+                &command,
+                Ok(saved_ok(SettingChange::StartPage(Page::Details))),
+            );
+            assert_eq!(app.status, Some(Status::info("Startup tab set to Details")));
+        }
+
+        #[test]
+        fn saving_keeps_the_data() {
+            let mut app = on_settings();
+            let command = app.handle_key(key(KeyCode::Right)).unwrap();
+            app.complete(
+                &command,
+                Ok(saved_ok(SettingChange::StartPage(Page::Details))),
+            );
+            assert_eq!(app.data, data());
+        }
+
+        #[test]
+        fn failed_save_shows_the_error() {
+            let mut app = on_settings();
+            let command = app.handle_key(key(KeyCode::Right)).unwrap();
+            app.complete(&command, Err("Server down".into()));
+            assert_eq!(app.status, Some(Status::error("Server down")));
+        }
+
+        #[test]
+        fn failed_save_keeps_the_old_setting() {
+            let mut app = on_settings();
+            let command = app.handle_key(key(KeyCode::Right)).unwrap();
+            app.complete(&command, Err("Server down".into()));
+            assert_eq!(app.preferences.start_page, StartPage::Summary);
+        }
+
+        #[test]
+        fn change_does_not_leave_the_page() {
+            let mut app = on_settings();
+            app.handle_key(key(KeyCode::Right));
+            assert_eq!(app.page, Page::Settings);
+        }
+    }
+
+    mod change_password {
+        use txn_core::api::PasswordChange;
+
+        use super::*;
+        use crate::command::Outcome;
+
+        /// Settings page with the password dialog filled in and submitted.
+        fn submitted() -> (App, Command) {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app.handle_key(ch('p'));
+            for (text, tab) in [
+                ("old pass", true),
+                ("new password", true),
+                ("new password", false),
+            ] {
+                for c in text.chars() {
+                    app.handle_key(ch(c));
+                }
+                if tab {
+                    app.handle_key(key(KeyCode::Tab));
+                }
+            }
+            let command = app.handle_key(key(KeyCode::Enter)).unwrap();
+            (app, command)
+        }
+
+        #[test]
+        fn enter_sends_the_change() {
+            assert_eq!(
+                submitted().1,
+                Command::ChangePassword(PasswordChange {
+                    current: "old pass".into(),
+                    new: "new password".into(),
+                })
+            );
+        }
+
+        #[test]
+        fn success_says_so_and_closes_the_dialog() {
+            let (mut app, command) = submitted();
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::PasswordChanged,
+                }),
+            );
+            assert_eq!(
+                (app.status, app.settings.password),
+                (Some(Status::info(messages::PASSWORD_CHANGED)), None)
+            );
+        }
+
+        #[test]
+        fn wrong_current_password_keeps_the_dialog_open() {
+            let (mut app, command) = submitted();
+            app.complete(&command, Err(messages::BAD_LOGIN.into()));
+            assert!(app.settings.password.is_some());
+        }
+
+        #[test]
+        fn q_in_the_dialog_is_typed() {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app.handle_key(ch('p'));
+            assert_eq!(app.handle_key(ch('q')), None);
         }
     }
 
@@ -986,7 +1045,7 @@ mod tests {
             app.complete(
                 &Command::Sync,
                 Ok(Completion {
-                    data: data(),
+                    data: Some(data()),
                     outcome: Outcome::Synced,
                 }),
             );
@@ -1038,7 +1097,7 @@ mod tests {
             app.complete(
                 &Command::Reload,
                 Ok(Completion {
-                    data: fresh,
+                    data: Some(fresh),
                     outcome: Outcome::Reloaded,
                 }),
             );
@@ -1050,7 +1109,7 @@ mod tests {
             app.complete(
                 &Command::Sync,
                 Ok(Completion {
-                    data: data(),
+                    data: Some(data()),
                     outcome: Outcome::Synced,
                 }),
             );
@@ -1268,16 +1327,14 @@ mod tests {
     }
 
     mod sync_setting {
-        use std::path::PathBuf;
-
         use txn_core::sync::MinutesError;
 
         use super::*;
-        use crate::settings::tests::temp_settings_path;
+        use crate::command::{Outcome, SettingChange};
 
-        /// Sync item of the Settings page, backed by a settings file at `path`.
-        fn on_sync_item(path: Option<PathBuf>) -> App {
-            let mut app = App::new(today()).with_settings(Settings::default(), path);
+        /// Sync item of the Settings page with `saved` settings.
+        fn on_sync_item(saved: UserSettings) -> App {
+            let mut app = App::new(today()).with_settings(saved);
             app.set_data(data());
             app.page = Page::Settings;
             app.handle_key(key(KeyCode::Down));
@@ -1293,121 +1350,112 @@ mod tests {
             app.handle_key(key(KeyCode::Enter))
         }
 
+        /// Types `text`, presses Enter and has the server accept the save.
+        fn entered_and_saved(app: &mut App, text: &str) {
+            let command = enter(app, text).unwrap();
+            let Command::SaveSettings { change, .. } = &command else {
+                panic!("not a save: {command:?}");
+            };
+            let outcome = Outcome::SettingsSaved(*change);
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: None,
+                    outcome,
+                }),
+            );
+        }
+
+        fn every(minutes: u32) -> UserSettings {
+            UserSettings {
+                sync_minutes: minutes,
+                ..UserSettings::default()
+            }
+        }
+
         #[test]
         fn saved_minutes_are_shown() {
-            let saved = Settings {
-                sync_minutes: 15,
-                ..Settings::default()
-            };
-            let app = App::new(today()).with_settings(saved, None);
+            let app = App::new(today()).with_settings(every(15));
             assert_eq!(app.settings.sync_input, "15");
         }
 
         #[test]
         fn saved_minutes_are_remembered() {
-            let saved = Settings {
-                sync_minutes: 15,
-                ..Settings::default()
-            };
-            let app = App::new(today()).with_settings(saved, None);
+            let app = App::new(today()).with_settings(every(15));
             assert_eq!(app.preferences.sync_minutes, 15);
         }
 
         #[test]
-        fn enter_changes_the_interval() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path));
-            enter(&mut app, "15");
+        fn enter_saves_the_interval() {
+            let mut app = on_sync_item(UserSettings::default());
+            assert_eq!(
+                enter(&mut app, "15"),
+                Some(Command::SaveSettings {
+                    settings: every(15),
+                    change: SettingChange::SyncMinutes(15),
+                })
+            );
+        }
+
+        #[test]
+        fn saving_keeps_the_startup_tab() {
+            let saved = UserSettings {
+                start_page: StartPage::Bills,
+                ..UserSettings::default()
+            };
+            let mut app = on_sync_item(saved);
+            let Some(Command::SaveSettings { settings, .. }) = enter(&mut app, "15") else {
+                panic!("no save");
+            };
+            assert_eq!(settings.start_page, StartPage::Bills);
+        }
+
+        #[test]
+        fn saved_interval_takes_effect() {
+            let mut app = on_sync_item(UserSettings::default());
+            entered_and_saved(&mut app, "15");
             assert_eq!(app.preferences.sync_minutes, 15);
         }
 
         #[test]
-        fn change_is_saved_to_the_file() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path.clone()));
-            enter(&mut app, "15");
-            assert_eq!(Settings::load(&path).unwrap().sync_minutes, 15);
-        }
-
-        #[test]
-        fn change_keeps_the_saved_startup_tab() {
-            let (_dir, path) = temp_settings_path();
-            let saved = Settings {
-                start_page: Page::Bills,
-                ..Settings::default()
-            };
-            let mut app = App::new(today()).with_settings(saved, Some(path.clone()));
-            app.page = Page::Settings;
-            app.handle_key(key(KeyCode::Down));
-            enter(&mut app, "15");
-            assert_eq!(Settings::load(&path).unwrap().start_page, Page::Bills);
-        }
-
-        #[test]
-        fn change_is_reported_in_status() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path));
-            enter(&mut app, "15");
+        fn saved_interval_is_reported_in_status() {
+            let mut app = on_sync_item(UserSettings::default());
+            entered_and_saved(&mut app, "15");
             assert_eq!(
                 app.status,
-                Some(Status::info("Syncing with the database every 15 minutes"))
+                Some(Status::info(txn_core::sync::interval_set(15)))
             );
         }
 
         #[test]
-        fn one_minute_is_singular() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path));
-            enter(&mut app, "1");
+        fn failed_save_keeps_the_old_interval() {
+            let mut app = on_sync_item(UserSettings::default());
+            let command = enter(&mut app, "15").unwrap();
+            app.complete(&command, Err("Server down".into()));
             assert_eq!(
-                app.status,
-                Some(Status::info("Syncing with the database every 1 minute"))
+                (app.preferences.sync_minutes, app.status),
+                (60, Some(Status::error("Server down")))
             );
-        }
-
-        #[test]
-        fn change_runs_no_command() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path));
-            assert_eq!(enter(&mut app, "15"), None);
         }
 
         #[test]
         fn invalid_value_shows_the_error() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path));
+            let mut app = on_sync_item(UserSettings::default());
             enter(&mut app, "0");
             assert_eq!(app.status, Some(Status::error(MinutesError.to_string())));
         }
 
         #[test]
+        fn invalid_value_is_not_saved() {
+            let mut app = on_sync_item(UserSettings::default());
+            assert_eq!(enter(&mut app, "61"), None);
+        }
+
+        #[test]
         fn invalid_value_keeps_the_old_interval() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path));
+            let mut app = on_sync_item(UserSettings::default());
             enter(&mut app, "61");
             assert_eq!(app.preferences.sync_minutes, 60);
-        }
-
-        #[test]
-        fn invalid_value_is_not_saved() {
-            let (_dir, path) = temp_settings_path();
-            let mut app = on_sync_item(Some(path.clone()));
-            enter(&mut app, "61");
-            assert!(!path.exists());
-        }
-
-        #[test]
-        fn failed_save_shows_an_error() {
-            let mut app = on_sync_item(None);
-            enter(&mut app, "15");
-            assert!(app.status.is_some_and(|s| s.is_error));
-        }
-
-        #[test]
-        fn failed_save_still_changes_the_interval_for_this_run() {
-            let mut app = on_sync_item(None);
-            enter(&mut app, "15");
-            assert_eq!(app.preferences.sync_minutes, 15);
         }
     }
 
@@ -1588,7 +1636,7 @@ mod tests {
             app.complete(
                 &Command::ResetAll,
                 Ok(Completion {
-                    data: emptied(),
+                    data: Some(emptied()),
                     outcome: Outcome::DataReset(reset()),
                 }),
             );
@@ -1776,7 +1824,7 @@ mod tests {
             app.complete(
                 &draft_command(),
                 Ok(Completion {
-                    data: data(),
+                    data: Some(data()),
                     outcome: Outcome::TransactionCreated(saved),
                 }),
             );
@@ -1829,7 +1877,7 @@ mod tests {
             app.complete(
                 &command,
                 Ok(Completion {
-                    data: data(),
+                    data: Some(data()),
                     outcome: Outcome::Imported {
                         imported: 5,
                         duplicates: 2,
@@ -1848,7 +1896,8 @@ mod tests {
         #[test]
         fn launch_restores_the_unfinished_import() {
             let dir = tempfile::tempdir().unwrap();
-            let mut first = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            let mut first =
+                loaded().with_import_drafts(Some(DraftStore::new(dir.path().to_path_buf())));
             first.page = Page::Import;
             first.import.load_text(
                 "bank.csv",
@@ -1857,7 +1906,7 @@ mod tests {
 ",
             );
             first.handle_key(ctrl('l'));
-            let app = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            let app = loaded().with_import_drafts(Some(DraftStore::new(dir.path().to_path_buf())));
             assert_eq!(
                 (app.import.session.is_some(), app.status),
                 (
@@ -1872,15 +1921,16 @@ mod tests {
         #[test]
         fn damaged_draft_is_an_error_at_launch() {
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(crate::draft::FILE_NAME), "{").unwrap();
-            let app = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            std::fs::write(DraftStore::new(dir.path().to_path_buf()).path(), "{").unwrap();
+            let app = loaded().with_import_drafts(Some(DraftStore::new(dir.path().to_path_buf())));
             assert!(app.status.is_some_and(|s| s.is_error));
         }
 
         #[test]
         fn finished_import_deletes_the_draft() {
             let dir = tempfile::tempdir().unwrap();
-            let mut app = loaded().with_import_drafts(Some(dir.path().to_path_buf()));
+            let mut app =
+                loaded().with_import_drafts(Some(DraftStore::new(dir.path().to_path_buf())));
             app.page = Page::Import;
             app.import.load_text(
                 "bank.csv",
@@ -1894,7 +1944,7 @@ mod tests {
                 duplicates: 0,
             };
             app.complete(&command, Ok(completion()));
-            assert!(!dir.path().join(crate::draft::FILE_NAME).exists());
+            assert!(!DraftStore::new(dir.path().to_path_buf()).path().exists());
         }
 
         #[test]
@@ -1938,7 +1988,7 @@ mod tests {
             app.complete(
                 &draft_command(),
                 Ok(Completion {
-                    data: fresh,
+                    data: Some(fresh),
                     outcome: Outcome::Reloaded,
                 }),
             );
@@ -1968,7 +2018,7 @@ mod tests {
             app.complete(
                 &Command::DeleteCategory(groceries.clone()),
                 Ok(Completion {
-                    data: data(),
+                    data: Some(data()),
                     outcome: Outcome::CategoryDeleted {
                         category: groceries,
                         moved: 2,
@@ -1991,7 +2041,7 @@ mod tests {
             app.complete(
                 &Command::DeleteTransaction(deleted.clone()),
                 Ok(Completion {
-                    data: fewer,
+                    data: Some(fewer),
                     outcome: Outcome::TransactionDeleted(deleted),
                 }),
             );

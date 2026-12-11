@@ -1,0 +1,49 @@
+# txn-client
+
+Native async HTTP client for the `txn-server` API, used by the terminal and desktop apps
+(the web app calls the same routes with `fetch`). `reqwest` with rustls; no business logic.
+Every request is built by `txn_core::api::request::ApiRequest`, so paths and bodies match
+the server and the web app.
+
+## API (`src/lib.rs`)
+
+- `Client::sign_in(&ServerUrl, &Credentials) -> Result<Client, ClientError>` signs in with
+  `POST /api/session` and keeps the server, token and username. Every later call sends
+  `Authorization: Bearer <token>`.
+- `Client` is `Clone + Send + Sync` (an `Arc` inside). Clones share the session, and
+  `sign_out(self)` ends it for all of them. `Debug` hides the token.
+- `username()`, `server()`; `settings()`, `save_settings(&UserSettings)`,
+  `change_password(current, new)`.
+- One method per data route, named and typed like `txn_core::UserStore`'s (`snapshot`,
+  `reset_all`, `categories`, `create_category`, `update_transaction_with_matching`, …).
+  Wrapper responses are unwrapped (`delete_category` returns the moved count, and so on).
+- Timeouts: 10 s to connect, 120 s per request.
+
+## Errors (`src/error.rs`)
+
+`ClientError`, whose `Display` is what the UI shows:
+
+- `Unauthorized`: a 401 other than a bad login, i.e. the session is gone. Shows
+  `NOT_SIGNED_IN`, and the UI returns to sign-in (`is_unauthorized()`).
+- `BadLogin`: a 401 whose message is `BAD_LOGIN` (sign-in, or a wrong current password in
+  `change_password`; the session is still fine).
+- `Server { status, message }`: any other error status; shows the server's message.
+- `Unreachable { server, reason }`: the request never got a response. Shows
+  `server_unreachable(server)`; `reason` is for logs.
+- `Encode`, `Decode`: a body couldn't be written or read.
+
+## Tests
+
+`tests/client.rs` starts the real `txn_server::router(db.store())` on `127.0.0.1:0` (tokio +
+axum) over a `TestDb` with users "alice" and "bob", and calls every method at least once.
+It also covers bad login, unauthorized after sign out, isolation and an unreachable
+(closed) port. Unit tests in `error.rs` cover the status mapping. Never use `DATABASE_URL`.
+
+```sh
+cargo test -p txn-client
+cargo clippy -p txn-client --all-targets -- -D warnings
+```
+
+To add a route: add the `ApiRequest` builder in core, the handler in `txn-server`, then a
+method here that calls `self.call(...)` (JSON answer) or `self.call_empty(...)` (204), plus
+a test.

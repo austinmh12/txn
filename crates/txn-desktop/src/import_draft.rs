@@ -1,26 +1,62 @@
 //! The local copy of an unfinished import: an [`ImportDraft`] as JSON in
-//! `<OS config dir>/txn-desktop/import-draft.json`, saved whenever the import
-//! changes and restored at launch.
+//! `<OS config dir>/txn-desktop/`, saved whenever the import changes and
+//! restored after signing in.
 //!
-//! A draft that cannot be read is renamed to `import-draft.json.bad`, so it
-//! is neither lost nor reported again at every launch.
+//! Each server + username has its own draft file ([`path_for`]), so two
+//! people sharing a computer never see each other's import.
+//!
+//! A draft that cannot be read is renamed with a `.bad` suffix, so it is
+//! neither lost nor reported again at every sign-in.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+use txn_core::ServerUrl;
 use txn_core::import::ImportDraft;
 
-use crate::settings::APP_DIR;
-
-/// Name of the draft file.
-const FILE_NAME: &str = "import-draft.json";
+/// Start of every draft file name.
+const FILE_PREFIX: &str = "import-draft-";
+/// Longest readable part (server and username) kept in a file name.
+const MAX_READABLE: usize = 60;
 /// Suffix added to a draft that could not be read.
 const BAD_SUFFIX: &str = ".bad";
 
-/// Where the draft lives: `<OS config dir>/txn-desktop/import-draft.json`,
-/// or `None` if the OS has no config directory.
-pub fn default_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join(APP_DIR).join(FILE_NAME))
+/// The draft file for `username` on `server`, inside `dir`, e.g.
+/// `import-draft-budget.example.com-alice-1f2e3d4c5b6a7980.json`.
+///
+/// The name has a readable part (letters, digits, `.` and `-` only) and a
+/// hash of the exact server and the lower-case username, so names that
+/// read the same still get different files. Usernames ignore case, like
+/// on the server.
+pub fn path_for(dir: &Path, server: &ServerUrl, username: &str) -> PathBuf {
+    let username = username.trim().to_lowercase();
+    let host = server
+        .as_str()
+        .split_once("://")
+        .map_or(server.as_str(), |(_, host)| host);
+    let mut readable: String = format!("{host}-{username}")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    readable.truncate(MAX_READABLE);
+    let hash = fnv1a(format!("{server}\n{username}").as_bytes());
+    dir.join(format!("{FILE_PREFIX}{readable}-{hash:016x}.json"))
+}
+
+/// 64-bit FNV-1a: a hash that never changes between Rust versions, unlike
+/// `std`'s `DefaultHasher`, so file names stay stable.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    bytes.iter().fold(OFFSET, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    })
 }
 
 /// What was found at launch.
@@ -119,7 +155,7 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, PathBuf, DraftStore) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(APP_DIR).join(FILE_NAME);
+        let path = dir.path().join("txn-desktop").join("import-draft.json");
         let store = DraftStore::new(Some(path.clone()));
         (dir, path, store)
     }
@@ -236,10 +272,100 @@ mod tests {
         assert_eq!(store.restore(), Restore::Nothing);
     }
 
-    #[test]
-    fn default_path_is_in_app_config_dir() {
-        if let Some(path) = default_path() {
-            assert!(path.ends_with(Path::new(APP_DIR).join(FILE_NAME)));
+    mod path_for {
+        use super::*;
+
+        fn server(text: &str) -> ServerUrl {
+            ServerUrl::parse(text).unwrap()
+        }
+
+        fn name(server_text: &str, username: &str) -> String {
+            path_for(Path::new("dir"), &server(server_text), username)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        }
+
+        #[test]
+        fn is_inside_the_given_directory() {
+            let path = path_for(Path::new("dir"), &server("localhost:3000"), "alice");
+            assert_eq!(path.parent(), Some(Path::new("dir")));
+        }
+
+        #[test]
+        fn reads_as_server_and_username() {
+            assert!(
+                name("https://budget.example.com", "alice")
+                    .starts_with("import-draft-budget.example.com-alice-")
+            );
+        }
+
+        #[test]
+        fn is_json() {
+            let path = path_for(Path::new("dir"), &server("localhost:3000"), "alice");
+            assert_eq!(path.extension(), Some("json".as_ref()));
+        }
+
+        #[test]
+        fn differs_between_users() {
+            assert_ne!(
+                name("localhost:3000", "alice"),
+                name("localhost:3000", "bob")
+            );
+        }
+
+        #[test]
+        fn differs_between_servers() {
+            assert_ne!(
+                name("localhost:3000", "alice"),
+                name("localhost:3001", "alice")
+            );
+        }
+
+        #[test]
+        fn differs_between_http_and_https() {
+            assert_ne!(
+                name("http://budget.example.com", "alice"),
+                name("https://budget.example.com", "alice")
+            );
+        }
+
+        #[test]
+        fn ignores_username_case() {
+            assert_eq!(
+                name("localhost:3000", "Alice"),
+                name("localhost:3000", "alice")
+            );
+        }
+
+        #[test]
+        fn names_that_read_the_same_still_differ() {
+            assert_ne!(name("localhost:3000", "a/b"), name("localhost:3000", "a?b"));
+        }
+
+        #[test]
+        fn keeps_only_safe_characters() {
+            let file = name("http://[::1]:3000", "Al ice/..\\:*");
+            assert!(
+                file.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
+                "{file}"
+            );
+        }
+
+        #[test]
+        fn long_usernames_give_a_short_name() {
+            let long = "x".repeat(500);
+            assert!(name("localhost:3000", &long).len() < 120);
+        }
+
+        #[test]
+        fn is_stable() {
+            assert_eq!(
+                name("localhost:3000", "alice"),
+                "import-draft-localhost_3000-alice-23c2c1f68fad3ca3.json"
+            );
         }
     }
 }

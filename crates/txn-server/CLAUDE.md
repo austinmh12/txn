@@ -1,68 +1,84 @@
 # txn-server
 
-A thin axum JSON API over `txn_core::Store`. It exists only for the web UI (`txn-web`).
-It contains no business logic: each handler parses the request, calls one `Store` method
-and returns the result as JSON.
+A thin axum JSON API over `txn_core::Store`. All three apps use it: the web UI through the
+browser, terminal and desktop through `txn-client`. It is the only process that holds
+database credentials. It contains no business logic: each handler parses the request, calls
+one `Store`/`UserStore` method and returns the result as JSON.
 
-It starts with **no database**. Each browser signs in with `POST /api/session`
-(`txn_core::Credentials`), which connects through the injected `Connector`
-(production: `Store::sign_in`) and keeps that browser's `Store` in an in-memory session
-map under a random 256-bit id (`getrandom`), sent back as
-`Set-Cookie: txn_session=<id>; HttpOnly; SameSite=Strict; Path=/`. Signing in again
-with a valid cookie closes the old session (only after the new one works).
-`DELETE /api/session` closes the store and clears the cookie (204 even with no session).
-Sessions are lost when the server restarts; the web app then gets 401 and returns to
-its sign-in page. Never log passwords (`Credentials`' `Debug` hides it).
+## Sessions and auth
+
+- `POST /api/session` (`txn_core::Credentials`) purges expired sessions, checks the login
+  with `Store::authenticate` (401 `BAD_LOGIN` if wrong), starts a session in the database
+  (`Store::create_session`) and returns 200 `SessionResponse { token, username }`. It also
+  sets `txn_session=<token>; HttpOnly; SameSite=Strict; Path=/` (plus `; Secure` when the
+  state has secure cookies). A session token the request already carried is deleted after
+  the new one exists.
+- Every other route takes the `Session` extractor (`session.rs`). It reads
+  `Authorization: Bearer <token>` first, then the cookie, and looks the token up with
+  `Store::session_user`. A missing, unknown or expired token gives 401 `NOT_SIGNED_IN`.
+  Otherwise it gives `Session { user, store: UserStore, token }`, so every handler works on
+  the signed-in user's own data only.
+- `DELETE /api/session` deletes the request's session (if any) and clears the cookie (204,
+  also without a session).
+- `PUT /api/password` (`PasswordChange`) calls `Store::change_password` (401 `BAD_LOGIN`
+  for a wrong current password, 422 for a too-short one), then `delete_other_sessions` so
+  only the current session stays signed in.
+- Sessions live in the database, so a restart signs no one out. Never log passwords or
+  tokens (`Credentials`, `PasswordChange` and `SessionResponse` hide them in `Debug`).
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `src/main.rs` | Reads env, builds the router with `Connector::sign_in()`, serves with graceful shutdown |
-| `src/lib.rs` | `router(connector)`: every route nested under `/api`; `with_web_app` (serves `crates/txn-web/dist` with an `index.html` fallback); `with_cors` (allows credentials so the cookie is sent); `parse_origins` |
-| `src/session.rs` | `Connector` (injectable `Credentials -> Result<Store, ConnectError>`), `AppState` (session map + connector), the `Session` extractor (401 `NOT_SIGNED_IN` without a known cookie), cookie parsing and `Set-Cookie` values |
-| `src/routes.rs` | `sign_in`/`sign_out`, then one handler per route, each taking `Session(store)` |
-| `src/error.rs` | `ApiError`: maps `StoreError`, `ConnectError` (401 `BadLogin`, 502 `Unreachable`/`CreateDatabase`, 500 otherwise, always with its message), `NotSignedIn` (401) and bad requests to a status code and a `txn_core::api::ErrorResponse` body |
-| `tests/api.rs` | Integration tests for the session routes and every other route |
+| `src/main.rs` | Reads env, `Store::connect`, `check_migrations` (exits with `messages::schema_out_of_date()` if behind), builds the router, serves with graceful shutdown |
+| `src/lib.rs` | `router(store)` / `router_with(AppState)`: every route nested under `/api`; `with_web_app` (serves `crates/txn-web/dist` with an `index.html` fallback); `with_cors` (allows credentials so the cookie is sent); `parse_origins`, `parse_flag` |
+| `src/session.rs` | `AppState` (`Store` + `with_secure_cookies`), the `Session` extractor, `session_token`/`bearer_token`/`cookie_token`, `Set-Cookie` values |
+| `src/routes.rs` | `sign_in`/`sign_out`, `settings`/`save_settings`, `change_password`, then one handler per data route, each taking `Session { store, .. }` |
+| `src/error.rs` | `ApiError`: maps `StoreError` to a status (Validation/Password 422, NotFound/UserNotFound 404, Duplicate 409, ProtectedCategory 403, BadLogin 401, SchemaOutOfDate 503, Crypto/Migration/Database 500 with the message hidden), `NotSignedIn` (401) and bad requests, with a `txn_core::api::ErrorResponse` body |
+| `tests/api.rs` | Integration tests for sessions, auth, isolation, settings, password and every data route |
 
 ## Environment
 
-Read from the process environment only (no `.env` file, no `DATABASE_URL`):
+Read from the process environment only (no `.env` file):
 
+- `DATABASE_URL` (required): the database, as the limited `txn_app` role. The server never
+  migrates; the admin runs `txn-admin migrate`.
 - `TXN_SERVER_ADDR`: default `127.0.0.1:3000`
 - `TXN_WEB_DIST`: default `crates/txn-web/dist`. Served only if the directory exists
   (run `trunk build` first).
 - `TXN_CORS_ORIGINS`: comma-separated list (credentials allowed). You don't need it with
   `trunk serve`, which proxies `/api`.
+- `TXN_SECURE_COOKIES`: `true`/`1`/`yes`/`on` marks the cookie `Secure` (behind HTTPS).
 - `RUST_LOG`: default `info` (tracing).
 
 ## Routes
 
 The source of truth for routes and their bodies is the table in the module docs of
-`crates/txn-core/src/api.rs`. Request and response types live in `txn_core::api` (or are
-model, `accounts`, `bulk` or `import` types), so the server and the wasm client share them.
+`crates/txn-core/src/api/mod.rs`. Request and response types live in `txn_core::api` (or are
+model, `settings`, `accounts`, `bulk` or `import` types), so the server and every client
+share them.
 
 To add an endpoint:
 
-1. Add or reuse the `Store` method in `txn-core` (test first in `txn-core/tests/store.rs`).
+1. Add or reuse the `UserStore` method in `txn-core` (test first in `txn-core/tests/store.rs`).
 2. Add any new body types to `txn_core::api`, and add a row to its route table.
-3. Add the handler in `routes.rs` (taking `Session(store): Session`) and the
-   `.route(...)` in `lib.rs::router`.
-4. Add a test to `tests/api.rs`.
-5. Add the matching `ApiRequest` builder in `txn-web/src/state/api.rs`.
+3. Add the `ApiRequest` builder in `txn_core::api::request` (with a test).
+4. Add the handler in `routes.rs` (taking `Session { store, .. }: Session`) and the
+   `.route(...)` in `lib.rs::router_with`.
+5. Add a test to `tests/api.rs`, and the matching method to `txn-client`.
 
 Unknown paths and wrong methods return JSON errors through `routes::not_found` and
 `routes::method_not_allowed`.
 
 ## Tests
 
-`tests/api.rs` makes a `TestDb` (on the test server, `txn_core::testing`) for each test.
-`app(&db).await` builds `router(test_connector(&db))`, signs in once with
-`POST /api/session` and layers the session cookie onto every later request
-(`tower_http::set_header`), so route tests just call `send`/`get`. The test connector
-opens a fresh lazy pool on the `TestDb` for the password `PASSWORD` and returns
-`ConnectError::BadLogin` otherwise; it never touches the real `transactions` database.
-Failure mapping is tested with connectors that return a `ConnectError` directly.
-Requests go straight to the router with `tower::ServiceExt::oneshot`; no port is bound.
+`tests/api.rs` makes a `TestDb` (on the test server, `txn_core::testing`) for each test; it
+never touches `DATABASE_URL` or a `transactions` database. Users come from
+`db.user("alice")` (password `TEST_PASSWORD`) and sign in through `POST /api/session`.
+`app(&db).await` creates "alice", signs her in and layers her bearer token onto every later
+request (`tower_http::set_header`), so data-route tests just call `send`/`get`. Session tests
+use `respond`, `respond_bearer` and `respond_with` to choose the cookie or bearer token, and
+expire sessions by moving `last_used_at` back with SQL. Requests go straight to the router
+with `tower::ServiceExt::oneshot`; no port is bound (`txn-client`'s tests do bind one).
 Response bodies are read with `http-body-util` and checked as `serde_json` values or
 `txn_core` types.

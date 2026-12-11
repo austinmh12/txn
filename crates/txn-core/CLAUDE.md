@@ -8,19 +8,19 @@ module list and re-exports are the public API.
 
 | Feature | Enables | Used by |
 |---|---|---|
-| `db` (default) | `store` module, sqlx + tokio | tui, desktop, server |
+| `db` (default) | `store` module: sqlx + tokio, argon2 + sha2 + getrandom (passwords, session tokens) | server, admin, tests |
 | `testing` | `testing::TestDb` (implies `db`) | dev-dependency of core and server |
 | *(none)* | pure logic, no native deps, compiles to `wasm32-unknown-unknown` | web |
 
-Anything outside `store`/`testing` must compile without `db`, so keep sqlx and tokio out
-of the other modules. Check with
-`cargo clippy -p txn-web --target wasm32-unknown-unknown`.
+Anything outside `store`/`testing` must compile without `db`, so keep sqlx, tokio and the
+crypto crates out of the other modules. Check with
+`cargo clippy -p txn-core --no-default-features --target wasm32-unknown-unknown -- -D warnings`.
 
 ## Modules (`src/`)
 
 | Module | Purpose |
 |---|---|
-| `model` | `Category`, `Account`, `Bill`, `Transaction`, their `*Id` newtypes, `TransactionDraft`/`BillDraft` (names, not ids), `ValidationError`, `OTHER_CATEGORY`/`START_CATEGORY`, `names_match` |
+| `model` | `Category`, `Account`, `Bill`, `Transaction`, `User` (`id`, `username`), their `*Id` newtypes (incl. `UserId`), `TransactionDraft`/`BillDraft` (names, not ids), `ValidationError`, `OTHER_CATEGORY`/`START_CATEGORY`, `names_match` |
 | `money` | `Money` (exact cents, `i64`), parsing of user input with 2-decimal rounding, `Tone` (up/down/flat colouring) |
 | `forms` | `EntryForm`/`BillForm`: editable text state behind the Entry, Bills and edit dialogs; Save rules (`EntrySave`, `FormError`), bill auto-fill on memo, `BalanceCheck` |
 | `schedule` | Repeating entries (every N days/weeks/months/years, until a date; at most 1,000) |
@@ -33,15 +33,17 @@ of the other modules. Check with
 | `chart` | Summary chart: which accounts are plotted (max `MAX_SERIES` = 8), stable colour slots, y axis and labels |
 | `details` | Details page: money moved per category split into Income, Debit and Transfers for a month, year to date, all time and Jan–Dec |
 | `snapshot` | `Snapshot`: everything a UI loads at once, plus Entry-page views (today, upcoming, totals) and `CategoryUsage` |
-| `signin` | Sign-in page: `SignInForm` (server, username, password, remember; `submit` → `Credentials`, `SignInError`), `SignInFocus` tab order, `Credentials::connection_string` (port `PORT` 5432, database `DATABASE_NAME` "transactions", percent-encoded login), `Remembered` (server + username only) |
-| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording |
-| `sync` | Sync action + auto-sync interval: `SYNCED` and `interval_set(n)` messages, `parse_minutes` (1–60), `minutes_or_default` (60), `interval` → `Duration` |
+| `signin` | Sign-in page: `SignInForm` (server, username, password, remember; `credentials()` → `Credentials { username, password }` = `POST /api/session` body; `server_url()` → `ServerUrl`; `to_remember()`), `ServerUrl` (normalised `http(s)://host[:port]`; no scheme → `http` for localhost/127.0.0.1/[::1], else `https`), `SignInError` (`MissingServer`, `InvalidServer`, `MissingUsername`, `MissingPassword`, `.field()`), `SignInFocus` tab order (web skips Server), `Remembered { server, username }` (reads the old `host` key too), `validate_new_password` → `PasswordError` (`TooShort` under `MIN_PASSWORD_LENGTH` = 8 chars, `Mismatch`). Debug never shows passwords |
+| `settings` | `UserSettings { start_page, sync_minutes, theme, colors }`: per-user settings stored on the server, shared by every app. Lenient serde: a missing, unknown or unreadable field falls back to its default; `sync_minutes` is clamped (`clamped()`). `StartPage` (`ALL`, `key`, `from_key`, `label`, serde as the key) and `Theme` (System/Light/Dark, lowercase) |
+| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording. Sign-in ones: `signed_in(username)`, `SIGNING_IN`, `SIGNED_OUT`, `NOT_SIGNED_IN`, `BAD_LOGIN`, `PASSWORD_CHANGED`, `SETTINGS_SAVED`, `server_unreachable(server)`, `schema_out_of_date()` |
+| `sync` | Sync action + auto-sync interval: `SYNCED` and `interval_set(n)` messages, `parse_minutes` (1–60), `minutes_or_default` (60), `clamp_minutes`, `interval` → `Duration` |
 | `dates` | `parse_date` / `format_date` for user-typed dates |
 | `colors` | User colour `Palette` (accent, good, neutral, bad) as `#rrggbb`; each UI maps it to its own types |
 | `import` | CSV import pipeline (the largest module, see below) |
 | `export` | Import page's Export transactions: `ExportForm` (From/Until text, blank = no limit) → `DateRange` → `Export { csv, count, file_name }` in the import's columns, oldest first; `ExportError` (`BadDate`, `Reversed`, `Empty`) |
 | `bulk` | Matching transactions by description (ignoring case and spaces; "PayPal" also needs the same amount, `MATCH_AMOUNT_TOO`), `BulkEdit`, `UpdateWithMatching`, regex description renames |
-| `api` | JSON request and response bodies shared by `txn-server` and `txn-web`. The module docs list every route |
+| `api` | JSON request and response bodies shared by `txn-server` and its clients (`SessionResponse { token, username }`, `PasswordChange { current, new }` (Debug hides both), `SESSION_COOKIE`, …). The module docs list every route |
+| `api::request` | Pure request builders, one per route: `ApiRequest { method, path, body }` (`ApiRequest::sign_in(&Credentials)`, `sign_out()`, `settings()`, `save_settings`, `change_password`, `snapshot()`, list reads `categories()`/`accounts()`/`bills()`/`transactions()`, …), `Method`, `ApiError` (`from_response`, `is_unauthorized`). Used by the web app and `txn-client`; tests in `api/request/tests.rs` |
 | `store` | `Store` (feature `db`) |
 | `testing` | `TestDb` (feature `testing`) |
 
@@ -64,33 +66,64 @@ on disk, web in browser storage). `ImportSession::to_csv` writes a "Save copy".
 
 ## Store (`src/store/`)
 
-- `mod.rs`: `Store` is a cheap-to-clone `PgPool` wrapper. `Store::sign_in(&Credentials)` /
-  `Store::connect_or_create(url)` create the database if missing, run migrations and sort
-  failures into `ConnectError` (`BadLogin`, `Unreachable`, `CreateDatabase`, `Store`), whose
-  messages are shown on the sign-in page. `Store::close` signs out.
-  There is one async method per operation (categories, accounts, bills, transactions,
-  `snapshot`, `import_transactions`, `create_transactions`, `bulk_edit`,
-  `update_transaction_with_matching`, `merge_accounts`, `rename_accounts`, `reset_all`).
-  Operations that change several rows run in a single DB transaction.
-- Drafts carry account and category **names**. The store resolves them ignoring case and
-  creates any that don't exist yet. A blank category becomes "Other".
+Only `txn-server`, `txn-admin` and tests use the store; the apps go through the server.
+
+- `mod.rs`: `Store` is a cheap-to-clone `PgPool` wrapper.
+  - `Store::connect(url)` connects **without** migrating. `migrate()` applies migrations
+    (admin and tests only). `check_migrations()` is `Ok` only when every embedded migration
+    is applied unchanged (reads `_sqlx_migrations`; a missing table means never migrated),
+    otherwise `StoreError::SchemaOutOfDate`. The server runs it at startup.
+  - Users: `create_user(name, password) -> User` (blank name → `Validation`, short
+    password → `Password`, taken ignoring case → `Duplicate`), `users()`, `user(id)`,
+    `set_password(name, pw)` (admin; also ends all their sessions), `delete_user(name)`
+    (cascades to everything), `authenticate(name, pw)` (`BadLogin`; an unknown user is still
+    checked against a dummy hash for even timing), `change_password(id, current, new)`
+    (`BadLogin` when `current` is wrong). Unknown names give `UserNotFound`.
+  - Sessions: `create_session(user) -> SessionToken` (32 random bytes as 64 hex digits; only
+    the SHA-256 is stored), `session_user(token) -> Option<User>` (valid while used within
+    `SESSION_IDLE_DAYS` = 30; bumps `last_used_at` at most once a minute),
+    `delete_session`, `delete_other_sessions(user, keep)`, `delete_expired_sessions`.
+  - `for_user(user_id) -> UserStore`.
+- `data.rs`: `UserStore` holds one user's data, with one async method per operation
+  (categories, accounts, bills, transactions, `snapshot`, `import_transactions`,
+  `create_transactions`, `bulk_edit`, `update_transaction_with_matching`, `merge_accounts`,
+  `rename_accounts`, `reset_all`, plus `settings()` / `save_settings` (upsert)). Every
+  query filters on `user_id`, so another user's id behaves like a missing one (`NotFound`,
+  or ignored by the bulk and tracking operations). Operations that change several rows run
+  in a single DB transaction. `reset_all` clears only that user's data and keeps their
+  built-ins.
+- Drafts carry account and category **names**. The store resolves them ignoring case within
+  the user and creates any that don't exist yet. A blank category becomes "Other".
+- `secrets.rs`: Argon2id password hashing (PHC strings, run on tokio's blocking pool) and
+  `SessionToken` (Debug hides it).
 - `rows.rs`: flat `sqlx::FromRow` rows and their conversion into model types.
-- `error.rs`: `StoreError` (`Validation`, `NotFound`, `Duplicate`, `ProtectedCategory`,
-  `Migration`, `Database`). The server maps these to HTTP statuses.
+- `error.rs`: `StoreError` (`Validation`, `Password`, `NotFound`, `UserNotFound`,
+  `Duplicate`, `ProtectedCategory`, `BadLogin`, `SchemaOutOfDate`, `Crypto`, `Migration`,
+  `Database`). The server maps these to HTTP statuses.
 - Queries use runtime `sqlx::query_as` (no compile-time `query!` macros, so no
   database is needed at build time). Migrations are embedded with `sqlx::migrate!`,
   so changing a migration needs a rebuild.
 
 ## Schema (`migrations/`)
 
-- `categories(id, name, is_protected)`: unique `lower(name)`. A trigger blocks updating
-  or deleting protected rows ("Other", "Start").
-- `accounts(id, name, tracked)`: unique `lower(name)`. Untracked accounts (payees,
-  opening balances) are left out of balance totals.
-- `bills(id, memo, amount_cents, category_id, from_account_id?, to_account_id?)`: unique
-  `lower(memo)`.
-- `transactions(id, date, memo, amount_cents > 0, category_id, from_account_id,
+A single baseline migration, `20261211000000_baseline.sql`. It mentions no roles or
+grants (the Docker init script grants the app role access through default privileges).
+
+- `users(id, username, password_hash, created_at)`: unique `lower(username)`. A trigger
+  gives every new user their own protected "Other" and "Start" categories.
+- `sessions(token_hash, user_id, created_at, last_used_at)` and
+  `user_settings(user_id, settings JSONB)`.
+- Every data table carries `user_id` (`ON DELETE CASCADE`), and names are unique per user.
+- `categories(id, user_id, name, is_protected)`: unique `(user_id, lower(name))`. A trigger
+  blocks updating or deleting protected rows, except the cascade from deleting their user.
+- `accounts(id, user_id, name, tracked)`: unique `(user_id, lower(name))`. Untracked
+  accounts (payees, opening balances) are left out of balance totals.
+- `bills(id, user_id, memo, amount_cents, category_id, from_account_id?, to_account_id?)`:
+  unique `(user_id, lower(memo))`.
+- `transactions(id, user_id, date, memo, amount_cents > 0, category_id, from_account_id,
   to_account_id)`, with a check that from ≠ to.
+- Composite foreign keys (`(user_id, category_id)` → `categories (user_id, id)` and the
+  same for accounts) stop a row from pointing at another user's rows.
 
 Amounts are always positive. Direction comes from From → To. A tracked account's balance
 is money in minus money out.
@@ -102,9 +135,16 @@ CLAUDE.md).
 
 - Unit tests sit next to the code in `#[cfg(test)] mod tests`, often with a nested module
   per function under test.
-- `tests/store.rs`: integration tests against a real Postgres through `TestDb::new().await`,
-  one fresh migrated database per test on the test server (`testing::TEST_DATABASE_URL`,
-  `postgres://postgres:postgres@localhost:5432/transactionsTest`).
-- `tests/connect.rs`: signing in (`connect_or_create`) — creating a missing database
-  (`testing::MissingDb`), wrong password, unreachable host.
+- Integration tests run against a real Postgres through `TestDb::new().await`, one fresh
+  migrated database per test on the test server (`testing::TEST_DATABASE_URL`,
+  `postgres://postgres:postgres@localhost:5432/transactionsTest`). `TestDb::user(name)`
+  creates a user (password `testing::TEST_PASSWORD`) and returns `(User, UserStore)`;
+  `TestDb::unmigrated()` skips migrations.
+  - `tests/store.rs`: every `UserStore` data operation (as user "alice").
+  - `tests/isolation.rs`: users never see or change each other's rows; per-user names,
+    built-ins and `reset_all`; settings round trip.
+  - `tests/users.rs`: users, `authenticate`, passwords, sessions (expiry by moving
+    `last_used_at` back with SQL), deleting a user with data, `check_migrations`.
+- Argon2 and blake2 build with `opt-level = 3` in the dev profile (root `Cargo.toml`) so
+  tests that create users stay fast.
 - Test helpers are allowed to use `unwrap`/`expect`/`panic` (`clippy.toml`).

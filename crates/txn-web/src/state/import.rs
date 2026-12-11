@@ -4,7 +4,8 @@
 //! map file columns to fields, with a preview; load the rows; fix or remove
 //! rows that could not be read; answer for missing accounts; import. The
 //! whole import is kept in browser storage as an [`ImportDraft`] under
-//! [`IMPORT_DRAFT_STORAGE_KEY`] so it survives closing the page.
+//! the user's own key ([`draft_storage_key`]) so it survives closing the
+//! page, and each user who signs in on this browser has their own.
 
 use txn_core::Snapshot;
 use txn_core::bulk::{DescriptionRename, rows_renamed};
@@ -17,9 +18,12 @@ use txn_core::messages::plural;
 use super::api::ApiRequest;
 use super::error::UiError;
 
-/// Browser storage key holding the unfinished import as
-/// [`ImportDraft::to_json`].
-pub const IMPORT_DRAFT_STORAGE_KEY: &str = "txn-web.import-draft";
+/// Browser storage key holding `username`'s unfinished import as
+/// [`ImportDraft::to_json`]. Usernames are unique ignoring case, so the key
+/// uses the lowercased name.
+pub fn draft_storage_key(username: &str) -> String {
+    format!("txn-web.import-draft.{}", username.to_lowercase())
+}
 
 /// Confirmation before changing the options or mapping of loaded rows.
 pub const RELOAD_PROMPT: &str = "This reloads the rows from the file: row fixes, edits and \

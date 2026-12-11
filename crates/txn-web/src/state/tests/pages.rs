@@ -29,11 +29,6 @@ mod start_page {
     use super::*;
 
     #[test]
-    fn storage_key_is_namespaced() {
-        assert_eq!(START_PAGE_STORAGE_KEY, "txn-web.start-page");
-    }
-
-    #[test]
     fn keys_are_lower_case_labels() {
         let keys: Vec<&str> = Page::ALL.iter().map(|page| page.key()).collect();
         assert_eq!(
@@ -95,5 +90,30 @@ mod start_page {
     #[test]
     fn from_key_is_exact() {
         assert_eq!(Page::from_key(Some("Bills")), Page::Summary);
+    }
+}
+
+mod user_setting {
+    use txn_core::settings::StartPage;
+
+    use super::*;
+
+    #[test]
+    fn each_start_page_opens_the_page_with_the_same_key() {
+        let keys: Vec<&str> = StartPage::ALL
+            .iter()
+            .map(|&start| Page::from(start).key())
+            .collect();
+        let expected: Vec<&str> = StartPage::ALL.iter().map(|start| start.key()).collect();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn each_page_round_trips_through_the_start_page() {
+        let back: Vec<Page> = Page::ALL
+            .iter()
+            .map(|&page| Page::from(StartPage::from(page)))
+            .collect();
+        assert_eq!(back, Page::ALL);
     }
 }

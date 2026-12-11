@@ -1,0 +1,23 @@
+[package]
+name = "txn-client"
+description = "Async HTTP client for the txn-server API, used by the terminal and desktop apps."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+txn-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+txn-core = { workspace = true, features = ["testing"] }
+txn-server = { path = "../txn-server" }
+tokio = { workspace = true, features = ["net"] }
+axum = "0.8"
+chrono.workspace = true
+
+[lints]
+workspace = true

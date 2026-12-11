@@ -1,11 +1,14 @@
 //! JSON request/response bodies shared by the API server and the web client.
 //!
-//! Routes (all under `/api`):
+//! Routes (all under `/api`); [`request`] builds a request for each one:
 //!
 //! | Method & path | Body | Response |
 //! |---|---|---|
-//! | `POST /session` | [`Credentials`](crate::signin::Credentials) | 204, sets the [`SESSION_COOKIE`] |
-//! | `DELETE /session` | | 204, closes the connection and clears the cookie |
+//! | `POST /session` | [`Credentials`](crate::signin::Credentials) | [`SessionResponse`], also sets the [`SESSION_COOKIE`] |
+//! | `DELETE /session` | | 204, deletes the session and clears the cookie |
+//! | `GET /settings` | | [`UserSettings`](crate::settings::UserSettings) |
+//! | `PUT /settings` | [`UserSettings`](crate::settings::UserSettings) | 204 |
+//! | `PUT /password` | [`PasswordChange`] | 204; other sessions of the user are signed out |
 //! | `GET /snapshot` | | [`Snapshot`](crate::Snapshot) |
 //! | `GET/POST /categories`, `PUT /categories/{id}` | [`NameRequest`] | `Category` |
 //! | `DELETE /categories/{id}` | | [`DeleteCategoryResponse`] |
@@ -21,21 +24,64 @@
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
 //! | `DELETE /data` | | [`DataReset`] |
 //!
-//! Every route except `POST /session` needs a signed-in session (the
-//! [`SESSION_COOKIE`]); without one it answers 401 with
-//! [`NOT_SIGNED_IN`](crate::messages::NOT_SIGNED_IN), and the web app goes back
-//! to the sign-in page. A failed sign-in answers 401 (wrong login), 502
-//! (server unreachable or database not creatable) or 500, with the
-//! [`ConnectError`](crate::store::ConnectError) message.
+//! Every route except `POST /session` needs a session: the token from
+//! [`SessionResponse`] sent as `Authorization: Bearer <token>` (terminal and
+//! desktop) or the [`SESSION_COOKIE`] (web). A missing, unknown or expired
+//! session answers 401 with [`NOT_SIGNED_IN`](crate::messages::NOT_SIGNED_IN)
+//! and the app goes back to the sign-in page. A wrong username or password
+//! (signing in, or the current password in `PUT /password`) answers 401 with
+//! [`BAD_LOGIN`](crate::messages::BAD_LOGIN). Every user sees only their own
+//! data.
 //!
 //! Errors use [`ErrorResponse`].
+
+pub mod request;
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::model::AccountId;
 
-/// Name of the `HttpOnly` cookie that carries the web session id.
+/// Name of the `HttpOnly` cookie that carries the web session token.
 pub const SESSION_COOKIE: &str = "txn_session";
+
+/// Response to signing in (`POST /session`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionResponse {
+    /// Session token for `Authorization: Bearer <token>`.
+    pub token: String,
+    /// The signed-in user's name as stored.
+    pub username: String,
+}
+
+impl fmt::Debug for SessionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionResponse")
+            .field("token", &"***")
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
+/// Body of `PUT /password`: the current password and the new one. `Debug`
+/// hides both.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordChange {
+    /// The password the user signs in with now.
+    pub current: String,
+    /// The new password.
+    pub new: String,
+}
+
+impl fmt::Debug for PasswordChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordChange")
+            .field("current", &"***")
+            .field("new", &"***")
+            .finish()
+    }
+}
 
 /// Body for creating or renaming a category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +170,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"tracked":false}"#);
+    }
+
+    #[test]
+    fn debug_hides_passwords_and_tokens() {
+        let text = format!(
+            "{:?} {:?}",
+            PasswordChange {
+                current: "hunter2".into(),
+                new: "swordfish".into()
+            },
+            SessionResponse {
+                token: "abc123".into(),
+                username: "alice".into()
+            }
+        );
+        assert!(
+            !["hunter2", "swordfish", "abc123"]
+                .iter()
+                .any(|secret| text.contains(secret)),
+            "{text}"
+        );
     }
 
     #[test]

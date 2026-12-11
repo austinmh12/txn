@@ -11,11 +11,12 @@ name = "txn-tui"
 path = "src/main.rs"
 
 [dependencies]
-txn-core = { workspace = true, features = ["db"] }
+txn-core.workspace = true
+txn-client.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 ratatui = "0.30"
 crossterm = "0.29"
 dirs = "6"

@@ -6,17 +6,13 @@
 //! filters, months, open edits) apart from the snapshot, so a reload only
 //! refreshes the data they show.
 //!
-//! The interval is stored in the browser under [`SYNC_MINUTES_STORAGE_KEY`]
-//! and read back with [`minutes_or_default`].
+//! The interval is the user's `sync_minutes` setting, kept on the server.
 
 use std::fmt::Display;
 
-use txn_core::sync::{MinutesError, SYNCED, minutes_or_default, parse_minutes};
+use txn_core::sync::{MinutesError, SYNCED, parse_minutes};
 
 use super::status::Status;
-
-/// Browser storage key holding the minutes between automatic syncs.
-pub const SYNC_MINUTES_STORAGE_KEY: &str = "txn-web.sync-minutes";
 
 /// Why the data is being reloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,9 +108,8 @@ pub struct SyncSetting {
 }
 
 impl SyncSetting {
-    /// The setting from a stored value; missing or invalid gives the default.
-    pub fn loaded(saved: Option<&str>) -> Self {
-        let minutes = minutes_or_default(saved);
+    /// The setting showing `minutes` (the user's saved interval).
+    pub fn new(minutes: u32) -> Self {
         Self {
             text: minutes.to_string(),
             minutes,

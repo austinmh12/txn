@@ -168,15 +168,21 @@ fn hints(app: &App) -> &'static str {
         Page::Transactions => {
             "↑↓ row · ←→ column · s sort · / filter (regex) · e edit · R rename by pattern · d delete · q quit"
         }
+        Page::Settings if app.settings.password.is_some() => {
+            "Type passwords · Tab/Shift-Tab or ↑↓ box · Enter change password · Esc cancel"
+        }
         Page::Settings if app.settings.confirm.is_some() => {
             "Type DELETE · Enter delete everything · Esc cancel"
         }
         Page::Settings => match app.settings.selected {
             SettingsItem::StartPage => {
-                "↑↓ select · ←→ change startup tab · d delete all data · s sign out · q quit"
+                "↑↓ select · ←→ change startup tab · p change password · d delete all data · s sign out · q quit"
             }
             SettingsItem::SyncMinutes => {
                 "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
+            }
+            SettingsItem::ChangePassword => {
+                "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
             }
             SettingsItem::DeleteAll => "↑↓ select · Enter/d delete all data · s sign out · q quit",
             SettingsItem::SignOut => "↑↓ select · Enter/s sign out · d delete all data · q quit",
@@ -1478,11 +1484,76 @@ soon,PAYROLL,1500
             app
         }
 
-        /// Settings page with "Delete all data" selected.
-        fn on_delete_all() -> App {
+        /// Settings page with "Change password" selected.
+        fn on_change_password() -> App {
             let mut app = on_sync();
             app.handle_key(key(KeyCode::Down));
             app
+        }
+
+        /// Settings page with "Delete all data" selected.
+        fn on_delete_all() -> App {
+            let mut app = on_change_password();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// Settings page with the Change password dialog open and `current`
+        /// typed in its first box.
+        fn password_typed(current: &str) -> App {
+            let mut app = on_page();
+            app.handle_key(ch('p'));
+            for c in current.chars() {
+                app.handle_key(ch(c));
+            }
+            app
+        }
+
+        #[test]
+        fn change_password_is_listed() {
+            assert!(screen(&draw(&on_page())).contains("Change password"));
+        }
+
+        #[test]
+        fn change_password_is_marked_when_selected() {
+            assert!(row_with(&on_change_password(), "Change password").contains('▸'));
+        }
+
+        #[test]
+        fn footer_explains_enter_on_change_password() {
+            assert!(screen(&draw(&on_change_password())).contains("Enter/p change password"));
+        }
+
+        #[test]
+        fn password_dialog_shows_every_box() {
+            let text = screen(&draw(&password_typed("")));
+            assert!(
+                ["Current", "New", "Confirm"]
+                    .iter()
+                    .all(|label| text.contains(label)),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn password_dialog_masks_what_is_typed() {
+            let text = screen(&draw(&password_typed("hunter22")));
+            assert!(
+                text.contains("••••••••") && !text.contains("hunter22"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn password_dialog_names_the_minimum_length() {
+            assert!(screen(&draw(&password_typed(""))).contains("at least 8 characters"));
+        }
+
+        #[test]
+        fn footer_explains_the_password_dialog() {
+            assert!(
+                screen(&draw(&password_typed(""))).contains("Enter change password · Esc cancel")
+            );
         }
 
         #[test]
@@ -1538,7 +1609,7 @@ soon,PAYROLL,1500
         #[test]
         fn startup_tab_shows_the_saved_page() {
             let mut app = on_page();
-            app.preferences.start_page = Page::Transactions;
+            app.preferences.start_page = Page::Transactions.into();
             assert!(screen(&draw(&app)).contains("Startup tab: Transactions"));
         }
 
@@ -1566,7 +1637,7 @@ soon,PAYROLL,1500
         fn footer_explains_the_startup_tab_keys() {
             assert!(
                 screen(&draw(&on_page()))
-                    .contains("↑↓ select · ←→ change startup tab · d delete all data")
+                    .contains("↑↓ select · ←→ change startup tab · p change password")
             );
         }
 
@@ -1596,12 +1667,11 @@ soon,PAYROLL,1500
 
         #[test]
         fn sign_out_names_the_signed_in_server_and_user() {
-            let app = on_page().with_session(&txn_core::Credentials {
-                host: "db.local".into(),
-                username: "me".into(),
-                password: "pw".into(),
-            });
-            assert!(screen(&draw(&app)).contains("Signed in to transactions on db.local as me"));
+            let app = on_page().with_session(
+                &txn_core::ServerUrl::parse("budget.example.com").unwrap(),
+                "me",
+            );
+            assert!(screen(&draw(&app)).contains("Signed in as me on https://budget.example.com"));
         }
 
         #[test]

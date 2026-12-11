@@ -2,8 +2,10 @@
 
 Desktop interface built on gpui through **`gpui-kit` 0.11** (re-exports gpui and
 gpui-component widgets: `Select`, `DataTable`, date picker, inputs, dialogs, theme). It
-talks to Postgres directly through `txn_core::Store` (feature `db`). There is no `.env` or
-`DATABASE_URL`: the window opens on a sign-in page and connects with `Store::sign_in`.
+is an HTTP client of `txn-server` through `txn_client::Client` (it depends on `txn-core`
+without `db`, so no sqlx). There is no `.env` or `DATABASE_URL`: the window opens on a
+sign-in page (Server URL, Username, Password, Remember me) and signs in with
+`Client::sign_in`.
 
 It isn't a default workspace member, so run `cargo test -p txn-desktop` and
 `cargo clippy -p txn-desktop --all-targets -- -D warnings` explicitly. The build is slow.
@@ -14,49 +16,65 @@ It isn't a default workspace member, so run `cargo test -p txn-desktop` and
 main.rs: tokio runtime (2 workers), settings load
          gpui application → window → Shell (ui/shell.rs)
 
-Shell: SignInView ──SignInRequested──► Store::sign_in on tokio ──JoinHandle──► gpui task
-       ok → save remembered host/username → Backend + TxnApp (start page, status "Signed in…")
-       TxnApp ──SignedOut(Settings)──► Shell → SignInView again ("Signed out")
+Shell: SignInView ──SignInRequested{server, credentials, remember}──►
+       Client::sign_in + client.settings() on tokio ──JoinHandle──► gpui task
+       ok → save remembered server/username + cached theme/colours (settings.toml)
+          → Backend + TxnApp(UserSettings, per-user draft path), status signed_in(username)
+       err → SignInView::failed(message, failure_focus(&error))
+       TxnApp ──SignedOut(Status)──► Shell → SignInView again (SIGNED_OUT or NOT_SIGNED_IN)
+       TxnApp ──SettingsSaved(UserSettings)──► Shell (refreshes the cached theme/colours)
 
 page view ──emit PageEvent::Run(Command)──► TxnApp
-TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──► gpui task
+TxnApp ──backend: cmd.execute(&client)──► tokio  ──JoinHandle──► gpui task
        ◄── Outcome ── outcome.message() (txn_core::messages), reload Snapshot, push to pages
+SettingsPage ──SettingsChanged{settings, notice}──► TxnApp ──SaveQueue──► save_settings
+SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_password ──► password_change_finished
 ```
 
 - `ui/shell.rs`: `Shell` is the window's content. It owns the tokio `Handle` and the
-  `Settings`, shows `SignInView` until sign-in succeeds, then swaps in a fresh `TxnApp`.
+  local `Settings`, shows `SignInView` until sign-in succeeds, then swaps in a fresh `TxnApp`.
   Sign out (Settings page → `SignOutRequested` → `TxnApp` stops the auto-sync timer,
-  calls `Backend::close` and emits `SignedOut` with the current settings) drops the
-  `TxnApp`, which ends all its tasks.
-- `backend.rs`: `Backend` bridges gpui's executor and tokio. DB futures are spawned on
+  calls `Backend::sign_out` and emits `SignedOut`) drops the `TxnApp`, which ends all its tasks.
+- **Lost session:** any `ClientError::Unauthorized` from a command, reload, settings save
+  or password change makes `TxnApp` emit `SignedOut(Status::Error(NOT_SIGNED_IN))` (once;
+  `ui/app.rs` `flatten` maps it to `Failure::SessionEnded`). `BadLogin` (wrong current
+  password) is only a status-bar error.
+- **Settings** are the user's `txn_core::UserSettings`, loaded from the server right after
+  sign-in (start page ↔ `Page` via `From`, sync minutes, theme, colours). Each Settings page
+  change applies at once and emits `SettingsChanged`; `TxnApp` saves the whole struct with
+  `save_settings`, one save at a time (`SaveQueue`, newest waiting change wins), and shows
+  the notice or "Settings not saved: …". Before sign-in no user is known, so the sign-in
+  page uses the theme/colours cached in `settings.toml` (System by default).
+- `backend.rs`: `Backend` bridges gpui's executor and tokio. Client futures are spawned on
   tokio, and the `JoinHandle` is awaited from a gpui task. Never `block_on` inside gpui.
 - Pages hold plain state structs (from `txn-core` or this crate) and ask the root to change
   data **only** by emitting `ui::PageEvent` (`Run(Command)`, `Error`, `Notice`). The root
   runs the command, sets the status bar and reloads.
 - Logic that needs no window lives outside `ui/` so it can be unit tested without gpui:
   `grid.rs`, `import_flow.rs`, `export_flow.rs`, `command.rs`, `settings.rs`,
-  `import_draft.rs`, `dates.rs`.
+  `import_draft.rs`, `save_queue.rs`, `dates.rs`.
 
 ## Files (`src/`)
 
 | File | Purpose |
 |---|---|
 | `main.rs` | tokio runtime, settings load, opens the 1440×900 window on `Shell` |
-| `backend.rs` | `Backend` (tokio handle + `Store`): `load`, `run`, `close` |
-| `command.rs` | `Command` (DB mutations) with `Command::execute(store)`; `Outcome` with `message()` for the status bar |
+| `backend.rs` | `Backend` (tokio handle + `Client`): `load`, `run`, `save_settings`, `change_password`, `sign_out` |
+| `command.rs` | `Command` (data changes) with `Command::execute(&Client)`; `Outcome` with `message()` for the status bar |
+| `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next |
 | `grid.rs` | Window-independent table models (`Grid`) for the Accounts and Transactions pages |
 | `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`) |
 | `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
-| `import_draft.rs` | `DraftStore`: `<config dir>/txn-desktop/import-draft.json`, `.bad` on corruption |
-| `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/` (theme, start page, sync minutes, colours, `remember_host`/`remember_username`; never the password). Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
+| `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
+| `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/`: `remember_server`/`remember_username` (old `remember_host` still read; never the password) plus a cache of the last user's `theme` and `color.*` for the sign-in page; old `start_page`/`sync_minutes` keys are ignored. Also `THEMES`, `theme_label`, `theme_mode` for `txn_core::Theme`. Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
 | `dates.rs` | chrono ↔ jiff conversion (the gpui-component date picker uses `jiff`) |
 | `sync_state.rs` | `SyncState`: one manual/auto Sync at a time, `Ticket`s so a stale reload never replaces newer data, which `Reason` (Startup/Command/Manual/Auto) reports what |
 | `fixtures.rs` | Test builders |
-| `ui/shell.rs` | `Shell`: sign-in page or `TxnApp`; runs `Store::sign_in`, saves remembered values, handles sign out |
-| `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm`; emits `SignInRequested`; `failed(message)` re-enables it |
-| `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages), status bar, runs commands, reloads |
+| `ui/shell.rs` | `Shell`: sign-in page or `TxnApp`; runs `Client::sign_in` + `settings()`, saves remembered values and the appearance cache, handles sign out / lost session |
+| `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
+| `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-bill-7`) |
-| `ui/*_page.rs` | One view per page: summary, details, entry, lookahead (Days applies on Enter/blur; grid from `grid::lookahead_grid`), transactions, bills, categories, accounts, import (largest; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (also Sign out) |
+| `ui/*_page.rs` | One view per page: summary, details, entry, lookahead (Days applies on Enter/blur; grid from `grid::lookahead_grid`), transactions, bills, categories, accounts, import (largest; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, Delete all data) |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs |
 | `ui/table.rs` | `DataTable` delegate that draws a `Grid` (sheet styling, sortable headers, Edit/Delete) |
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark |
@@ -86,5 +104,9 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
   `ui/transaction_form.rs` for the pattern.
 - Save dialogs are tested with `cx.did_prompt_for_new_path()` and
   `cx.simulate_new_path_selection(..)` (see `import_page` tests `export_transactions`).
-- File-based tests use `tempfile`. There are no database tests in this crate, so the
-  successful sign-in path (`Shell::signed_in`) is only exercised by running the app.
+- File-based tests use `tempfile`. There are no server tests in this crate (a `Client`
+  only exists after a real sign-in), so `Shell::signed_in` and `TxnApp`'s server calls are
+  only exercised by running the app against `txn-server`; their pure parts (`flatten`,
+  `SaveQueue`, `failure_focus`, `Page` ↔ `StartPage`, draft paths) are unit tested.
+- Settings page panels: text goes in a `flex_1().min_w_0()` div so it wraps, and buttons get
+  `flex_shrink_0()` so they stay inside the panel.

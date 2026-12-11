@@ -4,9 +4,9 @@
 //! under `/api`. Errors are [`txn_core::api::ErrorResponse`] with a status
 //! chosen by [`ApiError::status`].
 //!
-//! The server starts with no database. Each browser signs in with
-//! `POST /api/session` and gets its own [`Store`](txn_core::Store), kept in
-//! memory by [`AppState`] (see [`session`]).
+//! Users sign in with `POST /api/session` and send the session token back as
+//! `Authorization: Bearer <token>` or the session cookie (see [`session`]).
+//! Every data route works on the signed-in user's own data only.
 
 pub mod error;
 mod routes;
@@ -21,13 +21,25 @@ use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 pub use error::ApiError;
-pub use session::{AppState, Connector};
+pub use session::{AppState, Session};
+use txn_core::Store;
 
-/// Builds the API router, with every route nested under `/api`. Sign-ins go
-/// through `connector` ([`Connector::sign_in`] in production).
-pub fn router(connector: Connector) -> Router {
+/// Builds the API router over `store`, with every route nested under `/api`
+/// and session cookies not marked `Secure`.
+pub fn router(store: Store) -> Router {
+    router_with(AppState::new(store))
+}
+
+/// Builds the API router from `state` (e.g. with
+/// [`AppState::with_secure_cookies`]), with every route nested under `/api`.
+pub fn router_with(state: AppState) -> Router {
     let api = Router::new()
         .route("/session", post(routes::sign_in).delete(routes::sign_out))
+        .route(
+            "/settings",
+            get(routes::settings).put(routes::save_settings),
+        )
+        .route("/password", put(routes::change_password))
         .route("/snapshot", get(routes::snapshot))
         .route("/data", delete(routes::reset_all))
         .route(
@@ -67,7 +79,7 @@ pub fn router(connector: Connector) -> Router {
         )
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
-        .with_state(AppState::new(connector));
+        .with_state(state);
     Router::new().nest("/api", api)
 }
 
@@ -95,6 +107,16 @@ pub fn with_cors(router: Router, origins: Vec<HeaderValue>) -> Router {
     )
 }
 
+/// Reads a yes/no environment setting such as `TXN_SECURE_COOKIES`: `true`,
+/// `1`, `yes` or `on` (any case) are yes, anything else no.
+#[must_use]
+pub fn parse_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    )
+}
+
 /// Parses a comma-separated origin list such as
 /// `"http://127.0.0.1:8080, http://localhost:8080"`, skipping blank and
 /// invalid entries.
@@ -115,14 +137,18 @@ mod tests {
         use super::*;
         use axum::body::Body;
         use axum::http::{Method, Request, header};
+        use sqlx::postgres::PgPoolOptions;
         use tower::ServiceExt;
-        use txn_core::ConnectError;
 
         #[tokio::test]
         async fn allows_credentials_so_the_session_cookie_is_sent() {
             let origin = HeaderValue::from_static("http://localhost:8080");
             let app = with_cors(
-                router(Connector::new(|_| async { Err(ConnectError::BadLogin) })),
+                router(Store::new(
+                    PgPoolOptions::new()
+                        .connect_lazy("postgres://localhost/unused")
+                        .unwrap(),
+                )),
                 vec![origin.clone()],
             );
             let request = Request::builder()
@@ -137,6 +163,25 @@ mod tests {
                 response.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
                 "true"
             );
+        }
+    }
+
+    mod parse_flag {
+        use super::*;
+
+        #[test]
+        fn accepts_true_in_any_case() {
+            assert!(parse_flag(" TRUE "));
+        }
+
+        #[test]
+        fn accepts_one() {
+            assert!(parse_flag("1"));
+        }
+
+        #[test]
+        fn rejects_anything_else() {
+            assert!(!parse_flag("false") && !parse_flag("") && !parse_flag("nope"));
         }
     }
 

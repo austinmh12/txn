@@ -18,14 +18,16 @@
 //! - [`details`]: income and debit per category by month, year and all time (Details page).
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
-//! - [`signin`]: the sign-in form and the connection string it builds.
+//! - [`signin`]: the sign-in form, server address and password rules.
+//! - [`settings`]: per-user settings stored on the server.
 //! - [`sync`]: the Sync action's message and the auto-sync interval setting.
 //! - [`dates`]: date parsing and display.
 //! - [`import`]: reading CSV exports and filling in their missing accounts.
 //! - [`export`]: writing transactions in a date range to CSV.
 //! - [`bulk`]: matching transactions by description, copying one edit to all
 //!   of them, and regex description renames.
-//! - [`api`]: JSON bodies shared by the API server and web client.
+//! - [`api`]: JSON bodies and request builders shared by the API server and
+//!   its clients.
 //! - `store` (feature `db`): Postgres persistence via sqlx.
 //! - `testing` (feature `testing`): throwaway test databases on the local
 //!   `transactionsTest` server.
@@ -50,6 +52,7 @@ pub mod messages;
 pub mod model;
 pub mod money;
 pub mod schedule;
+pub mod settings;
 pub mod signin;
 pub mod snapshot;
 #[cfg(feature = "db")]
@@ -68,14 +71,18 @@ pub use forms::{
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY,
-    START_CATEGORY, Transaction, TransactionDraft, TransactionId, ValidationError, names_match,
-    require_name,
+    START_CATEGORY, Transaction, TransactionDraft, TransactionId, User, UserId, ValidationError,
+    names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
-pub use signin::{Credentials, Remembered, SignInError, SignInField, SignInFocus, SignInForm};
+pub use settings::{StartPage, Theme, UserSettings};
+pub use signin::{
+    Credentials, PasswordError, Remembered, ServerUrl, SignInError, SignInField, SignInFocus,
+    SignInForm, validate_new_password,
+};
 pub use snapshot::{CategoryUsage, Snapshot, total};
 #[cfg(feature = "db")]
-pub use store::{ConnectError, Store, StoreError};
+pub use store::{SESSION_IDLE_DAYS, SessionToken, Store, StoreError, UserStore};
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{
     BillColumn, BillView, SortColumn, SortDirection, TextSearch, TransactionFilter, TransactionView,

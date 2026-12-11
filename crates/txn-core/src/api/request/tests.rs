@@ -1,9 +1,13 @@
-use serde_json::json;
-use txn_core::api::AccountUpdate;
-use txn_core::{AccountId, BillDraft, BillId, CategoryId, Money, TransactionDraft, TransactionId};
+use serde_json::{Value, json};
 
 use super::*;
-use crate::state::tests::fixtures::{body_json, date};
+use crate::model::fixtures::date;
+use crate::money::Money;
+
+/// The JSON of a request body, or `Value::Null` for none.
+fn body_json(body: Option<&str>) -> Value {
+    body.map_or(Value::Null, |text| serde_json::from_str(text).unwrap())
+}
 
 fn txn_draft() -> TransactionDraft {
     TransactionDraft {
@@ -38,6 +42,35 @@ mod reads {
         assert_eq!(
             route(&ApiRequest::snapshot()),
             (Method::Get, "/api/snapshot")
+        );
+    }
+
+    #[test]
+    fn categories_gets_categories() {
+        assert_eq!(
+            route(&ApiRequest::categories()),
+            (Method::Get, "/api/categories")
+        );
+    }
+
+    #[test]
+    fn accounts_gets_accounts() {
+        assert_eq!(
+            route(&ApiRequest::accounts()),
+            (Method::Get, "/api/accounts")
+        );
+    }
+
+    #[test]
+    fn bills_gets_bills() {
+        assert_eq!(route(&ApiRequest::bills()), (Method::Get, "/api/bills"));
+    }
+
+    #[test]
+    fn transactions_gets_transactions() {
+        assert_eq!(
+            route(&ApiRequest::transactions()),
+            (Method::Get, "/api/transactions")
         );
     }
 
@@ -235,10 +268,6 @@ mod from_response {
 }
 
 mod new_routes {
-    use txn_core::accounts::TrackAll;
-    use txn_core::bulk::BulkEdit;
-    use txn_core::{AccountId, TransactionId};
-
     use super::*;
 
     #[test]
@@ -305,13 +334,11 @@ mod new_routes {
 
 mod session {
     use super::*;
-    use txn_core::Credentials;
 
     fn credentials() -> Credentials {
         Credentials {
-            host: "localhost".into(),
-            username: "postgres".into(),
-            password: "secret".into(),
+            username: "alice".into(),
+            password: "secret123".into(),
         }
     }
 
@@ -326,7 +353,7 @@ mod session {
         let request = ApiRequest::sign_in(&credentials()).unwrap();
         assert_eq!(
             body_json(request.body.as_deref()),
-            json!({ "host": "localhost", "username": "postgres", "password": "secret" })
+            json!({ "username": "alice", "password": "secret123" })
         );
     }
 
@@ -335,6 +362,58 @@ mod session {
         assert_eq!(
             route(&ApiRequest::sign_out()),
             (Method::Delete, "/api/session")
+        );
+    }
+}
+
+mod settings {
+    use super::*;
+    use crate::settings::{StartPage, Theme};
+
+    #[test]
+    fn settings_gets_settings() {
+        assert_eq!(
+            route(&ApiRequest::settings()),
+            (Method::Get, "/api/settings")
+        );
+    }
+
+    #[test]
+    fn save_settings_puts_the_settings() {
+        let request = ApiRequest::save_settings(&UserSettings {
+            start_page: StartPage::Bills,
+            sync_minutes: 5,
+            theme: Theme::Dark,
+            ..UserSettings::default()
+        })
+        .unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/settings"),
+                json!({
+                    "start_page": "bills",
+                    "sync_minutes": 5,
+                    "theme": "dark",
+                    "colors": {},
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn change_password_puts_current_and_new() {
+        let request = ApiRequest::change_password(&PasswordChange {
+            current: "old-password".into(),
+            new: "new-password".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/password"),
+                json!({ "current": "old-password", "new": "new-password" })
+            )
         );
     }
 }

@@ -1,5 +1,5 @@
 //! The window's root view: tab navigation, the ten pages and the status bar.
-//! It runs the pages' commands against the database and reloads afterwards.
+//! It runs the pages' commands on the server and reloads afterwards.
 //!
 //! It also syncs: the Sync button at the right of the tab bar reloads
 //! everything straight away, and a timer reloads every few minutes (the
@@ -7,8 +7,13 @@
 //! Pages keep their in-progress state across a reload; only their data is
 //! replaced. The bookkeeping lives in [`crate::sync_state`].
 //!
-//! Settings → Sign out stops the timer, closes the connection and emits
-//! [`SignedOut`] so the window goes back to the sign-in page.
+//! Settings → Sign out stops the timer, ends the session and emits
+//! [`SignedOut`] so the window goes back to the sign-in page. Any call the
+//! server answers with "not signed in" ([`ClientError::Unauthorized`]) does
+//! the same, showing [`NOT_SIGNED_IN`].
+//!
+//! Settings page changes are saved on the server one at a time
+//! ([`SaveQueue`]); each saved change is announced with [`SettingsSaved`].
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -20,12 +25,15 @@ use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _,
     Render, Styled as _, Subscription, Task, Window, div,
 };
-use txn_core::{Snapshot, StoreError};
+use txn_client::ClientError;
+use txn_core::api::PasswordChange;
+use txn_core::messages::{NOT_SIGNED_IN, PASSWORD_CHANGED, SIGNED_OUT};
+use txn_core::{Snapshot, StartPage, UserSettings};
 
 use crate::backend::Backend;
 use crate::command::Command;
 use crate::import_draft::DraftStore;
-use crate::settings::Settings;
+use crate::save_queue::SaveQueue;
 use crate::sync_state::{Reason, Report, SyncState, Ticket};
 use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
@@ -36,7 +44,9 @@ use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
-use crate::ui::settings_page::{SettingsPage, SignOutRequested, SyncIntervalChanged};
+use crate::ui::settings_page::{
+    ChangePasswordRequested, SettingsChanged, SettingsPage, SignOutRequested, SyncIntervalChanged,
+};
 use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
 use crate::ui::transactions_page::TransactionsPage;
@@ -97,30 +107,39 @@ impl Page {
             Self::Settings => "Settings",
         }
     }
+}
 
-    /// Stable lower-case key for the settings file (`start_page = "entry"`).
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Summary => "summary",
-            Self::Details => "details",
-            Self::Entry => "entry",
-            Self::Lookahead => "lookahead",
-            Self::Bills => "bills",
-            Self::Categories => "categories",
-            Self::Accounts => "accounts",
-            Self::Transactions => "transactions",
-            Self::Import => "import",
-            Self::Settings => "settings",
+impl From<StartPage> for Page {
+    fn from(page: StartPage) -> Self {
+        match page {
+            StartPage::Summary => Self::Summary,
+            StartPage::Details => Self::Details,
+            StartPage::Entry => Self::Entry,
+            StartPage::Lookahead => Self::Lookahead,
+            StartPage::Bills => Self::Bills,
+            StartPage::Categories => Self::Categories,
+            StartPage::Accounts => Self::Accounts,
+            StartPage::Transactions => Self::Transactions,
+            StartPage::Import => Self::Import,
+            StartPage::Settings => Self::Settings,
         }
     }
+}
 
-    /// The page stored under `key` (ignoring case and surrounding spaces);
-    /// `None` if unknown.
-    pub fn from_key(key: &str) -> Option<Self> {
-        let key = key.trim();
-        Self::ALL
-            .into_iter()
-            .find(|page| page.key().eq_ignore_ascii_case(key))
+impl From<Page> for StartPage {
+    fn from(page: Page) -> Self {
+        match page {
+            Page::Summary => Self::Summary,
+            Page::Details => Self::Details,
+            Page::Entry => Self::Entry,
+            Page::Lookahead => Self::Lookahead,
+            Page::Bills => Self::Bills,
+            Page::Categories => Self::Categories,
+            Page::Accounts => Self::Accounts,
+            Page::Transactions => Self::Transactions,
+            Page::Import => Self::Import,
+            Page::Settings => Self::Settings,
+        }
     }
 }
 
@@ -141,10 +160,25 @@ pub enum Status {
     Error(String),
 }
 
-/// The user signed out; the connection is closing. Carries the settings as
-/// last chosen so the sign-in page keeps the theme and remembered values.
+/// The session is over: the user signed out ([`SIGNED_OUT`]) or the server
+/// no longer knows the session ([`NOT_SIGNED_IN`]). Carries the message for
+/// the sign-in page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedOut(pub Settings);
+pub struct SignedOut(pub Status);
+
+/// The user's settings were saved on the server (the window keeps a copy of
+/// the theme and colours for the sign-in page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSaved(pub UserSettings);
+
+/// Why a background call failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Failure {
+    /// The session is gone; go back to the sign-in page.
+    SessionEnded,
+    /// Anything else, as the message to show.
+    Message(String),
+}
 
 /// Root view of the signed-in app.
 pub struct TxnApp {
@@ -165,26 +199,29 @@ pub struct TxnApp {
     sync: SyncState,
     /// The automatic sync timer; replacing it restarts the countdown.
     auto_sync: Task<()>,
+    /// Settings saves, one at a time.
+    saves: SaveQueue<SettingsChanged>,
+    /// [`SignedOut`] was emitted; later failures are ignored.
+    ended: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TxnApp {
-    /// Creates the pages, applies the saved `settings` (kept in the file at
-    /// `settings_path`), resumes an unfinished import kept at `draft_path`
-    /// and starts loading data. `status` is shown in the status bar until
-    /// something newer replaces it.
+    /// Creates the pages, applies the user's `settings` (loaded from the
+    /// server), resumes an unfinished import kept at `draft_path` and starts
+    /// loading data. `status` is shown in the status bar until something
+    /// newer replaces it.
     pub fn new(
         backend: Backend,
-        settings: Settings,
-        settings_path: Option<PathBuf>,
+        settings: UserSettings,
         draft_path: Option<PathBuf>,
         status: Status,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let start_page = settings.start_page;
+        let start_page = Page::from(settings.start_page);
         let sync = SyncState::new(settings.sync_minutes);
-        let settings = cx.new(|cx| SettingsPage::new(settings, settings_path, window, cx));
+        let settings = cx.new(|cx| SettingsPage::new(settings, window, cx));
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
         let details = cx.new(|cx| DetailsPage::new(window, cx));
         let entry = cx.new(|cx| EntryPage::new(window, cx));
@@ -216,6 +253,20 @@ impl TxnApp {
             cx.subscribe_in(&settings, window, |this, _, _: &SignOutRequested, _, cx| {
                 this.sign_out(cx);
             }),
+            cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event: &SettingsChanged, window, cx| {
+                    this.save_settings(event.clone(), window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event: &ChangePasswordRequested, window, cx| {
+                    this.change_password(event.0.clone(), window, cx);
+                },
+            ),
         ];
         let mut this = Self {
             backend,
@@ -233,6 +284,8 @@ impl TxnApp {
             settings,
             sync,
             auto_sync: Task::ready(()),
+            saves: SaveQueue::default(),
+            ended: false,
             _subscriptions: subscriptions,
         };
         // Shown instead of the sign-in status.
@@ -249,14 +302,104 @@ impl TxnApp {
         self.reload(Reason::Manual, window, cx);
     }
 
-    /// Stops the automatic sync, closes the connection and tells the window
-    /// to show the sign-in page.
+    /// Stops the automatic sync, ends the session on the server and tells
+    /// the window to show the sign-in page.
     fn sign_out(&mut self, cx: &mut Context<Self>) {
+        // Dropping the handle leaves the sign-out running on tokio.
+        drop(self.backend.sign_out());
+        self.end(Status::Success(SIGNED_OUT.to_owned()), cx);
+    }
+
+    /// The server no longer knows the session: back to the sign-in page
+    /// with [`NOT_SIGNED_IN`].
+    fn session_ended(&mut self, cx: &mut Context<Self>) {
+        self.end(Status::Error(NOT_SIGNED_IN.to_owned()), cx);
+    }
+
+    /// Stops the automatic sync and emits [`SignedOut`] (once).
+    fn end(&mut self, status: Status, cx: &mut Context<Self>) {
+        if self.ended {
+            return;
+        }
+        self.ended = true;
         self.auto_sync = Task::ready(());
-        // Dropping the handle leaves the close running on tokio.
-        drop(self.backend.close());
-        let settings = self.settings.read(cx).settings().clone();
-        cx.emit(SignedOut(settings));
+        cx.emit(SignedOut(status));
+    }
+
+    /// Saves a settings change on the server, after any save still running.
+    fn save_settings(
+        &mut self,
+        change: SettingsChanged,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(change) = self.saves.push(change) {
+            self.send_settings(change, window, cx);
+        }
+    }
+
+    /// Sends one settings save; reports it, then sends the next waiting one.
+    fn send_settings(
+        &mut self,
+        change: SettingsChanged,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = self.backend.save_settings(change.settings);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            // The update only fails if the window has closed; nothing to do then.
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        this.status = Status::Success(change.notice);
+                        cx.emit(SettingsSaved(change.settings));
+                    }
+                    Err(Failure::SessionEnded) => return this.session_ended(cx),
+                    Err(Failure::Message(message)) => {
+                        this.status = Status::Error(format!("Settings not saved: {message}"));
+                    }
+                }
+                if let Some(next) = this.saves.finished() {
+                    this.send_settings(next, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Changes the password on the server and tells the Settings page how
+    /// it went. A wrong current password is only an error; the session
+    /// stays.
+    fn change_password(
+        &mut self,
+        change: PasswordChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = self.backend.change_password(change);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| {
+                let succeeded = match result {
+                    Ok(()) => {
+                        this.status = Status::Success(PASSWORD_CHANGED.to_owned());
+                        true
+                    }
+                    Err(Failure::SessionEnded) => return this.session_ended(cx),
+                    Err(Failure::Message(message)) => {
+                        this.status = Status::Error(message);
+                        false
+                    }
+                };
+                this.settings.update(cx, |page, cx| {
+                    page.password_change_finished(succeeded, window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Starts the countdown to the next automatic sync afresh.
@@ -276,8 +419,10 @@ impl TxnApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = flatten(load.await);
             // The update only fails if the window has closed; nothing to do then.
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.reloaded(ticket, result, window, cx);
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Err(Failure::SessionEnded) => this.session_ended(cx),
+                Err(Failure::Message(message)) => this.reloaded(ticket, Err(message), window, cx),
+                Ok(data) => this.reloaded(ticket, Ok(data), window, cx),
             });
         })
         .detach();
@@ -362,7 +507,8 @@ impl TxnApp {
                         this.status = Status::Success(outcome.message());
                         this.command_succeeded(&command, window, cx);
                     }
-                    Err(message) => this.status = Status::Error(message),
+                    Err(Failure::SessionEnded) => return this.session_ended(cx),
+                    Err(Failure::Message(message)) => this.status = Status::Error(message),
                 }
                 this.reload(Reason::Command, window, cx);
                 cx.notify();
@@ -415,7 +561,7 @@ impl TxnApp {
                 .small()
                 .outline()
                 .disabled(syncing)
-                .tooltip("Reload everything from the database")
+                .tooltip("Reload everything from the server")
                 .on_click(cx.listener(|this, _, window, cx| this.sync_now(window, cx))),
         )
     }
@@ -440,12 +586,18 @@ impl TxnApp {
 
 impl EventEmitter<SignedOut> for TxnApp {}
 
-/// Collapses a tokio join result and a store result into one message.
-fn flatten<T>(result: Result<Result<T, StoreError>, tokio::task::JoinError>) -> Result<T, String> {
+impl EventEmitter<SettingsSaved> for TxnApp {}
+
+/// Collapses a tokio join result and a client result: a lost session
+/// becomes [`Failure::SessionEnded`], anything else its message.
+fn flatten<T>(
+    result: Result<Result<T, ClientError>, tokio::task::JoinError>,
+) -> Result<T, Failure> {
     match result {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(error) => Err(format!("background task failed: {error}")),
+        Ok(Err(error)) if error.is_unauthorized() => Err(Failure::SessionEnded),
+        Ok(Err(error)) => Err(Failure::Message(error.to_string())),
+        Err(error) => Err(Failure::Message(format!("background task failed: {error}"))),
     }
 }
 
@@ -512,40 +664,6 @@ mod tests {
         }
 
         #[test]
-        fn keys_are_stable_lower_case_names() {
-            let keys: Vec<&str> = Page::ALL.iter().map(|p| p.key()).collect();
-            assert_eq!(
-                keys,
-                [
-                    "summary",
-                    "details",
-                    "entry",
-                    "lookahead",
-                    "bills",
-                    "categories",
-                    "accounts",
-                    "transactions",
-                    "import",
-                    "settings"
-                ]
-            );
-        }
-
-        #[test]
-        fn from_key_round_trips() {
-            assert!(
-                Page::ALL
-                    .into_iter()
-                    .all(|page| Page::from_key(page.key()) == Some(page))
-            );
-        }
-
-        #[test]
-        fn from_key_ignores_case_and_spaces() {
-            assert_eq!(Page::from_key(" Bills "), Some(Page::Bills));
-        }
-
-        #[test]
         fn lookahead_sits_between_entry_and_bills() {
             let at = |page| Page::ALL.iter().position(|p| *p == page);
             assert_eq!(at(Page::Lookahead), at(Page::Entry).map(|i| i + 1));
@@ -553,13 +671,27 @@ mod tests {
         }
 
         #[test]
-        fn from_key_reads_lookahead() {
-            assert_eq!(Page::from_key("lookahead"), Some(Page::Lookahead));
+        fn start_pages_round_trip() {
+            assert!(
+                Page::ALL
+                    .into_iter()
+                    .all(|page| Page::from(StartPage::from(page)) == page)
+            );
         }
 
         #[test]
-        fn from_key_rejects_unknown() {
-            assert_eq!(Page::from_key("home"), None);
+        fn start_pages_follow_the_shared_order() {
+            let pages: Vec<Page> = StartPage::ALL.into_iter().map(Page::from).collect();
+            assert_eq!(pages, Page::ALL);
+        }
+
+        #[test]
+        fn labels_match_the_shared_start_page_labels() {
+            assert!(
+                Page::ALL
+                    .into_iter()
+                    .all(|page| page.label() == StartPage::from(page).label())
+            );
         }
 
         #[test]
@@ -577,14 +709,32 @@ mod tests {
         }
 
         #[test]
-        fn reports_store_error_message() {
-            let error = StoreError::ProtectedCategory;
+        fn reports_the_client_error_message() {
+            let error = ClientError::Server {
+                status: 409,
+                message: "A category called \"Gas\" already exists".into(),
+            };
             assert_eq!(
                 flatten::<u8>(Ok(Err(error))),
-                Err(
-                    "the \"Other\" and \"Start\" categories cannot be changed or deleted"
-                        .to_owned()
-                )
+                Err(Failure::Message(
+                    "A category called \"Gas\" already exists".to_owned()
+                ))
+            );
+        }
+
+        #[test]
+        fn unauthorized_ends_the_session() {
+            assert_eq!(
+                flatten::<u8>(Ok(Err(ClientError::Unauthorized))),
+                Err(Failure::SessionEnded)
+            );
+        }
+
+        #[test]
+        fn bad_login_is_only_an_error() {
+            assert_eq!(
+                flatten::<u8>(Ok(Err(ClientError::BadLogin))),
+                Err(Failure::Message(txn_core::messages::BAD_LOGIN.to_owned()))
             );
         }
     }

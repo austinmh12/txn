@@ -1,35 +1,56 @@
 //! `txn-server`: serves the JSON API (and optionally the built web app).
 //!
-//! It starts with no database: each browser signs in on the web app's sign-in
-//! page (`POST /api/session`) and gets its own connection.
+//! It connects to the database at startup and refuses to start when the
+//! schema isn't up to date (the admin runs `txn-admin migrate`; the server
+//! never migrates).
 //!
 //! Environment (read from the process environment only; no `.env` file):
 //!
+//! - `DATABASE_URL` (required): the database, as the limited app role.
 //! - `TXN_SERVER_ADDR`: bind address, default `127.0.0.1:3000`.
 //! - `TXN_WEB_DIST`: directory of the built web app, default
 //!   `crates/txn-web/dist`; served only if it exists.
 //! - `TXN_CORS_ORIGINS`: comma-separated origins allowed to call the API
 //!   cross-origin (not needed with `trunk serve`, which proxies `/api`).
+//! - `TXN_SECURE_COOKIES`: `true` marks the session cookie `Secure` (set it
+//!   behind HTTPS).
 //! - `RUST_LOG`: log filter, default `info`.
 
 use std::env;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::Context;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-use txn_server::Connector;
+use txn_core::messages::schema_out_of_date;
+use txn_core::{Store, StoreError};
+use txn_server::AppState;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:3000";
 const DEFAULT_WEB_DIST: &str = "crates/txn-web/dist";
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let mut app = txn_server::router(Connector::sign_in());
+    let database_url = env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
+    let store = Store::connect(&database_url)
+        .await
+        .context("could not connect to the database")?;
+    match store.check_migrations().await {
+        Ok(()) => {}
+        Err(StoreError::SchemaOutOfDate) => {
+            eprintln!("{}", schema_out_of_date());
+            return Ok(ExitCode::FAILURE);
+        }
+        Err(error) => return Err(error).context("could not check the database schema"),
+    }
+
+    let secure = env::var("TXN_SECURE_COOKIES").is_ok_and(|value| txn_server::parse_flag(&value));
+    let mut app = txn_server::router_with(AppState::new(store).with_secure_cookies(secure));
     let dist =
         env::var("TXN_WEB_DIST").map_or_else(|_| PathBuf::from(DEFAULT_WEB_DIST), PathBuf::from);
     if dist.join("index.html").is_file() {
@@ -45,11 +66,16 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("could not bind {addr}"))?;
-    tracing::info!("listening on http://{}", listener.local_addr()?);
+    tracing::info!(
+        secure_cookies = secure,
+        "listening on http://{}",
+        listener.local_addr()?
+    );
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .context("server error")
+        .context("server error")?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Resolves on Ctrl+C so in-flight requests can finish.

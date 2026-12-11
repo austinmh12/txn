@@ -1,17 +1,32 @@
-//! Store operations requested by the UI and their execution.
+//! Server operations requested by the UI and their execution.
 //!
 //! Key handling is pure: it returns a [`Command`] describing what to do. The
-//! event loop runs it with [`execute`] and hands the [`Completion`] back to
-//! [`App::complete`](crate::app::App::complete).
+//! event loop runs it against the server with [`execute`] and hands the
+//! [`Completion`] (or the [`ClientError`]'s text) back to
+//! [`App::complete`](crate::app::App::complete). A
+//! [`ClientError::Unauthorized`] instead sends the user back to the sign-in
+//! screen.
 
+use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, DataReset};
+use txn_core::api::{AccountUpdate, DataReset, PasswordChange};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, Snapshot, Store, StoreError,
-    Transaction, TransactionDraft, TransactionId, messages, sync,
+    Account, AccountId, Bill, BillDraft, BillId, Category, Snapshot, Transaction, TransactionDraft,
+    TransactionId, UserSettings, messages, sync,
 };
+
+use crate::app::Page;
+
+/// Which setting a [`Command::SaveSettings`] changes, for the status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingChange {
+    /// The startup tab became this page.
+    StartPage(Page),
+    /// Automatic syncs now happen this many minutes apart.
+    SyncMinutes(u32),
+}
 
 /// An action for the event loop.
 ///
@@ -21,7 +36,7 @@ use txn_core::{
 pub enum Command {
     /// Leave the application.
     Quit,
-    /// Close the connection and go back to the sign-in screen.
+    /// End the session and go back to the sign-in screen.
     SignOut,
     /// Reload all data without a status message: at launch and for the
     /// automatic sync.
@@ -86,6 +101,16 @@ pub enum Command {
     },
     /// Delete every transaction, bill, account and user category.
     ResetAll,
+    /// Save the user's settings on the server (all of them, so the theme
+    /// and colours the terminal doesn't show are kept).
+    SaveSettings {
+        /// The settings to client.
+        settings: UserSettings,
+        /// What changed, for the status message.
+        change: SettingChange,
+    },
+    /// Change the signed-in user's password (`Debug` hides both).
+    ChangePassword(PasswordChange),
 }
 
 /// What a successfully executed [`Command`] did, used for the status line.
@@ -173,6 +198,10 @@ pub enum Outcome {
     },
     /// All data was deleted; the counts say how much.
     DataReset(DataReset),
+    /// The settings were saved on the server.
+    SettingsSaved(SettingChange),
+    /// The password was changed.
+    PasswordChanged,
 }
 
 impl Outcome {
@@ -218,6 +247,13 @@ impl Outcome {
                 duplicates,
             } => messages::import_finished(*imported, *duplicates),
             Self::DataReset(reset) => messages::data_reset(reset),
+            Self::SettingsSaved(SettingChange::StartPage(page)) => {
+                format!("Startup tab set to {}", page.title())
+            }
+            Self::SettingsSaved(SettingChange::SyncMinutes(minutes)) => {
+                sync::interval_set(*minutes)
+            }
+            Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
         };
         Some(text)
     }
@@ -226,40 +262,59 @@ impl Outcome {
 /// Result of a successfully executed [`Command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completion {
-    /// Fresh data reloaded after the command.
-    pub data: Snapshot,
+    /// Fresh data reloaded after the command; `None` for commands that
+    /// don't change any (settings, password).
+    pub data: Option<Snapshot>,
     /// What the command did.
     pub outcome: Outcome,
 }
 
-/// Runs `command` against the store and reloads all data.
+impl Completion {
+    /// A completion that changed no data, such as saving settings.
+    const fn without_data(outcome: Outcome) -> Self {
+        Self {
+            data: None,
+            outcome,
+        }
+    }
+}
+
+/// Runs `command` on the server and reloads all data (except after saving
+/// settings or changing the password, which change none).
 ///
 /// [`Command::Quit`] and [`Command::SignOut`] are no-ops here (only a
 /// reload); the event loop handles them.
 ///
 /// # Errors
 ///
-/// The [`StoreError`] of the failed operation or reload.
-pub async fn execute(store: &Store, command: &Command) -> Result<Completion, StoreError> {
+/// The [`ClientError`] of the failed operation or reload.
+pub async fn execute(client: &Client, command: &Command) -> Result<Completion, ClientError> {
+    if let Some(outcome) = execute_account(client, command).await? {
+        return Ok(Completion::without_data(outcome));
+    }
     let outcome = match command {
-        Command::Quit | Command::SignOut | Command::Reload => Outcome::Reloaded,
+        Command::SaveSettings { .. }
+        | Command::ChangePassword(_)
+        | Command::Quit
+        | Command::SignOut
+        | Command::Reload => Outcome::Reloaded,
         Command::Sync => Outcome::Synced,
         Command::CreateTransaction(draft) => {
-            Outcome::TransactionCreated(store.create_transaction(draft).await?)
+            Outcome::TransactionCreated(client.create_transaction(draft).await?)
         }
         Command::CreateTransactions(drafts) => {
-            store.create_transactions(drafts).await?;
+            client.create_transactions(drafts).await?;
             Outcome::TransactionsCreated(drafts.clone())
         }
         Command::RenameDescriptions { rename, bulk } => Outcome::DescriptionsRenamed {
-            changed: store.bulk_edit(bulk).await?,
+            changed: client.bulk_edit(bulk).await?,
             description: rename.description.trim().to_owned(),
         },
         Command::UpdateTransaction(id, draft) => {
-            Outcome::TransactionUpdated(store.update_transaction(*id, draft).await?)
+            Outcome::TransactionUpdated(client.update_transaction(*id, draft).await?)
         }
         Command::UpdateTransactionWithMatching { id, draft, bulk } => {
-            let (transaction, matching) = store
+            let (transaction, matching) = client
                 .update_transaction_with_matching(*id, draft, bulk)
                 .await?;
             Outcome::TransactionsUpdated {
@@ -268,26 +323,26 @@ pub async fn execute(store: &Store, command: &Command) -> Result<Completion, Sto
             }
         }
         Command::DeleteTransaction(txn) => {
-            store.delete_transaction(txn.id).await?;
+            client.delete_transaction(txn.id).await?;
             Outcome::TransactionDeleted(txn.clone())
         }
-        Command::CreateBill(draft) => Outcome::BillCreated(store.create_bill(draft).await?),
+        Command::CreateBill(draft) => Outcome::BillCreated(client.create_bill(draft).await?),
         Command::UpdateBill(id, draft) => {
-            Outcome::BillUpdated(store.update_bill(*id, draft).await?)
+            Outcome::BillUpdated(client.update_bill(*id, draft).await?)
         }
         Command::DeleteBill(bill) => {
-            store.delete_bill(bill.id).await?;
+            client.delete_bill(bill.id).await?;
             Outcome::BillDeleted(bill.clone())
         }
         Command::CreateCategory(name) => {
-            Outcome::CategoryCreated(store.create_category(name).await?)
+            Outcome::CategoryCreated(client.create_category(name).await?)
         }
         Command::RenameCategory(old, name) => Outcome::CategoryRenamed {
             old_name: old.name.clone(),
-            category: store.rename_category(old.id, name).await?,
+            category: client.rename_category(old.id, name).await?,
         },
         Command::DeleteCategory(category) => Outcome::CategoryDeleted {
-            moved: store.delete_category(category.id).await?,
+            moved: client.delete_category(category.id).await?,
             category: category.clone(),
         },
         Command::SetAccountTracked(id, tracked) => {
@@ -295,7 +350,7 @@ pub async fn execute(store: &Store, command: &Command) -> Result<Completion, Sto
                 name: None,
                 tracked: Some(*tracked),
             };
-            Outcome::AccountTrackingChanged(store.update_account(*id, &update).await?)
+            Outcome::AccountTrackingChanged(client.update_account(*id, &update).await?)
         }
         Command::RenameAccount(old, name) => {
             let update = AccountUpdate {
@@ -304,32 +359,52 @@ pub async fn execute(store: &Store, command: &Command) -> Result<Completion, Sto
             };
             Outcome::AccountRenamed {
                 old_name: old.name.clone(),
-                account: store.update_account(old.id, &update).await?,
+                account: client.update_account(old.id, &update).await?,
             }
         }
         Command::MergeAccounts(from, into) => Outcome::AccountsMerged {
             old_name: from.name.clone(),
-            merge: store.merge_accounts(from.id, into.id).await?,
+            merge: client.merge_accounts(from.id, into.id).await?,
         },
         Command::RenameAccounts(body) => {
-            Outcome::AccountsRenamed(store.rename_accounts(&body.ids, &body.name).await?)
+            Outcome::AccountsRenamed(client.rename_accounts(&body.ids, &body.name).await?)
         }
         Command::SetAccountsTracked(change) => Outcome::AccountsTracked {
-            changed: store
+            changed: client
                 .set_accounts_tracked(&change.ids, change.tracked)
                 .await?,
             tracked: change.tracked,
         },
         Command::ImportTransactions { batch, duplicates } => Outcome::Imported {
-            imported: store.import_transactions(batch).await?,
+            imported: client.import_transactions(batch).await?,
             duplicates: *duplicates,
         },
-        Command::ResetAll => Outcome::DataReset(store.reset_all().await?),
+        Command::ResetAll => Outcome::DataReset(client.reset_all().await?),
     };
     Ok(Completion {
-        data: store.snapshot().await?,
+        data: Some(client.snapshot().await?),
         outcome,
     })
+}
+
+/// Runs the commands about the user's account (settings, password), which
+/// change no data; `None` for every other command, which [`execute`] runs
+/// (where the account commands are then no-ops).
+async fn execute_account(
+    client: &Client,
+    command: &Command,
+) -> Result<Option<Outcome>, ClientError> {
+    Ok(Some(match command {
+        Command::SaveSettings { settings, change } => {
+            client.save_settings(settings).await?;
+            Outcome::SettingsSaved(*change)
+        }
+        Command::ChangePassword(change) => {
+            client.change_password(&change.current, &change.new).await?;
+            Outcome::PasswordChanged
+        }
+        _ => return Ok(None),
+    }))
 }
 
 #[cfg(test)]
@@ -380,6 +455,43 @@ mod tests {
         assert_eq!(
             outcome.message(),
             Some("Renamed account \"Ally\" to \"Ally Savings\"".into())
+        );
+    }
+
+    #[test]
+    fn start_page_change_names_the_page() {
+        assert_eq!(
+            Outcome::SettingsSaved(SettingChange::StartPage(Page::Bills)).message(),
+            Some("Startup tab set to Bills".into())
+        );
+    }
+
+    #[test]
+    fn sync_change_names_the_interval() {
+        assert_eq!(
+            Outcome::SettingsSaved(SettingChange::SyncMinutes(15)).message(),
+            Some(sync::interval_set(15))
+        );
+    }
+
+    #[test]
+    fn password_change_says_so() {
+        assert_eq!(
+            Outcome::PasswordChanged.message(),
+            Some(messages::PASSWORD_CHANGED.into())
+        );
+    }
+
+    #[test]
+    fn change_password_debug_hides_the_passwords() {
+        let command = Command::ChangePassword(PasswordChange {
+            current: "hunter22".into(),
+            new: "swordfish".into(),
+        });
+        let text = format!("{command:?}");
+        assert!(
+            !text.contains("hunter22") && !text.contains("swordfish"),
+            "{text}"
         );
     }
 

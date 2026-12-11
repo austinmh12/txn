@@ -1,0 +1,7 @@
+target/
+crates/*/target
+crates/txn-web/dist
+dist
+.env
+.git
+.claude

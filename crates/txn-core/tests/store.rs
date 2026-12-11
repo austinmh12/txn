@@ -1,4 +1,5 @@
-//! Integration tests for [`txn_core::Store`] against a real Postgres.
+//! Integration tests for [`txn_core::UserStore`] (one user's data) against a
+//! real Postgres.
 //!
 //! Each test gets a throwaway, migrated database on the local test server
 //! (`testing::TEST_DATABASE_URL`) via [`TestDb`]; the database is dropped when
@@ -10,9 +11,14 @@
 use chrono::NaiveDate;
 use txn_core::testing::TestDb;
 use txn_core::{
-    BillDraft, CategoryId, Money, OTHER_CATEGORY, START_CATEGORY, Store, StoreError,
-    TransactionDraft, ValidationError,
+    BillDraft, CategoryId, Money, OTHER_CATEGORY, START_CATEGORY, StoreError, TransactionDraft,
+    UserStore, ValidationError,
 };
+
+/// The data of a new user "alice" in `db`.
+async fn alice(db: &TestDb) -> UserStore {
+    db.user("alice").await.1
+}
 
 fn date(d: u32) -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
@@ -39,13 +45,13 @@ fn bill(category: &str) -> BillDraft {
     }
 }
 
-async fn store_with_category(db: &TestDb, name: &str) -> (Store, CategoryId) {
-    let store = db.store();
+async fn store_with_category(db: &TestDb, name: &str) -> (UserStore, CategoryId) {
+    let store = alice(db).await;
     let category = store.create_category(name).await.unwrap();
     (store, category.id)
 }
 
-async fn category_names(store: &Store) -> Vec<String> {
+async fn category_names(store: &UserStore) -> Vec<String> {
     store
         .categories()
         .await
@@ -58,7 +64,7 @@ async fn category_names(store: &Store) -> Vec<String> {
 mod categories {
     use super::*;
 
-    async fn start_category(store: &Store) -> txn_core::Category {
+    async fn start_category(store: &UserStore) -> txn_core::Category {
         store
             .categories()
             .await
@@ -71,7 +77,7 @@ mod categories {
     #[tokio::test]
     async fn starts_with_protected_other_and_start() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let names: Vec<_> = store
             .categories()
             .await
@@ -91,14 +97,14 @@ mod categories {
     #[tokio::test]
     async fn other_category_is_found() {
         let db = TestDb::new().await;
-        let other = db.store().other_category().await.unwrap();
+        let other = alice(&db).await.other_category().await.unwrap();
         assert_eq!(other.name, OTHER_CATEGORY);
     }
 
     #[tokio::test]
     async fn rename_rejects_start() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let start = start_category(&store).await;
         let err = store
             .rename_category(start.id, "Opening")
@@ -110,7 +116,7 @@ mod categories {
     #[tokio::test]
     async fn delete_rejects_start() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let start = start_category(&store).await;
         let err = store.delete_category(start.id).await.unwrap_err();
         assert!(matches!(err, StoreError::ProtectedCategory), "{err:?}");
@@ -119,8 +125,8 @@ mod categories {
     #[tokio::test]
     async fn start_matches_ignoring_case() {
         let db = TestDb::new().await;
-        let saved = db
-            .store()
+        let saved = alice(&db)
+            .await
             .create_transaction(&draft("start", "Opening Balance", "Checking"))
             .await
             .unwrap();
@@ -130,7 +136,7 @@ mod categories {
     #[tokio::test]
     async fn lists_alphabetically_ignoring_case() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         for name in ["utilities", "Groceries", "Automotive"] {
             store.create_category(name).await.unwrap();
         }
@@ -150,14 +156,14 @@ mod categories {
     #[tokio::test]
     async fn create_trims_name() {
         let db = TestDb::new().await;
-        let created = db.store().create_category("  Gas ").await.unwrap();
+        let created = alice(&db).await.create_category("  Gas ").await.unwrap();
         assert_eq!(created.name, "Gas");
     }
 
     #[tokio::test]
     async fn create_rejects_blank_name() {
         let db = TestDb::new().await;
-        let err = db.store().create_category(" ").await.unwrap_err();
+        let err = alice(&db).await.create_category(" ").await.unwrap_err();
         assert!(
             matches!(err, StoreError::Validation(ValidationError::Blank(_))),
             "{err:?}"
@@ -167,7 +173,7 @@ mod categories {
     #[tokio::test]
     async fn create_rejects_duplicate_ignoring_case() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store.create_category("Gas").await.unwrap();
         let err = store.create_category("GAS").await.unwrap_err();
         assert!(matches!(err, StoreError::Duplicate { .. }), "{err:?}");
@@ -184,7 +190,7 @@ mod categories {
     #[tokio::test]
     async fn rename_rejects_protected() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let other = store.other_category().await.unwrap();
         let err = store.rename_category(other.id, "Misc").await.unwrap_err();
         assert!(matches!(err, StoreError::ProtectedCategory), "{err:?}");
@@ -193,8 +199,8 @@ mod categories {
     #[tokio::test]
     async fn rename_missing_is_not_found() {
         let db = TestDb::new().await;
-        let err = db
-            .store()
+        let err = alice(&db)
+            .await
             .rename_category(CategoryId(999), "X")
             .await
             .unwrap_err();
@@ -204,7 +210,7 @@ mod categories {
     #[tokio::test]
     async fn delete_rejects_protected() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let other = store.other_category().await.unwrap();
         let err = store.delete_category(other.id).await.unwrap_err();
         assert!(matches!(err, StoreError::ProtectedCategory), "{err:?}");
@@ -268,7 +274,7 @@ mod transactions {
     #[tokio::test]
     async fn create_returns_saved_transaction() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
@@ -294,7 +300,7 @@ mod transactions {
     #[tokio::test]
     async fn create_auto_creates_unknown_accounts() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store
             .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
@@ -312,7 +318,7 @@ mod transactions {
     #[tokio::test]
     async fn create_reuses_existing_account_ignoring_case() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store
             .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
@@ -333,7 +339,7 @@ mod transactions {
     #[tokio::test]
     async fn create_rejects_invalid_draft() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let err = store
             .create_transaction(&draft("Utilities", "Checking", "checking"))
             .await
@@ -347,7 +353,7 @@ mod transactions {
     #[tokio::test]
     async fn create_auto_creates_unknown_category() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft(" Car Insurance ", "A", "B"))
             .await
@@ -382,7 +388,7 @@ mod transactions {
     #[tokio::test]
     async fn blank_category_saves_as_other() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("  ", "A", "B"))
             .await
@@ -393,7 +399,7 @@ mod transactions {
     #[tokio::test]
     async fn other_matches_ignoring_case() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("other", "A", "B"))
             .await
@@ -404,7 +410,7 @@ mod transactions {
     #[tokio::test]
     async fn invalid_draft_creates_no_accounts() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let _ = store
             .create_transaction(&draft("Utilities", "A", "a"))
             .await;
@@ -417,7 +423,7 @@ mod transactions {
     #[tokio::test]
     async fn failed_save_creates_no_accounts_or_categories() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let _ = store
             .update_transaction(txn_core::TransactionId(999), &draft("New", "A", "B"))
             .await;
@@ -436,7 +442,7 @@ mod transactions {
     #[tokio::test]
     async fn list_is_newest_date_first() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         for day in [20, 26, 22] {
             let d = TransactionDraft {
                 date: date(day),
@@ -457,7 +463,7 @@ mod transactions {
     #[tokio::test]
     async fn update_replaces_fields() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Utilities", "A", "B"))
             .await
@@ -482,7 +488,7 @@ mod transactions {
     #[tokio::test]
     async fn update_missing_is_not_found() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let err = store
             .update_transaction(txn_core::TransactionId(999), &draft("Utilities", "A", "B"))
             .await
@@ -493,7 +499,7 @@ mod transactions {
     #[tokio::test]
     async fn delete_removes_transaction() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Utilities", "A", "B"))
             .await
@@ -508,8 +514,8 @@ mod transactions {
     #[tokio::test]
     async fn delete_missing_is_not_found() {
         let db = TestDb::new().await;
-        let err = db
-            .store()
+        let err = alice(&db)
+            .await
             .delete_transaction(txn_core::TransactionId(1))
             .await
             .unwrap_err();
@@ -523,7 +529,7 @@ mod bills {
     #[tokio::test]
     async fn create_returns_saved_bill_with_optional_accounts() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store.create_bill(&bill("Subscription")).await.unwrap();
         assert_eq!(
             (
@@ -544,7 +550,7 @@ mod bills {
     #[tokio::test]
     async fn create_auto_creates_unknown_category() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store.create_bill(&bill("Streaming")).await.unwrap();
         assert_eq!(saved.category.name, "Streaming");
     }
@@ -552,7 +558,7 @@ mod bills {
     #[tokio::test]
     async fn update_can_move_to_new_category() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store.create_bill(&bill("Streaming")).await.unwrap();
         let updated = store.update_bill(saved.id, &bill("Music")).await.unwrap();
         assert_eq!(updated.category.name, "Music");
@@ -561,7 +567,7 @@ mod bills {
     #[tokio::test]
     async fn create_rejects_duplicate_memo() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store.create_bill(&bill("Subscription")).await.unwrap();
         let dup = BillDraft {
             memo: "SPOTIFY".into(),
@@ -574,7 +580,7 @@ mod bills {
     #[tokio::test]
     async fn update_can_clear_account() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store.create_bill(&bill("Subscription")).await.unwrap();
         let changed = BillDraft {
             from_account: None,
@@ -591,7 +597,7 @@ mod bills {
     #[tokio::test]
     async fn list_is_alphabetical() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         for memo in ["Youtube", "discord", "Car"] {
             store
                 .create_bill(&BillDraft {
@@ -614,7 +620,7 @@ mod bills {
     #[tokio::test]
     async fn delete_removes_bill() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store.create_bill(&bill("Subscription")).await.unwrap();
         store.delete_bill(saved.id).await.unwrap();
         assert_eq!(store.bills().await.unwrap(), [] as [txn_core::Bill; 0]);
@@ -627,7 +633,7 @@ mod snapshot {
     #[tokio::test]
     async fn loads_every_list() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store
             .create_transaction(&draft("Utilities", "Checking", "Grid"))
             .await
@@ -653,7 +659,7 @@ mod accounts {
     #[tokio::test]
     async fn account_finds_by_id() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -664,8 +670,8 @@ mod accounts {
     #[tokio::test]
     async fn account_missing_is_not_found() {
         let db = TestDb::new().await;
-        let err = db
-            .store()
+        let err = alice(&db)
+            .await
             .account(txn_core::AccountId(9))
             .await
             .unwrap_err();
@@ -675,26 +681,26 @@ mod accounts {
     #[tokio::test]
     async fn update_account_sets_name_and_tracked() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
             .unwrap();
         let update = AccountUpdate {
-            name: Some("Wegmans Store".into()),
+            name: Some("Wegmans UserStore".into()),
             tracked: Some(false),
         };
         let updated = store.update_account(saved.to.id, &update).await.unwrap();
         assert_eq!(
             (updated.name.as_str(), updated.tracked),
-            ("Wegmans Store", false)
+            ("Wegmans UserStore", false)
         );
     }
 
     #[tokio::test]
     async fn update_account_with_nothing_set_is_unchanged() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -709,7 +715,7 @@ mod accounts {
     #[tokio::test]
     async fn update_account_is_atomic_when_rename_fails() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -725,7 +731,7 @@ mod accounts {
     #[tokio::test]
     async fn update_account_rejects_blank_name() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -744,7 +750,7 @@ mod accounts {
     #[tokio::test]
     async fn set_tracked_updates_flag() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -760,7 +766,7 @@ mod accounts {
     #[tokio::test]
     async fn new_accounts_are_tracked() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -771,7 +777,7 @@ mod accounts {
     #[tokio::test]
     async fn rename_changes_name_on_transactions() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -788,7 +794,7 @@ mod accounts {
     #[tokio::test]
     async fn rename_rejects_duplicate() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let saved = store
             .create_transaction(&draft("Groceries", "Card", "Wegmans"))
             .await
@@ -820,7 +826,7 @@ mod import {
         }
     }
 
-    async fn tracked(store: &Store, name: &str) -> Option<bool> {
+    async fn tracked(store: &UserStore, name: &str) -> Option<bool> {
         store
             .accounts()
             .await
@@ -833,14 +839,14 @@ mod import {
     #[tokio::test]
     async fn saves_every_transaction() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         assert_eq!(store.import_transactions(&batch()).await.unwrap(), 2);
     }
 
     #[tokio::test]
     async fn saved_transactions_are_listed() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store.import_transactions(&batch()).await.unwrap();
         assert_eq!(store.transactions().await.unwrap().len(), 2);
     }
@@ -848,7 +854,7 @@ mod import {
     #[tokio::test]
     async fn creates_listed_new_accounts_untracked() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store.import_transactions(&batch()).await.unwrap();
         assert_eq!(tracked(&store, "Starbucks").await, Some(false));
     }
@@ -856,7 +862,7 @@ mod import {
     #[tokio::test]
     async fn creates_other_new_accounts_tracked() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store.import_transactions(&batch()).await.unwrap();
         assert_eq!(tracked(&store, "Employer").await, Some(true));
     }
@@ -864,7 +870,7 @@ mod import {
     #[tokio::test]
     async fn leaves_existing_accounts_tracking_alone() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store
             .create_transaction(&draft("Coffee", "Checking", "Starbucks"))
             .await
@@ -876,7 +882,7 @@ mod import {
     #[tokio::test]
     async fn creates_new_categories() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store.import_transactions(&batch()).await.unwrap();
         let names: Vec<String> = store
             .categories()
@@ -891,7 +897,7 @@ mod import {
     #[tokio::test]
     async fn invalid_row_saves_nothing() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let mut bad = batch();
         bad.transactions.push(draft("", "Checking", "checking"));
         let err = store.import_transactions(&bad).await.unwrap_err();
@@ -913,7 +919,7 @@ mod bulk_edit {
     use super::*;
 
     /// Three "Nat Grid" bills paid from Checking, plus a coffee.
-    async fn saved(store: &Store) -> Vec<Transaction> {
+    async fn saved(store: &UserStore) -> Vec<Transaction> {
         let mut out = Vec::new();
         for (memo, from) in [
             ("Nat Grid", "Checking"),
@@ -948,7 +954,7 @@ mod bulk_edit {
         }
     }
 
-    async fn by_id(store: &Store, id: TransactionId) -> Transaction {
+    async fn by_id(store: &UserStore, id: TransactionId) -> Transaction {
         store
             .transactions()
             .await
@@ -961,7 +967,7 @@ mod bulk_edit {
     #[tokio::test]
     async fn updates_the_edited_transaction_and_reports_matches() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let txns = saved(&store).await;
         let (updated, matching) = store
             .update_transaction_with_matching(
@@ -977,7 +983,7 @@ mod bulk_edit {
     #[tokio::test]
     async fn copies_only_the_given_fields() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let txns = saved(&store).await;
         store
             .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &bulk(&[txns[2].id]))
@@ -998,7 +1004,7 @@ mod bulk_edit {
     #[tokio::test]
     async fn leaves_other_transactions_alone() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let txns = saved(&store).await;
         store
             .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &bulk(&[txns[1].id]))
@@ -1010,7 +1016,7 @@ mod bulk_edit {
     #[tokio::test]
     async fn copies_a_new_description() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let txns = saved(&store).await;
         let mut draft = edit_of(&txns[0]);
         draft.memo = "National Grid".into();
@@ -1029,7 +1035,7 @@ mod bulk_edit {
     #[tokio::test]
     async fn failure_saves_nothing() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let txns = saved(&store).await;
         // Copying From = NGRID36 onto a bill paid to NGRID36 breaks the
         // different-accounts rule, so the whole edit is rolled back.
@@ -1053,7 +1059,7 @@ mod bulk_edit {
     #[tokio::test]
     async fn missing_transaction_is_not_found() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let txns = saved(&store).await;
         let err = store
             .update_transaction_with_matching(TransactionId(999), &edit_of(&txns[0]), &bulk(&[]))
@@ -1078,7 +1084,7 @@ mod create_many {
     #[tokio::test]
     async fn saves_every_draft() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let created = store
             .create_transactions(&weekly(&[3, 10, 17]))
             .await
@@ -1096,7 +1102,7 @@ mod create_many {
     #[tokio::test]
     async fn invalid_draft_saves_nothing() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let mut drafts = weekly(&[3, 10]);
         drafts[1].to_account = "checking".into();
         let result = store.create_transactions(&drafts).await;
@@ -1115,7 +1121,7 @@ mod bulk_rename {
     #[tokio::test]
     async fn changes_only_the_listed_descriptions() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let mut ids = Vec::new();
         for memo in ["AMAZON MKTP", "Amazon.com", "Coffee"] {
             let mut d = draft("Other", "Checking", "Shop");
@@ -1150,7 +1156,7 @@ mod account_tools {
 
     use super::*;
 
-    async fn account(store: &Store, name: &str) -> Option<Account> {
+    async fn account(store: &UserStore, name: &str) -> Option<Account> {
         store
             .accounts()
             .await
@@ -1159,14 +1165,14 @@ mod account_tools {
             .find(|a| a.name == name)
     }
 
-    async fn id(store: &Store, name: &str) -> AccountId {
+    async fn id(store: &UserStore, name: &str) -> AccountId {
         account(store, name).await.unwrap().id
     }
 
     #[tokio::test]
     async fn set_accounts_tracked_changes_only_listed_accounts() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store
             .create_transaction(&draft("", "A", "B"))
             .await
@@ -1188,7 +1194,7 @@ mod account_tools {
     #[tokio::test]
     async fn set_accounts_tracked_counts_only_real_changes() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         store
             .create_transaction(&draft("", "A", "B"))
             .await
@@ -1199,7 +1205,7 @@ mod account_tools {
 
     /// "Ally 2" → Grid, Grid → "Ally 2", "Ally" → "Ally 2", plus a bill
     /// from "Ally 2" to "Ally" and one from "Ally 2" to Grid.
-    async fn merging(store: &Store) -> (AccountId, AccountId) {
+    async fn merging(store: &UserStore) -> (AccountId, AccountId) {
         for (from, to) in [("Ally 2", "Grid"), ("Grid", "Ally 2"), ("Ally", "Ally 2")] {
             store
                 .create_transaction(&draft("", from, to))
@@ -1223,7 +1229,7 @@ mod account_tools {
     #[tokio::test]
     async fn merge_moves_transactions_and_deletes_the_old_account() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (from, into) = merging(&store).await;
         let merge = store.merge_accounts(from, into).await.unwrap();
         let pairs: Vec<(String, String)> = store
@@ -1248,7 +1254,7 @@ mod account_tools {
     #[tokio::test]
     async fn merge_points_bills_at_the_remaining_account() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (from, into) = merging(&store).await;
         store.merge_accounts(from, into).await.unwrap();
         let bills: Vec<(String, Option<String>, Option<String>)> = store
@@ -1270,7 +1276,7 @@ mod account_tools {
     #[tokio::test]
     async fn merge_into_itself_is_refused() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (from, _) = merging(&store).await;
         let err = store.merge_accounts(from, from).await.unwrap_err();
         assert!(
@@ -1282,7 +1288,7 @@ mod account_tools {
     #[tokio::test]
     async fn merge_missing_account_is_not_found() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (from, _) = merging(&store).await;
         let err = store
             .merge_accounts(from, AccountId(999))
@@ -1297,7 +1303,7 @@ mod rename_accounts {
 
     use super::*;
 
-    async fn id(store: &Store, name: &str) -> AccountId {
+    async fn id(store: &UserStore, name: &str) -> AccountId {
         store
             .accounts()
             .await
@@ -1308,7 +1314,7 @@ mod rename_accounts {
             .id
     }
 
-    async fn names(store: &Store) -> Vec<String> {
+    async fn names(store: &UserStore) -> Vec<String> {
         store
             .accounts()
             .await
@@ -1320,7 +1326,7 @@ mod rename_accounts {
 
     /// Checking pays "AMAZON MKTP" and "Amazon.com"; one transfer between
     /// the two Amazon accounts.
-    async fn shops(store: &Store) -> (AccountId, AccountId) {
+    async fn shops(store: &UserStore) -> (AccountId, AccountId) {
         for (from, to) in [
             ("Checking", "AMAZON MKTP"),
             ("Checking", "Amazon.com"),
@@ -1340,7 +1346,7 @@ mod rename_accounts {
     #[tokio::test]
     async fn merges_matches_into_the_first_with_the_new_name() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (mktp, com) = shops(&store).await;
         let result = store.rename_accounts(&[mktp, com], "Amazon").await.unwrap();
         assert_eq!(
@@ -1366,7 +1372,7 @@ mod rename_accounts {
     #[tokio::test]
     async fn merges_into_an_existing_account_with_the_name() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (mktp, com) = shops(&store).await;
         let checking = id(&store, "Checking").await;
         let result = store
@@ -1386,7 +1392,7 @@ mod rename_accounts {
     #[tokio::test]
     async fn single_account_is_renamed() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (mktp, _) = shops(&store).await;
         let result = store.rename_accounts(&[mktp], "Amazon").await.unwrap();
         assert_eq!((result.merged, result.account.name.as_str()), (0, "Amazon"));
@@ -1395,7 +1401,7 @@ mod rename_accounts {
     #[tokio::test]
     async fn missing_account_changes_nothing() {
         let db = TestDb::new().await;
-        let store = db.store();
+        let store = alice(&db).await;
         let (mktp, _) = shops(&store).await;
         let err = store
             .rename_accounts(&[mktp, AccountId(999)], "Amazon")
@@ -1414,8 +1420,8 @@ mod rename_accounts {
 mod reset_all {
     use super::*;
 
-    async fn seeded(db: &TestDb) -> Store {
-        let store = db.store();
+    async fn seeded(db: &TestDb) -> UserStore {
+        let store = alice(db).await;
         store.create_category("Bills").await.unwrap();
         store
             .create_transaction(&draft("Bills", "Empower Checking", "Nat Grid"))
@@ -1479,7 +1485,7 @@ mod reset_all {
     #[tokio::test]
     async fn empty_store_resets_cleanly() {
         let db = TestDb::new().await;
-        let reset = db.store().reset_all().await.unwrap();
+        let reset = alice(&db).await.reset_all().await.unwrap();
         assert_eq!(reset, txn_core::api::DataReset::default());
     }
 

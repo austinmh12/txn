@@ -1,66 +1,47 @@
 //! Settings page: colour theme, start page, sync interval, custom colours,
-//! signing out and deleting all data.
+//! changing the password, signing out and deleting all data.
 //!
-//! Also reads, stores and applies these choices for the app shell. Browser
-//! storage can be missing or refuse access (private windows, blocked site
-//! data); every such failure quietly falls back to the default or leaves
-//! the choice unsaved for this visit.
+//! The settings belong to the user and are kept on the server; the app
+//! shell loads them at sign-in and saves each change (see
+//! [`crate::state::settings`]). This module also applies them to the page
+//! and keeps the browser's copy of the theme and colours for `index.html`.
+//! Browser storage can be missing or refuse access (private windows,
+//! blocked site data); every such failure is quietly ignored.
 
 use txn_core::api::DataReset;
 use txn_core::colors::{ColorRole, Palette, Rgb};
-use txn_core::sync::{MAX_MINUTES, MIN_MINUTES};
+use txn_core::settings::UserSettings;
+use txn_core::sync::{MAX_MINUTES, MIN_MINUTES, parse_minutes};
+use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use super::{Ctx, confirm, input_value, select_value};
+use crate::http;
 use crate::state::api::ApiRequest;
-use crate::state::colors::{
-    COLORS_STORAGE_KEY, palette_json, palette_properties, parse_palette, picker_value,
+use crate::state::colors::{palette_properties, picker_value};
+use crate::state::pages::Page;
+use crate::state::settings::{
+    LEGACY_STORAGE_KEYS, PasswordEdit, PasswordField, PasswordForm, PasswordOutcome, SettingsEdit,
+    appearance_cache, reset_prompt,
 };
-use crate::state::pages::{Page, START_PAGE_STORAGE_KEY};
-use crate::state::settings::reset_prompt;
-use crate::state::sync::{SYNC_MINUTES_STORAGE_KEY, SyncSetting};
-use crate::state::theme::{THEME_STORAGE_KEY, Theme};
+use crate::state::sync::SyncSetting;
+use crate::state::theme::Theme;
 
-/// The theme saved in browser storage, or [`Theme::System`].
-pub fn load_theme() -> Theme {
-    Theme::parse(stored(THEME_STORAGE_KEY).as_deref())
+/// Copies `settings`' theme and colours to browser storage for
+/// `index.html`'s pre-paint script.
+pub fn cache_appearance(settings: &UserSettings) {
+    for (key, value) in appearance_cache(settings) {
+        store(key, &value);
+    }
 }
 
-/// Saves `theme` in browser storage, if available.
-pub fn store_theme(theme: Theme) {
-    store(THEME_STORAGE_KEY, theme.value());
-}
-
-/// The start page saved in browser storage, or [`Page::Summary`].
-pub fn load_start_page() -> Page {
-    Page::from_key(stored(START_PAGE_STORAGE_KEY).as_deref())
-}
-
-/// Saves `page` as the start page in browser storage, if available.
-pub fn store_start_page(page: Page) {
-    store(START_PAGE_STORAGE_KEY, page.key());
-}
-
-/// The custom colours saved in browser storage, or none.
-pub fn load_palette() -> Palette {
-    parse_palette(stored(COLORS_STORAGE_KEY).as_deref())
-}
-
-/// Saves `palette` in browser storage, if available.
-pub fn store_palette(palette: &Palette) {
-    store(COLORS_STORAGE_KEY, &palette_json(palette));
-}
-
-/// The sync interval saved in browser storage, or the default.
-pub fn load_sync_setting() -> SyncSetting {
-    SyncSetting::loaded(stored(SYNC_MINUTES_STORAGE_KEY).as_deref())
-}
-
-/// Saves the minutes between automatic syncs in browser storage, if
-/// available.
-pub fn store_sync_minutes(minutes: u32) {
-    store(SYNC_MINUTES_STORAGE_KEY, &minutes.to_string());
+/// Removes what earlier versions kept on the device but the server now
+/// holds (start page, sync interval) and the old shared import draft.
+pub fn forget_legacy_storage() {
+    for key in LEGACY_STORAGE_KEYS {
+        forget(key);
+    }
 }
 
 /// Sets `<html data-theme="...">`, which selects the palette in `style.css`.
@@ -132,24 +113,20 @@ pub fn forget(key: &str) {
 pub struct SettingsProps {
     /// Shared app context.
     pub ctx: Ctx,
-    /// The current theme.
-    pub theme: Theme,
-    /// Chooses a theme.
-    pub on_theme: Callback<Theme>,
+    /// The signed-in user's name.
+    pub username: AttrValue,
+    /// The user's settings as shown.
+    pub settings: UserSettings,
+    /// Applies a change and saves the settings on the server.
+    pub on_edit: Callback<SettingsEdit>,
+    /// Applies a change without saving yet (a colour being picked).
+    pub on_preview: Callback<SettingsEdit>,
     /// Whether the dark palette is showing (for the colour pickers' defaults).
     pub dark: bool,
-    /// The page the app opens on.
-    pub start_page: Page,
-    /// Chooses the start page.
-    pub on_start_page: Callback<Page>,
     /// The "Sync every … minutes" input and the minutes in use.
     pub sync: SyncSetting,
     /// Text typed in the "Sync every … minutes" input.
     pub on_sync_minutes: Callback<String>,
-    /// The custom colours.
-    pub palette: Palette,
-    /// Sets a role's colour, or with `None` resets it to the theme default.
-    pub on_color: Callback<(ColorRole, Option<Rgb>)>,
     /// Signs out and returns to the sign-in page.
     pub on_sign_out: Callback<()>,
 }
@@ -157,27 +134,41 @@ pub struct SettingsProps {
 /// The Settings page.
 #[component]
 pub fn SettingsPage(props: &SettingsProps) -> Html {
-    let options = Theme::ALL.iter().map(|&theme| {
-        let onchange = props.on_theme.reform(move |_: Event| theme);
+    let theme = Theme::from(props.settings.theme);
+    let options = Theme::ALL.iter().map(|&choice| {
+        let onchange = props
+            .on_edit
+            .reform(move |_: Event| SettingsEdit::Theme(choice));
         html! {
             <label class="toggle">
-                <input type="radio" name="theme" value={theme.value()}
-                    checked={props.theme == theme} {onchange} />
-                { theme.label() }
+                <input type="radio" name="theme" value={choice.value()}
+                    checked={theme == choice} {onchange} />
+                { choice.label() }
             </label>
         }
     });
+    let start_page = Page::from(props.settings.start_page);
     let start_options = Page::ALL.iter().map(|&page| {
         html! {
-            <option value={page.key()} selected={props.start_page == page}>{ page.label() }</option>
+            <option value={page.key()} selected={start_page == page}>{ page.label() }</option>
         }
     });
-    let on_start_page = props
-        .on_start_page
-        .reform(|event: Event| Page::from_key(Some(&select_value(&event))));
+    let on_start_page = props.on_edit.reform(|event: Event| {
+        SettingsEdit::StartPage(Page::from_key(Some(&select_value(&event))))
+    });
     let on_sync_minutes = props
         .on_sync_minutes
         .reform(|event: InputEvent| input_value(&event));
+    // Saved when the input is committed (Enter, leaving it, or the
+    // arrows), not on every keystroke; invalid text is not saved.
+    let on_sync_commit = {
+        let on_edit = props.on_edit.clone();
+        Callback::from(move |event: Event| {
+            if let Ok(minutes) = parse_minutes(&input_value(&event)) {
+                on_edit.emit(SettingsEdit::SyncMinutes(minutes));
+            }
+        })
+    };
     let sync_error = props.sync.error_text();
     let colors = ColorRole::ALL.iter().map(|&role| color_row(props, role));
     let delete_all = {
@@ -194,6 +185,9 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
 
     html! {
         <div class="settings narrow">
+            <p class="note">
+                { "Settings are saved to your account, so the terminal and desktop apps use them too." }
+            </p>
             <section class="panel">
                 <h2>{ "Theme" }</h2>
                 <fieldset class="theme-choice">
@@ -211,14 +205,16 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
             <section class="panel">
                 <h2>{ "Sync" }</h2>
                 <p class="note">
-                    { "Reloads everything from the database, so changes made in the other apps show up.                        Sync in the tab bar reloads now." }
+                    { "Reloads everything from the server, so changes made in the other apps show up. \
+                       Sync in the tab bar reloads now." }
                 </p>
                 <label class="sync-minutes">
                     { "Sync every " }
                     <input type="number" min={MIN_MINUTES.to_string()} max={MAX_MINUTES.to_string()}
                         step="1" class={classes!(sync_error.is_some().then_some("invalid"))}
                         aria-invalid={sync_error.is_some().to_string()}
-                        value={props.sync.text.clone()} oninput={on_sync_minutes} />
+                        value={props.sync.text.clone()} oninput={on_sync_minutes}
+                        onchange={on_sync_commit} />
                     { " minutes" }
                 </label>
                 if let Some(error) = sync_error {
@@ -230,10 +226,11 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                 <p class="note">{ "Reset returns a colour to the light or dark theme default." }</p>
                 <table class="color-choice"><tbody>{ for colors }</tbody></table>
             </section>
+            <ChangePassword ctx={props.ctx.clone()} />
             <section class="panel">
                 <h2>{ "Sign out" }</h2>
                 <p class="note">
-                    { "Closes the connection to the database and returns to the sign-in page." }
+                    { format!("Signed in as {}. Signing out returns to the sign-in page.", props.username) }
                 </p>
                 <div class="panel-actions">
                     <button onclick={props.on_sign_out.reform(|_: MouseEvent| ())}>
@@ -253,26 +250,130 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
     }
 }
 
+/// Props of [`ChangePassword`].
+#[derive(Properties, Clone, PartialEq)]
+pub struct ChangePasswordProps {
+    /// Shared app context (status line and lost sessions).
+    pub ctx: Ctx,
+}
+
+/// The Change password section: current, new and confirm. This session
+/// stays signed in; the user's other sessions are signed out by the server.
+#[component]
+pub fn ChangePassword(props: &ChangePasswordProps) -> Html {
+    let form = use_state(PasswordForm::default);
+    let edit = {
+        let form = form.clone();
+        Callback::from(move |change: PasswordEdit| {
+            let mut next = (*form).clone();
+            next.edit(change);
+            form.set(next);
+        })
+    };
+    let onsubmit = {
+        let form = form.clone();
+        let ctx = props.ctx.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let mut next = (*form).clone();
+            let change = next.submit();
+            form.set(next.clone());
+            let Some(change) = change else {
+                return;
+            };
+            let (form, ctx) = (form.clone(), ctx.clone());
+            spawn_local(async move {
+                let result = match ApiRequest::change_password(&change) {
+                    Ok(request) => http::execute(&request).await,
+                    Err(error) => Err(error),
+                };
+                match next.finished(result.as_ref().copied()) {
+                    PasswordOutcome::Changed(status) | PasswordOutcome::Failed(status) => {
+                        ctx.notify.emit(status);
+                    }
+                    PasswordOutcome::SessionLost => {
+                        ctx.session_lost.emit(());
+                        return;
+                    }
+                }
+                form.set(next);
+            });
+        })
+    };
+    let field = |id: &'static str,
+                 label: &'static str,
+                 which: PasswordField,
+                 value: &str,
+                 autocomplete: &'static str,
+                 make: fn(String) -> PasswordEdit| {
+        let invalid = form.is_invalid(which);
+        html! {
+            <label for={id}>
+                { label }
+                <input {id} type="password" {autocomplete} value={value.to_owned()}
+                    class={classes!(invalid.then_some("invalid"))}
+                    aria-invalid={invalid.to_string()}
+                    oninput={edit.reform(move |e: InputEvent| make(input_value(&e)))} />
+            </label>
+        }
+    };
+
+    html! {
+        <section class="panel">
+            <h2>{ "Change password" }</h2>
+            <form class="change-password" {onsubmit} novalidate=true>
+                <fieldset disabled={form.busy}>
+                    { field("password-current", "Current password", PasswordField::Current,
+                        &form.current, "current-password", PasswordEdit::Current) }
+                    { field("password-new", "New password", PasswordField::New,
+                        &form.new, "new-password", PasswordEdit::New) }
+                    { field("password-confirm", "Confirm new password", PasswordField::Confirm,
+                        &form.confirm, "new-password", PasswordEdit::Confirm) }
+                    if let Some(error) = form.error_text() {
+                        <p class="note error" role="alert">{ error }</p>
+                    }
+                    <p class="note">{ "Your other devices will need to sign in again." }</p>
+                    <button type="submit" class="primary" aria-busy={form.busy.to_string()}>
+                        { "Change password" }
+                    </button>
+                </fieldset>
+            </form>
+        </section>
+    }
+}
+
 /// A colour picker with its label, description and reset button.
 fn color_row(props: &SettingsProps, role: ColorRole) -> Html {
     let id = format!("color-{}", role.key());
-    // An unreadable value is ignored rather than resetting the colour.
-    let oninput = {
-        let on_color = props.on_color.clone();
-        Callback::from(move |event: InputEvent| {
-            if let Ok(color) = input_value(&event).parse::<Rgb>() {
-                on_color.emit((role, Some(color)));
+    // Shown while picking, saved when the picker closes. An unreadable
+    // value is ignored rather than resetting the colour.
+    let picked = |send: &Callback<SettingsEdit>| {
+        let send = send.clone();
+        move |value: String| {
+            if let Ok(color) = value.parse::<Rgb>() {
+                send.emit(SettingsEdit::Color(role, Some(color)));
             }
-        })
+        }
     };
-    let onreset = props.on_color.reform(move |_: MouseEvent| (role, None));
-    let custom = props.palette.get(role).is_some();
+    let oninput = {
+        let preview = picked(&props.on_preview);
+        Callback::from(move |event: InputEvent| preview(input_value(&event)))
+    };
+    let onchange = {
+        let save = picked(&props.on_edit);
+        Callback::from(move |event: Event| save(input_value(&event)))
+    };
+    let onreset = props
+        .on_edit
+        .reform(move |_: MouseEvent| SettingsEdit::Color(role, None));
+    let palette: &Palette = &props.settings.colors;
+    let custom = palette.get(role).is_some();
     html! {
         <tr>
             <td><label for={id.clone()}>{ role.label() }</label></td>
             <td>
-                <input type="color" {id} value={picker_value(&props.palette, role, props.dark)}
-                    {oninput} />
+                <input type="color" {id} value={picker_value(palette, role, props.dark)}
+                    {oninput} {onchange} />
             </td>
             <td class="note">{ role.description() }</td>
             <td>

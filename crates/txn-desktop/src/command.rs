@@ -1,16 +1,17 @@
-//! Mutations the pages ask the app to perform, and what the store saved.
+//! Mutations the pages ask the app to perform, and what the server saved.
 //!
 //! Status lines are worded by [`txn_core::messages`] from the saved entity, so
 //! every interface reports changes identically.
 
+use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{AccountUpdate, DataReset};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::messages;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Store, StoreError,
-    Transaction, TransactionDraft, TransactionId,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Transaction,
+    TransactionDraft, TransactionId,
 };
 
 /// A change to the database requested by a page.
@@ -231,12 +232,13 @@ impl Outcome {
 }
 
 impl Command {
-    /// Runs the command against the database.
+    /// Runs the command on the server.
     ///
     /// # Errors
     ///
-    /// Whatever [`StoreError`] the store reports; its message is shown to the user.
-    pub async fn execute(self, store: &Store) -> Result<Outcome, StoreError> {
+    /// Whatever [`ClientError`] the client reports; its message is shown to the
+    /// user, and [`ClientError::Unauthorized`] sends the app back to sign-in.
+    pub async fn execute(self, store: &Client) -> Result<Outcome, ClientError> {
         Ok(match self {
             Self::CreateTransaction(draft) => {
                 Outcome::TransactionCreated(store.create_transaction(&draft).await?)

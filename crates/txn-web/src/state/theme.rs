@@ -1,17 +1,19 @@
 //! The colour theme chosen on the Settings page.
 //!
-//! The choice is stored in the browser under [`THEME_STORAGE_KEY`] as
-//! [`Theme::value`] and applied as `<html data-theme="...">`; `style.css`
-//! picks the dark palette for `dark`, and for `system` when the browser
-//! prefers a dark colour scheme.
+//! The choice is the user's `theme` setting, kept on the server. It is
+//! applied as `<html data-theme="...">`; `style.css` picks the dark palette
+//! for `dark`, and for `system` when the browser prefers a dark colour
+//! scheme. A copy of [`Theme::value`] is cached in the browser under
+//! [`THEME_STORAGE_KEY`] only for `index.html`'s pre-paint script.
 
 use std::fmt::Write as _;
 
 use txn_core::chart::{SERIES_COLORS_DARK, SERIES_COLORS_LIGHT};
+use txn_core::settings::Theme as ThemeSetting;
 
 use super::format::rgb_hex;
 
-/// Browser storage key holding the chosen [`Theme::value`].
+/// Browser storage key caching [`Theme::value`] for the pre-paint script.
 pub const THEME_STORAGE_KEY: &str = "txn-web.theme";
 
 /// Colour theme of the page.
@@ -91,6 +93,26 @@ fn series_declarations(colors: &[u32]) -> String {
             let _ = write!(css, "--series-{slot}: {}; ", rgb_hex(color));
             css
         })
+}
+
+impl From<ThemeSetting> for Theme {
+    fn from(setting: ThemeSetting) -> Self {
+        match setting {
+            ThemeSetting::Light => Self::Light,
+            ThemeSetting::Dark => Self::Dark,
+            ThemeSetting::System => Self::System,
+        }
+    }
+}
+
+impl From<Theme> for ThemeSetting {
+    fn from(theme: Theme) -> Self {
+        match theme {
+            Theme::Light => Self::Light,
+            Theme::Dark => Self::Dark,
+            Theme::System => Self::System,
+        }
+    }
 }
 
 #[cfg(test)]

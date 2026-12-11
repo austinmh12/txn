@@ -1,5 +1,6 @@
-use txn_core::messages::{NOT_SIGNED_IN, SIGNED_OUT, SIGNING_IN};
-use txn_core::{Credentials, Remembered, SignInError, SignInField};
+use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, SIGNED_OUT, SIGNING_IN};
+use txn_core::settings::{StartPage, UserSettings};
+use txn_core::{Credentials, Remembered, SignInError, SignInField, SignInFocus};
 
 use super::*;
 use crate::state::api::ApiError;
@@ -7,16 +8,22 @@ use crate::state::status::{Status, StatusKind};
 
 fn remembered() -> Remembered {
     Remembered {
-        host: "db.local".into(),
+        server: String::new(),
         username: "austin".into(),
     }
 }
 
 fn credentials() -> Credentials {
     Credentials {
-        host: "db.local".into(),
         username: "austin".into(),
         password: "secret".into(),
+    }
+}
+
+fn settings() -> UserSettings {
+    UserSettings {
+        start_page: StartPage::Bills,
+        ..UserSettings::default()
     }
 }
 
@@ -31,12 +38,18 @@ mod new {
     use super::*;
 
     #[test]
-    fn fills_in_remembered_address_and_username() {
+    fn fills_in_the_remembered_username() {
         let state = SignInState::new(Some(remembered()), None);
-        assert_eq!(
-            (state.form.host.as_str(), state.form.username.as_str()),
-            ("db.local", "austin")
-        );
+        assert_eq!(state.form.username, "austin");
+    }
+
+    #[test]
+    fn ignores_a_remembered_server() {
+        let older = Remembered {
+            server: "db.local".into(),
+            username: "austin".into(),
+        };
+        assert_eq!(SignInState::new(Some(older), None).form.server, "");
     }
 
     #[test]
@@ -70,14 +83,13 @@ mod edit {
     #[test]
     fn sets_each_field() {
         let mut state = SignInState::new(None, None);
-        state.edit(SignInEdit::Host("h".into()));
         state.edit(SignInEdit::Username("u".into()));
         state.edit(SignInEdit::Password("p".into()));
         state.edit(SignInEdit::Remember(true));
         assert_eq!(
             state.form,
             txn_core::SignInForm {
-                host: "h".into(),
+                server: String::new(),
                 username: "u".into(),
                 password: "p".into(),
                 remember: true,
@@ -89,7 +101,7 @@ mod edit {
     fn clears_a_validation_error() {
         let mut state = SignInState::new(None, None);
         state.submit();
-        state.edit(SignInEdit::Host("localhost".into()));
+        state.edit(SignInEdit::Username("austin".into()));
         assert_eq!(state.invalid, None);
     }
 }
@@ -124,7 +136,7 @@ mod submit {
     }
 
     #[test]
-    fn refuses_a_blank_address() {
+    fn refuses_a_blank_username() {
         let mut state = SignInState::new(None, None);
         assert_eq!(state.submit(), None);
     }
@@ -133,7 +145,7 @@ mod submit {
     fn records_why_it_refused() {
         let mut state = SignInState::new(None, None);
         state.submit();
-        assert_eq!(state.invalid, Some(SignInError::MissingHost));
+        assert_eq!(state.invalid, Some(SignInError::MissingUsername));
     }
 
     #[test]
@@ -157,12 +169,12 @@ mod invalid_field {
     #[test]
     fn highlights_the_field_with_the_error() {
         let mut state = SignInState::new(None, None);
-        state.edit(SignInEdit::Host("localhost".into()));
+        state.edit(SignInEdit::Username("austin".into()));
         state.submit();
         assert_eq!(
             (
-                state.is_invalid(SignInField::Host),
-                state.is_invalid(SignInField::Username)
+                state.is_invalid(SignInField::Username),
+                state.is_invalid(SignInField::Password)
             ),
             (false, true)
         );
@@ -174,7 +186,39 @@ mod invalid_field {
         state.submit();
         assert_eq!(
             state.error_text(),
-            Some(SignInError::MissingHost.to_string())
+            Some(SignInError::MissingUsername.to_string())
+        );
+    }
+}
+
+mod first_focus {
+    use super::*;
+
+    #[test]
+    fn is_the_username_on_a_blank_form() {
+        assert_eq!(
+            SignInState::new(None, None).first_focus(),
+            SignInFocus::Username
+        );
+    }
+
+    #[test]
+    fn is_the_password_when_the_username_is_remembered() {
+        assert_eq!(
+            SignInState::new(Some(remembered()), None).first_focus(),
+            SignInFocus::Password
+        );
+    }
+
+    #[test]
+    fn is_the_username_when_only_spaces_are_remembered() {
+        let blank = Remembered {
+            server: String::new(),
+            username: "  ".into(),
+        };
+        assert_eq!(
+            SignInState::new(Some(blank), None).first_focus(),
+            SignInFocus::Username
         );
     }
 }
@@ -188,13 +232,13 @@ mod failed {
         state.submit();
         state.failed(&ApiError::from_response(
             401,
-            r#"{"error":"Wrong username or password"}"#,
+            &format!(r#"{{"error":"{BAD_LOGIN}"}}"#),
         ));
         assert_eq!(
             state.notice,
             Some(Status {
                 kind: StatusKind::Error,
-                text: "Wrong username or password".into()
+                text: BAD_LOGIN.into()
             })
         );
     }
@@ -220,19 +264,35 @@ mod remembered_storage {
     use super::*;
 
     #[test]
-    fn stores_address_and_username_as_json_when_ticked() {
-        let state = filled();
-        let json = remembered_json(&state.form, &credentials()).unwrap();
+    fn stores_the_username_when_ticked() {
+        let json = remembered_json(&filled().form).unwrap();
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
-            serde_json::json!({ "host": "db.local", "username": "austin" })
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["username"],
+            "austin"
+        );
+    }
+
+    #[test]
+    fn stores_the_trimmed_username() {
+        let mut state = filled();
+        state.edit(SignInEdit::Username("  austin ".into()));
+        let json = remembered_json(&state.form);
+        assert_eq!(parse_remembered(json.as_deref()), Some(remembered()));
+    }
+
+    #[test]
+    fn reads_what_older_versions_stored() {
+        let older = r#"{"host":"db.local","username":"austin"}"#;
+        assert_eq!(
+            parse_remembered(Some(older)).map(|r| r.username),
+            Some("austin".to_owned())
         );
     }
 
     #[test]
     fn never_stores_the_password() {
         let state = filled();
-        let json = remembered_json(&state.form, &credentials()).unwrap();
+        let json = remembered_json(&state.form).unwrap();
         assert!(!json.contains("secret"), "{json}");
     }
 
@@ -240,12 +300,12 @@ mod remembered_storage {
     fn stores_nothing_when_unticked() {
         let mut state = filled();
         state.edit(SignInEdit::Remember(false));
-        assert_eq!(remembered_json(&state.form, &credentials()), None);
+        assert_eq!(remembered_json(&state.form), None);
     }
 
     #[test]
     fn parse_reads_what_was_stored() {
-        let json = remembered_json(&filled().form, &credentials());
+        let json = remembered_json(&filled().form);
         assert_eq!(parse_remembered(json.as_deref()), Some(remembered()));
     }
 
@@ -276,9 +336,11 @@ mod screen {
     #[test]
     fn signing_in_shows_the_app_with_the_signed_in_message() {
         assert_eq!(
-            Screen::signed_in(&credentials(), None),
+            Screen::signed_in("austin", settings(), None),
             Screen::App {
-                status: Status::success("Signed in to transactions on db.local as austin")
+                status: Status::success("Signed in as austin"),
+                username: "austin".into(),
+                settings: settings(),
             }
         );
     }
@@ -287,11 +349,11 @@ mod screen {
     fn signing_in_mentions_a_restored_import() {
         let restored = Status::success("Restored your unfinished import");
         assert_eq!(
-            Screen::signed_in(&credentials(), Some(restored)),
+            Screen::signed_in("austin", settings(), Some(restored)),
             Screen::App {
-                status: Status::success(
-                    "Signed in to transactions on db.local as austin. Restored your unfinished import"
-                )
+                status: Status::success("Signed in as austin. Restored your unfinished import"),
+                username: "austin".into(),
+                settings: settings(),
             }
         );
     }
@@ -302,7 +364,8 @@ mod screen {
             kind: StatusKind::Error,
             text: "bad draft".into(),
         };
-        let Screen::App { status } = Screen::signed_in(&credentials(), Some(damaged)) else {
+        let Screen::App { status, .. } = Screen::signed_in("austin", settings(), Some(damaged))
+        else {
             panic!("expected the app");
         };
         assert_eq!(status.kind, StatusKind::Error);

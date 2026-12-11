@@ -45,6 +45,24 @@ mod theme {
     }
 }
 
+mod user_setting {
+    use txn_core::settings::Theme as Setting;
+
+    use super::*;
+
+    #[test]
+    fn reads_each_setting() {
+        let themes = [Setting::Light, Setting::Dark, Setting::System].map(Theme::from);
+        assert_eq!(themes, [Theme::Light, Theme::Dark, Theme::System]);
+    }
+
+    #[test]
+    fn round_trips_each_theme() {
+        let back = Theme::ALL.map(|theme| Theme::from(Setting::from(theme)));
+        assert_eq!(back, Theme::ALL);
+    }
+}
+
 mod series_palette_css {
     use super::*;
 

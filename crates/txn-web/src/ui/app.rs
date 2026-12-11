@@ -1,9 +1,14 @@
 //! The app shell: the sign-in page, then navigation, status line, data
 //! loading and syncing.
 //!
-//! [`App`] shows the sign-in page until the user signs in, then mounts
-//! [`SignedInApp`]; nothing is loaded and the sync timer doesn't run before
-//! that. Signing out, or any request answered 401, unmounts it again.
+//! [`App`] shows the sign-in page until the user signs in (which also loads
+//! their settings), then mounts [`SignedInApp`]; nothing else is loaded and
+//! the sync timer doesn't run before that. Signing out, or any request
+//! answered 401, unmounts it again.
+//!
+//! The settings (theme, colours, start page, sync interval) come from the
+//! server; every change on the Settings page is saved back with
+//! `PUT /api/settings`.
 //!
 //! Every load of the `Snapshot` (startup, after a save, the Sync button and
 //! the automatic sync timer) goes through one `sync` callback. Pages keep
@@ -15,7 +20,8 @@ use std::rc::Rc;
 use chrono::Local;
 use gloo_timers::callback::Timeout;
 use txn_core::Snapshot;
-use txn_core::colors::{ColorRole, Rgb};
+use txn_core::messages::SETTINGS_SAVED;
+use txn_core::settings::UserSettings;
 use txn_core::sync::interval;
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
@@ -29,8 +35,7 @@ use super::entry::EntryPage;
 use super::import::{ImportPage, load_draft};
 use super::lookahead::LookaheadPage;
 use super::settings::{
-    SettingsPage, apply_palette, apply_theme, load_palette, load_start_page, load_sync_setting,
-    load_theme, prefers_dark, store_palette, store_start_page, store_sync_minutes, store_theme,
+    SettingsPage, apply_palette, apply_theme, cache_appearance, forget_legacy_storage, prefers_dark,
 };
 use super::signin::SignInPage;
 use super::summary::SummaryPage;
@@ -38,12 +43,29 @@ use super::transactions::TransactionsPage;
 use crate::http;
 use crate::state::api::{ApiError, ApiRequest};
 use crate::state::export::ExportState;
-use crate::state::import::ImportState;
+use crate::state::import::{ImportState, draft_storage_key};
 use crate::state::pages::Page;
+use crate::state::settings::{SettingsEdit, edited};
 use crate::state::signin::Screen;
 use crate::state::status::Status;
-use crate::state::sync::{SyncKind, SyncTracker, sync_status};
+use crate::state::sync::{SyncKind, SyncSetting, SyncTracker, sync_status};
 use crate::state::theme::{Theme, series_palette_css};
+
+/// Sends the whole `settings` to the server, reporting the outcome in the
+/// status line (or returning to sign-in if the session ended).
+fn save_settings(settings: &UserSettings, notify: Callback<Status>, session_lost: Callback<()>) {
+    let request = match ApiRequest::save_settings(settings) {
+        Ok(request) => request,
+        Err(error) => return notify.emit(Status::error(&error)),
+    };
+    spawn_local(async move {
+        match http::execute(&request).await {
+            Ok(()) => notify.emit(Status::success(SETTINGS_SAVED)),
+            Err(error) if error.is_unauthorized() => session_lost.emit(()),
+            Err(error) => notify.emit(Status::error(&error)),
+        }
+    });
+}
 
 /// Root component: the sign-in page or the signed-in app.
 #[component]
@@ -53,20 +75,25 @@ pub fn App() -> Html {
     // restored as it was. The app still opens on the user's startup tab
     // (like desktop and terminal); the status line says it was restored.
     let import = use_state(ImportState::default);
+    use_effect_with((), |()| forget_legacy_storage());
 
     match &*screen {
         Screen::SignIn { notice } => {
             let on_signed_in = {
                 let screen = screen.clone();
-                Callback::from(move |credentials| {
-                    let (restored, message) = load_draft();
+                Callback::from(move |(username, settings): (String, UserSettings)| {
+                    let (restored, message) = load_draft(&draft_storage_key(&username));
                     import.set(restored);
-                    screen.set(Screen::signed_in(&credentials, message));
+                    screen.set(Screen::signed_in(&username, settings, message));
                 })
             };
             html! { <SignInPage notice={notice.clone()} {on_signed_in} /> }
         }
-        Screen::App { status } => {
+        Screen::App {
+            status,
+            username,
+            settings,
+        } => {
             let on_session_lost = {
                 let screen = screen.clone();
                 Callback::from(move |()| screen.set(Screen::session_lost()))
@@ -76,7 +103,8 @@ pub fn App() -> Html {
                 Callback::from(move |next: Screen| screen.set(next))
             };
             html! {
-                <SignedInApp status={status.clone()} import={(*import).clone()}
+                <SignedInApp status={status.clone()} username={username.clone()}
+                    settings={*settings} import={(*import).clone()}
                     {on_session_lost} {on_signed_out} />
             }
         }
@@ -88,6 +116,10 @@ pub fn App() -> Html {
 pub struct SignedInProps {
     /// The first status line message.
     pub status: Status,
+    /// The signed-in user's name.
+    pub username: AttrValue,
+    /// The user's settings as loaded when signing in.
+    pub settings: UserSettings,
     /// The unfinished import restored when signing in.
     pub import: ImportState,
     /// Goes back to the sign-in page saying the session was lost.
@@ -102,14 +134,18 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let import = use_state(|| props.import.clone());
     // Export transactions' From and Until, kept here like the import.
     let export = use_state(ExportState::default);
-    let page = use_state(load_start_page);
-    let start_page = use_state(load_start_page);
+    let page = use_state(|| Page::from(props.settings.start_page));
+    let draft_key = use_memo(props.username.clone(), |username| {
+        AttrValue::from(draft_storage_key(username))
+    });
     let data = use_state(|| Rc::new(Snapshot::default()));
     let status = use_state(|| Some(props.status.clone()));
     let today = *use_state(|| Local::now().date_naive());
-    let theme = use_state(load_theme);
     let palette = use_memo((), |()| series_palette_css());
-    let colors = use_state(load_palette);
+    // `current` is the source of truth for edits (read synchronously, so
+    // two quick changes both land); `settings` is its copy for rendering.
+    let current = use_mut_ref(|| props.settings);
+    let settings = use_state(|| props.settings);
 
     let notify = {
         let status = status.clone();
@@ -120,7 +156,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     // its copy for rendering and for restarting the sync timer.
     let tracker = use_mut_ref(SyncTracker::default);
     let tracked = use_state(SyncTracker::default);
-    let sync_setting = use_state(load_sync_setting);
+    let sync_setting = use_state(|| SyncSetting::new(props.settings.sync_minutes));
     let session_lost = props.on_session_lost.clone();
     let sync = {
         let data = data.clone();
@@ -196,43 +232,43 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         let sync_setting = sync_setting.clone();
         Callback::from(move |text: String| {
             let mut next = (*sync_setting).clone();
-            if let Some(minutes) = next.set_text(text) {
-                store_sync_minutes(minutes);
-            }
+            next.set_text(text);
             sync_setting.set(next);
         })
     };
-    // index.html applies the stored theme before first paint; this keeps
-    // `data-theme` in step with the state afterwards.
-    use_effect_with(*theme, |theme| apply_theme(*theme));
-    let on_theme = {
-        let theme = theme.clone();
-        Callback::from(move |chosen: Theme| {
-            store_theme(chosen);
-            theme.set(chosen);
-        })
+    // Applies a change for this page; `save` also sends it to the server.
+    let change = {
+        let settings = settings.clone();
+        let notify = notify.clone();
+        let session_lost = session_lost.clone();
+        move |save: bool| {
+            let (current, settings, notify, session_lost) = (
+                current.clone(),
+                settings.clone(),
+                notify.clone(),
+                session_lost.clone(),
+            );
+            Callback::from(move |edit: SettingsEdit| {
+                let next = edited(*current.borrow(), edit);
+                *current.borrow_mut() = next;
+                settings.set(next);
+                if save {
+                    save_settings(&next, notify.clone(), session_lost.clone());
+                }
+            })
+        }
     };
-
-    let on_start_page = {
-        let start_page = start_page.clone();
-        Callback::from(move |chosen: Page| {
-            store_start_page(chosen);
-            start_page.set(chosen);
-        })
-    };
-    // index.html applies the stored colours before first paint too.
-    use_effect_with(*colors, apply_palette);
-    let on_color = {
-        let colors = colors.clone();
-        Callback::from(move |(role, color): (ColorRole, Option<Rgb>)| {
-            let mut chosen = *colors;
-            chosen.set(role, color);
-            store_palette(&chosen);
-            colors.set(chosen);
-        })
-    };
+    let on_edit = change(true);
+    let on_preview = change(false);
+    // index.html applied the cached theme and colours before first paint;
+    // this applies the user's own and refreshes that cache.
+    use_effect_with(*settings, |settings| {
+        apply_theme(Theme::from(settings.theme));
+        apply_palette(&settings.colors);
+        cache_appearance(settings);
+    });
     // Read on every render so a theme change shows the right defaults.
-    let dark = theme.is_dark(prefers_dark());
+    let dark = Theme::from(settings.theme).is_dark(prefers_dark());
 
     let ctx = Ctx {
         data: (*data).clone(),
@@ -250,7 +286,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let syncing = tracked.is_syncing();
     let sync_button = html! {
         <button class="sync" disabled={syncing} aria-busy={syncing.to_string()}
-            title="Reload everything from the database"
+            title="Reload everything from the server"
             onclick={sync.reform(|_: MouseEvent| SyncKind::Manual)}>
             { if syncing { "Syncing\u{2026}" } else { "Sync" } }
         </button>
@@ -270,11 +306,13 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },
         Page::Transactions => html! { <TransactionsPage ctx={ctx} /> },
-        Page::Import => html! { <ImportPage ctx={ctx} state={import} {export} /> },
+        Page::Import => html! {
+            <ImportPage ctx={ctx} state={import} {export} draft_key={(*draft_key).clone()} />
+        },
         Page::Settings => html! {
-            <SettingsPage ctx={ctx} theme={*theme} {on_theme} {dark}
-                start_page={*start_page} {on_start_page} sync={(*sync_setting).clone()}
-                {on_sync_minutes} palette={*colors} {on_color} {on_sign_out} />
+            <SettingsPage ctx={ctx} username={props.username.clone()} settings={*settings}
+                {on_edit} {on_preview} {dark} sync={(*sync_setting).clone()}
+                {on_sync_minutes} {on_sign_out} />
         },
     };
     html! {

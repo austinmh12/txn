@@ -1,18 +1,21 @@
 # txn-tui
 
-Terminal interface built with ratatui 0.30 and crossterm. It talks to Postgres directly
-through `txn_core::Store` (feature `db`). There is no `.env`/`DATABASE_URL`: the app opens
-on a sign-in screen and connects with `Store::sign_in`.
+Terminal interface built with ratatui 0.30 and crossterm. It is an HTTP client of
+`txn-server` through `txn_client::Client` (no database access, no `db` feature, no sqlx).
+There is no `.env`: the app opens on a sign-in screen (Server URL, Username, Password,
+Remember me) and signs in with `Client::sign_in`.
 
 ## Architecture: pure key handling, commands executed outside
 
 ```
 sign in:       draw(ui::signin::render(&screen)) → key → screen.handle_key(&key) -> Option<SignInAction>
-               Submit(creds) → draw ("Signing in…") → Store::sign_in(&creds) → Err → screen.failed(&err)
-               Ok → save Remember me (settings.toml) → build App (.with_session) → main loop
+               Submit{server, credentials} → draw ("Signing in…") → Client::sign_in → Err → screen.failed(&ClientError)
+               Ok → save Remember me (settings.toml) → client.settings() → build App
+               (.with_settings(UserSettings) .with_import_drafts(DraftStore::for_user) .with_session) → Reload → main loop
 main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Option<Command>
-               → command::execute(&store, &command).await -> Result<Completion, StoreError>
-               → app.complete(&command, result)   (sets status, reloads the Snapshot, …)
+               → command::execute(&client, &command).await -> Result<Completion, ClientError>
+               → Unauthorized? → Exit::SessionEnded (sign-in screen saying NOT_SIGNED_IN)
+               → else app.complete(&command, result.map_err(to_string))   (status, Snapshot, …)
 ```
 
 - **State never touches the store.** Pages handle keys and return a `Reaction`
@@ -21,9 +24,18 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   or a y/N confirmation.
 - **Rendering never changes state.** Everything under `ui/` takes `&App`.
 - `Command::Quit` and `Command::SignOut` are handled by the loop, not `execute`. Sign out
-  (Settings page, `s`) makes `run` return `Exit::SignOut`; `main` closes the store and shows
-  `SignInScreen::signed_out` (pre-filled from remembered values, says `SIGNED_OUT`).
-  Settings changed while signed in carry over to the next sign-in.
+  (Settings page, `s`) makes `run` return `Exit::SignOut`; `main` calls `client.sign_out()`
+  and shows `SignInScreen::signed_out` (pre-filled from remembered values, says `SIGNED_OUT`).
+  Quit also ends the session (best effort, 3 s timeout).
+- `ClientError::Unauthorized` from **any** command, the settings load or a reload means the
+  session is gone: `Exit::SessionEnded` → `SignInScreen::session_ended` (server and username
+  pre-filled, says `NOT_SIGNED_IN`). `BadLogin` (wrong current password) is just a status error.
+- User settings live on the server (`UserSettings`, shared with desktop/web). The Settings
+  page returns `Reaction::SetStartPage`/`SetSyncMinutes`; `App` turns them into
+  `Command::SaveSettings { settings, change }` with the **whole** `UserSettings` (theme and
+  colours kept). `App::preferences` changes only when the save succeeds (`complete`).
+  `Page` ↔ `txn_core::StartPage` via `From` in `app.rs`.
+- `Completion::data` is `Option<Snapshot>`: `SaveSettings` and `ChangePassword` don't reload.
 - That split lets almost every behaviour be unit tested by sending `KeyEvent`s to `App`
   or to a page and checking the state or the returned `Command`.
 
@@ -31,19 +43,19 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
 
 | File | Purpose |
 |---|---|
-| `main.rs` | Loads settings, runs the sign-in screen, connects, saves Remember me, builds the `App` (settings, import draft, session), runs the event loop; loops back to sign-in after Sign out |
-| `signin.rs` | `SignInScreen` (wraps `txn_core::SignInForm` + `SignInFocus`, invalid field, status) and `SignInAction` (`Submit(Credentials)`, `Quit`); pure key handling |
+| `main.rs` | Loads `settings.toml`, runs the sign-in screen, signs in, saves Remember me, loads `UserSettings`, builds the `App` (settings, per-user import draft, session), runs the event loop; loops back to sign-in after Sign out or an ended session |
+| `signin.rs` | `SignInScreen` (wraps `txn_core::SignInForm` + `SignInFocus`, invalid `SignInField`, status; `new`, `signed_out`, `session_ended`, `failed(&ClientError)`: `BadLogin` → cursor in Password, `Unreachable` → Server marked) and `SignInAction` (`Submit { server: ServerUrl, credentials }`, `Quit`); pure key handling |
 | `app.rs` | `App` (all page states + `Snapshot` + status + pending `Confirm`), the `Page` enum (Summary, Details, Entry, Lookahead, Bills, Categories, Accounts, Transactions, Import, Settings), global key routing, `complete` |
-| `command.rs` | `Command` (Reload, Create/Update/Delete…, Merge/Rename accounts, ResetAll, Quit, SignOut), `execute`, `Outcome`, `Completion`. Status text comes from `txn_core::messages` |
+| `command.rs` | `Command` (Reload, Create/Update/Delete…, Merge/Rename accounts, ResetAll, SaveSettings, ChangePassword(`PasswordChange`, Debug hides it), Quit, SignOut), `SettingChange`, `execute` over `txn_client::Client`, `Outcome`, `Completion`. Status text comes from `txn_core::messages` |
 | `reaction.rs` | `Reaction` and `Confirm` |
-| `pages/` | Per-page state and key handling: `summary`, `details`, `lookahead` (Days input, always active for digits), `bills`, `categories`, `accounts`, `transactions`, `import` (the largest), `settings`, plus `month_picker`, `rename` (the regex description rename dialog shared by Transactions and Import) and `export` (the Import page's Export transactions dialog, Ctrl+E: From/Until/File boxes over `txn_core::export::ExportForm`; writes the file directly like Save copy, path follows `DateRange::file_name` until typed into). `pages/mod.rs` has `ListFilter` (`/` filter) and `move_selection` |
+| `pages/` | Per-page state and key handling: `summary`, `details`, `lookahead` (Days input, always active for digits), `bills`, `categories`, `accounts`, `transactions`, `import` (the largest), `settings` (incl. `PasswordDialog`: Current/New/Confirm, masked, `validate_new_password`, Debug hides the text), plus `month_picker`, `rename` (the regex description rename dialog shared by Transactions and Import) and `export` (the Import page's Export transactions dialog, Ctrl+E: From/Until/File boxes over `txn_core::export::ExportForm`; writes the file directly like Save copy, path follows `DateRange::file_name` until typed into). `pages/mod.rs` has `ListFilter` (`/` filter) and `move_selection` |
 | `editor.rs` | `EntryEditor` (Entry page and Transactions edit dialog) and `BillEditor`, which wrap `txn_core::EntryForm`/`BillForm` behind the `FormEditor` trait |
 | `fields.rs` | Name autocomplete for category and account fields |
 | `text.rs` | Text and date input editing (cursor stays at the end; Backspace; Ctrl+U clears) |
 | `prompt.rs` | One-line name prompt (add or rename a category, rename an account) |
-| `settings.rs` | `settings.toml` (`start_page`, `sync_minutes`, `remember_host`, `remember_username`; never a password) in `<config dir>/txn-tui/`. Lenient `key = "value"` parser. `Settings` is `Clone`, not `Copy` |
+| `settings.rs` | Device-only `settings.toml` in `<config dir>/txn-tui/`: just `remember_server` / `remember_username` (the old `remember_host` is read as a fallback; old `start_page`/`sync_minutes` keys are ignored; never a password). Lenient `key = "value"` parser |
 | `autosync.rs` | `SyncTimer`: pure auto-sync scheduling (takes `now: Instant`); `main.rs` polls with `timer.wait(now)` and runs `Command::Reload` when due |
-| `draft.rs` | Import draft persistence: `<config dir>/txn-tui/import-draft.json`; an unreadable file is moved to `.bad` |
+| `draft.rs` | Import draft persistence, one file per server + username: `DraftStore::for_user(dir, &ServerUrl, username)` → `<config dir>/txn-tui/import-draft-<host>-<user>-<fnv1a hash>.json` (username lower-cased; the FNV-1a hash is stable across Rust versions, don't change it); an unreadable file is moved to `.json.bad`. `DraftStore::new(dir)` (plain `import-draft.json`) is test-only |
 | `ui/` | ratatui drawing, one file per page plus `form.rs` (transaction and bill forms) and `signin.rs` (the sign-in screen, takes `&SignInScreen`). `ui/mod.rs` has the shared layout, tabs, status line and dialogs |
 | `test_support.rs` | Unit-test fixtures: `key`/`ch`/`ctrl`/`alt` key events, `today`, sample `data()` snapshot |
 
@@ -56,8 +68,9 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   shortcuts. Use `text::is_plain` and check whether a field is being edited before you
   treat a letter as a command.
 - Destructive actions go through `Reaction::Confirm`. Delete-all needs `DELETE` typed out.
-- Theme and colours are desktop and web only. The TUI settings page has the start page,
-  Sync every N minutes, Delete all data and Sign out (`s`, or Enter on the item).
+- Theme and colours are desktop and web only (but are preserved when saving settings). The
+  TUI settings page has the start page, Sync every N minutes, Change password (`p`, or Enter
+  on the item), Delete all data and Sign out (`s`, or Enter on the item).
 - F12 (`app::SYNC_KEY`) is checked before dialogs and pages and returns `Command::Sync`
   (reports `txn_core::sync::SYNCED`). `Command::Reload` is the silent version used at
   launch and for auto sync. A reload only calls `set_data`, which must never close forms
@@ -66,4 +79,5 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
 ## Tests
 
 `cargo test -p txn-tui` (also part of the root `cargo test`). These are unit tests only,
-with no database. File-based tests (settings, drafts) use `tempfile`.
+with no server or database (`execute` itself is covered by `txn-client`'s tests). File-based
+tests (settings, drafts) use `tempfile`.
