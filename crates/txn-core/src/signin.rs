@@ -43,8 +43,11 @@ impl ServerUrl {
     /// Reads a typed address.
     ///
     /// The text is trimmed and a trailing `/` dropped. An `http://` or
-    /// `https://` scheme (any case) is kept. Without one, `localhost`,
-    /// `127.0.0.1` and `[::1]` get `http://` and anything else `https://`.
+    /// `https://` scheme (any case) is kept. Without one, `localhost` and
+    /// loopback or private-network IP addresses (`127.0.0.1`, `192.168.x.x`,
+    /// `10.x.x.x`, `172.16–31.x.x`, link-local, `[::1]`, `[fd…]`, `[fe80…]`)
+    /// get `http://`, because a bare IP on a home network rarely has a TLS
+    /// certificate; host names and public addresses get `https://`.
     /// A host name or IP address may be followed by `:port`.
     ///
     /// # Errors
@@ -60,7 +63,7 @@ impl ServerUrl {
         }
         let (host, port) = split_port(authority)?;
         let host = host.to_ascii_lowercase();
-        let scheme = scheme.unwrap_or(if is_loopback(&host) { "http" } else { "https" });
+        let scheme = scheme.unwrap_or(if is_local(&host) { "http" } else { "https" });
         Ok(Self(match port {
             Some(port) => format!("{scheme}://{host}:{port}"),
             None => format!("{scheme}://{host}"),
@@ -150,8 +153,24 @@ fn split_port(authority: &str) -> Result<(&str, Option<u16>), SignInError> {
     Ok((host, port))
 }
 
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+/// `localhost`, or a loopback, private or link-local IP address.
+fn is_local(host: &str) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    if host == "localhost" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    bracketed
+        .and_then(|h| h.parse::<Ipv6Addr>().ok())
+        .is_some_and(|ip| {
+            let first = ip.segments()[0];
+            // Unique local fc00::/7 and link-local fe80::/10.
+            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        })
 }
 
 /// Server address and username kept between launches when "Remember me" is
@@ -434,8 +453,53 @@ mod tests {
         }
 
         #[test]
-        fn accepts_an_ipv4_address() {
-            assert_eq!(url("192.168.1.20"), Ok("https://192.168.1.20".into()));
+        fn defaults_to_http_for_private_network_addresses() {
+            assert_eq!(
+                [
+                    url("192.168.1.78:3000"),
+                    url("10.0.0.5"),
+                    url("172.16.0.1"),
+                    url("172.31.255.1"),
+                    url("169.254.1.1"),
+                    url("[fd00::1]:3000"),
+                    url("[fe80::1]"),
+                ],
+                [
+                    Ok("http://192.168.1.78:3000".into()),
+                    Ok("http://10.0.0.5".into()),
+                    Ok("http://172.16.0.1".into()),
+                    Ok("http://172.31.255.1".into()),
+                    Ok("http://169.254.1.1".into()),
+                    Ok("http://[fd00::1]:3000".into()),
+                    Ok("http://[fe80::1]".into()),
+                ]
+            );
+        }
+
+        #[test]
+        fn defaults_to_https_for_public_addresses_and_names() {
+            assert_eq!(
+                [
+                    url("8.8.8.8"),
+                    url("172.32.0.1"),
+                    url("[2001:db8::1]"),
+                    url("budget.example.com"),
+                ],
+                [
+                    Ok("https://8.8.8.8".into()),
+                    Ok("https://172.32.0.1".into()),
+                    Ok("https://[2001:db8::1]".into()),
+                    Ok("https://budget.example.com".into()),
+                ]
+            );
+        }
+
+        #[test]
+        fn keeps_an_explicit_https_for_a_private_address() {
+            assert_eq!(
+                url("https://192.168.1.78"),
+                Ok("https://192.168.1.78".into())
+            );
         }
 
         #[test]
