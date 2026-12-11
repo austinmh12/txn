@@ -92,6 +92,50 @@ docker compose exec -T db pg_restore -U postgres -d transactions --no-owner < tr
 `txn_app`'s rights on restored tables come from the default privileges, because the tables
 are recreated by the owner. Keep dumps somewhere other than the Docker host.
 
+## Running txn-admin on the server host
+
+To run `txn-admin` directly on the Docker host instead of through `docker compose run`:
+
+1. **Get the binary.** Copy it out of the server image (no Rust needed). It is built on
+   Debian bookworm (glibc 2.36), so it runs on Ubuntu 24.04 or Debian 12 and newer:
+
+   ```sh
+   docker compose cp server:/usr/local/bin/txn-admin ./txn-admin
+   sudo install -m 755 txn-admin /usr/local/bin/ && rm txn-admin
+   ```
+
+   (`docker compose cp` needs the `server` container to exist; run
+   `docker compose up -d server` first if it doesn't.) On older systems such as Ubuntu 22.04,
+   build it instead with a Rust toolchain: `cargo install --path crates/txn-admin --locked`.
+
+2. **Find the published port.**
+
+   ```sh
+   docker compose port db 5432        # e.g. 127.0.0.1:5433
+   ```
+
+   If this prints nothing, the `db` service has no `ports:` entry. Add it back from this
+   repo's `docker-compose.yml` and run `docker compose up -d db`.
+
+3. **Connect to that address.** Use `127.0.0.1` rather than `localhost` (the port is
+   published on IPv4 only), and put the URL in **single quotes** so the shell leaves `$`,
+   `!` and backticks in the password alone:
+
+   ```sh
+   export TXN_ADMIN_DATABASE_URL='postgres://postgres:PASSWORD@127.0.0.1:5433/transactions'
+   txn-admin list-users
+   ```
+
+   To keep it across logins without leaving the password in your shell history, put that
+   `export` line in a file only you can read and `source` it when needed:
+
+   ```sh
+   install -m 600 /dev/null ~/.txn-admin.env && nano ~/.txn-admin.env
+   . ~/.txn-admin.env && txn-admin list-users
+   ```
+
+After an upgrade, copy the binary again so it matches the server's migrations.
+
 ## Troubleshooting
 
 **`password authentication failed for user "postgres"` even though the password is
@@ -104,6 +148,9 @@ listening on a port:
 ```powershell
 Get-NetTCPConnection -LocalPort 5432 -State Listen | Select-Object LocalAddress, OwningProcess, @{n='Process';e={(Get-Process -Id $_.OwningProcess).ProcessName}}
 ```
+
+Also check the quoting: put the URL in single quotes (`'postgres://…'`). Unquoted, the shell
+rewrites `$`, `!` and backticks in the password, so the server sees a different one.
 
 If the password really did change after the first start, see the next section.
 

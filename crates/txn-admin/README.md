@@ -16,7 +16,8 @@ cargo install --path crates/txn-admin --locked
 This puts `txn-admin` in `~/.cargo/bin` (on your PATH if Rust was installed with rustup).
 Run it again after pulling changes. Without installing, use
 `cargo run -p txn-admin -- …`, or `docker compose run --rm server txn-admin …` (the server
-image contains it).
+image contains it). On a Docker host without Rust, copy the binary out of the server image;
+see [Running txn-admin on the server host](../../docker/README.md#running-txn-admin-on-the-server-host).
 
 ## Usage
 
@@ -69,6 +70,9 @@ then `\q`. See
 for details.
 
 **Special characters in the password.** Characters such as `@ : / # ? %` must be
-percent-encoded in the URL, e.g. `p@ss` becomes `p%40ss`.
+percent-encoded in the URL, e.g. `p@ss` becomes `p%40ss`. Also put the whole URL in
+**single quotes** on the command line (`'postgres://…'`), otherwise the shell rewrites `$`,
+`!` and backticks in the password and the server sees a different one (bash; in PowerShell
+use single quotes too).
 
 **`The database schema is out of date`.** Run `txn-admin migrate` first.
