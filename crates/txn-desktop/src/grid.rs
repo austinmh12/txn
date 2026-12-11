@@ -27,6 +27,8 @@ pub struct GridColumn {
     pub width: u16,
     /// Cell alignment.
     pub align: Align,
+    /// Stays in view at the left edge while the other columns scroll sideways.
+    pub sticky: bool,
 }
 
 /// One cell's text and colour.
@@ -116,6 +118,7 @@ pub fn transaction_grid(view: &TransactionView, transactions: &[Transaction]) ->
                 name: header_label(view, column),
                 width,
                 align,
+                sticky: false,
             }
         })
         .collect();
@@ -146,15 +149,18 @@ fn money_column(name: &str) -> GridColumn {
         name: name.to_owned(),
         width: money_column_width(name),
         align: Align::Right,
+        sticky: false,
     }
 }
 
-/// The left-aligned Date column of the balance grids.
+/// The left-aligned Date column of the balance grids, kept in view while the
+/// account columns scroll sideways.
 fn date_column() -> GridColumn {
     GridColumn {
         name: "Date".to_owned(),
         width: 110,
         align: Align::Left,
+        sticky: true,
     }
 }
 
@@ -356,6 +362,17 @@ mod tests {
         }
 
         #[test]
+        fn keeps_the_date_column_sticky() {
+            assert!(balance_grid(&sheet()).columns[0].sticky);
+        }
+
+        #[test]
+        fn lets_account_columns_scroll() {
+            let grid = balance_grid(&sheet());
+            assert!(grid.columns[1..].iter().all(|c| !c.sticky));
+        }
+
+        #[test]
         fn keeps_short_account_columns_at_minimum_width() {
             assert_eq!(balance_grid(&sheet()).columns[1].width, 120);
         }
@@ -424,6 +441,11 @@ mod tests {
             let grid = lookahead_grid(&lookahead(2));
             assert_eq!(grid.columns[0].align, Align::Left);
             assert_eq!(grid.columns[1].align, Align::Right);
+        }
+
+        #[test]
+        fn keeps_the_date_column_sticky() {
+            assert!(lookahead_grid(&lookahead(1)).columns[0].sticky);
         }
 
         #[test]

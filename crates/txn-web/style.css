@@ -275,6 +275,25 @@ table.grid th.untracked {
   font-style: italic;
 }
 
+/* Balance grids (Accounts, Lookahead): the Date column stays in view while the
+   account columns scroll sideways. Collapsed borders don't travel with sticky
+   cells, so an inset shadow draws the dividing line. */
+table.grid th:first-child,
+table.grid td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  box-shadow: inset -1px 0 0 var(--border);
+}
+
+table.grid td:first-child {
+  background: var(--surface);
+}
+
+table.grid th:first-child {
+  z-index: 2;
+}
+
 th.sortable {
   cursor: pointer;
   user-select: none;

@@ -112,6 +112,7 @@ impl TableDelegate for GridDelegate {
         .width(px(f32::from(column.width)))
         .p_0()
         .when(column.align == Align::Right, Column::text_right)
+        .when(column.sticky, Column::fixed_left)
     }
 
     fn render_th(
