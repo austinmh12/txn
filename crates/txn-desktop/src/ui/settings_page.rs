@@ -386,11 +386,13 @@ impl SettingsPage {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_sm()
                         .child("Close the database connection and go back to the sign-in page."),
                 )
                 .child(
                     Button::new("sign-out")
+                        .flex_shrink_0()
                         .label("Sign out")
                         .on_click(cx.listener(|_, _, _, cx| Self::sign_out(cx))),
                 ),
@@ -403,13 +405,16 @@ impl SettingsPage {
                 .gap_3()
                 .p_2()
                 .justify_between()
-                .child(div().flex_1().text_sm().child(format!(
+                // min_w_0 lets the text wrap instead of pushing the button
+                // out of the panel; the button keeps its full width.
+                .child(div().flex_1().min_w_0().text_sm().child(format!(
                     "Permanently delete every transaction, bill, category and \
                              account. The built-in \"{OTHER_CATEGORY}\" and \
                              \"{START_CATEGORY}\" categories are kept."
                 )))
                 .child(
                     Button::new("delete-all-data")
+                        .flex_shrink_0()
                         .label("Delete all data")
                         .danger()
                         .on_click(cx.listener(|this, _, window, cx| {
