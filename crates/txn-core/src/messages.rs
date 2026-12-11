@@ -216,6 +216,16 @@ pub fn data_reset(reset: &DataReset) -> String {
     )
 }
 
+/// Status after exporting transactions: `Exported 42 transactions to
+/// "transactions.csv"`.
+#[must_use]
+pub fn transactions_exported(count: usize, file_name: &str) -> String {
+    format!(
+        "Exported {} to \"{file_name}\"",
+        plural(count, "transaction")
+    )
+}
+
 /// Shown on the sign-in page while connecting.
 pub const SIGNING_IN: &str = "Signing in…";
 
@@ -240,6 +250,14 @@ pub fn signed_in(credentials: &Credentials) -> String {
 mod tests {
     use super::*;
     use crate::model::fixtures::{account, category, date, transaction};
+
+    #[test]
+    fn transactions_exported_counts_and_names_the_file() {
+        assert_eq!(
+            transactions_exported(1, "t.csv"),
+            "Exported 1 transaction to \"t.csv\""
+        );
+    }
 
     #[test]
     fn signed_in_names_database_host_and_user() {

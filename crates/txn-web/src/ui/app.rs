@@ -37,6 +37,7 @@ use super::summary::SummaryPage;
 use super::transactions::TransactionsPage;
 use crate::http;
 use crate::state::api::{ApiError, ApiRequest};
+use crate::state::export::ExportState;
 use crate::state::import::ImportState;
 use crate::state::pages::Page;
 use crate::state::signin::Screen;
@@ -99,6 +100,8 @@ pub struct SignedInProps {
 #[component]
 pub fn SignedInApp(props: &SignedInProps) -> Html {
     let import = use_state(|| props.import.clone());
+    // Export transactions' From and Until, kept here like the import.
+    let export = use_state(ExportState::default);
     let page = use_state(load_start_page);
     let start_page = use_state(load_start_page);
     let data = use_state(|| Rc::new(Snapshot::default()));
@@ -267,7 +270,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },
         Page::Transactions => html! { <TransactionsPage ctx={ctx} /> },
-        Page::Import => html! { <ImportPage ctx={ctx} state={import} /> },
+        Page::Import => html! { <ImportPage ctx={ctx} state={import} {export} /> },
         Page::Settings => html! {
             <SettingsPage ctx={ctx} theme={*theme} {on_theme} {dark}
                 start_page={*start_page} {on_start_page} sync={(*sync_setting).clone()}

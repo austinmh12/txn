@@ -5,6 +5,8 @@
 //!
 //! The unfinished import is kept in a [`DraftStore`] after every change and
 //! restored at launch; Esc offers to save a copy of it as CSV or discard it.
+//! Ctrl+E opens Export transactions ([`ExportDialog`]), with or without a
+//! file loaded.
 
 use std::path::Path;
 
@@ -20,6 +22,7 @@ use txn_core::messages::{capitalise, plural};
 use crate::command::Command;
 use crate::draft::DraftStore;
 use crate::fields::handle_autocomplete_key;
+use crate::pages::export::{ExportDialog, ExportKey};
 use crate::pages::move_selection;
 use crate::pages::rename::{RenameDialog, RenameKey};
 use crate::reaction::Reaction;
@@ -270,6 +273,8 @@ pub struct ImportPage {
     pub confirm: Option<PageConfirm>,
     /// Open close prompt (Esc).
     pub close: Option<ClosePrompt>,
+    /// Open Export transactions dialog (Ctrl+E).
+    pub export: Option<ExportDialog>,
     /// Where the unfinished import is kept; `None` to keep nothing.
     pub drafts: Option<DraftStore>,
     /// The draft as last written to [`ImportPage::drafts`].
@@ -496,7 +501,8 @@ impl ImportPage {
     /// typed account or imports; ←→ change the picked field's column; Ctrl+L
     /// loads the rows; Ctrl+K skips the current row and Ctrl+A skips all
     /// (using descriptions as accounts); Ctrl+R renames descriptions;
-    /// Ctrl+S imports; `d` removes a bad row; Esc offers to save a copy or
+    /// Ctrl+S imports; Ctrl+E exports transactions; `d` removes a bad row;
+    /// Esc offers to save a copy or
     /// discard the import.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
         let reaction = self.route_key(key, data);
@@ -521,6 +527,10 @@ impl ImportPage {
                 return Reaction::Handled;
             }
             KeyCode::Char('s') if ctrl => return self.import(data),
+            KeyCode::Char('e') if ctrl => {
+                self.export = Some(ExportDialog::default());
+                return Reaction::Handled;
+            }
             KeyCode::Char('l') if ctrl => return self.request(Change::Reload),
             KeyCode::Char('r') if ctrl => {
                 if self.session.is_some() {
@@ -909,11 +919,25 @@ impl ImportPage {
         }
     }
 
-    /// Keys for an open confirmation, close prompt, rename dialog or row
-    /// editor; `None` when none is open.
+    /// Keys for an open confirmation, close prompt, export dialog, rename
+    /// dialog or row editor; `None` when none is open.
     fn handle_dialog_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Option<Reaction> {
         if self.confirm.is_some() {
             return Some(self.answer_confirm(key));
+        }
+        if let Some(dialog) = &mut self.export {
+            return Some(match dialog.handle_key(key, &data.transactions) {
+                ExportKey::Handled => Reaction::Handled,
+                ExportKey::Cancel => {
+                    self.export = None;
+                    Reaction::Handled
+                }
+                ExportKey::Error(message) => Reaction::Error(message),
+                ExportKey::Exported(message) => {
+                    self.export = None;
+                    Reaction::Notice(message)
+                }
+            });
         }
         if self.close.is_some() {
             return Some(self.close_key(key));
@@ -1857,6 +1881,92 @@ mod tests {
             let mut page = ImportPage::default();
             press(&mut page, key(KeyCode::Esc));
             assert_eq!(page.close, None);
+        }
+    }
+
+    mod exporting {
+        use super::*;
+        use crate::pages::export::ExportFocus;
+
+        #[test]
+        fn ctrl_e_opens_the_dialog_without_a_file() {
+            let mut page = ImportPage::default();
+            press(&mut page, ctrl('e'));
+            assert_eq!(page.export, Some(ExportDialog::default()));
+        }
+
+        #[test]
+        fn ctrl_e_opens_the_dialog_with_rows_loaded() {
+            let mut page = loaded();
+            press(&mut page, ctrl('e'));
+            assert!(page.export.is_some());
+        }
+
+        #[test]
+        fn e_is_typed_into_the_path() {
+            let mut page = ImportPage::default();
+            press(&mut page, ch('e'));
+            assert_eq!((page.path.as_str(), page.export.is_none()), ("e", true));
+        }
+
+        #[test]
+        fn letters_go_into_the_dialog() {
+            let mut page = loaded();
+            press(&mut page, ctrl('e'));
+            typed(&mut page, "s1");
+            assert_eq!(page.export.map(|d| d.form.from), Some("s1".to_owned()));
+        }
+
+        #[test]
+        fn esc_closes_only_the_dialog() {
+            let mut page = loaded();
+            press(&mut page, ctrl('e'));
+            press(&mut page, key(KeyCode::Esc));
+            assert_eq!(
+                (
+                    page.export.is_none(),
+                    page.close.is_none(),
+                    page.file.is_some()
+                ),
+                (true, true, true)
+            );
+        }
+
+        #[test]
+        fn exporting_reports_and_closes_but_keeps_the_import() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("all.csv");
+            let mut page = loaded();
+            press(&mut page, ctrl('e'));
+            if let Some(dialog) = &mut page.export {
+                dialog.focus = ExportFocus::Path;
+            }
+            press(&mut page, ctrl('u'));
+            typed(&mut page, &target.display().to_string());
+            let reaction = press(&mut page, key(KeyCode::Enter));
+            assert_eq!(
+                (reaction, page.export.is_none(), page.session.is_some()),
+                (
+                    Reaction::Notice("Exported 3 transactions to \"all.csv\"".into()),
+                    true,
+                    true
+                )
+            );
+        }
+
+        #[test]
+        fn error_keeps_the_dialog_open() {
+            let mut page = ImportPage::default();
+            press(&mut page, ctrl('e'));
+            typed(&mut page, "soon");
+            let reaction = press(&mut page, ctrl('s'));
+            assert_eq!(
+                (reaction, page.export.map(|d| d.invalid)),
+                (
+                    Reaction::Error("\"soon\" is not a date".into()),
+                    Some(Some(ExportFocus::From))
+                )
+            );
         }
     }
 

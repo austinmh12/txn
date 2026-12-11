@@ -10,6 +10,7 @@ pub mod colors;
 pub mod details;
 pub mod entry;
 pub mod error;
+pub mod export;
 pub mod format;
 pub mod import;
 pub mod lookahead;

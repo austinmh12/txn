@@ -195,6 +195,9 @@ fn import_hint(page: &ImportPage) -> &'static str {
         Some(ClosePrompt::SaveAs(_)) => return "Type the copy's path · Enter save · Esc back",
         None => {}
     }
+    if page.export.is_some() {
+        return "Type From/Until dates (blank = no limit) and the file · Tab/↑↓ box · Enter next/export · Ctrl+S export · Esc cancel";
+    }
     if page.rename.is_some() {
         return "Tab switch field · Enter next/rename · Esc cancel";
     }
@@ -209,11 +212,11 @@ fn import_hint(page: &ImportPage) -> &'static str {
         };
     }
     if page.file.is_none() {
-        return "Type a file path · Enter load · Ctrl+C quit";
+        return "Type a file path · Enter load · Ctrl+E export transactions · Ctrl+C quit";
     }
     match page.focus {
         ImportFocus::Path => {
-            "Type a file path · Enter load another file · Tab next · Ctrl+L load rows · Esc close import (save a copy/discard)"
+            "Type a file path · Enter load another file · Tab next · Ctrl+L load rows · Ctrl+E export transactions · Esc close import (save a copy/discard)"
         }
         ImportFocus::Header => {
             "Space/Enter toggle header · Tab next · Ctrl+L load rows · Esc close import (save a copy/discard)"
@@ -238,7 +241,7 @@ fn import_hint(page: &ImportPage) -> &'static str {
         }
         ImportFocus::Rows => "↑↓ pick a row · Enter/e edit it · Tab next · Esc close import",
         ImportFocus::Import => {
-            "Enter/Ctrl+S import · Ctrl+R rename descriptions · ↑↓ scroll preview · Tab back · Esc close import"
+            "Enter/Ctrl+S import · Ctrl+R rename descriptions · Ctrl+E export transactions · ↑↓ scroll preview · Tab back · Esc close import"
         }
     }
 }
@@ -1027,6 +1030,33 @@ mod tests {
             let mut app = with_file();
             app.handle_key(ctrl('a'));
             assert!(screen(&draw(&app)).contains("[ Import 2 transactions ]"));
+        }
+
+        #[test]
+        fn ctrl_e_shows_the_export_dialog_with_the_suggested_file() {
+            let mut app = on_page();
+            app.handle_key(ctrl('e'));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Export Transactions") && text.contains("transactions.csv"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn export_bad_date_is_shown_in_red() {
+            let mut app = on_page();
+            app.handle_key(ctrl('e'));
+            for c in "soon".chars() {
+                app.handle_key(ch(c));
+            }
+            app.handle_key(ctrl('s'));
+            assert_eq!(fg_at(&draw(&app), "soon"), Some(Color::Red));
+        }
+
+        #[test]
+        fn footer_mentions_export_before_a_file_is_loaded() {
+            assert!(screen(&draw(&on_page())).contains("Ctrl+E export transactions"));
         }
 
         #[test]

@@ -34,7 +34,8 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
   data **only** by emitting `ui::PageEvent` (`Run(Command)`, `Error`, `Notice`). The root
   runs the command, sets the status bar and reloads.
 - Logic that needs no window lives outside `ui/` so it can be unit tested without gpui:
-  `grid.rs`, `import_flow.rs`, `command.rs`, `settings.rs`, `import_draft.rs`, `dates.rs`.
+  `grid.rs`, `import_flow.rs`, `export_flow.rs`, `command.rs`, `settings.rs`,
+  `import_draft.rs`, `dates.rs`.
 
 ## Files (`src/`)
 
@@ -45,6 +46,7 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
 | `command.rs` | `Command` (DB mutations) with `Command::execute(store)`; `Outcome` with `message()` for the status bar |
 | `grid.rs` | Window-independent table models (`Grid`) for the Accounts and Transactions pages |
 | `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`) |
+| `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
 | `import_draft.rs` | `DraftStore`: `<config dir>/txn-desktop/import-draft.json`, `.bad` on corruption |
 | `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/` (theme, start page, sync minutes, colours, `remember_host`/`remember_username`; never the password). Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
 | `dates.rs` | chrono ↔ jiff conversion (the gpui-component date picker uses `jiff`) |
@@ -54,7 +56,7 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
 | `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm`; emits `SignInRequested`; `failed(message)` re-enables it |
 | `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages), status bar, runs commands, reloads |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-bill-7`) |
-| `ui/*_page.rs` | One view per page: summary, details, entry, lookahead (Days applies on Enter/blur; grid from `grid::lookahead_grid`), transactions, bills, categories, accounts, import (largest), settings (also Sign out) |
+| `ui/*_page.rs` | One view per page: summary, details, entry, lookahead (Days applies on Enter/blur; grid from `grid::lookahead_grid`), transactions, bills, categories, accounts, import (largest; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (also Sign out) |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs |
 | `ui/table.rs` | `DataTable` delegate that draws a `Grid` (sheet styling, sortable headers, Edit/Delete) |
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark |
@@ -82,5 +84,7 @@ TxnApp ──backend: cmd.execute(&store)──► tokio  ──JoinHandle──
 - View tests use `#[gpui_kit::test]` with `TestAppContext`/`VisualTestContext`
   (dev-dependency `gpui-kit` feature `test-support`). See the `Harness`/`mount` helpers in
   `ui/transaction_form.rs` for the pattern.
+- Save dialogs are tested with `cx.did_prompt_for_new_path()` and
+  `cx.simulate_new_path_selection(..)` (see `import_page` tests `export_transactions`).
 - File-based tests use `tempfile`. There are no database tests in this crate, so the
   successful sign-in path (`Shell::signed_in`) is only exercised by running the app.

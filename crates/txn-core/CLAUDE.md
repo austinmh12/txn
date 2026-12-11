@@ -39,6 +39,7 @@ of the other modules. Check with
 | `dates` | `parse_date` / `format_date` for user-typed dates |
 | `colors` | User colour `Palette` (accent, good, neutral, bad) as `#rrggbb`; each UI maps it to its own types |
 | `import` | CSV import pipeline (the largest module, see below) |
+| `export` | Import page's Export transactions: `ExportForm` (From/Until text, blank = no limit) → `DateRange` → `Export { csv, count, file_name }` in the import's columns, oldest first; `ExportError` (`BadDate`, `Reversed`, `Empty`) |
 | `bulk` | Matching transactions by description (ignoring case and spaces; "PayPal" also needs the same amount, `MATCH_AMOUNT_TOO`), `BulkEdit`, `UpdateWithMatching`, regex description renames |
 | `api` | JSON request and response bodies shared by `txn-server` and `txn-web`. The module docs list every route |
 | `store` | `Store` (feature `db`) |

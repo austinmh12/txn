@@ -2,8 +2,8 @@
 //! Load rows), the Accounts panel (default account, the current
 //! missing-account question, the Import button), any problems, then the
 //! rows that can't be read and a preview of the rows (or of the file before
-//! its rows are loaded). Dialogs: row editor, rename, y/N confirmation and
-//! the close prompt.
+//! its rows are loaded). Dialogs: row editor, rename, y/N confirmation,
+//! the close prompt and Export transactions.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -16,6 +16,7 @@ use txn_core::messages::plural;
 
 use crate::app::App;
 use crate::fields::name_suggestions;
+use crate::pages::export::{ExportDialog, ExportFocus};
 use crate::pages::import::{
     ClosePrompt, ImportFocus, ImportPage, PREVIEW_ROWS, RowEditor, RowTarget, SourceFile,
 };
@@ -29,7 +30,7 @@ const PROBLEM_LIMIT: usize = 6;
 const BAD_ROW_LIMIT: usize = 5;
 
 /// How the page works, shown before a file is loaded.
-const HELP: [&str; 7] = [
+const HELP: [&str; 8] = [
     "1. Type the path of a .csv file and press Enter.",
     "2. Say whether the first row is a header (Space) and how many rows after it to skip.",
     "3. Pick the column for each field with ↑↓ and ←→ (* = required), then Load rows (Enter or Ctrl+L).",
@@ -37,6 +38,7 @@ const HELP: [&str; 7] = [
     "   missing accounts (Ctrl+K uses the description, Ctrl+A for all), then Import (Ctrl+S).",
     "The unfinished import is kept automatically and restored next time.",
     "Esc saves a copy of it as CSV (s) or discards it (d).",
+    "Ctrl+E exports transactions to a CSV file, optionally between two dates.",
 ];
 
 fn focus_style(focused: bool) -> Style {
@@ -121,6 +123,9 @@ fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
     }
     if let Some(close) = &page.close {
         render_close(page, close, frame, area);
+    }
+    if let Some(export) = &page.export {
+        render_export(export, frame, area);
     }
     if let Some(message) = page.confirm_message() {
         render_confirm(frame, area, &message);
@@ -743,5 +748,53 @@ fn render_close(page: &ImportPage, close: &ClosePrompt, frame: &mut Frame, area:
         if x < inner.width {
             frame.set_cursor_position((inner.x + x, inner.y + 1));
         }
+    }
+}
+
+/// The Export transactions dialog: From, Until and the file to write.
+fn render_export(dialog: &ExportDialog, frame: &mut Frame, area: Rect) {
+    let popup_area = popup(area, 72, 9);
+    frame.render_widget(Clear, popup_area);
+    let block = panel("Export Transactions", true);
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+    let red = Style::new().fg(Color::Red);
+    let boxes = [
+        (ExportFocus::From, "From", "blank = no limit"),
+        (ExportFocus::Until, "Until", "blank = no limit"),
+        (ExportFocus::Path, "File", "path of the .csv to write"),
+    ];
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    for (row, (focus, name, placeholder)) in boxes.into_iter().enumerate() {
+        let value = dialog.text(focus);
+        let focused = dialog.focus == focus;
+        let wrong = dialog.invalid == Some(focus);
+        if focused {
+            cursor = Some(cursor_after(inner, row, value));
+        }
+        let mut spans = label(focused, name);
+        if wrong {
+            spans[1] = spans[1].clone().style(red.add_modifier(Modifier::BOLD));
+            spans.push(Span::styled(value.to_owned(), red));
+        } else {
+            spans.push(value_span(value, placeholder));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "  Dates as M/D/YYYY or YYYY-MM-DD. A relative file goes in the current folder.",
+        dim(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "  Tab/↑↓ box · Enter next/export · Ctrl+S export · Esc cancel",
+        dim(),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if let Some((x, y)) = cursor
+        && x < inner.x + inner.width
+    {
+        frame.set_cursor_position((x, y));
     }
 }

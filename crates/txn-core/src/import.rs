@@ -1339,7 +1339,10 @@ fn same(txn: &Transaction, draft: &TransactionDraft) -> bool {
 }
 
 /// `header` and `records` as CSV text, quoting cells as needed.
-fn write_csv<'a>(header: [&str; 6], records: impl Iterator<Item = &'a [String; 6]>) -> String {
+pub(crate) fn write_csv<'a>(
+    header: [&str; 6],
+    records: impl Iterator<Item = &'a [String; 6]>,
+) -> String {
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::Any(b'\n'))
         .from_writer(Vec::new());

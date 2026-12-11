@@ -1,13 +1,16 @@
 //! Import page: choose a CSV file, set how it is read and which columns
 //! fill which fields, load the rows, fix the ones that could not be read,
 //! pick a default account, answer for rows still missing an account (or
-//! skip them to use their descriptions), then import.
+//! skip them to use their descriptions), then import. Also Export
+//! transactions: every transaction between optional From and Until dates
+//! offered as a CSV download.
 //!
 //! The page state lives in the app shell so it survives switching pages,
 //! and is kept in browser storage (see [`load_draft`]) so it survives
 //! closing the page.
 
 use txn_core::api::ImportResponse;
+use txn_core::export::ExportField;
 use txn_core::format_date;
 use txn_core::import::{Field, Filled, ImportSession, Side};
 use txn_core::messages::{import_finished, plural};
@@ -20,6 +23,7 @@ use yew::prelude::*;
 use super::widgets::{account_input, category_input};
 use super::{Ctx, confirm, on_input};
 use crate::http;
+use crate::state::export::{ExportState, exported_message};
 use crate::state::import::{
     DraftChange, IMPORT_DRAFT_STORAGE_KEY, ImportAction, ImportState, RELOAD_PROMPT, RowField,
 };
@@ -88,11 +92,11 @@ fn persist(state: &mut ImportState, change: DraftChange, notify: &Callback<Statu
 /// Offers `text` as a download named `file_name`, so the browser saves it
 /// where the user chooses.
 fn download(file_name: &str, text: &str) -> Result<(), String> {
-    let fail = |error: JsValue| format!("Could not save the copy: {error:?}");
-    let window = web_sys::window().ok_or("Could not save the copy: no window")?;
+    let fail = |error: JsValue| format!("Could not save the file: {error:?}");
+    let window = web_sys::window().ok_or("Could not save the file: no window")?;
     let document = window
         .document()
-        .ok_or("Could not save the copy: no document")?;
+        .ok_or("Could not save the file: no document")?;
     let parts = web_sys::js_sys::Array::of1(&JsValue::from_str(text));
     let options = web_sys::BlobPropertyBag::new();
     options.set_type("text/csv;charset=utf-8");
@@ -103,7 +107,7 @@ fn download(file_name: &str, text: &str) -> Result<(), String> {
             .create_element("a")
             .map_err(fail)?
             .dyn_into()
-            .map_err(|_| "Could not save the copy: no link element".to_owned())?;
+            .map_err(|_| "Could not save the file: no link element".to_owned())?;
     link.set_href(&url);
     link.set_download(file_name);
     link.click();
@@ -124,6 +128,8 @@ pub struct ImportProps {
     pub ctx: Ctx,
     /// The page state, kept by the app shell.
     pub state: UseStateHandle<ImportState>,
+    /// Export transactions' state, kept by the app shell.
+    pub export: UseStateHandle<ExportState>,
 }
 
 /// The Import page.
@@ -314,6 +320,7 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                     { for controls }
                 </div>
             </section>
+            { export_section(ctx, &props.export) }
             if !state.problems.is_empty() {
                 <ul class="problems">
                     { for state.problems.iter().map(|problem| html! { <li>{ problem.clone() }</li> }) }
@@ -327,6 +334,60 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                 { close_choice(ctx, state, &send) }
             }
         </div>
+    }
+}
+
+/// Export transactions: optional From and Until dates and "Export", which
+/// offers the transactions in that range as a CSV download. Works with or
+/// without an import in progress.
+fn export_section(ctx: &Ctx, export: &UseStateHandle<ExportState>) -> Html {
+    let edit = |set: fn(&mut ExportState, String)| {
+        let export = export.clone();
+        Callback::from(move |event: InputEvent| {
+            let mut next = (*export).clone();
+            set(&mut next, super::input_value(&event));
+            export.set(next);
+        })
+    };
+    let on_export = {
+        let export = export.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let mut next = (*export).clone();
+            let status = match next.export(&ctx.data.transactions) {
+                Ok(file) => match download(&file.file_name, &file.csv) {
+                    Ok(()) => Status::success(exported_message(&file)),
+                    Err(error) => Status::error(&error),
+                },
+                Err(error) => Status::error(&error),
+            };
+            export.set(next);
+            ctx.notify.emit(status);
+        })
+    };
+    let date_class = |field: ExportField| classes!(export.is_invalid(field).then_some("invalid"));
+    html! {
+        <form class="panel export" onsubmit={on_export}>
+            <h2>{ "Export Transactions" }</h2>
+            <div class="import-row">
+                <label>
+                    <span>{ "From" }</span>
+                    <input type="date" class={date_class(ExportField::From)}
+                        value={export.form.from.clone()} oninput={edit(ExportState::set_from)} />
+                </label>
+                <label>
+                    <span>{ "Until" }</span>
+                    <input type="date" class={date_class(ExportField::Until)}
+                        value={export.form.until.clone()} oninput={edit(ExportState::set_until)} />
+                </label>
+                <button type="submit" class="primary">{ "Export" }</button>
+                <span class="note">{ "Leave a date blank for no limit. The CSV can be imported again." }</span>
+            </div>
+            if let Some(error) = export.error_message() {
+                <p class="note error">{ error }</p>
+            }
+        </form>
     }
 }
 

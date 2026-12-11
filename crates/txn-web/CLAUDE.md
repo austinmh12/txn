@@ -17,7 +17,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
 
 - **`src/state/`**: all page logic and request building, with **no browser APIs**, so it
   runs in ordinary host tests. Each page has a state module (`entry`, `bills`,
-  `categories`, `accounts`, `transactions`, `import`, `summary`, `details`, `lookahead`, `settings`,
+  `categories`, `accounts`, `transactions`, `import`, `export` (Import page's Export
+  transactions: `ExportState` over core's `ExportForm`, keeps the last `ExportError` to
+  highlight its date box), `summary`, `details`, `lookahead`, `settings`,
   `signin` (`SignInState` over core's `SignInForm`, `Screen` = sign-in page or app with the
   transitions `signed_in`/`session_lost`/`after_sign_out`, remembered JSON),
   `sync` (`SyncTracker` tickets so stale loads never overwrite newer data; `SyncKind`
@@ -31,8 +33,8 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
 - **`src/ui/`**: thin yew function components that render state and forward events.
   - `ui/app.rs`: `App` holds the `Screen`: the sign-in page (`ui/signin.rs`) until the
     server accepts the credentials, then `SignedInApp`, the app shell (navigation, status
-    line, loads `Snapshot`, applies the theme and palette, holds Import state so it
-    survives switching pages). `SignedInApp` is only mounted when signed in, so no load
+    line, loads `Snapshot`, applies the theme and palette, holds Import and Export state so
+    they survive switching pages). `SignedInApp` is only mounted when signed in, so no load
     or sync timer runs before that. Sign out (Settings) sends `DELETE /api/session`.
   - `ui/mod.rs`: `Ctx { data: Rc<Snapshot>, today, notify, reload, session_lost }` passed
     to every page through `PageProps`. `Ctx::submit(request, on_success)` sends a request,
@@ -41,6 +43,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   - The session is an `HttpOnly` cookie set by the server; fetches are same-origin (also
     through trunk's proxy), so the browser sends it automatically.
   - `ui/widgets.rs`: pieces shared by several pages. Each other file is one page.
+  - `ui/import.rs` has the only file-saving helper, `download` (a Blob URL on a temporary
+    `<a download>`), used by Save copy and Export transactions. Export needs no server
+    route: it runs `ExportForm::export` on `ctx.data.transactions`.
 - **`index.html`** (trunk entry, with a pre-paint script that applies the saved theme and
   colours) and **`style.css`** (all styling; light and dark palettes as CSS custom
   properties).

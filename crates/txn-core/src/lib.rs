@@ -22,6 +22,7 @@
 //! - [`sync`]: the Sync action's message and the auto-sync interval setting.
 //! - [`dates`]: date parsing and display.
 //! - [`import`]: reading CSV exports and filling in their missing accounts.
+//! - [`export`]: writing transactions in a date range to CSV.
 //! - [`bulk`]: matching transactions by description, copying one edit to all
 //!   of them, and regex description renames.
 //! - [`api`]: JSON bodies shared by the API server and web client.
@@ -40,6 +41,7 @@ pub mod chart;
 pub mod colors;
 pub mod dates;
 pub mod details;
+pub mod export;
 pub mod forms;
 pub mod import;
 pub mod lookahead;

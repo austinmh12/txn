@@ -5,12 +5,17 @@
 //!
 //! The state lives in [`ImportFlow`]; every change is saved as a local
 //! draft ([`DraftStore`]) so an unfinished import survives a restart.
+//!
+//! Below it, Export transactions writes the transactions between optional
+//! From and Until dates to a CSV file, whether or not an import is open.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use chrono::NaiveDate;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -24,6 +29,7 @@ use gpui_kit::{
 };
 use txn_core::bulk::{DescriptionRename, rows_renamed};
 use txn_core::colors::{ColorRole, Palette};
+use txn_core::export::ExportForm;
 use txn_core::import::{
     Answer, BadRow, CsvTable, Field, Filled, ImportError, ImportSession, RowForm, Side,
     import_exported,
@@ -32,6 +38,8 @@ use txn_core::messages::{capitalise, plural};
 use txn_core::{Snapshot, format_date};
 
 use crate::command::Command;
+use crate::dates::{PICKER_DATE_FORMAT, from_civil};
+use crate::export_flow::{date_text, write_export};
 use crate::grid::Align;
 use crate::import_draft::{DraftStore, Restore};
 use crate::import_flow::{ImportFlow, OptionChange, PREVIEW_ROWS, parse_skip};
@@ -80,6 +88,10 @@ pub struct ImportPage {
     rename: DescriptionRename,
     rename_pattern: Entity<InputState>,
     rename_description: Entity<InputState>,
+    /// The Export transactions range, as the pickers last set it.
+    export: ExportForm,
+    export_from: Entity<DatePickerState>,
+    export_until: Entity<DatePickerState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -180,6 +192,7 @@ impl ImportPage {
         let rename_description =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon"));
         let skip_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let (export_from, export_until, export_subscriptions) = Self::export_pickers(window, cx);
         let mut subscriptions = vec![
             cx.subscribe_in(
                 &rename_pattern,
@@ -250,6 +263,7 @@ impl ImportPage {
             ));
             columns.push((field, select));
         }
+        subscriptions.extend(export_subscriptions);
         let row_inputs = RowInputs::new(window, cx);
         Self {
             data: Rc::default(),
@@ -269,8 +283,76 @@ impl ImportPage {
             rename: DescriptionRename::default(),
             rename_pattern,
             rename_description,
+            export: ExportForm::default(),
+            export_from,
+            export_until,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The Export transactions From and Until pickers, each setting its box
+    /// of the range when changed.
+    fn export_pickers(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<DatePickerState>,
+        Entity<DatePickerState>,
+        [Subscription; 2],
+    ) {
+        let from = cx.new(|cx| DatePickerState::new(window, cx).date_format(PICKER_DATE_FORMAT));
+        let until = cx.new(|cx| DatePickerState::new(window, cx).date_format(PICKER_DATE_FORMAT));
+        let subscriptions = [
+            cx.subscribe_in(&from, window, |this, _, event: &DatePickerEvent, _, cx| {
+                let DatePickerEvent::Change(value) = event;
+                this.set_export_from(value.start().and_then(|d| from_civil(d.date())), cx);
+            }),
+            cx.subscribe_in(&until, window, |this, _, event: &DatePickerEvent, _, cx| {
+                let DatePickerEvent::Change(value) = event;
+                this.set_export_until(value.start().and_then(|d| from_civil(d.date())), cx);
+            }),
+        ];
+        (from, until, subscriptions)
+    }
+
+    /// Sets the first day to export; `None` means no limit.
+    pub fn set_export_from(&mut self, date: Option<NaiveDate>, cx: &mut Context<Self>) {
+        self.export.from = date_text(date);
+        cx.notify();
+    }
+
+    /// Sets the last day to export; `None` means no limit.
+    pub fn set_export_until(&mut self, date: Option<NaiveDate>, cx: &mut Context<Self>) {
+        self.export.until = date_text(date);
+        cx.notify();
+    }
+
+    /// Exports the transactions in the picked range: reports why it cannot,
+    /// or asks where to save the file and writes it there.
+    pub fn export_transactions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let export = match self.export.export(&self.data.transactions) {
+            Ok(export) => export,
+            Err(error) => {
+                cx.emit(PageEvent::Error(error.to_string()));
+                return;
+            }
+        };
+        let directory = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let chosen = cx.prompt_for_new_path(&directory, Some(&export.file_name));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let event = match write_export(&path, &export) {
+                Ok(message) => PageEvent::Notice(message),
+                Err(message) => PageEvent::Error(message),
+            };
+            // The update only fails if the window has closed.
+            let _ = this.update(cx, |_, cx| cx.emit(event));
+        })
+        .detach();
     }
 
     /// Resumes the saved unfinished import, if any. Returns the status to
@@ -1125,6 +1207,42 @@ impl ImportPage {
             })
     }
 
+    /// Export transactions: From and Until pickers (blank for no limit) and
+    /// "Export…".
+    fn render_export(&self, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .gap_3()
+            .items_end()
+            .p_3()
+            .child(field(
+                "From",
+                DatePicker::new(&self.export_from)
+                    .placeholder("Any")
+                    .cleanable(true)
+                    .w(px(150.)),
+            ))
+            .child(field(
+                "Until",
+                DatePicker::new(&self.export_until)
+                    .placeholder("Any")
+                    .cleanable(true)
+                    .w(px(150.)),
+            ))
+            .child(
+                Button::new("export-transactions")
+                    .label("Export…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.export_transactions(window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Writes the transactions in the range to a CSV file."),
+            )
+    }
+
     /// Header and skip options, the column dropdowns and, before rows are
     /// loaded, a preview of the first records and "Load rows".
     fn render_mapping(&self, flow: &ImportFlow, cx: &mut Context<Self>) -> Div {
@@ -1526,6 +1644,7 @@ impl Render for ImportPage {
                 .child(bad_rows_list(session.bad_rows(), cx))
         });
         self.flow = flow;
+        let export = panel("Export transactions", cx).child(self.render_export(cx));
         v_flex()
             .size_full()
             .gap_3()
@@ -1534,6 +1653,7 @@ impl Render for ImportPage {
             .when(!self.problems.is_empty(), |page| page.child(problems))
             .children(fixes)
             .child(body)
+            .child(export)
     }
 }
 
@@ -2372,6 +2492,137 @@ mod tests {
             assert!(
                 kept && path.exists()
                     && matches!(events.borrow().last(), Some(PageEvent::Error(_)))
+            );
+        }
+    }
+
+    mod export_transactions {
+        use super::*;
+        use crate::fixtures::{account, date, txn};
+
+        /// Mounts the page with two transactions, in November and December.
+        fn mount_with_transactions(
+            cx: &mut TestAppContext,
+        ) -> (Entity<ImportPage>, Events, &mut VisualTestContext) {
+            let (page, events, cx) = mount(cx);
+            let (bank, cafe) = (account(1, "Bank", true), account(2, "Cafe", false));
+            let data = Snapshot {
+                transactions: vec![
+                    txn(1, date(2026, 11, 3), 540, &bank, &cafe),
+                    txn(2, date(2026, 12, 1), 250, &bank, &cafe),
+                ],
+                ..Snapshot::default()
+            };
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(data), window, cx);
+            });
+            (page, events, cx)
+        }
+
+        fn pick(
+            page: &Entity<ImportPage>,
+            cx: &mut VisualTestContext,
+            from: Option<NaiveDate>,
+            until: Option<NaiveDate>,
+        ) {
+            page.update(cx, |page, cx| {
+                page.set_export_from(from, cx);
+                page.set_export_until(until, cx);
+            });
+        }
+
+        fn export(page: &Entity<ImportPage>, cx: &mut VisualTestContext) {
+            page.update_in(cx, ImportPage::export_transactions);
+            cx.run_until_parked();
+        }
+
+        #[gpui_kit::test]
+        fn reversed_dates_report_the_error_and_ask_nothing(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount_with_transactions(cx);
+            pick(&page, cx, Some(date(2026, 12, 1)), Some(date(2026, 11, 1)));
+            export(&page, cx);
+            assert_eq!(
+                (events.borrow().clone(), cx.did_prompt_for_new_path()),
+                (vec![PageEvent::Error("From is after Until".into())], false)
+            );
+        }
+
+        #[gpui_kit::test]
+        fn empty_range_reports_the_error_and_asks_nothing(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount_with_transactions(cx);
+            pick(&page, cx, Some(date(2027, 1, 1)), None);
+            export(&page, cx);
+            assert_eq!(
+                (events.borrow().clone(), cx.did_prompt_for_new_path()),
+                (
+                    vec![PageEvent::Error(
+                        "No transactions to export in that date range".into()
+                    )],
+                    false
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn writes_the_range_without_a_file_loaded(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("december.csv");
+            let (page, events, cx) = mount_with_transactions(cx);
+            pick(&page, cx, Some(date(2026, 12, 1)), None);
+            export(&page, cx);
+            let chosen = out.clone();
+            cx.simulate_new_path_selection(move |_| Some(chosen));
+            cx.run_until_parked();
+            let written = std::fs::read_to_string(&out).unwrap();
+            assert_eq!(
+                (written.lines().count(), events.borrow().last().cloned()),
+                (
+                    2,
+                    Some(PageEvent::Notice(
+                        "Exported 1 transaction to \"december.csv\"".into()
+                    ))
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn cancelled_dialog_writes_and_reports_nothing(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount_with_transactions(cx);
+            export(&page, cx);
+            cx.simulate_new_path_selection(|_| None);
+            cx.run_until_parked();
+            assert!(events.borrow().is_empty());
+        }
+
+        #[gpui_kit::test]
+        fn failed_write_is_reported(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            // A directory cannot be written as a file.
+            let chosen = dir.path().to_path_buf();
+            let (page, events, cx) = mount_with_transactions(cx);
+            export(&page, cx);
+            cx.simulate_new_path_selection(move |_| Some(chosen));
+            cx.run_until_parked();
+            assert!(matches!(
+                events.borrow().last(),
+                Some(PageEvent::Error(message)) if message.starts_with("Could not save")
+            ));
+        }
+
+        #[gpui_kit::test]
+        fn picked_range_survives_a_sync(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_with_transactions(cx);
+            pick(&page, cx, Some(date(2026, 11, 1)), Some(date(2026, 11, 30)));
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(Snapshot::default()), window, cx);
+            });
+            let form = page.read_with(cx, |page, _| page.export.clone());
+            assert_eq!(
+                form,
+                ExportForm {
+                    from: "11/1/2026".into(),
+                    until: "11/30/2026".into(),
+                }
             );
         }
     }

@@ -773,6 +773,21 @@ input.skip-rows.invalid {
   outline: 2px solid var(--danger);
 }
 
+/* Export transactions: colours come from the theme variables, so light
+   and dark both follow; `color-scheme` themes the date pickers. */
+.panel.export .import-row {
+  padding: 10px;
+}
+
+.panel.export input.invalid {
+  outline: 2px solid var(--danger);
+}
+
+.panel.export .note.error {
+  margin: 0;
+  padding: 0 10px 10px;
+}
+
 .column-map {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));

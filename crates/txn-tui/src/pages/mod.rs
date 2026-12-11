@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod bills;
 pub mod categories;
 pub mod details;
+pub mod export;
 pub mod import;
 pub mod lookahead;
 pub mod month_picker;
