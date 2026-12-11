@@ -4,6 +4,10 @@
 //! the sign-in page. Signing in talks to `txn-server` on that runtime, and
 //! the views send server calls back to it.
 
+// Release builds are a windowed Windows app, so no console window opens beside
+// it. Debug builds keep the console for `eprintln!` output while developing.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod backend;
 mod command;
 mod dates;

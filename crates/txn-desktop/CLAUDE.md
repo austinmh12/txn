@@ -10,6 +10,23 @@ sign-in page (Server URL, Username, Password, Remember me) and signs in with
 It isn't a default workspace member, so run `cargo test -p txn-desktop` and
 `cargo clippy -p txn-desktop --all-targets -- -D warnings` explicitly. The build is slow.
 
+## Installer
+
+`cargo packager -p txn-desktop --release` builds a Windows NSIS `setup.exe` (current-user
+install) into `target/release/`. The config is `[package.metadata.packager]` in this crate's
+`Cargo.toml`; it uses cargo-packager's camelCase keys (careful: the kebab-case alias for
+`installMode` is `installer-mode`).
+
+- `build.rs` embeds `assets/icon.ico` as icon resource **id 1** (gpui's Windows backend
+  loads that id for the window and taskbar icon) plus version info, via `winresource`.
+  Other targets skip it.
+- `main.rs` sets `windows_subsystem = "windows"` in release builds only, so the installed
+  app opens no console. Debug builds keep the console, so `eprintln!` output still shows up
+  during `cargo run`.
+- `assets/icon.png` and `assets/icon.ico` are a placeholder made by `assets/make_icon.py`
+  (Pillow). To change the icon, replace both files. `icon.png` is also the web app's
+  favicon (`crates/txn-web/index.html` links to it), so moving it breaks `trunk build`.
+
 ## Architecture
 
 ```

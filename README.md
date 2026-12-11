@@ -44,6 +44,19 @@ cargo run -p txn-desktop
 # web: http://127.0.0.1:3000, or `trunk serve` in crates/txn-web → http://127.0.0.1:8080
 ```
 
+## Desktop installer (Windows)
+
+```sh
+cargo install cargo-packager --locked     # once
+cargo packager -p txn-desktop --release   # → target/release/txn-desktop_<version>_x64-setup.exe
+```
+
+The setup wizard installs "Transactions" for the current user (no admin prompt) under
+`%LOCALAPPDATA%`, with a Start menu shortcut and an uninstaller. It doesn't bundle a server:
+the app signs in to whichever `txn-server` you enter. Uninstalling leaves the remembered
+sign-in and import drafts in `%APPDATA%\txn-desktop`. Bump `version` in the root
+`Cargo.toml` before building a new release, so the installer upgrades the old one.
+
 ## Test and lint
 
 DB tests create a throwaway `txn_test_*` database per test on the local test server

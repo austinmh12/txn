@@ -18,6 +18,25 @@ gpui-kit = "0.11.0"
 # Date type used by gpui-component's date picker.
 jiff = "1.0"
 
+[build-dependencies]
+# Embeds the icon and version info in the .exe (see build.rs).
+winresource = "0.1.34"
+
+# Windows installer (setup.exe), built with `cargo packager -p txn-desktop --release`.
+# See "Installer" in CLAUDE.md. Keys are cargo-packager's camelCase names.
+[package.metadata.packager]
+productName = "Transactions"
+identifier = "com.transaction-app.desktop"
+publisher = "transaction-app"
+icons = ["assets/icon.png"]
+formats = ["nsis"]
+beforePackagingCommand = "cargo build -p txn-desktop --release"
+
+[package.metadata.packager.nsis]
+# Per-user install under %LOCALAPPDATA%: no admin prompt.
+installMode = "currentUser"
+installerIcon = "assets/icon.ico"
+
 [dev-dependencies]
 gpui-kit = { version = "0.11.0", features = ["test-support"] }
 tempfile = "3"

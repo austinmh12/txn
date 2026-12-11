@@ -65,7 +65,8 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     `<a download>`), used by Save copy and Export transactions. Export needs no server
     route: it runs `ExportForm::export` on `ctx.data.transactions`.
 - **`index.html`** (trunk entry, with a pre-paint script that applies the saved theme and
-  colours) and **`style.css`** (all styling; light and dark palettes as CSS custom
+  colours; its favicon is the desktop app's `../txn-desktop/assets/icon.png`, bundled by
+  trunk) and **`style.css`** (all styling; light and dark palettes as CSS custom
   properties).
 
 ## Browser storage
