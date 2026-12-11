@@ -1,41 +1,55 @@
-//! Details page: income and debit per category for the chosen month, its
-//! year to date and all time (with share bars), and month by month across
-//! its year.
+//! Details page: income, debit and transfers per category or per tracked
+//! account (the Category | Account toggle) for the chosen month, its year to
+//! date and all time (with share bars), and month by month across its year.
 
-use txn_core::details::{Section, Totals};
-use txn_core::{MONTH_NAMES, Money, Month};
+use txn_core::details::{Details, Section, Totals};
+use txn_core::{MONTH_NAMES, Money};
 use yew::prelude::*;
 
 use super::PageProps;
 use super::month_picker::MonthPicker;
-use crate::state::details::{bar_style, shade_style};
-use crate::state::month::MonthAction;
+use crate::state::details::{DetailsAction, DetailsState, bar_style, shade_style};
 
 /// The Details page.
 #[component]
 pub fn DetailsPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
-    let month = use_state(|| Month::containing(ctx.today));
+    let state = use_state(|| DetailsState::new(ctx.today));
     let on_action = {
-        let month = month.clone();
-        Callback::from(move |action: MonthAction| month.set(action.apply(*month)))
+        let state = state.clone();
+        Callback::from(move |action: DetailsAction| {
+            let mut next = *state;
+            next.apply(action);
+            state.set(next);
+        })
     };
-    let details = ctx.data.details(*month, ctx.today);
+    let details = state.details(&ctx.data, ctx.today);
 
     html! {
         <div class="details">
-            <MonthPicker month={*month} today={ctx.today} {on_action} />
+            <div class="details-controls">
+                <MonthPicker month={state.month} today={ctx.today}
+                    on_action={on_action.reform(DetailsAction::Month)} />
+                <div class="segmented" role="group" aria-label="Rows">
+                    { for state.view_buttons().into_iter().map(|(label, view, pressed)| html! {
+                        <button aria-pressed={pressed.to_string()}
+                            onclick={on_action.reform(move |_: MouseEvent| DetailsAction::View(view))}>
+                            { label }
+                        </button>
+                    }) }
+                </div>
+            </div>
             <section class="panel month-to-date">
                 <h2>{ format!("Month to Date · {}", details.month) }</h2>
                 <table class="sheet">
-                    { for details.sections().into_iter().map(month_section) }
+                    { for details.sections().into_iter().map(|section| month_section(&details, section)) }
                 </table>
             </section>
             <section class="panel">
                 <h2>{ format!("Year to Date · {}", details.month.year()) }</h2>
                 <div class="year-grid">
                     <table class="sheet">
-                        { for details.sections().into_iter().map(year_section) }
+                        { for details.sections().into_iter().map(|section| year_section(&details, section)) }
                     </table>
                 </div>
             </section>
@@ -46,12 +60,13 @@ pub fn DetailsPage(props: &PageProps) -> Html {
     }
 }
 
-/// A section's rows of the month table: header, categories, total.
-fn month_section(section: &Section) -> Html {
+/// A section's rows of the month table: header, rows, total.
+fn month_section(details: &Details, section: &Section) -> Html {
+    let heading = details.heading(section);
     html! {
         <>
             <tr class="section">
-                <th>{ section.flow.label() }</th>
+                <th>{ details.first_column_heading(section) }</th>
                 <th class="money">{ "Month" }</th>
                 <th class="money">{ "YTD" }</th>
                 <th class="money">{ "All Time" }</th>
@@ -61,9 +76,9 @@ fn month_section(section: &Section) -> Html {
                 let share = line.totals.share_of(section.total.month);
                 html! {
                     <tr>
-                        <td>{ line.category.name.clone() }</td>
+                        <td>{ line.name.clone() }</td>
                         { period_cells(&line.totals) }
-                        <td class="bar-cell" title={format!("{:.0}% of {} this month", share * 100.0, section.flow.label())}>
+                        <td class="bar-cell" title={format!("{:.0}% of {heading} this month", share * 100.0)}>
                             <span class="bar" style={bar_style(section, share)}></span>
                         </td>
                     </tr>
@@ -88,18 +103,18 @@ fn period_cells(totals: &Totals) -> Html {
     }
 }
 
-/// A section's rows of the year grid: header, categories, total.
-fn year_section(section: &Section) -> Html {
+/// A section's rows of the year grid: header, rows, total.
+fn year_section(details: &Details, section: &Section) -> Html {
     html! {
         <>
             <tr class="section">
-                <th>{ section.flow.label() }</th>
+                <th>{ details.first_column_heading(section) }</th>
                 { for MONTH_NAMES.iter().map(|name| html! { <th class="money">{ *name }</th> }) }
                 <th class="money">{ "Total" }</th>
             </tr>
             { for section.lines.iter().map(|line| html! {
                 <tr>
-                    <td>{ line.category.name.clone() }</td>
+                    <td>{ line.name.clone() }</td>
                     { for line.totals.by_month.iter().map(|value| {
                         html! {
                             <td class="money" style={shade_style(section, *value)}>{ text(*value) }</td>

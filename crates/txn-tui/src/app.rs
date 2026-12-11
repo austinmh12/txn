@@ -1136,6 +1136,7 @@ mod tests {
             app.handle_key(key(KeyCode::Left));
             app.page = Page::Details;
             app.handle_key(key(KeyCode::Left));
+            app.handle_key(ch('a'));
             app.page = Page::Lookahead;
             app.handle_key(ctrl('u'));
             app.handle_key(ch('4'));
@@ -1257,6 +1258,13 @@ mod tests {
                 (after.summary.picker.month, after.details.picker.month),
                 (before.summary.picker.month, before.details.picker.month)
             );
+        }
+
+        #[test]
+        fn keeps_the_details_view() {
+            // `busy` pressed `a` on the Details page.
+            let after = synced_with(busy(), with_new_transaction());
+            assert_eq!(after.details.view, txn_core::details::DetailsView::Account);
         }
 
         #[test]

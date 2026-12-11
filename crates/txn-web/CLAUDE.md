@@ -19,7 +19,11 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   runs in ordinary host tests. Each page has a state module (`entry`, `bills`,
   `categories`, `accounts`, `transactions`, `import`, `export` (Import page's Export
   transactions: `ExportState` over core's `ExportForm`, keeps the last `ExportError` to
-  highlight its date box), `summary`, `details`, `lookahead`,
+  highlight its date box), `summary`, `details` (`DetailsState { month, view }` with
+  `DetailsAction::{Month, View}`: the month picker and the Category | Account toggle,
+  `aria-pressed` buttons from `view_buttons()`; held in the page's `use_state`, so it
+  survives syncs but resets on leaving the page, like the month; section header cells use core's
+  `Details::first_column_heading`, e.g. "Debit · Category"), `lookahead`,
   `settings` (`SettingsEdit` + `edited` on the user's `UserSettings`, `appearance_cache`,
   `PasswordForm` for Change password with `PasswordOutcome`, `LEGACY_STORAGE_KEYS`),
   `signin` (`SignInState` over core's `SignInForm` with no Server field: `server` stays

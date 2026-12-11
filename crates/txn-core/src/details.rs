@@ -1,10 +1,10 @@
-//! Details page: money moved per category, split into income, debit and
-//! transfers, for a month, its year to date, all time, and each month of
-//! its year.
+//! Details page: money moved per category (or per tracked account), split
+//! into income, debit and transfers, for a month, its year to date, all
+//! time, and each month of its year.
 
 use chrono::{Datelike, NaiveDate};
 
-use crate::model::{Category, Transaction};
+use crate::model::Transaction;
 use crate::money::Money;
 use crate::summary::Month;
 
@@ -56,6 +56,59 @@ impl Flow {
             Self::Income => INCOME_COLOR,
             Self::Debit => DEBIT_COLOR,
             Self::Transfer => TRANSFER_COLOR,
+        }
+    }
+}
+
+/// What the Details page's rows are: categories, or tracked accounts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DetailsView {
+    /// One row per category (the default).
+    #[default]
+    Category,
+    /// One row per tracked account: income under the account it arrived in,
+    /// debit and transfers under the account the money left.
+    Account,
+}
+
+impl DetailsView {
+    /// Both views, in toggle order.
+    pub const ALL: [Self; 2] = [Self::Category, Self::Account];
+
+    /// Toggle text and heading of the first column.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Category => "Category",
+            Self::Account => "Account",
+        }
+    }
+
+    /// The other view.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Category => Self::Account,
+            Self::Account => Self::Category,
+        }
+    }
+
+    /// The row a transaction of `flow` counts toward, as `(id, name)`, or
+    /// `None` when no row in this view owns it (spending between two
+    /// untracked accounts, in the account view).
+    fn row_of(self, txn: &Transaction, flow: Flow) -> Option<(i64, &str)> {
+        match self {
+            Self::Category => Some((txn.category.id.0, txn.category.name.as_str())),
+            Self::Account => {
+                let account = if flow == Flow::Income {
+                    &txn.to
+                } else {
+                    &txn.from
+                };
+                account
+                    .tracked
+                    .then_some((account.id.0, account.name.as_str()))
+            }
         }
     }
 }
@@ -113,13 +166,15 @@ impl Totals {
     }
 }
 
-/// One category's line in a section.
+/// One row of a section: a category or a tracked account, by view.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CategoryLine {
-    /// The category.
-    pub category: Category,
+pub struct Line {
+    /// Category or account name.
+    pub name: String,
     /// Its amounts.
     pub totals: Totals,
+    /// Category or account id, which groups the row.
+    id: i64,
 }
 
 /// The Income, Debit or Transfers part of the page.
@@ -127,9 +182,10 @@ pub struct CategoryLine {
 pub struct Section {
     /// Which section this is.
     pub flow: Flow,
-    /// Every category with at least one transaction of this flow, by name.
-    /// The built-in "Start" category is never listed.
-    pub lines: Vec<CategoryLine>,
+    /// Every category (or tracked account) with at least one transaction of
+    /// this flow, by name. Transactions in the built-in "Start" category are
+    /// never counted.
+    pub lines: Vec<Line>,
     /// Sum of all lines.
     pub total: Totals,
 }
@@ -155,27 +211,37 @@ impl Section {
         (amount.cents() as f64 / largest.cents() as f64).clamp(0.0, 1.0)
     }
 
-    fn build(flow: Flow, transactions: &[Transaction], month: Month, today: NaiveDate) -> Self {
-        let mut lines: Vec<CategoryLine> = Vec::new();
+    fn build(
+        flow: Flow,
+        view: DetailsView,
+        transactions: &[Transaction],
+        month: Month,
+        today: NaiveDate,
+    ) -> Self {
+        let mut lines: Vec<Line> = Vec::new();
         let mut total = Totals::default();
         // Starting balances are not income, spending or transfers.
         let counted = transactions
             .iter()
             .filter(|t| !t.category.is_start() && Flow::of(t) == flow);
         for txn in counted {
-            let i = if let Some(i) = lines.iter().position(|l| l.category.id == txn.category.id) {
+            let Some((id, name)) = view.row_of(txn, flow) else {
+                continue;
+            };
+            let i = if let Some(i) = lines.iter().position(|l| l.id == id) {
                 i
             } else {
-                lines.push(CategoryLine {
-                    category: txn.category.clone(),
+                lines.push(Line {
+                    name: name.to_owned(),
                     totals: Totals::default(),
+                    id,
                 });
                 lines.len() - 1
             };
             lines[i].totals.add(txn, month, today);
             total.add(txn, month, today);
         }
-        lines.sort_by_cached_key(|l| l.category.name.to_lowercase());
+        lines.sort_by_cached_key(|l| l.name.to_lowercase());
         Self { flow, lines, total }
     }
 }
@@ -185,6 +251,8 @@ impl Section {
 pub struct Details {
     /// The selected month; its year is the one broken down by month.
     pub month: Month,
+    /// Whether rows are categories or tracked accounts.
+    pub view: DetailsView,
     /// Money coming in.
     pub income: Section,
     /// Money going out.
@@ -194,13 +262,19 @@ pub struct Details {
 }
 
 impl Details {
-    /// Totals every transaction by flow and category for `month`; year to
-    /// date and all time stop at `today`.
+    /// Totals every transaction by flow and by category or tracked account
+    /// (`view`) for `month`; year to date and all time stop at `today`.
     #[must_use]
-    pub fn build(transactions: &[Transaction], month: Month, today: NaiveDate) -> Self {
-        let section = |flow| Section::build(flow, transactions, month, today);
+    pub fn build(
+        transactions: &[Transaction],
+        month: Month,
+        today: NaiveDate,
+        view: DetailsView,
+    ) -> Self {
+        let section = |flow| Section::build(flow, view, transactions, month, today);
         Self {
             month,
+            view,
             income: section(Flow::Income),
             debit: section(Flow::Debit),
             transfers: section(Flow::Transfer),
@@ -211,6 +285,25 @@ impl Details {
     #[must_use]
     pub fn sections(&self) -> [&Section; 3] {
         [&self.income, &self.debit, &self.transfers]
+    }
+
+    /// Heading of `section` in this view: the flow's label, except that the
+    /// account view's Transfers read "Transfers out" (they are listed under
+    /// the account the money left).
+    #[must_use]
+    pub fn heading(&self, section: &Section) -> &'static str {
+        match (self.view, section.flow) {
+            (DetailsView::Account, Flow::Transfer) => "Transfers out",
+            (_, flow) => flow.label(),
+        }
+    }
+
+    /// Text of a section's header cell, which sits over the first column:
+    /// the [heading](Details::heading) and what the rows are, e.g.
+    /// `"Debit · Category"` or `"Transfers out · Account"`.
+    #[must_use]
+    pub fn first_column_heading(&self, section: &Section) -> String {
+        format!("{} · {}", self.heading(section), self.view.label())
     }
 }
 
@@ -269,26 +362,41 @@ mod tests {
     }
 
     fn november() -> Details {
-        Details::build(&transactions(), Month::new(2026, 11).unwrap(), today())
+        Details::build(
+            &transactions(),
+            Month::new(2026, 11).unwrap(),
+            today(),
+            DetailsView::Category,
+        )
     }
 
     fn empty() -> Details {
-        Details::build(&[], Month::new(2026, 1).unwrap(), today())
+        Details::build(
+            &[],
+            Month::new(2026, 1).unwrap(),
+            today(),
+            DetailsView::Category,
+        )
+    }
+
+    fn by_account() -> Details {
+        Details::build(
+            &transactions(),
+            Month::new(2026, 11).unwrap(),
+            today(),
+            DetailsView::Account,
+        )
     }
 
     fn names(section: &Section) -> Vec<&str> {
-        section
-            .lines
-            .iter()
-            .map(|l| l.category.name.as_str())
-            .collect()
+        section.lines.iter().map(|l| l.name.as_str()).collect()
     }
 
     fn line<'a>(section: &'a Section, name: &str) -> &'a Totals {
         &section
             .lines
             .iter()
-            .find(|l| l.category.name == name)
+            .find(|l| l.name == name)
             .unwrap_or_else(|| panic!("no {name}"))
             .totals
     }
@@ -362,6 +470,7 @@ mod tests {
                 &transactions(),
                 Month::new(2026, 11).unwrap(),
                 date(2026, 12, 31),
+                DetailsView::Category,
             );
             assert_eq!(cents(line(&details.debit, "Groceries").year_to_date), 8_000);
         }
@@ -376,7 +485,12 @@ mod tests {
 
         #[test]
         fn year_to_date_of_a_past_month_ignores_today() {
-            let details = Details::build(&transactions(), Month::new(2026, 3).unwrap(), today());
+            let details = Details::build(
+                &transactions(),
+                Month::new(2026, 3).unwrap(),
+                today(),
+                DetailsView::Category,
+            );
             assert_eq!(
                 cents(line(&details.income, "Paycheck").year_to_date),
                 300_000
@@ -402,6 +516,7 @@ mod tests {
                 &transactions(),
                 Month::new(2026, 11).unwrap(),
                 date(2026, 11, 30),
+                DetailsView::Category,
             );
             assert_eq!(cents(line(&details.debit, "Groceries").all_time), 8_000);
         }
@@ -458,8 +573,18 @@ mod tests {
                 &account(1, "Checking"),
             );
             start.category = category(2, crate::model::START_CATEGORY);
-            let details = Details::build(&[start], Month::new(2026, 11).unwrap(), today());
-            assert!(details.sections().iter().all(|s| s.lines.is_empty()));
+            for view in DetailsView::ALL {
+                let details = Details::build(
+                    &[start.clone()],
+                    Month::new(2026, 11).unwrap(),
+                    today(),
+                    view,
+                );
+                assert!(
+                    details.sections().iter().all(|s| s.lines.is_empty()),
+                    "{view:?}"
+                );
+            }
         }
 
         #[test]
@@ -504,6 +629,143 @@ mod tests {
         #[test]
         fn empty_section_has_no_intensity() {
             assert!(empty().income.intensity(Money::from_cents(5)).abs() < f64::EPSILON);
+        }
+    }
+
+    mod view {
+        use super::*;
+
+        #[test]
+        fn defaults_to_category() {
+            assert_eq!(DetailsView::default(), DetailsView::Category);
+        }
+
+        #[test]
+        fn toggles_between_the_two() {
+            assert_eq!(
+                (
+                    DetailsView::Category.toggled(),
+                    DetailsView::Account.toggled()
+                ),
+                (DetailsView::Account, DetailsView::Category)
+            );
+        }
+
+        #[test]
+        fn labels_name_the_first_column() {
+            assert_eq!(
+                DetailsView::ALL.map(DetailsView::label),
+                ["Category", "Account"]
+            );
+        }
+
+        #[test]
+        fn category_view_keeps_the_plain_headings() {
+            let details = november();
+            assert_eq!(
+                details.sections().map(|s| details.heading(s)),
+                ["Income", "Debit", "Transfers"]
+            );
+        }
+
+        #[test]
+        fn account_view_says_transfers_are_out_of_the_account() {
+            let details = by_account();
+            assert_eq!(
+                details.sections().map(|s| details.heading(s)),
+                ["Income", "Debit", "Transfers out"]
+            );
+        }
+
+        #[test]
+        fn first_column_heading_names_section_and_view() {
+            let (category, account) = (november(), by_account());
+            assert_eq!(
+                (
+                    category.first_column_heading(&category.debit),
+                    account.first_column_heading(&account.transfers),
+                ),
+                (
+                    "Debit · Category".to_owned(),
+                    "Transfers out · Account".to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn details_remember_their_view() {
+            assert_eq!(by_account().view, DetailsView::Account);
+        }
+    }
+
+    mod by_account {
+        use super::*;
+
+        /// The shared transactions plus a credit card: one purchase on it
+        /// and one untracked-to-untracked row no tracked account owns.
+        fn with_card() -> Vec<Transaction> {
+            let card = account(7, "Credit Card");
+            let (shop, other) = (untracked(4, "Shop"), untracked(8, "Elsewhere"));
+            let mut all = transactions();
+            all.push(txn(10, (2026, 11, 3), 2_500, &card, &shop, "Gas"));
+            all.push(txn(11, (2026, 11, 4), 900, &shop, &other, "Fees"));
+            all
+        }
+
+        fn details() -> Details {
+            Details::build(
+                &with_card(),
+                Month::new(2026, 11).unwrap(),
+                today(),
+                DetailsView::Account,
+            )
+        }
+
+        #[test]
+        fn debit_lists_the_tracked_accounts_money_left_alphabetically() {
+            assert_eq!(names(&details().debit), ["Checking", "Credit Card"]);
+        }
+
+        #[test]
+        fn debit_sums_every_category_spent_from_the_account() {
+            // Groceries 5,000 + 3,000 and gas 2,000 in November.
+            assert_eq!(cents(line(&details().debit, "Checking").month), 10_000);
+        }
+
+        #[test]
+        fn each_account_counts_only_its_own_spending() {
+            assert_eq!(cents(line(&details().debit, "Credit Card").month), 2_500);
+        }
+
+        #[test]
+        fn spending_between_untracked_accounts_belongs_to_no_account() {
+            let total = details().debit.total;
+            assert_eq!(cents(total.month), 12_500);
+        }
+
+        #[test]
+        fn income_is_credited_to_the_account_it_arrived_in() {
+            assert_eq!(names(&details().income), ["Checking"]);
+        }
+
+        #[test]
+        fn transfers_are_credited_to_the_account_money_left() {
+            assert_eq!(names(&details().transfers), ["Checking"]);
+        }
+
+        #[test]
+        fn transfer_amounts_follow_the_source_account() {
+            assert_eq!(cents(line(&details().transfers, "Checking").month), 40_000);
+        }
+
+        #[test]
+        fn periods_work_as_in_the_category_view() {
+            let checking = details();
+            let income = line(&checking.income, "Checking");
+            assert_eq!(
+                (cents(income.year_to_date), cents(income.all_time)),
+                (700_000, 800_000)
+            );
         }
     }
 }

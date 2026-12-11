@@ -1,22 +1,24 @@
-//! Details page: income and debit per category for the chosen month, its
-//! year to date and all time (with share bars), and month by month across
-//! its year.
+//! Details page: income and debit per category (or per tracked account,
+//! with the Category | Account toggle) for the chosen month, its year to
+//! date and all time (with share bars), and month by month across its year.
 
 use std::rc::Rc;
 
+use gpui_kit::component::button::{Button, ButtonGroup};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px, relative, rgb,
 };
-use txn_core::details::{Details, Section};
+use txn_core::details::{Details, DetailsView, Section};
 use txn_core::{MONTH_NAMES, Money, Month, Snapshot};
 
 use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
+use crate::ui::row_id;
 use crate::ui::style::{SHEET_TEXT, header_cell, panel, sheet_row, text_cell, tint};
 
 const CATEGORY_WIDTH: f32 = 170.;
@@ -28,6 +30,8 @@ const YEAR_MONEY_WIDTH: f32 = 92.;
 pub struct DetailsPage {
     data: Rc<Snapshot>,
     month: Month,
+    /// Category or Account rows; kept through month changes and syncs.
+    view: DetailsView,
     picker: Entity<MonthPicker>,
     _subscriptions: Vec<Subscription>,
 }
@@ -43,6 +47,7 @@ impl DetailsPage {
         Self {
             data: Rc::default(),
             month: picker.read(cx).month(),
+            view: DetailsView::default(),
             picker,
             _subscriptions: subscriptions,
         }
@@ -65,9 +70,31 @@ impl DetailsPage {
         cx.notify();
     }
 
-    /// The totals shown for the selected month.
+    /// Shows rows of `view` (the Category | Account toggle).
+    pub fn choose_view(&mut self, view: DetailsView, cx: &mut Context<Self>) {
+        self.view = view;
+        cx.notify();
+    }
+
+    /// The totals shown for the selected month and view.
     pub fn details(&self) -> Details {
-        self.data.details(self.month, today())
+        self.data.details(self.month, today(), self.view)
+    }
+
+    /// The Category | Account toggle.
+    fn view_toggle(&self, cx: &mut Context<Self>) -> ButtonGroup {
+        ButtonGroup::new("details-view")
+            .small()
+            .children(DetailsView::ALL.into_iter().map(|view| {
+                Button::new(row_id("details-view", view.label()))
+                    .label(view.label())
+                    .selected(view == self.view)
+            }))
+            .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+                if let Some(view) = clicked.first().and_then(|ix| DetailsView::ALL.get(*ix)) {
+                    this.choose_view(*view, cx);
+                }
+            }))
     }
 }
 
@@ -110,7 +137,7 @@ fn month_table(details: &Details, cx: &App) -> Div {
         table = table.child(
             sheet_row(cx)
                 .child(header_cell(
-                    section.flow.label(),
+                    details.first_column_heading(section),
                     Some(CATEGORY_WIDTH),
                     Align::Left,
                     cx,
@@ -125,7 +152,7 @@ fn month_table(details: &Details, cx: &App) -> Div {
             table = table.child(
                 sheet_row(cx)
                     .child(text_cell(
-                        line.category.name.clone(),
+                        line.name.clone(),
                         Some(CATEGORY_WIDTH),
                         Align::Left,
                     ))
@@ -159,7 +186,7 @@ fn year_table(details: &Details, cx: &App) -> Div {
         table = table.child(
             sheet_row(cx)
                 .child(header_cell(
-                    section.flow.label(),
+                    details.first_column_heading(section),
                     Some(YEAR_CATEGORY_WIDTH),
                     Align::Left,
                     cx,
@@ -175,7 +202,7 @@ fn year_table(details: &Details, cx: &App) -> Div {
             table = table.child(
                 sheet_row(cx)
                     .child(text_cell(
-                        line.category.name.clone(),
+                        line.name.clone(),
                         Some(YEAR_CATEGORY_WIDTH),
                         Align::Left,
                     ))
@@ -225,7 +252,18 @@ impl Render for DetailsPage {
                 v_flex()
                     .gap_3()
                     .p_3()
-                    .child(self.picker.clone())
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .flex_wrap()
+                            .child(self.picker.clone())
+                            .child(
+                                div()
+                                    .debug_selector(|| "details-view-toggle".into())
+                                    .child(self.view_toggle(cx)),
+                            ),
+                    )
                     .child(
                         panel(format!("Month to Date · {}", details.month), cx)
                             .max_w(px(CATEGORY_WIDTH + 3. * MONEY_WIDTH + 320.))
@@ -318,6 +356,105 @@ mod tests {
         let (page, cx) = mount(cx);
         let flows = page.read_with(cx, |page, _| page.details().sections().map(|s| s.flow));
         assert_eq!(flows, [Flow::Income, Flow::Debit, Flow::Transfer]);
+    }
+
+    fn debit_rows(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) -> Vec<String> {
+        page.read_with(cx, |page, _| {
+            let details = page.details();
+            details
+                .debit
+                .lines
+                .iter()
+                .map(|line| line.name.clone())
+                .collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn starts_on_the_category_view(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        let view = page.read_with(cx, |page, _| page.details().view);
+        assert_eq!(view, DetailsView::Category);
+    }
+
+    #[gpui_kit::test]
+    fn account_toggle_switches_rows_to_accounts(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.set_month(month(2020, 4), window, cx);
+            page.choose_view(DetailsView::Account, cx);
+        });
+        assert_eq!(debit_rows(&page, cx), ["Checking"]);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_account_in_the_toggle_shows_accounts(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        cx.run_until_parked();
+        let toggle = cx.debug_bounds("details-view-toggle").unwrap();
+        let account_button =
+            gpui_kit::point(toggle.right() - toggle.size.width / 4., toggle.center().y);
+        cx.simulate_click(account_button, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        let view = page.read_with(cx, |page, _| page.details().view);
+        assert_eq!(view, DetailsView::Account);
+    }
+
+    #[gpui_kit::test]
+    fn category_toggle_switches_rows_back(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.set_month(month(2020, 4), window, cx);
+            page.choose_view(DetailsView::Account, cx);
+            page.choose_view(DetailsView::Category, cx);
+        });
+        assert_eq!(debit_rows(&page, cx), [txn_core::OTHER_CATEGORY]);
+    }
+
+    #[gpui_kit::test]
+    fn changing_month_keeps_the_view(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        page.update_in(cx, |page, _, cx| page.choose_view(DetailsView::Account, cx));
+        let picker = page.read_with(cx, |page, _| page.picker.clone());
+        picker.update_in(cx, |picker, window, cx| {
+            picker.choose(month(2020, 3), window, cx);
+        });
+        cx.run_until_parked();
+        let view = page.read_with(cx, |page, _| page.details().view);
+        assert_eq!(view, DetailsView::Account);
+    }
+
+    #[gpui_kit::test]
+    fn sync_keeps_the_view(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        page.update_in(cx, |page, _, cx| page.choose_view(DetailsView::Account, cx));
+        let fresh = page.read_with(cx, |page, _| (*page.data).clone());
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(Rc::new(fresh), window, cx);
+        });
+        cx.run_until_parked();
+        let view = page.read_with(cx, |page, _| page.details().view);
+        assert_eq!(view, DetailsView::Account);
+    }
+
+    #[gpui_kit::test]
+    fn account_view_names_the_first_column_and_transfers_out(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        page.update_in(cx, |page, _, cx| page.choose_view(DetailsView::Account, cx));
+        let headings = page.read_with(cx, |page, _| {
+            let details = page.details();
+            details
+                .sections()
+                .map(|section| details.first_column_heading(section))
+        });
+        assert_eq!(
+            headings,
+            [
+                "Income · Account",
+                "Debit · Account",
+                "Transfers out · Account"
+            ]
+        );
     }
 
     #[gpui_kit::test]

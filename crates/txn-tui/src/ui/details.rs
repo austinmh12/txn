@@ -1,16 +1,17 @@
-//! Details page: per-category income and debit for the chosen month (with
-//! share bars) or across its year, one table at a time.
+//! Details page: income and debit per category or per tracked account for
+//! the chosen month (with share bars) or across its year, one table at a
+//! time.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
-use txn_core::details::{Details, Section, Totals};
+use txn_core::details::{Details, DetailsView, Section, Totals};
 use txn_core::{MONTH_NAMES, Money};
 
 use crate::app::App;
-use crate::pages::details::DetailsView;
+use crate::pages::details::DetailsTable;
 use crate::pages::month_picker;
 use crate::ui::{panel, render_prompt, rgb_bytes};
 
@@ -24,31 +25,30 @@ const YEAR_MONEY_WIDTH: u16 = 10;
 /// Draws the Details page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let page = &app.details;
-    let details = app.data.details(page.picker.month, app.today);
+    let details = app.data.details(page.picker.month, app.today, page.view);
 
     let [picker_area, table_area] =
         Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
-    let view = match page.view {
-        DetailsView::Month => "[Month] Year",
-        DetailsView::Year => "Month [Year]",
+    let table = match page.table {
+        DetailsTable::Month => "[Month] Year",
+        DetailsTable::Year => "Month [Year]",
     };
-    let picker = Line::from(vec![
+    let hint = Style::new().fg(Color::DarkGray);
+    let mut picker = vec![
         Span::raw(" "),
         Span::styled(
             format!("◀ {} ▶", page.picker.month),
             Style::new().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!("    {view} (Tab)"),
-            Style::new().fg(Color::DarkGray),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(picker), picker_area);
+        Span::styled(format!("    {table} (Tab)    "), hint),
+    ];
+    picker.extend(view_toggle(page.view));
+    frame.render_widget(Paragraph::new(Line::from(picker)), picker_area);
 
     let active = page.picker.prompt.is_none();
-    let table = match page.view {
-        DetailsView::Month => month_table(&details, active),
-        DetailsView::Year => year_table(&details, active),
+    let table = match page.table {
+        DetailsTable::Month => month_table(&details, active),
+        DetailsTable::Year => year_table(&details, active),
     };
     let mut state = TableState::default().with_offset(page.scroll);
     frame.render_stateful_widget(table, table_area, &mut state);
@@ -58,19 +58,36 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     }
 }
 
-/// Category | Month | YTD | All Time | share bar, per section.
+/// "Category | Account (a)" with the active view highlighted.
+fn view_toggle(active: DetailsView) -> Vec<Span<'static>> {
+    let hint = Style::new().fg(Color::DarkGray);
+    let mut spans = Vec::new();
+    for (i, view) in DetailsView::ALL.into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" | ", hint));
+        }
+        let style = if view == active {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            hint
+        };
+        spans.push(Span::styled(view.label(), style));
+    }
+    spans.push(Span::styled(" (a)", hint));
+    spans
+}
+
+/// Category (or Account) | Month | YTD | All Time | share bar, per section.
 fn month_table(details: &Details, active: bool) -> Table<'_> {
     let mut rows = Vec::new();
+    let header = column_header(details.view, ["Month", "YTD", "All Time", "Share of month"]);
     for section in details.sections() {
-        rows.push(section_header(
-            section,
-            ["Month", "YTD", "All Time", "Share of month"],
-        ));
+        rows.push(section_header(details, section));
         let color = section_color(section);
         for line in &section.lines {
             let share = line.totals.share_of(section.total.month);
             rows.push(Row::new([
-                Cell::from(line.category.name.as_str()),
+                Cell::from(line.name.as_str()),
                 money(line.totals.month),
                 money(line.totals.year_to_date),
                 money(line.totals.all_time),
@@ -101,19 +118,24 @@ fn month_table(details: &Details, active: bool) -> Table<'_> {
             Constraint::Length(BAR_WIDTH),
         ],
     )
+    .header(header)
     .block(panel(&format!("Month to Date · {}", details.month), active))
 }
 
-/// Category | Jan … Dec | Total, per section; larger months in bold.
+/// Category (or Account) | Jan … Dec | Total, per section; larger months in
+/// bold.
 fn year_table(details: &Details, active: bool) -> Table<'_> {
-    let mut header: Vec<&str> = MONTH_NAMES.iter().map(|name| &name[..3]).collect();
-    header.push("Total");
+    let labels = MONTH_NAMES
+        .iter()
+        .map(|name| &name[..3])
+        .chain(std::iter::once("Total"));
+    let header = column_header(details.view, labels);
     let mut rows = Vec::new();
     for section in details.sections() {
-        rows.push(section_header(section, header.iter().copied()));
+        rows.push(section_header(details, section));
         let color = section_color(section);
         for line in &section.lines {
-            let mut cells = vec![Cell::from(line.category.name.as_str())];
+            let mut cells = vec![Cell::from(line.name.as_str())];
             cells.extend(line.totals.by_month.iter().map(|amount| {
                 let mut style = Style::new();
                 if amount.is_positive() {
@@ -134,7 +156,7 @@ fn year_table(details: &Details, active: bool) -> Table<'_> {
         Constraint::Length(YEAR_MONEY_WIDTH),
         13,
     ));
-    Table::new(rows, widths).block(panel(
+    Table::new(rows, widths).header(header).block(panel(
         &format!("Year to Date · {}", details.month.year()),
         active,
     ))
@@ -147,16 +169,21 @@ fn total_row(total: &Totals) -> Row<'static> {
     Row::new(cells).style(Style::new().add_modifier(Modifier::BOLD))
 }
 
-/// The section name in the first column and `labels` over the others, in a
-/// grey header band.
-fn section_header<'a>(section: &Section, labels: impl IntoIterator<Item = &'a str>) -> Row<'a> {
-    let mut cells = vec![Cell::from(section.flow.label())];
+/// The view's name ("Category" or "Account") over the first column and
+/// `labels` over the others, fixed above the scrolling rows.
+fn column_header<'a>(view: DetailsView, labels: impl IntoIterator<Item = &'a str>) -> Row<'a> {
+    let mut cells = vec![Cell::from(view.label())];
     cells.extend(
         labels
             .into_iter()
             .map(|label| Cell::from(Line::from(label).right_aligned())),
     );
-    Row::new(cells).style(
+    Row::new(cells).style(Style::new().add_modifier(Modifier::BOLD))
+}
+
+/// The section's heading across a grey band.
+fn section_header(details: &Details, section: &Section) -> Row<'static> {
+    Row::new([Cell::from(details.heading(section))]).style(
         Style::new()
             .add_modifier(Modifier::BOLD)
             .bg(Color::DarkGray)

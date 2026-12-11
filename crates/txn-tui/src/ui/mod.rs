@@ -99,7 +99,7 @@ const SUMMARY_HINT: &str = concat!(
 /// Footer hint of the Details page.
 const DETAILS_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
-    " · Tab month/year · ↑↓ scroll · q quit"
+    " · Tab month/year · a category/account · ↑↓ scroll · q quit"
 );
 
 /// Footer hint of the Lookahead page.
@@ -824,6 +824,87 @@ mod tests {
         #[test]
         fn footer_shows_every_page_shortcut() {
             assert!(screen(&draw(&on_page())).contains("F1-F10"));
+        }
+
+        #[test]
+        fn footer_explains_category_account_toggle() {
+            assert!(screen(&draw(&on_page())).contains("a category/account"));
+        }
+
+        #[test]
+        fn shows_category_account_indicator() {
+            assert!(screen(&draw(&on_page())).contains("Category | Account"));
+        }
+
+        fn highlighted(buffer: &Buffer, needle: &str) -> bool {
+            buffer[find(buffer, needle)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        }
+
+        #[test]
+        fn indicator_highlights_category_at_first() {
+            let buffer = draw(&on_page());
+            assert_eq!(
+                (
+                    highlighted(&buffer, "Category |"),
+                    highlighted(&buffer, "Account (a)")
+                ),
+                (true, false)
+            );
+        }
+
+        #[test]
+        fn indicator_highlights_account_after_a() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            let buffer = draw(&app);
+            assert_eq!(
+                (
+                    highlighted(&buffer, "Category |"),
+                    highlighted(&buffer, "Account (a)")
+                ),
+                (false, true)
+            );
+        }
+
+        #[test]
+        fn first_column_is_headed_category() {
+            assert!(screen(&draw(&on_page())).contains("Category     "));
+        }
+
+        #[test]
+        fn account_view_heads_first_column_account() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            assert!(screen(&draw(&app)).contains("Account      "));
+        }
+
+        #[test]
+        fn account_view_lists_tracked_accounts() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            let screen = screen(&draw(&app));
+            assert!(
+                screen.contains("Empower Checking") && !screen.contains("Groceries"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn account_view_heads_transfers_as_transfers_out() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            assert!(screen(&draw(&app)).contains("Transfers out"));
+        }
+
+        #[test]
+        fn year_view_keeps_account_rows() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            app.handle_key(key(KeyCode::Tab));
+            // The year view's first column is 14 cells wide.
+            assert!(screen(&draw(&app)).contains("Empower Checki"));
         }
     }
 
