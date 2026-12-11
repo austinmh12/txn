@@ -31,8 +31,20 @@ fn css_class_reflects_kind() {
     assert_eq!(
         [
             StatusKind::Success.css_class(),
-            StatusKind::Error.css_class()
+            StatusKind::Error.css_class(),
+            StatusKind::Info.css_class()
         ],
-        ["status ok", "status err"]
+        ["status ok", "status err", "status info"]
+    );
+}
+
+#[test]
+fn info_keeps_text_with_info_kind() {
+    assert_eq!(
+        Status::info("Signing in"),
+        Status {
+            kind: StatusKind::Info,
+            text: "Signing in".into()
+        }
     );
 }

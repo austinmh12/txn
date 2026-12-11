@@ -37,9 +37,10 @@ txn-web ─────────────► txn-core (no "db": compiles t
   desktop and web (web through a server route plus `txn_core::api` types). Update the
   README's "Behaviour notes" when behaviour changes.
 - **Write tests first (TDD)**, and load the `rust-best-practices` skill before writing Rust.
-- **Tests never use `DATABASE_URL`** (it holds real data). DB tests use
-  `txn_core::testing::TestDb`, which makes a throwaway `txn_test_*` database on the
-  `DATABASE_TEST_URL` server. Any scratch or manual DB work uses `DATABASE_TEST_URL` too.
+- **Tests never use the `transactions` database** (it holds real data). DB tests use
+  `txn_core::testing::TestDb`, which makes a throwaway `txn_test_*` database on the test
+  server `postgres://postgres:postgres@localhost:5432/transactionsTest`
+  (`testing::TEST_DATABASE_URL`). Any scratch or manual DB work uses that server too.
 - **Never edit a migration once it has been applied.** sqlx checksums every migration
   file byte for byte, so add a new `crates/txn-core/migrations/<timestamp>_name.sql` instead.
   `.gitattributes` forces `*.sql` to LF line endings because `core.autocrlf` once changed a
@@ -80,7 +81,10 @@ or when you change a core API they use.
 - Errors: `thiserror` for library error enums, `anyhow` only in binaries' `main`.
 - Shared dependency versions live in `[workspace.dependencies]`. `txn-core` is listed there
   with `default-features = false`, so each crate enables `db` itself.
-- `.env` at the repo root holds `DATABASE_URL` and `DATABASE_TEST_URL`. Binaries load it
-  with `dotenvy`, and migrations run automatically in `Store::connect`.
+- There is no `.env`. Every UI opens on a sign-in page (`txn_core::signin::SignInForm`);
+  `Store::sign_in` connects to `postgres://user:pass@host:5432/transactions`, creating the
+  database if missing and running migrations. The web UI signs in through
+  `POST /api/session` (per-browser session cookie on `txn-server`). Only the server
+  address and username are ever remembered, never the password.
 - Platform: development happens on Windows (PowerShell). Per-user settings and import
   drafts go under the OS config directory (`dirs::config_dir()`).

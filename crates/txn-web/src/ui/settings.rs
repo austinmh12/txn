@@ -1,5 +1,5 @@
-//! Settings page: colour theme, start page, sync interval, custom colours
-//! and deleting all data.
+//! Settings page: colour theme, start page, sync interval, custom colours,
+//! signing out and deleting all data.
 //!
 //! Also reads, stores and applies these choices for the app shell. Browser
 //! storage can be missing or refuse access (private windows, blocked site
@@ -105,14 +105,25 @@ fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
-fn stored(key: &str) -> Option<String> {
+/// The value stored under `key`, or `None` if there is none or storage is
+/// unavailable.
+pub fn stored(key: &str) -> Option<String> {
     storage()?.get_item(key).ok().flatten()
 }
 
-fn store(key: &str, value: &str) {
+/// Stores `value` under `key`, if storage is available.
+pub fn store(key: &str, value: &str) {
     if let Some(storage) = storage() {
         // An unsaved choice still applies for this visit.
         let _ = storage.set_item(key, value);
+    }
+}
+
+/// Removes what is stored under `key`, if storage is available.
+pub fn forget(key: &str) {
+    if let Some(storage) = storage() {
+        // Failing leaves the old value, which is only a convenience.
+        let _ = storage.remove_item(key);
     }
 }
 
@@ -139,6 +150,8 @@ pub struct SettingsProps {
     pub palette: Palette,
     /// Sets a role's colour, or with `None` resets it to the theme default.
     pub on_color: Callback<(ColorRole, Option<Rgb>)>,
+    /// Signs out and returns to the sign-in page.
+    pub on_sign_out: Callback<()>,
 }
 
 /// The Settings page.
@@ -216,6 +229,17 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                 <h2>{ "Colours" }</h2>
                 <p class="note">{ "Reset returns a colour to the light or dark theme default." }</p>
                 <table class="color-choice"><tbody>{ for colors }</tbody></table>
+            </section>
+            <section class="panel">
+                <h2>{ "Sign out" }</h2>
+                <p class="note">
+                    { "Closes the connection to the database and returns to the sign-in page." }
+                </p>
+                <div class="panel-actions">
+                    <button onclick={props.on_sign_out.reform(|_: MouseEvent| ())}>
+                        { "Sign out" }
+                    </button>
+                </div>
             </section>
             <section class="panel danger-zone">
                 <h2>{ "Delete all data" }</h2>

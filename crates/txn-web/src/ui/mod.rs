@@ -11,6 +11,7 @@ pub mod import;
 pub mod lookahead;
 pub mod month_picker;
 pub mod settings;
+pub mod signin;
 pub mod summary;
 pub mod transactions;
 pub mod widgets;
@@ -25,7 +26,7 @@ use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
 use crate::http;
-use crate::state::api::ApiRequest;
+use crate::state::api::{ApiError, ApiRequest};
 use crate::state::error::UiError;
 use crate::state::status::Status;
 
@@ -40,6 +41,8 @@ pub struct Ctx {
     pub notify: Callback<Status>,
     /// Reloads all data from the server.
     pub reload: Callback<()>,
+    /// Returns to the sign-in page because the server forgot the session.
+    pub session_lost: Callback<()>,
 }
 
 /// Props of a page component.
@@ -65,7 +68,7 @@ impl Ctx {
         spawn_local(async move {
             match http::fetch_json::<T>(&request).await {
                 Ok(value) => ctx.succeeded(on_success(value)),
-                Err(error) => ctx.notify.emit(Status::error(&error)),
+                Err(error) => ctx.failed(&error),
             }
         });
     }
@@ -76,9 +79,19 @@ impl Ctx {
         spawn_local(async move {
             match http::execute(&request).await {
                 Ok(()) => ctx.succeeded(message),
-                Err(error) => ctx.notify.emit(Status::error(&error)),
+                Err(error) => ctx.failed(&error),
             }
         });
+    }
+
+    /// Reports a failed request: back to the sign-in page when the session
+    /// is gone (401), otherwise the error in the status line.
+    pub fn failed(&self, error: &ApiError) {
+        if error.is_unauthorized() {
+            self.session_lost.emit(());
+        } else {
+            self.notify.emit(Status::error(error));
+        }
     }
 
     fn succeeded(&self, message: String) {

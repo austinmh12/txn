@@ -6,7 +6,9 @@ use txn_core::accounts::{RenameAccounts, TrackAll};
 use txn_core::api::{AccountUpdate, ErrorResponse, MergeRequest, NameRequest};
 use txn_core::bulk::{BulkEdit, UpdateWithMatching};
 use txn_core::import::ImportBatch;
-use txn_core::{AccountId, BillDraft, BillId, CategoryId, TransactionDraft, TransactionId};
+use txn_core::{
+    AccountId, BillDraft, BillId, CategoryId, Credentials, TransactionDraft, TransactionId,
+};
 
 /// Path prefix of every API route.
 const API_BASE: &str = "/api";
@@ -70,6 +72,12 @@ impl ApiError {
         };
         Self::Server { status, message }
     }
+
+    /// Whether the server answered 401: the session is missing or was
+    /// forgotten (e.g. the server restarted), so the user must sign in again.
+    pub const fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Server { status: 401, .. })
+    }
 }
 
 impl ApiRequest {
@@ -91,6 +99,21 @@ impl ApiRequest {
             body: Some(json),
             ..Self::new(method, path)
         })
+    }
+
+    /// `POST /api/session`: signs in; the server answers with a session
+    /// cookie that the browser sends with every later request.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn sign_in(credentials: &Credentials) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/session", credentials)
+    }
+
+    /// `DELETE /api/session`: signs out, closing this browser's connection.
+    pub fn sign_out() -> Self {
+        Self::new(Method::Delete, "/session")
     }
 
     /// `DELETE /api/data`: every transaction, bill, account and user

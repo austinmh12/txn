@@ -41,6 +41,13 @@ impl Backend {
         spawn_on(&self.runtime, async move { store.snapshot().await })
     }
 
+    /// Closes every connection in the background (Sign out). Later loads
+    /// and commands on this backend fail.
+    pub fn close(&self) -> JoinHandle<()> {
+        let store = self.store.clone();
+        spawn_on(&self.runtime, async move { store.close().await })
+    }
+
     /// Runs `command` in the background.
     pub fn run(&self, command: Command) -> JoinHandle<Result<Outcome, StoreError>> {
         let store = self.store.clone();

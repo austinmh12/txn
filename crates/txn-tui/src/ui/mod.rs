@@ -9,6 +9,7 @@ mod form;
 mod import;
 mod lookahead;
 mod settings;
+pub mod signin;
 mod summary;
 mod transactions;
 
@@ -172,12 +173,13 @@ fn hints(app: &App) -> &'static str {
         }
         Page::Settings => match app.settings.selected {
             SettingsItem::StartPage => {
-                "↑↓ select · ←→ change startup tab · d delete all data · q quit"
+                "↑↓ select · ←→ change startup tab · d delete all data · s sign out · q quit"
             }
             SettingsItem::SyncMinutes => {
-                "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · q quit"
+                "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
             }
-            SettingsItem::DeleteAll => "↑↓ select · Enter/d delete all data · q quit",
+            SettingsItem::DeleteAll => "↑↓ select · Enter/d delete all data · s sign out · q quit",
+            SettingsItem::SignOut => "↑↓ select · Enter/s sign out · d delete all data · q quit",
         },
         Page::Import => import_hint(&app.import),
     }
@@ -1543,6 +1545,38 @@ soon,PAYROLL,1500
             assert!(
                 screen(&draw(&on_delete_all())).contains("↑↓ select · Enter/d delete all data")
             );
+        }
+
+        /// Settings page with "Sign out" selected.
+        fn on_sign_out() -> App {
+            let mut app = on_delete_all();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        #[test]
+        fn sign_out_is_listed() {
+            assert!(screen(&draw(&on_page())).contains("Sign out"));
+        }
+
+        #[test]
+        fn sign_out_is_marked_when_selected() {
+            assert!(row_with(&on_sign_out(), "Sign out").contains('▸'));
+        }
+
+        #[test]
+        fn sign_out_names_the_signed_in_server_and_user() {
+            let app = on_page().with_session(&txn_core::Credentials {
+                host: "db.local".into(),
+                username: "me".into(),
+                password: "pw".into(),
+            });
+            assert!(screen(&draw(&app)).contains("Signed in to transactions on db.local as me"));
+        }
+
+        #[test]
+        fn footer_explains_sign_out() {
+            assert!(screen(&draw(&on_sign_out())).contains("Enter/s sign out"));
         }
 
         #[test]

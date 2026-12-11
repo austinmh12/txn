@@ -1,8 +1,8 @@
 //! Desktop (GPUI) interface for the transaction budgeting app.
 //!
-//! Reads `DATABASE_URL` (from the environment or a `.env` file), connects to
-//! Postgres on a tokio runtime, then opens a gpui window whose views send
-//! database work back to that runtime.
+//! Starts a tokio runtime for the database, then opens a gpui window on the
+//! sign-in page. Signing in connects to Postgres on that runtime, and the
+//! views send database work back to it.
 
 mod backend;
 mod command;
@@ -19,20 +19,12 @@ mod ui;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::settings::Settings;
+use crate::ui::shell::Shell;
 use anyhow::Context as _;
 use gpui_kit::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use txn_core::Store;
-
-use crate::backend::Backend;
-use crate::settings::Settings;
-use crate::ui::app::TxnApp;
 
 fn main() -> anyhow::Result<()> {
-    // A missing .env file is fine when DATABASE_URL is already set.
-    let _ = dotenvy::dotenv();
-    let database_url =
-        std::env::var("DATABASE_URL").context("DATABASE_URL is not set (add it to .env)")?;
-
     // sqlx needs tokio; gpui runs its own executor on the main thread. The
     // runtime lives for the whole program and gpui tasks await its JoinHandles.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -40,12 +32,9 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("failed to start the tokio runtime")?;
-    let store = runtime
-        .block_on(Store::connect(&database_url))
-        .context("failed to connect to the database")?;
-    let backend = Backend::new(runtime.handle().clone(), store);
+    let runtime_handle = runtime.handle().clone();
 
-    // Preferences (theme) live in the OS config dir; an unreadable file only
+    // Preferences (theme, remembered sign-in) live in the OS config dir; an unreadable file only
     // costs the saved choice, so fall back to the defaults.
     let settings_path = settings::default_path();
     let settings = match settings_path.as_deref().map(Settings::load) {
@@ -74,8 +63,8 @@ fn main() -> anyhow::Result<()> {
             };
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
-                    TxnApp::new(
-                        backend,
+                    Shell::new(
+                        runtime_handle,
                         settings,
                         settings_path,
                         import_draft::default_path(),

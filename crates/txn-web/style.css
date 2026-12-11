@@ -165,6 +165,10 @@ nav button.active {
   color: var(--danger);
 }
 
+.status.info {
+  color: var(--muted);
+}
+
 main {
   padding: 12px;
 }
@@ -1037,4 +1041,62 @@ label.sync-minutes {
 
 label.sync-minutes input {
   width: 5em;
+}
+
+/* ---- sign in ------------------------------------------------------------ */
+
+main.sign-in {
+  display: flex;
+  justify-content: center;
+  padding: 10vh 12px 12px;
+}
+
+.sign-in-panel {
+  width: 100%;
+  max-width: 340px;
+  margin: 0;
+}
+
+.sign-in-panel fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 4px 0 0;
+  border: none;
+  min-width: 0;
+}
+
+.sign-in-panel label {
+  font-weight: bold;
+}
+
+.sign-in-panel input:not([type='checkbox']) {
+  margin-bottom: 6px;
+}
+
+.sign-in-panel label.remember {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: normal;
+}
+
+.sign-in-panel .note {
+  margin: 0 0 6px;
+}
+
+.sign-in-notice {
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  margin: 2px 0 6px;
+}
+
+.sign-in-panel button[type='submit'] {
+  align-self: flex-end;
+  padding: 4px 18px;
+}
+
+.panel-actions {
+  padding: 0 8px 4px;
 }

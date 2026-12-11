@@ -302,3 +302,58 @@ mod new_routes {
         );
     }
 }
+
+mod session {
+    use super::*;
+    use txn_core::Credentials;
+
+    fn credentials() -> Credentials {
+        Credentials {
+            host: "localhost".into(),
+            username: "postgres".into(),
+            password: "secret".into(),
+        }
+    }
+
+    #[test]
+    fn sign_in_posts_to_session() {
+        let request = ApiRequest::sign_in(&credentials()).unwrap();
+        assert_eq!(route(&request), (Method::Post, "/api/session"));
+    }
+
+    #[test]
+    fn sign_in_sends_the_credentials() {
+        let request = ApiRequest::sign_in(&credentials()).unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref()),
+            json!({ "host": "localhost", "username": "postgres", "password": "secret" })
+        );
+    }
+
+    #[test]
+    fn sign_out_deletes_the_session() {
+        assert_eq!(
+            route(&ApiRequest::sign_out()),
+            (Method::Delete, "/api/session")
+        );
+    }
+}
+
+mod is_unauthorized {
+    use super::*;
+
+    #[test]
+    fn status_401_is_unauthorized() {
+        assert!(ApiError::from_response(401, r#"{"error":"Not signed in."}"#).is_unauthorized());
+    }
+
+    #[test]
+    fn other_statuses_are_not() {
+        assert!(!ApiError::from_response(403, "").is_unauthorized());
+    }
+
+    #[test]
+    fn network_errors_are_not() {
+        assert!(!ApiError::Network("offline".into()).is_unauthorized());
+    }
+}

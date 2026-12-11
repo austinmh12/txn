@@ -12,14 +12,13 @@ A transaction budgeting app with one shared core and three interfaces: terminal,
 
 ## Setup
 
-Put the database URLs in `.env` at the repo root (migrations run automatically on connect):
+No configuration file is needed. Every interface opens on a sign-in page that asks for the
+Postgres server's address, a username and a password, and connects to the `transactions`
+database on port 5432 (created on first sign-in if it doesn't exist; migrations run
+automatically).
 
-```
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/transactions
-DATABASE_TEST_URL=postgres://postgres:postgres@localhost:5432/transactionsTest
-```
-
-`DATABASE_URL` holds your real data. Tests only use `DATABASE_TEST_URL`.
+Tests use a local Postgres at `postgres://postgres:postgres@localhost:5432/transactionsTest`
+and never touch `transactions`.
 
 ## Run
 
@@ -33,9 +32,9 @@ cargo run -p txn-server              # …then open http://127.0.0.1:3000
 
 ## Test and lint
 
-DB tests create a throwaway `txn_test_*` database per test on the `DATABASE_TEST_URL`
-server (`txn_core::testing::TestDb`) and drop it afterwards. They never touch `DATABASE_URL`, and
-refuse to run if both URLs name the same database.
+DB tests create a throwaway `txn_test_*` database per test on the local test server
+(`postgres://postgres:postgres@localhost:5432/transactionsTest`, see `txn_core::testing::TestDb`)
+and drop it afterwards. They never touch the `transactions` database.
 
 ```sh
 cargo test                            # core, server, tui (default members)
@@ -47,6 +46,7 @@ cargo clippy -p txn-web --target wasm32-unknown-unknown -- -D warnings
 
 ## Behaviour notes
 
+- Every interface opens on a sign-in page: Server (a host name or IP address, e.g. `localhost`), Username, Password and Remember me. Signing in connects to the `transactions` database on port 5432 of that server, creating it if it doesn't exist, then opens the startup tab chosen in Settings. While connecting it shows "Signing in…"; a failure says why (wrong username or password, server unreachable, database couldn't be created) and moves the cursor to the field to fix. The cursor starts in the first empty field, or in Password when the server and username are remembered. Remember me keeps the server and username, never the password (desktop and terminal: `remember_host` / `remember_username` in `settings.toml`; web: browser storage `txn-web.sign-in`); signing in with it unticked forgets them. Settings → Sign out closes the connection and returns to the sign-in page ("Signed out"); an unfinished import is kept. Terminal: Tab/↓ and Shift+Tab/↑ move, Space ticks Remember me, Enter signs in from any field, Esc or Ctrl+C quits; on Settings, `s` (or Enter on "Sign out") signs out. Desktop: the password has a show/hide toggle. Web: `txn-server` needs no database setting; each browser signs in separately with a session cookie that lasts until the browser closes, and if the server restarts the next request returns to the sign-in page with "Not signed in. Sign in again."
 - Save needs a positive amount and both From and To. Unknown account and category names are created on save, matched ignoring case. A blank category saves as "Other".
 - Typing a memo that matches a bill fills in the bill's amount, category and accounts.
 - A new entry can repeat every N days, weeks, months or years (Repeat, Every, Until). A blank Until means December 31 of the entry's year; the form says how many transactions Save creates and over which dates, and they are saved together in one database transaction (at most 1,000). Monthly repeats keep the day of the month, using the last day of shorter months. Terminal: ←/→ on Repeat.

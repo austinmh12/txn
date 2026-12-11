@@ -6,8 +6,9 @@ use axum::extract::FromRequestParts;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use txn_core::StoreError;
 use txn_core::api::ErrorResponse;
+use txn_core::messages::NOT_SIGNED_IN;
+use txn_core::{ConnectError, StoreError};
 
 /// Message sent instead of internal details for server-side failures.
 pub const INTERNAL_ERROR_MESSAGE: &str = "internal server error";
@@ -18,6 +19,13 @@ pub enum ApiError {
     /// The store rejected or failed the operation.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Signing in failed. The message is shown on the sign-in page, even for
+    /// server-side failures, since it describes the user's own database.
+    #[error(transparent)]
+    Connect(#[from] ConnectError),
+    /// The request has no signed-in session.
+    #[error("{NOT_SIGNED_IN}")]
+    NotSignedIn,
     /// The request itself was unusable (bad JSON, bad path, unknown route).
     #[error("{message}")]
     Request {
@@ -37,7 +45,13 @@ impl ApiError {
             Self::Store(StoreError::NotFound { .. }) => StatusCode::NOT_FOUND,
             Self::Store(StoreError::Duplicate { .. }) => StatusCode::CONFLICT,
             Self::Store(StoreError::ProtectedCategory) => StatusCode::FORBIDDEN,
-            Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Store(_) | Self::Connect(ConnectError::Store(_)) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+            Self::Connect(ConnectError::BadLogin) | Self::NotSignedIn => StatusCode::UNAUTHORIZED,
+            Self::Connect(ConnectError::Unreachable { .. } | ConnectError::CreateDatabase(_)) => {
+                StatusCode::BAD_GATEWAY
+            }
             Self::Request { status, .. } => *status,
         }
     }
@@ -64,7 +78,10 @@ impl From<PathRejection> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
-        let error = if status.is_server_error() {
+        let error = if let Self::Connect(_) = self {
+            tracing::warn!(error = %self, "sign-in failed");
+            self.to_string()
+        } else if status.is_server_error() {
             tracing::error!(error = %self, "request failed");
             INTERNAL_ERROR_MESSAGE.to_owned()
         } else {
@@ -131,6 +148,39 @@ mod tests {
         }
 
         #[test]
+        fn not_signed_in_is_unauthorized() {
+            assert_eq!(ApiError::NotSignedIn.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        #[test]
+        fn bad_login_is_unauthorized() {
+            let error = ApiError::from(ConnectError::BadLogin);
+            assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        #[test]
+        fn unreachable_is_bad_gateway() {
+            let error = ApiError::from(ConnectError::Unreachable {
+                host: "nowhere".into(),
+            });
+            assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        }
+
+        #[test]
+        fn create_database_failure_is_bad_gateway() {
+            let error = ApiError::from(ConnectError::CreateDatabase(sqlx::Error::PoolClosed));
+            assert_eq!(error.status(), StatusCode::BAD_GATEWAY);
+        }
+
+        #[test]
+        fn connect_store_failure_is_internal() {
+            let error = ApiError::from(ConnectError::Store(StoreError::Database(
+                sqlx::Error::PoolClosed,
+            )));
+            assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        #[test]
         fn database_error_is_internal() {
             let error = ApiError::from(StoreError::Database(sqlx::Error::PoolClosed));
             assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -146,6 +196,25 @@ mod tests {
             assert_eq!(
                 body_of(error).await.1,
                 r#"{"error":"the \"Other\" and \"Start\" categories cannot be changed or deleted"}"#
+            );
+        }
+
+        #[tokio::test]
+        async fn not_signed_in_body_says_sign_in_again() {
+            assert_eq!(
+                body_of(ApiError::NotSignedIn).await.1,
+                format!(r#"{{"error":"{NOT_SIGNED_IN}"}}"#)
+            );
+        }
+
+        #[tokio::test]
+        async fn sign_in_failure_body_shows_its_message() {
+            let error = ApiError::from(ConnectError::Unreachable {
+                host: "nowhere".into(),
+            });
+            assert_eq!(
+                body_of(error).await.1,
+                r#"{"error":"Could not reach a Postgres server at nowhere:5432"}"#
             );
         }
 

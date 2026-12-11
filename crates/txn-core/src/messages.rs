@@ -4,6 +4,7 @@
 use crate::api::DataReset;
 use crate::dates::format_date;
 use crate::model::{Account, Bill, Category, OTHER_CATEGORY, Transaction, TransactionDraft};
+use crate::signin::{Credentials, DATABASE_NAME};
 use crate::snapshot::CategoryUsage;
 
 /// `"1 transaction"`, `"3 transactions"`.
@@ -215,10 +216,43 @@ pub fn data_reset(reset: &DataReset) -> String {
     )
 }
 
+/// Shown on the sign-in page while connecting.
+pub const SIGNING_IN: &str = "Signing in…";
+
+/// Status after signing out (Settings → Sign out).
+pub const SIGNED_OUT: &str = "Signed out";
+
+/// Error when the web API is used without signing in (or after the server
+/// restarted and forgot the session).
+pub const NOT_SIGNED_IN: &str = "Not signed in. Sign in again.";
+
+/// Status after signing in: `"Signed in to transactions on localhost as
+/// postgres"`.
+#[must_use]
+pub fn signed_in(credentials: &Credentials) -> String {
+    format!(
+        "Signed in to {DATABASE_NAME} on {} as {}",
+        credentials.host, credentials.username
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::fixtures::{account, category, date, transaction};
+
+    #[test]
+    fn signed_in_names_database_host_and_user() {
+        let credentials = Credentials {
+            host: "localhost".into(),
+            username: "postgres".into(),
+            password: "pw".into(),
+        };
+        assert_eq!(
+            signed_in(&credentials),
+            "Signed in to transactions on localhost as postgres"
+        );
+    }
 
     #[test]
     fn transactions_updated_counts_matches() {

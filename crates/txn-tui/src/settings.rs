@@ -3,13 +3,18 @@
 //! `%APPDATA%\txn-tui\settings.toml` on Windows or
 //! `~/.config/txn-tui/settings.toml` on Linux.
 //!
+//! When "Remember me" is ticked on the sign-in screen the server address
+//! and username are kept here too (`remember_host`, `remember_username`);
+//! the password never is.
+//!
 //! Parsing is lenient: unknown keys, comments and unreadable values fall back
 //! to the defaults, so a hand-edited or outdated file never stops the app.
 
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use txn_core::sync;
+use txn_core::{Remembered, sync};
 
 use crate::app::Page;
 
@@ -21,15 +26,21 @@ const FILE_NAME: &str = "settings.toml";
 const START_PAGE_KEY: &str = "start_page";
 /// Key of the minutes between automatic syncs.
 const SYNC_MINUTES_KEY: &str = "sync_minutes";
+/// Key of the remembered server address.
+const REMEMBER_HOST_KEY: &str = "remember_host";
+/// Key of the remembered username.
+const REMEMBER_USERNAME_KEY: &str = "remember_username";
 
 /// Everything stored in the settings file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// The page shown on launch.
     pub start_page: Page,
     /// Minutes between automatic syncs with the database
     /// ([`sync::MIN_MINUTES`]..=[`sync::MAX_MINUTES`]).
     pub sync_minutes: u32,
+    /// Server address and username to fill in on the sign-in screen.
+    pub remembered: Option<Remembered>,
 }
 
 impl Default for Settings {
@@ -37,6 +48,7 @@ impl Default for Settings {
         Self {
             start_page: Page::default(),
             sync_minutes: sync::DEFAULT_MINUTES,
+            remembered: None,
         }
     }
 }
@@ -47,6 +59,8 @@ impl Settings {
     pub fn parse(text: &str) -> Self {
         let mut settings = Self::default();
         let mut sync_minutes = None;
+        let mut host = None;
+        let mut username = None;
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -63,20 +77,38 @@ impl Settings {
                     }
                 }
                 SYNC_MINUTES_KEY => sync_minutes = Some(value),
+                REMEMBER_HOST_KEY => host = Some(value),
+                REMEMBER_USERNAME_KEY => username = Some(value),
                 _ => {}
             }
         }
         settings.sync_minutes = sync::minutes_or_default(sync_minutes);
+        settings.remembered = match (host, username) {
+            (Some(host), Some(username)) if !host.is_empty() && !username.is_empty() => {
+                Some(Remembered {
+                    host: host.to_owned(),
+                    username: username.to_owned(),
+                })
+            }
+            _ => None,
+        };
         settings
     }
 
     /// The file contents for these settings.
-    pub fn render(self) -> String {
-        format!(
+    pub fn render(&self) -> String {
+        let mut text = format!(
             "{START_PAGE_KEY} = \"{}\"\n{SYNC_MINUTES_KEY} = \"{}\"\n",
             self.start_page.key(),
             self.sync_minutes
-        )
+        );
+        if let Some(Remembered { host, username }) = &self.remembered {
+            let _ = write!(
+                text,
+                "{REMEMBER_HOST_KEY} = \"{host}\"\n{REMEMBER_USERNAME_KEY} = \"{username}\"\n"
+            );
+        }
+        text
     }
 
     /// Loads settings from `path`; a missing file gives the defaults.
@@ -97,11 +129,22 @@ impl Settings {
     /// # Errors
     ///
     /// Any I/O error creating the directory or writing the file.
-    pub fn save(self, path: &Path) -> io::Result<()> {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(path, self.render())
+    }
+
+    /// Keeps `remembered` (from [`txn_core::SignInForm::to_remember`]; `None`
+    /// forgets the stored values) and saves the settings to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error from [`Settings::save`].
+    pub fn remember(&mut self, remembered: Option<Remembered>, path: &Path) -> io::Result<()> {
+        self.remembered = remembered;
+        self.save(path)
     }
 }
 
@@ -312,8 +355,121 @@ sync_minutes = \"99\"
             let settings = Settings {
                 start_page: Page::Bills,
                 sync_minutes: 7,
+                remembered: None,
             };
             assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+    }
+
+    mod remembered {
+        use super::*;
+
+        fn remembered(host: &str, username: &str) -> Remembered {
+            Remembered {
+                host: host.into(),
+                username: username.into(),
+            }
+        }
+
+        #[test]
+        fn nothing_is_remembered_by_default() {
+            assert_eq!(Settings::default().remembered, None);
+        }
+
+        #[test]
+        fn reads_remembered_host_and_username() {
+            let text = "remember_host = \"db.local\"\nremember_username = \"me\"\n";
+            assert_eq!(
+                Settings::parse(text).remembered,
+                Some(remembered("db.local", "me"))
+            );
+        }
+
+        #[test]
+        fn host_without_username_is_not_remembered() {
+            assert_eq!(
+                Settings::parse("remember_host = \"db.local\"").remembered,
+                None
+            );
+        }
+
+        #[test]
+        fn blank_values_are_not_remembered() {
+            let text = "remember_host = \"\"\nremember_username = \"me\"\n";
+            assert_eq!(Settings::parse(text).remembered, None);
+        }
+
+        #[test]
+        fn round_trips() {
+            let settings = Settings {
+                remembered: Some(remembered("192.168.1.20", "postgres")),
+                ..Settings::default()
+            };
+            assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+
+        #[test]
+        fn forgotten_values_are_not_written() {
+            assert!(!Settings::default().render().contains("remember_"));
+        }
+
+        #[test]
+        fn never_writes_a_password() {
+            let settings = Settings {
+                remembered: Some(remembered("db", "me")),
+                ..Settings::default()
+            };
+            assert!(!settings.render().contains("password"));
+        }
+
+        #[test]
+        fn remember_saves_the_values_to_the_file() {
+            let (_dir, path) = temp_settings_path();
+            let mut settings = Settings::default();
+            settings
+                .remember(Some(remembered("db", "me")), &path)
+                .unwrap();
+            assert_eq!(
+                Settings::load(&path).unwrap().remembered,
+                Some(remembered("db", "me"))
+            );
+        }
+
+        #[test]
+        fn remember_keeps_the_other_settings() {
+            let (_dir, path) = temp_settings_path();
+            let mut settings = Settings {
+                start_page: Page::Bills,
+                sync_minutes: 5,
+                remembered: None,
+            };
+            settings.save(&path).unwrap();
+            settings
+                .remember(Some(remembered("db", "me")), &path)
+                .unwrap();
+            let loaded = Settings::load(&path).unwrap();
+            assert_eq!((loaded.start_page, loaded.sync_minutes), (Page::Bills, 5));
+        }
+
+        #[test]
+        fn remember_none_removes_the_values() {
+            let (_dir, path) = temp_settings_path();
+            let mut settings = Settings::default();
+            settings
+                .remember(Some(remembered("db", "me")), &path)
+                .unwrap();
+            settings.remember(None, &path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().remembered, None);
+        }
+
+        #[test]
+        fn remember_updates_the_settings_in_memory() {
+            let (_dir, path) = temp_settings_path();
+            let mut settings = Settings::default();
+            settings
+                .remember(Some(remembered("db", "me")), &path)
+                .unwrap();
+            assert_eq!(settings.remembered, Some(remembered("db", "me")));
         }
     }
 
@@ -332,6 +488,7 @@ sync_minutes = \"99\"
             let settings = Settings {
                 start_page: Page::Accounts,
                 sync_minutes: 20,
+                remembered: None,
             };
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap(), settings);

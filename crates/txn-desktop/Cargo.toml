@@ -10,7 +10,6 @@ publish = false
 anyhow.workspace = true
 chrono.workspace = true
 dirs = "6"
-dotenvy.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 txn-core = { workspace = true, features = ["db"] }

@@ -1,5 +1,5 @@
-//! Settings page: the startup tab, how often to sync with the database and
-//! deleting all data behind a typed confirmation.
+//! Settings page: the startup tab, how often to sync with the database,
+//! deleting all data behind a typed confirmation and signing out.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::sync;
@@ -30,6 +30,26 @@ pub enum SettingsItem {
     SyncMinutes,
     /// Deleting all data.
     DeleteAll,
+    /// Closing the connection and going back to the sign-in screen.
+    SignOut,
+}
+
+impl SettingsItem {
+    /// Every item, in display order.
+    pub const ALL: [Self; 4] = [
+        Self::StartPage,
+        Self::SyncMinutes,
+        Self::DeleteAll,
+        Self::SignOut,
+    ];
+
+    /// The item `step` places below (positive) or above, stopping at the
+    /// first and last.
+    fn moved(self, step: isize) -> Self {
+        let index = Self::ALL.iter().position(|&item| item == self).unwrap_or(0);
+        let last = Self::ALL.len() - 1;
+        Self::ALL[index.saturating_add_signed(step).min(last)]
+    }
 }
 
 /// State of the Settings page.
@@ -59,9 +79,9 @@ impl SettingsPage {
     /// sync item digits, Backspace and Ctrl+U edit the minutes, Enter applies
     /// them (an invalid value is reported and the saved one kept) and Esc
     /// puts back the saved value; `d`/Delete, or Enter on "Delete all data",
-    /// opens the delete-all dialog. In the dialog, typing edits, Enter
+    /// opens the delete-all dialog; `s`, or Enter on "Sign out", signs out. In the dialog, typing edits, Enter
     /// confirms only when exactly [`CONFIRM_WORD`] was typed and Esc cancels.
-    pub fn handle_key(&mut self, key: &KeyEvent, preferences: Settings) -> Reaction {
+    pub fn handle_key(&mut self, key: &KeyEvent, preferences: &Settings) -> Reaction {
         let start_page = preferences.start_page;
         if let Some(text) = &mut self.confirm {
             return match key.code {
@@ -88,18 +108,15 @@ impl SettingsPage {
                 self.confirm = Some(String::new());
                 Reaction::Handled
             }
+            (KeyCode::Char('s'), _) | (KeyCode::Enter, SettingsItem::SignOut) => {
+                Reaction::Run(Command::SignOut)
+            }
             (KeyCode::Up, _) => {
-                self.selected = match self.selected {
-                    SettingsItem::StartPage | SettingsItem::SyncMinutes => SettingsItem::StartPage,
-                    SettingsItem::DeleteAll => SettingsItem::SyncMinutes,
-                };
+                self.selected = self.selected.moved(-1);
                 Reaction::Handled
             }
             (KeyCode::Down, _) => {
-                self.selected = match self.selected {
-                    SettingsItem::StartPage => SettingsItem::SyncMinutes,
-                    SettingsItem::SyncMinutes | SettingsItem::DeleteAll => SettingsItem::DeleteAll,
-                };
+                self.selected = self.selected.moved(1);
                 Reaction::Handled
             }
             (KeyCode::Right | KeyCode::Char(' '), SettingsItem::StartPage) => {
@@ -113,7 +130,8 @@ impl SettingsPage {
     }
 
     /// The sync item's keys, given the saved interval `saved`; `None` leaves
-    /// the key to the rest of the page (letters stay free for `d` and `q`).
+    /// the key to the rest of the page (letters stay free for `d`, `s` and
+    /// `q`).
     fn handle_sync_key(&mut self, key: &KeyEvent, saved: u32) -> Option<Reaction> {
         match key.code {
             KeyCode::Enter => Some(match sync::parse_minutes(&self.sync_input) {
@@ -163,7 +181,7 @@ mod tests {
     /// Sends `key` to `page` with the default settings (Summary as the
     /// startup tab, syncing every 60 minutes).
     fn press(page: &mut SettingsPage, key: &KeyEvent) -> Reaction {
-        page.handle_key(key, Settings::default())
+        page.handle_key(key, &Settings::default())
     }
 
     /// Settings with `start_page` as the startup tab.
@@ -198,6 +216,13 @@ mod tests {
         page
     }
 
+    /// Page with "Sign out" selected.
+    fn on_sign_out() -> SettingsPage {
+        let mut page = on_delete_all();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with the sync item selected, its input cleared and `text` typed.
     fn sync_typed(text: &str) -> SettingsPage {
         let mut page = on_sync();
@@ -219,7 +244,7 @@ mod tests {
         #[test]
         fn right_picks_the_next_page() {
             assert_eq!(
-                SettingsPage::default().handle_key(&key(KeyCode::Right), starting_on(Page::Entry)),
+                SettingsPage::default().handle_key(&key(KeyCode::Right), &starting_on(Page::Entry)),
                 Reaction::SetStartPage(Page::Lookahead)
             );
         }
@@ -227,7 +252,7 @@ mod tests {
         #[test]
         fn left_picks_the_previous_page() {
             assert_eq!(
-                SettingsPage::default().handle_key(&key(KeyCode::Left), starting_on(Page::Entry)),
+                SettingsPage::default().handle_key(&key(KeyCode::Left), &starting_on(Page::Entry)),
                 Reaction::SetStartPage(Page::Details)
             );
         }
@@ -235,7 +260,7 @@ mod tests {
         #[test]
         fn space_picks_the_next_page() {
             assert_eq!(
-                SettingsPage::default().handle_key(&ch(' '), starting_on(Page::Settings)),
+                SettingsPage::default().handle_key(&ch(' '), &starting_on(Page::Settings)),
                 Reaction::SetStartPage(Page::Summary)
             );
         }
@@ -273,9 +298,21 @@ mod tests {
         }
 
         #[test]
+        fn down_from_delete_all_selects_sign_out() {
+            assert_eq!(on_sign_out().selected, SettingsItem::SignOut);
+        }
+
+        #[test]
         fn down_stays_on_the_last_item() {
-            let mut page = on_delete_all();
+            let mut page = on_sign_out();
             press(&mut page, &key(KeyCode::Down));
+            assert_eq!(page.selected, SettingsItem::SignOut);
+        }
+
+        #[test]
+        fn up_from_sign_out_selects_delete_all() {
+            let mut page = on_sign_out();
+            press(&mut page, &key(KeyCode::Up));
             assert_eq!(page.selected, SettingsItem::DeleteAll);
         }
 
@@ -431,7 +468,7 @@ mod tests {
             let mut page = sync_typed("99");
             page.handle_key(
                 &key(KeyCode::Esc),
-                Settings {
+                &Settings {
                     sync_minutes: 20,
                     ..Settings::default()
                 },
@@ -455,6 +492,56 @@ mod tests {
         #[test]
         fn saved_value_is_not_pending() {
             assert!(!sync_typed("60").is_sync_pending(60));
+        }
+    }
+
+    mod sign_out {
+        use super::*;
+
+        #[test]
+        fn s_signs_out() {
+            assert_eq!(
+                press(&mut SettingsPage::default(), &ch('s')),
+                Reaction::Run(Command::SignOut)
+            );
+        }
+
+        #[test]
+        fn s_signs_out_from_the_sync_item() {
+            assert_eq!(
+                press(&mut on_sync(), &ch('s')),
+                Reaction::Run(Command::SignOut)
+            );
+        }
+
+        #[test]
+        fn enter_on_sign_out_signs_out() {
+            assert_eq!(
+                press(&mut on_sign_out(), &key(KeyCode::Enter)),
+                Reaction::Run(Command::SignOut)
+            );
+        }
+
+        #[test]
+        fn enter_on_sign_out_does_not_open_the_delete_dialog() {
+            let mut page = on_sign_out();
+            press(&mut page, &key(KeyCode::Enter));
+            assert_eq!(page.confirm, None);
+        }
+
+        #[test]
+        fn s_in_the_delete_dialog_is_typed() {
+            let mut page = typed("");
+            press(&mut page, &ch('s'));
+            assert_eq!(page.confirm, Some("s".into()));
+        }
+
+        #[test]
+        fn ctrl_s_does_not_sign_out() {
+            assert_eq!(
+                press(&mut SettingsPage::default(), &ctrl('s')),
+                Reaction::Ignored
+            );
         }
     }
 

@@ -15,6 +15,8 @@ pub mod month_picker;
 pub mod name_input;
 pub mod palette;
 pub mod settings_page;
+pub mod shell;
+pub mod sign_in;
 pub mod style;
 pub mod summary_page;
 pub mod table;

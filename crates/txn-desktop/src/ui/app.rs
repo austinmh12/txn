@@ -6,6 +6,9 @@
 //! "Sync every" setting) so changes saved by the terminal or web app show up.
 //! Pages keep their in-progress state across a reload; only their data is
 //! replaced. The bookkeeping lives in [`crate::sync_state`].
+//!
+//! Settings → Sign out stops the timer, closes the connection and emits
+//! [`SignedOut`] so the window goes back to the sign-in page.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -33,7 +36,7 @@ use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
-use crate::ui::settings_page::{SettingsPage, SyncIntervalChanged};
+use crate::ui::settings_page::{SettingsPage, SignOutRequested, SyncIntervalChanged};
 use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
 use crate::ui::transactions_page::TransactionsPage;
@@ -138,7 +141,12 @@ pub enum Status {
     Error(String),
 }
 
-/// Root view of the main window.
+/// The user signed out; the connection is closing. Carries the settings as
+/// last chosen so the sign-in page keeps the theme and remembered values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedOut(pub Settings);
+
+/// Root view of the signed-in app.
 pub struct TxnApp {
     backend: Backend,
     page: Page,
@@ -163,12 +171,14 @@ pub struct TxnApp {
 impl TxnApp {
     /// Creates the pages, applies the saved `settings` (kept in the file at
     /// `settings_path`), resumes an unfinished import kept at `draft_path`
-    /// and starts loading data.
+    /// and starts loading data. `status` is shown in the status bar until
+    /// something newer replaces it.
     pub fn new(
         backend: Backend,
         settings: Settings,
         settings_path: Option<PathBuf>,
         draft_path: Option<PathBuf>,
+        status: Status,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -203,11 +213,14 @@ impl TxnApp {
                     this.restart_auto_sync(window, cx);
                 },
             ),
+            cx.subscribe_in(&settings, window, |this, _, _: &SignOutRequested, _, cx| {
+                this.sign_out(cx);
+            }),
         ];
         let mut this = Self {
             backend,
             page: start_page,
-            status: Status::Info("Loading…".to_owned()),
+            status,
             summary,
             details,
             entry,
@@ -222,7 +235,7 @@ impl TxnApp {
             auto_sync: Task::ready(()),
             _subscriptions: subscriptions,
         };
-        // Shown instead of "Connected" once data loads.
+        // Shown instead of the sign-in status.
         if let Some(event) = restored {
             this.on_page_event(&event, window, cx);
         }
@@ -234,6 +247,16 @@ impl TxnApp {
     /// Syncs now, unless a Sync is already loading (the Sync button).
     pub fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload(Reason::Manual, window, cx);
+    }
+
+    /// Stops the automatic sync, closes the connection and tells the window
+    /// to show the sign-in page.
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.auto_sync = Task::ready(());
+        // Dropping the handle leaves the close running on tokio.
+        drop(self.backend.close());
+        let settings = self.settings.read(cx).settings().clone();
+        cx.emit(SignedOut(settings));
     }
 
     /// Starts the countdown to the next automatic sync afresh.
@@ -414,6 +437,8 @@ impl TxnApp {
             .child(div().text_color(color).child(text.to_owned()))
     }
 }
+
+impl EventEmitter<SignedOut> for TxnApp {}
 
 /// Collapses a tokio join result and a store result into one message.
 fn flatten<T>(result: Result<Result<T, StoreError>, tokio::task::JoinError>) -> Result<T, String> {

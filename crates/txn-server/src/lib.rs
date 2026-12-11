@@ -3,9 +3,14 @@
 //! The routes and their JSON bodies are listed in [`txn_core::api`]; all live
 //! under `/api`. Errors are [`txn_core::api::ErrorResponse`] with a status
 //! chosen by [`ApiError::status`].
+//!
+//! The server starts with no database. Each browser signs in with
+//! `POST /api/session` and gets its own [`Store`](txn_core::Store), kept in
+//! memory by [`AppState`] (see [`session`]).
 
 pub mod error;
 mod routes;
+pub mod session;
 
 use std::path::Path;
 
@@ -14,13 +19,15 @@ use axum::http::HeaderValue;
 use axum::routing::{delete, get, patch, post, put};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use txn_core::Store;
 
 pub use error::ApiError;
+pub use session::{AppState, Connector};
 
-/// Builds the API router, with every route nested under `/api`.
-pub fn router(store: Store) -> Router {
+/// Builds the API router, with every route nested under `/api`. Sign-ins go
+/// through `connector` ([`Connector::sign_in`] in production).
+pub fn router(connector: Connector) -> Router {
     let api = Router::new()
+        .route("/session", post(routes::sign_in).delete(routes::sign_out))
         .route("/snapshot", get(routes::snapshot))
         .route("/data", delete(routes::reset_all))
         .route(
@@ -60,7 +67,7 @@ pub fn router(store: Store) -> Router {
         )
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
-        .with_state(store);
+        .with_state(AppState::new(connector));
     Router::new().nest("/api", api)
 }
 
@@ -72,8 +79,9 @@ pub fn with_web_app(router: Router, dist: &Path) -> Router {
 }
 
 /// Allows cross-origin requests from `origins` (e.g. a dev server on another
-/// port). An empty list adds no CORS headers, so other sites cannot call the
-/// API from a visitor's browser.
+/// port), with credentials so the session cookie is sent. An empty list adds
+/// no CORS headers, so other sites cannot call the API from a visitor's
+/// browser.
 pub fn with_cors(router: Router, origins: Vec<HeaderValue>) -> Router {
     if origins.is_empty() {
         return router;
@@ -82,7 +90,8 @@ pub fn with_cors(router: Router, origins: Vec<HeaderValue>) -> Router {
         CorsLayer::new()
             .allow_origin(origins)
             .allow_methods(AllowMethods::mirror_request())
-            .allow_headers(AllowHeaders::mirror_request()),
+            .allow_headers(AllowHeaders::mirror_request())
+            .allow_credentials(true),
     )
 }
 
@@ -101,6 +110,35 @@ pub fn parse_origins(list: &str) -> Vec<HeaderValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod with_cors {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::{Method, Request, header};
+        use tower::ServiceExt;
+        use txn_core::ConnectError;
+
+        #[tokio::test]
+        async fn allows_credentials_so_the_session_cookie_is_sent() {
+            let origin = HeaderValue::from_static("http://localhost:8080");
+            let app = with_cors(
+                router(Connector::new(|_| async { Err(ConnectError::BadLogin) })),
+                vec![origin.clone()],
+            );
+            let request = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/snapshot")
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(
+                response.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
+                "true"
+            );
+        }
+    }
 
     mod parse_origins {
         use super::*;

@@ -7,10 +7,14 @@
 mod error;
 mod rows;
 
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgConnection, PgPool};
+use std::str::FromStr;
+use std::time::Duration;
 
-pub use self::error::StoreError;
+use sqlx::migrate::MigrateDatabase;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgConnection, PgPool, Postgres};
+
+pub use self::error::{ConnectError, StoreError};
 use self::rows::{BillRow, TransactionRow, bill_select, transaction_select};
 use crate::accounts::{AccountMerge, AccountsRenamed};
 use crate::api::{AccountUpdate, DataReset};
@@ -20,7 +24,11 @@ use crate::model::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY, Transaction,
     TransactionDraft, TransactionId, ValidationError, require_name,
 };
+use crate::signin::Credentials;
 use crate::snapshot::Snapshot;
+
+/// How long signing in waits for the server before giving up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Database handle used by every interface.
 #[derive(Debug, Clone)]
@@ -51,6 +59,64 @@ impl Store {
         let store = Self::new(pool);
         store.migrate().await?;
         Ok(store)
+    }
+
+    /// Signs in with `credentials`: connects to the `transactions` database
+    /// on port 5432 of their host (see
+    /// [`Credentials::connection_string`]), creating it if it doesn't exist,
+    /// and applies pending migrations.
+    ///
+    /// # Errors
+    ///
+    /// See [`Store::connect_or_create`].
+    pub async fn sign_in(credentials: &Credentials) -> std::result::Result<Self, ConnectError> {
+        Self::connect_or_create(&credentials.connection_string()).await
+    }
+
+    /// Connects to `database_url`, creating the database first if it doesn't
+    /// exist, and applies pending migrations. Gives up after 10 seconds
+    /// without an answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectError::BadLogin`] for a refused username or password,
+    /// [`ConnectError::Unreachable`] when the server can't be reached,
+    /// [`ConnectError::CreateDatabase`] when the missing database can't be
+    /// created, otherwise [`ConnectError::Store`].
+    pub async fn connect_or_create(database_url: &str) -> std::result::Result<Self, ConnectError> {
+        let options = PgConnectOptions::from_str(database_url).map_err(StoreError::Database)?;
+        let host = options.get_host().to_owned();
+        let failed = |error: sqlx::Error| connect_error(error, &host);
+        let timed_out = |_| ConnectError::Unreachable { host: host.clone() };
+
+        let exists = tokio::time::timeout(CONNECT_TIMEOUT, Postgres::database_exists(database_url))
+            .await
+            .map_err(timed_out)?
+            .map_err(failed)?;
+        if !exists {
+            Postgres::create_database(database_url)
+                .await
+                .map_err(|error| match connect_error(error, &host) {
+                    ConnectError::Store(StoreError::Database(error)) => {
+                        ConnectError::CreateDatabase(error)
+                    }
+                    other => other,
+                })?;
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(CONNECT_TIMEOUT)
+            .connect_with(options)
+            .await
+            .map_err(failed)?;
+        let store = Self::new(pool);
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// Closes every connection (Sign out). Clones of this store stop working.
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     /// Applies pending migrations.
@@ -862,5 +928,26 @@ fn duplicate_or(err: sqlx::Error, kind: &'static str, name: &str) -> StoreError 
             name: name.to_owned(),
         },
         _ => err.into(),
+    }
+}
+
+/// Sorts a connection failure into what the sign-in page should say.
+fn connect_error(error: sqlx::Error, host: &str) -> ConnectError {
+    /// `invalid_password` and `invalid_authorization_specification`.
+    const LOGIN_CODES: [&str; 2] = ["28P01", "28000"];
+    match &error {
+        sqlx::Error::Database(db)
+            if db
+                .code()
+                .is_some_and(|code| LOGIN_CODES.contains(&code.as_ref())) =>
+        {
+            ConnectError::BadLogin
+        }
+        sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::PoolTimedOut => {
+            ConnectError::Unreachable {
+                host: host.to_owned(),
+            }
+        }
+        _ => ConnectError::Store(StoreError::Database(error)),
     }
 }

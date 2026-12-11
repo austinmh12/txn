@@ -1,6 +1,6 @@
 //! Settings page: the light, dark or system theme, the page shown at
 //! launch, the minutes between automatic syncs, the accent/good/neutral/bad
-//! colours (all saved between runs) and deleting all data.
+//! colours (all saved between runs), signing out and deleting all data.
 //!
 //! "Sync every" applies like the Lookahead page's Days box: on Enter or when
 //! the box loses focus, checked by [`txn_core::sync::parse_minutes`].
@@ -65,6 +65,13 @@ impl EventEmitter<PageEvent> for SettingsPage {}
 pub struct SyncIntervalChanged(pub u32);
 
 impl EventEmitter<SyncIntervalChanged> for SettingsPage {}
+
+/// The user pressed Sign out; the app closes the connection and goes back
+/// to the sign-in page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignOutRequested;
+
+impl EventEmitter<SignOutRequested> for SettingsPage {}
 
 impl SettingsPage {
     /// Creates the page and applies the saved theme and colours to the app.
@@ -155,6 +162,16 @@ impl SettingsPage {
             }
             Err(error) => cx.emit(PageEvent::Error(error.to_string())),
         }
+    }
+
+    /// The settings as last chosen (and saved).
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Asks the app to sign out.
+    pub fn sign_out(cx: &mut Context<Self>) {
+        cx.emit(SignOutRequested);
     }
 
     /// Shows freshly loaded data (used for the delete confirmation).
@@ -360,6 +377,26 @@ impl SettingsPage {
             )))
     }
 
+    fn render_account(cx: &mut Context<Self>) -> impl IntoElement {
+        panel("Account", cx).w(px(PANEL_WIDTH)).child(
+            h_flex()
+                .gap_3()
+                .p_2()
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .child("Close the database connection and go back to the sign-in page."),
+                )
+                .child(
+                    Button::new("sign-out")
+                        .label("Sign out")
+                        .on_click(cx.listener(|_, _, _, cx| Self::sign_out(cx))),
+                ),
+        )
+    }
+
     fn render_danger(cx: &mut Context<Self>) -> impl IntoElement {
         panel("Danger zone", cx).w(px(PANEL_WIDTH)).child(
             h_flex()
@@ -397,6 +434,7 @@ impl Render for SettingsPage {
                     .child(self.render_startup(cx))
                     .child(self.render_sync(cx))
                     .child(self.render_colors(cx))
+                    .child(Self::render_account(cx))
                     .child(Self::render_danger(cx)),
             )
             .overflow_y_scrollbar()
@@ -415,7 +453,7 @@ fn note(text: &'static str, cx: &App) -> gpui_kit::Div {
 /// current appearance for [`ThemeChoice::System`]) with its accent colour on
 /// top. `reload` reloads the theme's own colours even if the mode is
 /// unchanged, which clearing the accent needs.
-fn apply_appearance(settings: &Settings, reload: bool, window: &mut Window, cx: &mut App) {
+pub fn apply_appearance(settings: &Settings, reload: bool, window: &mut Window, cx: &mut App) {
     let mode = settings.theme.mode(ThemeMode::from(window.appearance()));
     if reload || cx.theme().mode != mode {
         Theme::change(mode, Some(window), cx);
@@ -570,6 +608,22 @@ mod tests {
             events.borrow().as_slice(),
             [PageEvent::Run(Command::ResetAll)]
         );
+    }
+
+    #[gpui_kit::test]
+    fn sign_out_asks_the_app(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx, Settings::default(), None);
+        let seen = Rc::new(RefCell::new(0));
+        let sink = seen.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&page, move |_, _: &SignOutRequested, _| {
+                *sink.borrow_mut() += 1;
+            })
+            .detach();
+        });
+        page.update_in(cx, |_, _, cx| SettingsPage::sign_out(cx));
+        cx.run_until_parked();
+        assert_eq!(*seen.borrow(), 1);
     }
 
     const MAROON: Rgb = Rgb::from_u32(0x006e_2b2b);

@@ -2,7 +2,9 @@
 //! (`settings.toml`) in the OS config directory, e.g.
 //! `%APPDATA%\txn-desktop\settings.toml` on Windows or
 //! `~/.config/txn-desktop/settings.toml` on Linux. It holds the theme, start
-//! page, minutes between automatic syncs (`sync_minutes`) and colours.
+//! page, minutes between automatic syncs (`sync_minutes`), colours and the
+//! remembered sign-in (`remember_host`, `remember_username`; never the
+//! password).
 //!
 //! Parsing is lenient: unknown keys, comments and unreadable values fall back
 //! to the defaults, so a hand-edited or outdated file never stops the app.
@@ -14,6 +16,8 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::ThemeMode;
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::sync::{DEFAULT_MINUTES, minutes_or_default};
+
+use txn_core::Remembered;
 
 use crate::ui::app::Page;
 
@@ -27,6 +31,10 @@ const THEME_KEY: &str = "theme";
 const START_PAGE_KEY: &str = "start_page";
 /// Key of the minutes between automatic syncs.
 const SYNC_MINUTES_KEY: &str = "sync_minutes";
+/// Key of the remembered server address.
+const REMEMBER_HOST_KEY: &str = "remember_host";
+/// Key of the remembered username.
+const REMEMBER_USERNAME_KEY: &str = "remember_username";
 /// Prefix of the colour keys, e.g. `color.good`.
 const COLOR_PREFIX: &str = "color.";
 
@@ -89,7 +97,7 @@ impl fmt::Display for ThemeChoice {
 }
 
 /// Everything stored in the settings file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Light, dark or follow the OS.
     pub theme: ThemeChoice,
@@ -99,6 +107,9 @@ pub struct Settings {
     pub colors: Palette,
     /// Minutes between automatic syncs (1 to 60).
     pub sync_minutes: u32,
+    /// Server address and username filled in on the sign-in page ("Remember
+    /// me"); `None` when nothing is remembered.
+    pub remembered: Option<Remembered>,
 }
 
 impl Default for Settings {
@@ -108,6 +119,7 @@ impl Default for Settings {
             start_page: Page::default(),
             colors: Palette::default(),
             sync_minutes: DEFAULT_MINUTES,
+            remembered: None,
         }
     }
 }
@@ -125,13 +137,19 @@ impl Settings {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            settings.read(key.trim(), value.trim().trim_matches('"'));
+            settings.read(key.trim(), value.trim());
         }
         settings
     }
 
-    /// Applies one `key = value` line, ignoring unknown keys and values.
-    fn read(&mut self, key: &str, value: &str) {
+    /// Applies one `key = value` line (`raw` still quoted), ignoring unknown
+    /// keys and values.
+    fn read(&mut self, key: &str, raw: &str) {
+        if key == REMEMBER_HOST_KEY || key == REMEMBER_USERNAME_KEY {
+            self.read_remembered(key == REMEMBER_HOST_KEY, unquote(raw));
+            return;
+        }
+        let value = raw.trim_matches('"');
         if key == THEME_KEY {
             if let Some(theme) = ThemeChoice::from_key(value) {
                 self.theme = theme;
@@ -150,8 +168,8 @@ impl Settings {
     }
 
     /// The file contents for these settings: theme, start page, sync
-    /// minutes, then one line per colour override.
-    pub fn render(self) -> String {
+    /// minutes, one line per colour override, then the remembered sign-in.
+    pub fn render(&self) -> String {
         let mut text = format!(
             "{THEME_KEY} = \"{}\"\n{START_PAGE_KEY} = \"{}\"\n{SYNC_MINUTES_KEY} = {}\n",
             self.theme.key(),
@@ -164,7 +182,29 @@ impl Settings {
                 let _ = writeln!(text, "{COLOR_PREFIX}{} = \"{color}\"", role.key());
             }
         }
+        if let Some(remembered) = &self.remembered {
+            let _ = writeln!(
+                text,
+                "{REMEMBER_HOST_KEY} = {}\n{REMEMBER_USERNAME_KEY} = {}",
+                quote(&remembered.host),
+                quote(&remembered.username)
+            );
+        }
         text
+    }
+
+    /// Sets the remembered host (`is_host`) or username; blank values are
+    /// ignored so `remember_host = ""` remembers nothing.
+    fn read_remembered(&mut self, is_host: bool, value: String) {
+        if value.is_empty() {
+            return;
+        }
+        let remembered = self.remembered.get_or_insert_with(Remembered::default);
+        if is_host {
+            remembered.host = value;
+        } else {
+            remembered.username = value;
+        }
     }
 
     /// Loads settings from `path`; a missing file gives the defaults.
@@ -185,12 +225,52 @@ impl Settings {
     /// # Errors
     ///
     /// Any I/O error creating the directory or writing the file.
-    pub fn save(self, path: &Path) -> io::Result<()> {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::write(path, self.render())
     }
+}
+
+/// `text` in double quotes, with `\\`, `"` and line breaks escaped so any
+/// username survives a round trip through [`unquote`].
+fn quote(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Reads a value written by [`quote`]; a bare (unquoted) value is taken as is.
+fn unquote(raw: &str) -> String {
+    let Some(inner) = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
+        return raw.to_owned();
+    };
+    let mut text = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => text.push('\n'),
+            Some('r') => text.push('\r'),
+            Some(other) => text.push(other),
+            None => text.push('\\'),
+        }
+    }
+    text
 }
 
 /// The colour role of a `color.<role>` key (prefix case-insensitive).
@@ -441,6 +521,95 @@ pub(crate) mod tests {
         }
     }
 
+    mod remembered {
+        use super::*;
+
+        fn remembering(host: &str, username: &str) -> Settings {
+            Settings {
+                remembered: Some(Remembered {
+                    host: host.into(),
+                    username: username.into(),
+                }),
+                ..Settings::default()
+            }
+        }
+
+        #[test]
+        fn nothing_is_remembered_by_default() {
+            assert_eq!(Settings::default().remembered, None);
+        }
+
+        #[test]
+        fn reads_host_and_username() {
+            let text = "remember_host = \"db.local\"\nremember_username = \"me\"\n";
+            assert_eq!(
+                Settings::parse(text).remembered,
+                remembering("db.local", "me").remembered
+            );
+        }
+
+        #[test]
+        fn host_alone_is_remembered_with_blank_username() {
+            assert_eq!(
+                Settings::parse("remember_host = \"db\"").remembered,
+                remembering("db", "").remembered
+            );
+        }
+
+        #[test]
+        fn blank_values_remember_nothing() {
+            let text = "remember_host = \"\"\nremember_username = \"\"\n";
+            assert_eq!(Settings::parse(text).remembered, None);
+        }
+
+        #[test]
+        fn writes_both_keys() {
+            assert!(
+                remembering("db", "me")
+                    .render()
+                    .ends_with("remember_host = \"db\"\nremember_username = \"me\"\n")
+            );
+        }
+
+        #[test]
+        fn writes_nothing_when_forgotten() {
+            assert!(!Settings::default().render().contains("remember"));
+        }
+
+        #[test]
+        fn never_writes_a_password() {
+            assert!(!remembering("db", "me").render().contains("password"));
+        }
+
+        #[test]
+        fn round_trips() {
+            let settings = remembering("db.example.com", "me@home");
+            assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+
+        #[test]
+        fn round_trips_quotes_backslashes_and_newlines() {
+            let settings = remembering("db", "a \"b\" \\c\nd\"");
+            assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+
+        #[test]
+        fn reads_a_bare_username() {
+            assert_eq!(
+                Settings::parse("remember_host = db\nremember_username = me").remembered,
+                remembering("db", "me").remembered
+            );
+        }
+
+        #[test]
+        fn save_keeps_it() {
+            let (_dir, path) = temp_settings_path();
+            let settings = remembering("db", "me");
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap(), settings);
+        }
+    }
+
     mod render {
         use super::*;
 
@@ -488,6 +657,7 @@ pub(crate) mod tests {
                     ..Palette::default()
                 },
                 sync_minutes: 5,
+                remembered: None,
             };
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap(), settings);

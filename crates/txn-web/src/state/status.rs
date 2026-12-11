@@ -9,6 +9,8 @@ pub enum StatusKind {
     Success,
     /// Shown in red.
     Error,
+    /// Progress, shown plainly (e.g. "Signing in…").
+    Info,
 }
 
 impl StatusKind {
@@ -17,6 +19,7 @@ impl StatusKind {
         match self {
             Self::Success => "status ok",
             Self::Error => "status err",
+            Self::Info => "status info",
         }
     }
 }
@@ -35,6 +38,14 @@ impl Status {
     pub fn success(text: impl Into<String>) -> Self {
         Self {
             kind: StatusKind::Success,
+            text: text.into(),
+        }
+    }
+
+    /// A progress message.
+    pub fn info(text: impl Into<String>) -> Self {
+        Self {
+            kind: StatusKind::Info,
             text: text.into(),
         }
     }

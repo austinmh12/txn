@@ -1,9 +1,9 @@
 //! Throwaway Postgres databases for integration tests (feature `testing`).
 //!
-//! Every [`TestDb`] is a fresh, migrated database created on the server named
-//! by `DATABASE_TEST_URL` and dropped again when the `TestDb` is dropped, even
-//! if the test panics. `DATABASE_URL` (the real data) is never touched; a
-//! `DATABASE_TEST_URL` equal to it is refused.
+//! Every [`TestDb`] is a fresh, migrated database created on the local test
+//! server ([`TEST_DATABASE_URL`]) and dropped again when the `TestDb` is
+//! dropped, even if the test panics. The real `transactions` database is
+//! never touched.
 //!
 //! ```no_run
 //! # async fn demo() {
@@ -14,7 +14,6 @@
 
 #![expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "test-only harness: setup failures should abort the test loudly"
 )]
 
@@ -29,8 +28,12 @@ use tokio::sync::OnceCell;
 
 use crate::Store;
 
-/// Environment variable holding the test server connection string.
-pub const TEST_URL_VAR: &str = "DATABASE_TEST_URL";
+/// The test server, user and password, without a database.
+pub const TEST_SERVER_URL: &str = "postgres://postgres:postgres@localhost:5432";
+
+/// The test server's admin database, used only to create and drop the
+/// per-test databases (created if missing).
+pub const TEST_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5432/transactionsTest";
 
 /// Prefix of every per-test database name, so leftovers are easy to spot.
 pub const DB_PREFIX: &str = "txn_test_";
@@ -47,35 +50,18 @@ pub struct TestDb {
 }
 
 impl TestDb {
-    /// Creates and migrates a new database on the `DATABASE_TEST_URL` server.
-    ///
-    /// The database named in `DATABASE_TEST_URL` is only used to issue
-    /// `CREATE`/`DROP DATABASE`; it is created if it does not exist.
+    /// Creates and migrates a new database on the test server.
     ///
     /// # Panics
     ///
-    /// If `DATABASE_TEST_URL` is unset, equals `DATABASE_URL`, or the server
-    /// cannot be reached.
+    /// If the test server cannot be reached.
     pub async fn new() -> Self {
-        let url = test_url();
-        ADMIN_DB_READY
-            .get_or_init(|| async {
-                if !Postgres::database_exists(&url)
-                    .await
-                    .expect("cannot reach the DATABASE_TEST_URL server")
-                {
-                    Postgres::create_database(&url)
-                        .await
-                        .expect("cannot create the DATABASE_TEST_URL database");
-                }
-            })
-            .await;
-
-        let admin = PgConnectOptions::from_str(&url).expect("DATABASE_TEST_URL is not a valid URL");
+        ensure_admin_database().await;
+        let admin = admin_options();
         let name = unique_name();
         let mut conn = PgConnection::connect_with(&admin)
             .await
-            .expect("cannot connect to DATABASE_TEST_URL");
+            .expect("cannot connect to the transactionsTest database");
         // `name` is generated above from digits and a fixed prefix.
         conn.execute(AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .await
@@ -113,51 +99,92 @@ impl TestDb {
 
 impl Drop for TestDb {
     fn drop(&mut self) {
-        let admin = self.admin.clone();
-        let name = std::mem::take(&mut self.name);
-        // Drop can't be async and may run inside the test's runtime, so the
-        // cleanup gets its own thread and runtime. WITH (FORCE) ends the
-        // pool's still-open connections.
-        let cleanup = std::thread::spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            runtime.block_on(async move {
-                if let Ok(mut conn) = PgConnection::connect_with(&admin).await {
-                    let sql = format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)");
-                    let _ = conn.execute(AssertSqlSafe(sql)).await;
-                    let _ = conn.close().await;
-                }
-            });
-        });
-        let _ = cleanup.join();
+        drop_database(&self.admin, std::mem::take(&mut self.name));
     }
 }
 
-fn test_url() -> String {
-    let url = dotenvy::var(TEST_URL_VAR).unwrap_or_else(|_| {
-        panic!("{TEST_URL_VAR} must be set (in the environment or .env) to run database tests")
-    });
-    assert!(
-        !dotenvy::var("DATABASE_URL").is_ok_and(|main| same_database(&main, &url)),
-        "{TEST_URL_VAR} must not point at the DATABASE_URL database"
-    );
-    url
+/// The name of a database that doesn't exist yet on the test server, for
+/// testing code that creates its own database. Dropped (if it was created)
+/// with this value.
+#[derive(Debug)]
+pub struct MissingDb {
+    name: String,
 }
 
-/// Whether two connection strings name the same database on the same server.
-fn same_database(a: &str, b: &str) -> bool {
-    match (PgConnectOptions::from_str(a), PgConnectOptions::from_str(b)) {
-        (Ok(a), Ok(b)) => {
-            a.get_host() == b.get_host()
-                && a.get_port() == b.get_port()
-                && a.get_database() == b.get_database()
+impl MissingDb {
+    /// A fresh `txn_test_*` name. Nothing is created.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            name: unique_name(),
         }
-        _ => a == b,
     }
+
+    /// Connection string for the database on the test server.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("{TEST_SERVER_URL}/{}", self.name)
+    }
+
+    /// Name of the database.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Default for MissingDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MissingDb {
+    fn drop(&mut self) {
+        drop_database(&admin_options(), std::mem::take(&mut self.name));
+    }
+}
+
+async fn ensure_admin_database() {
+    ADMIN_DB_READY
+        .get_or_init(|| async {
+            if !Postgres::database_exists(TEST_DATABASE_URL)
+                .await
+                .expect("cannot reach the test Postgres server on localhost:5432")
+            {
+                Postgres::create_database(TEST_DATABASE_URL)
+                    .await
+                    .expect("cannot create the transactionsTest database");
+            }
+        })
+        .await;
+}
+
+fn admin_options() -> PgConnectOptions {
+    PgConnectOptions::from_str(TEST_DATABASE_URL).expect("TEST_DATABASE_URL is a valid URL")
+}
+
+/// Drops database `name` on its own thread and runtime: `Drop` can't be async
+/// and may run inside the test's runtime. `WITH (FORCE)` ends connections
+/// that are still open.
+fn drop_database(admin: &PgConnectOptions, name: String) {
+    let admin = admin.clone();
+    let cleanup = std::thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async move {
+            if let Ok(mut conn) = PgConnection::connect_with(&admin).await {
+                let sql = format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)");
+                let _ = conn.execute(AssertSqlSafe(sql)).await;
+                let _ = conn.close().await;
+            }
+        });
+    });
+    let _ = cleanup.join();
 }
 
 fn unique_name() -> String {
@@ -173,19 +200,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_database_ignores_credentials() {
-        assert!(same_database(
-            "postgres://a:x@localhost:5432/transactions",
-            "postgres://b:y@localhost:5432/transactions"
-        ));
+    fn test_url_never_names_the_real_database() {
+        assert_eq!(admin_options().get_database(), Some("transactionsTest"));
     }
 
     #[test]
-    fn different_database_names_differ() {
-        assert!(!same_database(
-            "postgres://postgres@localhost:5432/transactions",
-            "postgres://postgres@localhost:5432/transactionsTest"
-        ));
+    fn missing_db_url_is_on_the_test_server() {
+        let missing = MissingDb::new();
+        assert_eq!(
+            missing.url(),
+            format!(
+                "postgres://postgres:postgres@localhost:5432/{}",
+                missing.name()
+            )
+        );
     }
 
     #[test]

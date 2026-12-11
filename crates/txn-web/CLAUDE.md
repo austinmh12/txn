@@ -18,19 +18,28 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
 - **`src/state/`**: all page logic and request building, with **no browser APIs**, so it
   runs in ordinary host tests. Each page has a state module (`entry`, `bills`,
   `categories`, `accounts`, `transactions`, `import`, `summary`, `details`, `lookahead`, `settings`,
+  `signin` (`SignInState` over core's `SignInForm`, `Screen` = sign-in page or app with the
+  transitions `signed_in`/`session_lost`/`after_sign_out`, remembered JSON),
   `sync` (`SyncTracker` tickets so stale loads never overwrite newer data; `SyncKind`
   Manual/Auto/AfterSave decides the status message; `SyncSetting`),
   plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`, `format`,
   `error`).
 - **`src/state/api.rs`**: `ApiRequest { method, path, body }` builders, one per route, as
-  plain data that host tests can inspect. It also defines `ApiError`.
+  plain data that host tests can inspect (`sign_in`, `sign_out` for the session). It also
+  defines `ApiError` (`is_unauthorized()` = status 401).
 - **`src/http.rs`**: the only code that sends requests (gloo-net `fetch`). Keep it minimal.
 - **`src/ui/`**: thin yew function components that render state and forward events.
-  - `ui/app.rs`: the app shell (navigation, status line, loads `Snapshot`, applies the
-    theme and palette, holds Import state so it survives switching pages).
-  - `ui/mod.rs`: `Ctx { data: Rc<Snapshot>, today, notify, reload }` passed to every page
-    through `PageProps`. `Ctx::submit(request, on_success)` sends a request, then reports
-    and reloads.
+  - `ui/app.rs`: `App` holds the `Screen`: the sign-in page (`ui/signin.rs`) until the
+    server accepts the credentials, then `SignedInApp`, the app shell (navigation, status
+    line, loads `Snapshot`, applies the theme and palette, holds Import state so it
+    survives switching pages). `SignedInApp` is only mounted when signed in, so no load
+    or sync timer runs before that. Sign out (Settings) sends `DELETE /api/session`.
+  - `ui/mod.rs`: `Ctx { data: Rc<Snapshot>, today, notify, reload, session_lost }` passed
+    to every page through `PageProps`. `Ctx::submit(request, on_success)` sends a request,
+    then reports and reloads. `Ctx::failed` sends any 401 to `session_lost` (back to
+    sign-in with `NOT_SIGNED_IN`); the snapshot load does the same.
+  - The session is an `HttpOnly` cookie set by the server; fetches are same-origin (also
+    through trunk's proxy), so the browser sends it automatically.
   - `ui/widgets.rs`: pieces shared by several pages. Each other file is one page.
 - **`index.html`** (trunk entry, with a pre-paint script that applies the saved theme and
   colours) and **`style.css`** (all styling; light and dark palettes as CSS custom
@@ -39,7 +48,10 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
 ## Browser storage
 
 Stored in localStorage under these keys: `txn-web.theme`, `txn-web.colors`,
-`txn-web.start-page`, `txn-web.import-draft`, `txn-web.sync-minutes`.
+`txn-web.start-page`, `txn-web.import-draft`, `txn-web.sync-minutes`, `txn-web.sign-in`
+(JSON `Remembered { host, username }` when "Remember me" is ticked, removed when it
+isn't; **never the password**). Storage helpers (`stored`, `store`, `forget`) are in
+`ui/settings.rs`.
 
 All loading in `ui/app.rs` goes through one `sync: Callback<SyncKind>` (`ctx.reload` is
 `AfterSave`). A `gloo_timers` `Timeout` restarts after every finished load. Page state

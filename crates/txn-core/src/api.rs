@@ -4,6 +4,8 @@
 //!
 //! | Method & path | Body | Response |
 //! |---|---|---|
+//! | `POST /session` | [`Credentials`](crate::signin::Credentials) | 204, sets the [`SESSION_COOKIE`] |
+//! | `DELETE /session` | | 204, closes the connection and clears the cookie |
 //! | `GET /snapshot` | | [`Snapshot`](crate::Snapshot) |
 //! | `GET/POST /categories`, `PUT /categories/{id}` | [`NameRequest`] | `Category` |
 //! | `DELETE /categories/{id}` | | [`DeleteCategoryResponse`] |
@@ -19,11 +21,21 @@
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
 //! | `DELETE /data` | | [`DataReset`] |
 //!
+//! Every route except `POST /session` needs a signed-in session (the
+//! [`SESSION_COOKIE`]); without one it answers 401 with
+//! [`NOT_SIGNED_IN`](crate::messages::NOT_SIGNED_IN), and the web app goes back
+//! to the sign-in page. A failed sign-in answers 401 (wrong login), 502
+//! (server unreachable or database not creatable) or 500, with the
+//! [`ConnectError`](crate::store::ConnectError) message.
+//!
 //! Errors use [`ErrorResponse`].
 
 use serde::{Deserialize, Serialize};
 
 use crate::model::AccountId;
+
+/// Name of the `HttpOnly` cookie that carries the web session id.
+pub const SESSION_COOKIE: &str = "txn_session";
 
 /// Body for creating or renaming a category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

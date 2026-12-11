@@ -18,6 +18,7 @@
 //! - [`details`]: income and debit per category by month, year and all time (Details page).
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
+//! - [`signin`]: the sign-in form and the connection string it builds.
 //! - [`sync`]: the Sync action's message and the auto-sync interval setting.
 //! - [`dates`]: date parsing and display.
 //! - [`import`]: reading CSV exports and filling in their missing accounts.
@@ -25,7 +26,8 @@
 //!   of them, and regex description renames.
 //! - [`api`]: JSON bodies shared by the API server and web client.
 //! - `store` (feature `db`): Postgres persistence via sqlx.
-//! - `testing` (feature `testing`): throwaway databases on `DATABASE_TEST_URL`.
+//! - `testing` (feature `testing`): throwaway test databases on the local
+//!   `transactionsTest` server.
 //!
 //! Without the `db` feature the crate has no native dependencies and compiles
 //! to `wasm32-unknown-unknown` for the web UI.
@@ -46,6 +48,7 @@ pub mod messages;
 pub mod model;
 pub mod money;
 pub mod schedule;
+pub mod signin;
 pub mod snapshot;
 #[cfg(feature = "db")]
 pub mod store;
@@ -67,9 +70,10 @@ pub use model::{
     require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
+pub use signin::{Credentials, Remembered, SignInError, SignInField, SignInFocus, SignInForm};
 pub use snapshot::{CategoryUsage, Snapshot, total};
 #[cfg(feature = "db")]
-pub use store::{Store, StoreError};
+pub use store::{ConnectError, Store, StoreError};
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{
     BillColumn, BillView, SortColumn, SortDirection, TextSearch, TransactionFilter, TransactionView,

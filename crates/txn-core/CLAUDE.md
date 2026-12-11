@@ -33,6 +33,7 @@ of the other modules. Check with
 | `chart` | Summary chart: which accounts are plotted (max `MAX_SERIES` = 8), stable colour slots, y axis and labels |
 | `details` | Details page: money moved per category split into Income, Debit and Transfers for a month, year to date, all time and Jan–Dec |
 | `snapshot` | `Snapshot`: everything a UI loads at once, plus Entry-page views (today, upcoming, totals) and `CategoryUsage` |
+| `signin` | Sign-in page: `SignInForm` (server, username, password, remember; `submit` → `Credentials`, `SignInError`), `SignInFocus` tab order, `Credentials::connection_string` (port `PORT` 5432, database `DATABASE_NAME` "transactions", percent-encoded login), `Remembered` (server + username only) |
 | `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording |
 | `sync` | Sync action + auto-sync interval: `SYNCED` and `interval_set(n)` messages, `parse_minutes` (1–60), `minutes_or_default` (60), `interval` → `Duration` |
 | `dates` | `parse_date` / `format_date` for user-typed dates |
@@ -62,7 +63,10 @@ on disk, web in browser storage). `ImportSession::to_csv` writes a "Save copy".
 
 ## Store (`src/store/`)
 
-- `mod.rs`: `Store` is a cheap-to-clone `PgPool` wrapper. `Store::connect` runs migrations.
+- `mod.rs`: `Store` is a cheap-to-clone `PgPool` wrapper. `Store::sign_in(&Credentials)` /
+  `Store::connect_or_create(url)` create the database if missing, run migrations and sort
+  failures into `ConnectError` (`BadLogin`, `Unreachable`, `CreateDatabase`, `Store`), whose
+  messages are shown on the sign-in page. `Store::close` signs out.
   There is one async method per operation (categories, accounts, bills, transactions,
   `snapshot`, `import_transactions`, `create_transactions`, `bulk_edit`,
   `update_transaction_with_matching`, `merge_accounts`, `rename_accounts`, `reset_all`).
@@ -73,7 +77,7 @@ on disk, web in browser storage). `ImportSession::to_csv` writes a "Save copy".
 - `error.rs`: `StoreError` (`Validation`, `NotFound`, `Duplicate`, `ProtectedCategory`,
   `Migration`, `Database`). The server maps these to HTTP statuses.
 - Queries use runtime `sqlx::query_as` (no compile-time `query!` macros, so no
-  `DATABASE_URL` is needed at build time). Migrations are embedded with `sqlx::migrate!`,
+  database is needed at build time). Migrations are embedded with `sqlx::migrate!`,
   so changing a migration needs a rebuild.
 
 ## Schema (`migrations/`)
@@ -98,5 +102,8 @@ CLAUDE.md).
 - Unit tests sit next to the code in `#[cfg(test)] mod tests`, often with a nested module
   per function under test.
 - `tests/store.rs`: integration tests against a real Postgres through `TestDb::new().await`,
-  one fresh migrated database per test on `DATABASE_TEST_URL`.
+  one fresh migrated database per test on the test server (`testing::TEST_DATABASE_URL`,
+  `postgres://postgres:postgres@localhost:5432/transactionsTest`).
+- `tests/connect.rs`: signing in (`connect_or_create`) — creating a missing database
+  (`testing::MissingDb`), wrong password, unreachable host.
 - Test helpers are allowed to use `unwrap`/`expect`/`panic` (`clippy.toml`).

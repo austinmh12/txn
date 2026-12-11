@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use txn_core::{BalanceSheet, Snapshot};
+use txn_core::{BalanceSheet, Credentials, Remembered, Snapshot, messages};
 
 use crate::command::{Command, Completion};
 use crate::draft::DraftStore;
@@ -183,6 +183,9 @@ pub struct App {
     /// Where [`App::preferences`] are saved; `None` if the OS has no config
     /// directory.
     pub settings_file: Option<PathBuf>,
+    /// Server address and username signed in with (shown on the Settings
+    /// page); `None` before [`App::with_session`].
+    pub session: Option<Remembered>,
 }
 
 impl App {
@@ -209,7 +212,20 @@ impl App {
             settings: SettingsPage::default(),
             preferences: Settings::default(),
             settings_file: None,
+            session: None,
         }
+    }
+
+    /// Records the sign-in with `credentials` (not the password) and says so
+    /// in the status line, unless something (such as a restored import)
+    /// already reported there.
+    #[must_use]
+    pub fn with_session(mut self, credentials: &Credentials) -> Self {
+        self.session = Some(credentials.remembered());
+        if self.status.is_none() {
+            self.status = Some(Status::info(messages::signed_in(credentials)));
+        }
+        self
     }
 
     /// Applies the saved `preferences` (opening on their startup tab) and
@@ -296,7 +312,7 @@ impl App {
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
             Page::Import => self.import.handle_key(&key, &self.data),
-            Page::Settings => self.settings.handle_key(&key, self.preferences),
+            Page::Settings => self.settings.handle_key(&key, &self.preferences),
         };
         match reaction {
             Reaction::Ignored if key.code == KeyCode::Char('q') && key.modifiers.is_empty() => {
@@ -402,6 +418,7 @@ impl App {
             }
             Command::ResetAll => self.settings.reset_done(),
             Command::Quit
+            | Command::SignOut
             | Command::Reload
             | Command::Sync
             | Command::DeleteTransaction(_)
@@ -676,6 +693,65 @@ mod tests {
         #[test]
         fn cycling_back_wraps_to_the_last_page() {
             assert_eq!(Page::Summary.cycled(false), Page::Settings);
+        }
+    }
+
+    mod session {
+        use txn_core::{Credentials, Remembered, messages};
+
+        use super::*;
+
+        fn credentials() -> Credentials {
+            Credentials {
+                host: "db.local".into(),
+                username: "me".into(),
+                password: "secret".into(),
+            }
+        }
+
+        #[test]
+        fn signing_in_reports_where() {
+            let app = App::new(today()).with_session(&credentials());
+            assert_eq!(
+                app.status,
+                Some(Status::info(messages::signed_in(&credentials())))
+            );
+        }
+
+        #[test]
+        fn signing_in_keeps_an_earlier_message() {
+            let mut app = App::new(today());
+            app.status = Some(Status::error("Could not restore the import"));
+            let app = app.with_session(&credentials());
+            assert_eq!(
+                app.status,
+                Some(Status::error("Could not restore the import"))
+            );
+        }
+
+        #[test]
+        fn session_keeps_host_and_username_only() {
+            let app = App::new(today()).with_session(&credentials());
+            assert_eq!(
+                app.session,
+                Some(Remembered {
+                    host: "db.local".into(),
+                    username: "me".into()
+                })
+            );
+        }
+
+        #[test]
+        fn s_on_settings_signs_out() {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            assert_eq!(app.handle_key(ch('s')), Some(Command::SignOut));
+        }
+
+        #[test]
+        fn s_on_entry_is_typed_not_signing_out() {
+            let mut app = loaded();
+            assert_eq!(app.handle_key(ch('s')), None);
         }
     }
 

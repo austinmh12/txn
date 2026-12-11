@@ -8,9 +8,9 @@ rust-version.workspace = true
 [features]
 default = ["db"]
 # Postgres storage via sqlx. Disable for wasm consumers (the web UI).
-db = ["dep:sqlx", "dep:tokio"]
-# Throwaway test databases on the `DATABASE_TEST_URL` server (`txn_core::testing`).
-testing = ["db", "dep:dotenvy", "tokio/sync", "tokio/rt"]
+db = ["dep:sqlx", "dep:tokio", "tokio/time"]
+# Throwaway test databases on the local `transactionsTest` server (`txn_core::testing`).
+testing = ["db", "tokio/sync", "tokio/rt"]
 
 [dependencies]
 chrono.workspace = true
@@ -21,7 +21,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-dotenvy = { workspace = true, optional = true }
 
 [dev-dependencies]
 txn-core = { path = ".", features = ["testing"] }

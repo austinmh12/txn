@@ -1,7 +1,8 @@
 //! Integration tests for [`txn_core::Store`] against a real Postgres.
 //!
-//! Each test gets a throwaway, migrated database on the `DATABASE_TEST_URL`
-//! server via [`TestDb`]; the database is dropped when the test ends.
+//! Each test gets a throwaway, migrated database on the local test server
+//! (`testing::TEST_DATABASE_URL`) via [`TestDb`]; the database is dropped when
+//! the test ends.
 
 #![cfg(feature = "testing")]
 #![expect(clippy::unwrap_used, reason = "test helpers panic on setup failure")]

@@ -1,8 +1,10 @@
 //! `txn-server`: serves the JSON API (and optionally the built web app).
 //!
-//! Environment (a `.env` file is read if present):
+//! It starts with no database: each browser signs in on the web app's sign-in
+//! page (`POST /api/session`) and gets its own connection.
 //!
-//! - `DATABASE_URL` (required): Postgres connection string.
+//! Environment (read from the process environment only; no `.env` file):
+//!
 //! - `TXN_SERVER_ADDR`: bind address, default `127.0.0.1:3000`.
 //! - `TXN_WEB_DIST`: directory of the built web app, default
 //!   `crates/txn-web/dist`; served only if it exists.
@@ -16,25 +18,18 @@ use std::path::PathBuf;
 use anyhow::Context;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-use txn_core::Store;
+use txn_server::Connector;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:3000";
 const DEFAULT_WEB_DIST: &str = "crates/txn-web/dist";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // A missing .env is fine; the variables may come from the environment.
-    let _ = dotenvy::dotenv();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let database_url = env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
-    let store = Store::connect(&database_url)
-        .await
-        .context("could not connect to the database")?;
-
-    let mut app = txn_server::router(store);
+    let mut app = txn_server::router(Connector::sign_in());
     let dist =
         env::var("TXN_WEB_DIST").map_or_else(|_| PathBuf::from(DEFAULT_WEB_DIST), PathBuf::from);
     if dist.join("index.html").is_file() {

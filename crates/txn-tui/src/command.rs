@@ -21,6 +21,8 @@ use txn_core::{
 pub enum Command {
     /// Leave the application.
     Quit,
+    /// Close the connection and go back to the sign-in screen.
+    SignOut,
     /// Reload all data without a status message: at launch and for the
     /// automatic sync.
     Reload,
@@ -232,14 +234,15 @@ pub struct Completion {
 
 /// Runs `command` against the store and reloads all data.
 ///
-/// [`Command::Quit`] is a no-op here; the event loop handles it.
+/// [`Command::Quit`] and [`Command::SignOut`] are no-ops here (only a
+/// reload); the event loop handles them.
 ///
 /// # Errors
 ///
 /// The [`StoreError`] of the failed operation or reload.
 pub async fn execute(store: &Store, command: &Command) -> Result<Completion, StoreError> {
     let outcome = match command {
-        Command::Quit | Command::Reload => Outcome::Reloaded,
+        Command::Quit | Command::SignOut | Command::Reload => Outcome::Reloaded,
         Command::Sync => Outcome::Synced,
         Command::CreateTransaction(draft) => {
             Outcome::TransactionCreated(store.create_transaction(draft).await?)

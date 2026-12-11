@@ -1,12 +1,13 @@
-//! Settings page: the startup tab, the sync interval, what is stored and
-//! the delete-all dialog.
+//! Settings page: the startup tab, the sync interval, what is stored, the
+//! delete-all dialog and signing out.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
-use txn_core::messages::plural;
+use txn_core::Credentials;
+use txn_core::messages::{plural, signed_in};
 use txn_core::sync::{MAX_MINUTES, MIN_MINUTES};
 
 use crate::app::App;
@@ -23,7 +24,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let dim = Style::new().fg(Color::DarkGray);
     let selected = app.settings.selected;
     let start_page = app.preferences.start_page;
-    let lines = vec![
+    let mut lines = vec![
         item_line(
             selected == SettingsItem::StartPage,
             format!("Startup tab: {}", start_page.title()),
@@ -68,7 +69,28 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             "    The built-in \"Other\" and \"Start\" categories are always kept.",
             dim,
         )),
+        Line::default(),
+        item_line(
+            selected == SettingsItem::SignOut,
+            "Sign out".to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
     ];
+    if let Some(session) = &app.session {
+        let credentials = Credentials {
+            host: session.host.clone(),
+            username: session.username.clone(),
+            password: String::new(),
+        };
+        lines.push(Line::from(Span::styled(
+            format!("    {}", signed_in(&credentials)),
+            dim,
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "    press s (or Enter) to close the connection and sign in again",
+        dim,
+    )));
     let block = panel("Settings", app.settings.confirm.is_none());
     frame.render_widget(Paragraph::new(lines).block(block), area);
 

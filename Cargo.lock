@@ -8882,7 +8882,6 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "csv",
- "dotenvy",
  "regex",
  "serde",
  "serde_json",
@@ -8899,7 +8898,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 6.0.0",
- "dotenvy",
  "gpui-kit",
  "jiff",
  "tempfile",
@@ -8914,7 +8912,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "dotenvy",
+ "getrandom 0.3.4",
  "http-body-util",
  "serde_json",
  "sqlx",
@@ -8935,7 +8933,6 @@ dependencies = [
  "chrono",
  "crossterm",
  "dirs 6.0.0",
- "dotenvy",
  "ratatui",
  "tempfile",
  "thiserror 2.0.21",

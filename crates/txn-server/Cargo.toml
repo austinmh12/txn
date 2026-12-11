@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 txn-core = { workspace = true, features = ["db"] }
 anyhow.workspace = true
-dotenvy.workspace = true
+getrandom.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal"] }
 axum = { version = "0.8", features = ["macros"] }
@@ -27,6 +27,7 @@ serde_json.workspace = true
 # Only for constructing `sqlx::Error` values in error.rs unit tests.
 sqlx.workspace = true
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["set-header"] }
 http-body-util = "0.1"
 
 [lints]

@@ -1,0 +1,249 @@
+//! Drawing the sign-in screen. Nothing here changes state.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
+use txn_core::SignInFocus;
+use txn_core::signin::{DATABASE_NAME, PORT};
+
+use crate::signin::SignInScreen;
+use crate::ui::{SELECTED, panel, popup};
+
+/// Inner width of the sign-in box.
+const WIDTH: u16 = 64;
+/// Width of the field labels, so the inputs line up.
+const LABEL_WIDTH: usize = 10;
+/// The character shown for each typed password character.
+const MASK: char = '•';
+/// Footer key hints.
+pub const HINT: &str = "Enter sign in · Tab/Shift-Tab or ↑↓ field · Space tick · Esc quit";
+
+/// Draws the sign-in screen with the cursor in the focused text field.
+pub fn render(screen: &SignInScreen, frame: &mut Frame) {
+    let [body, footer] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+    let dialog = popup(body, WIDTH + 2, 13);
+    frame.render_widget(Clear, dialog);
+    let block = panel("Sign In", true);
+    let inner = block.inner(dialog);
+
+    let form = &screen.form;
+    let password: String = form.password.chars().map(|_| MASK).collect();
+    let check = if form.remember { "[x]" } else { "[ ]" };
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("Postgres server · port {PORT} · database {DATABASE_NAME}"),
+            dim,
+        )),
+        Line::default(),
+        field_line(screen, SignInFocus::Host, "Server", &form.host),
+        field_line(screen, SignInFocus::Username, "Username", &form.username),
+        field_line(screen, SignInFocus::Password, "Password", &password),
+        Line::default(),
+        Line::from(vec![
+            Span::raw(" ".repeat(LABEL_WIDTH)),
+            Span::styled(
+                format!("{check} Remember me"),
+                label_style(screen, SignInFocus::Remember),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!(
+                "{}remembers the server and username, never the password",
+                " ".repeat(LABEL_WIDTH)
+            ),
+            dim,
+        )),
+        Line::default(),
+    ];
+    if let Some(status) = &screen.status {
+        let color = if status.is_error {
+            Color::Red
+        } else {
+            Color::Green
+        };
+        lines.push(Line::from(Span::styled(
+            status.text.as_str(),
+            Style::new().fg(color),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        dialog,
+    );
+    frame.render_widget(Paragraph::new(Line::from(Span::styled(HINT, dim))), footer);
+
+    if let Some((row, text)) = match screen.focus {
+        SignInFocus::Host => Some((2, form.host.as_str())),
+        SignInFocus::Username => Some((3, form.username.as_str())),
+        SignInFocus::Password => Some((4, password.as_str())),
+        SignInFocus::Remember => None,
+    } {
+        set_cursor(frame, inner, row, text);
+    }
+}
+
+/// `Label     value`, the label highlighted when focused and red when the
+/// field needs fixing.
+fn field_line(
+    screen: &SignInScreen,
+    field: SignInFocus,
+    label: &str,
+    value: &str,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label:<LABEL_WIDTH$}"), label_style(screen, field)),
+        Span::styled(value.to_owned(), Style::new().add_modifier(Modifier::BOLD)),
+    ])
+}
+
+/// Highlighted when `field` has the cursor, red when it needs fixing.
+fn label_style(screen: &SignInScreen, field: SignInFocus) -> Style {
+    let mut style = Style::new();
+    if screen.is_invalid(field) {
+        style = style.fg(Color::Red);
+    }
+    if screen.focus == field {
+        style = style.patch(SELECTED);
+    }
+    style
+}
+
+/// Puts the cursor after `text` on `row` of the box.
+fn set_cursor(frame: &mut Frame, inner: Rect, row: u16, text: &str) {
+    let column = u16::try_from(LABEL_WIDTH + Span::raw(text).width()).unwrap_or(u16::MAX);
+    if row < inner.height && column < inner.width {
+        frame.set_cursor_position((inner.x + column, inner.y + row));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::KeyCode;
+    use txn_core::{ConnectError, Remembered, SignInField};
+
+    use super::*;
+    use crate::test_support::{ch, key};
+
+    fn draw(screen: &SignInScreen) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| render(screen, frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn lines(buffer: &Buffer) -> Vec<String> {
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn screen_text(screen: &SignInScreen) -> String {
+        lines(&draw(screen)).join("\n")
+    }
+
+    /// Foreground colour of the first cell of `needle`.
+    fn fg_of(screen: &SignInScreen, needle: &str) -> Color {
+        let buffer = draw(screen);
+        let (x, y) = lines(&buffer)
+            .iter()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let byte = line.find(needle)?;
+                Some((line[..byte].chars().count(), y))
+            })
+            .unwrap_or_else(|| panic!("`{needle}` not on screen"));
+        buffer[(u16::try_from(x).unwrap(), u16::try_from(y).unwrap())].fg
+    }
+
+    fn remembered() -> SignInScreen {
+        SignInScreen::new(Some(Remembered {
+            host: "db.local".into(),
+            username: "postgres".into(),
+        }))
+    }
+
+    #[test]
+    fn shows_every_field() {
+        let text = screen_text(&SignInScreen::new(None));
+        assert!(
+            ["Server", "Username", "Password", "[ ] Remember me"]
+                .iter()
+                .all(|label| text.contains(label)),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn names_the_port_and_database() {
+        assert!(
+            screen_text(&SignInScreen::new(None)).contains("port 5432 · database transactions")
+        );
+    }
+
+    #[test]
+    fn shows_remembered_values_and_ticked_box() {
+        let text = screen_text(&remembered());
+        assert!(
+            text.contains("db.local") && text.contains("postgres") && text.contains("[x]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn masks_the_password() {
+        let mut screen = remembered();
+        for c in "hunter2".chars() {
+            screen.handle_key(&ch(c));
+        }
+        let text = screen_text(&screen);
+        assert!(
+            text.contains("•••••••") && !text.contains("hunter2"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn shows_signing_in() {
+        let mut screen = remembered();
+        screen.handle_key(&key(KeyCode::Enter));
+        assert!(screen_text(&screen).contains(txn_core::messages::SIGNING_IN));
+    }
+
+    #[test]
+    fn connect_error_is_red() {
+        let mut screen = remembered();
+        screen.failed(&ConnectError::BadLogin);
+        assert_eq!(fg_of(&screen, "Wrong username"), Color::Red);
+    }
+
+    #[test]
+    fn invalid_field_label_is_red() {
+        let mut screen = remembered();
+        screen.invalid = Some(SignInField::Username);
+        assert_eq!(fg_of(&screen, "Username"), Color::Red);
+    }
+
+    #[test]
+    fn footer_explains_the_keys() {
+        assert!(screen_text(&SignInScreen::new(None)).contains("Enter sign in"));
+    }
+
+    #[test]
+    fn signed_out_is_shown() {
+        assert!(
+            screen_text(&SignInScreen::signed_out(None)).contains(txn_core::messages::SIGNED_OUT)
+        );
+    }
+}

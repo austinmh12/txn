@@ -1,4 +1,9 @@
-//! The app shell: navigation, status line, data loading and syncing.
+//! The app shell: the sign-in page, then navigation, status line, data
+//! loading and syncing.
+//!
+//! [`App`] shows the sign-in page until the user signs in, then mounts
+//! [`SignedInApp`]; nothing is loaded and the sync timer doesn't run before
+//! that. Signing out, or any request answered 401, unmounts it again.
 //!
 //! Every load of the `Snapshot` (startup, after a save, the Sync button and
 //! the automatic sync timer) goes through one `sync` callback. Pages keep
@@ -27,26 +32,77 @@ use super::settings::{
     SettingsPage, apply_palette, apply_theme, load_palette, load_start_page, load_sync_setting,
     load_theme, prefers_dark, store_palette, store_start_page, store_sync_minutes, store_theme,
 };
+use super::signin::SignInPage;
 use super::summary::SummaryPage;
 use super::transactions::TransactionsPage;
 use crate::http;
+use crate::state::api::{ApiError, ApiRequest};
+use crate::state::import::ImportState;
 use crate::state::pages::Page;
+use crate::state::signin::Screen;
 use crate::state::status::Status;
 use crate::state::sync::{SyncKind, SyncTracker, sync_status};
 use crate::state::theme::{Theme, series_palette_css};
 
-/// Root component.
+/// Root component: the sign-in page or the signed-in app.
 #[component]
 pub fn App() -> Html {
-    // An unfinished import from an earlier visit, restored as it was. The
-    // app still opens on the user's startup tab (like desktop and terminal);
-    // the status line says an import was restored.
-    let restored = use_memo((), |()| load_draft());
-    let import = use_state(|| restored.0.clone());
+    let screen = use_state(Screen::default);
+    // An unfinished import from an earlier visit, read when signing in and
+    // restored as it was. The app still opens on the user's startup tab
+    // (like desktop and terminal); the status line says it was restored.
+    let import = use_state(ImportState::default);
+
+    match &*screen {
+        Screen::SignIn { notice } => {
+            let on_signed_in = {
+                let screen = screen.clone();
+                Callback::from(move |credentials| {
+                    let (restored, message) = load_draft();
+                    import.set(restored);
+                    screen.set(Screen::signed_in(&credentials, message));
+                })
+            };
+            html! { <SignInPage notice={notice.clone()} {on_signed_in} /> }
+        }
+        Screen::App { status } => {
+            let on_session_lost = {
+                let screen = screen.clone();
+                Callback::from(move |()| screen.set(Screen::session_lost()))
+            };
+            let on_signed_out = {
+                let screen = screen.clone();
+                Callback::from(move |next: Screen| screen.set(next))
+            };
+            html! {
+                <SignedInApp status={status.clone()} import={(*import).clone()}
+                    {on_session_lost} {on_signed_out} />
+            }
+        }
+    }
+}
+
+/// Props of [`SignedInApp`].
+#[derive(Properties, Clone, PartialEq)]
+pub struct SignedInProps {
+    /// The first status line message.
+    pub status: Status,
+    /// The unfinished import restored when signing in.
+    pub import: ImportState,
+    /// Goes back to the sign-in page saying the session was lost.
+    pub on_session_lost: Callback<()>,
+    /// Shows the screen after signing out.
+    pub on_signed_out: Callback<Screen>,
+}
+
+/// The app after signing in.
+#[component]
+pub fn SignedInApp(props: &SignedInProps) -> Html {
+    let import = use_state(|| props.import.clone());
     let page = use_state(load_start_page);
     let start_page = use_state(load_start_page);
     let data = use_state(|| Rc::new(Snapshot::default()));
-    let status = use_state(|| restored.1.clone());
+    let status = use_state(|| Some(props.status.clone()));
     let today = *use_state(|| Local::now().date_naive());
     let theme = use_state(load_theme);
     let palette = use_memo((), |()| series_palette_css());
@@ -62,25 +118,32 @@ pub fn App() -> Html {
     let tracker = use_mut_ref(SyncTracker::default);
     let tracked = use_state(SyncTracker::default);
     let sync_setting = use_state(load_sync_setting);
+    let session_lost = props.on_session_lost.clone();
     let sync = {
         let data = data.clone();
         let notify = notify.clone();
         let tracked = tracked.clone();
+        let session_lost = session_lost.clone();
         Callback::from(move |kind: SyncKind| {
             let Some(ticket) = tracker.borrow_mut().begin(kind) else {
                 return;
             };
             tracked.set(*tracker.borrow());
-            let (data, notify, tracker, tracked) = (
+            let (data, notify, tracker, tracked, session_lost) = (
                 data.clone(),
                 notify.clone(),
                 tracker.clone(),
                 tracked.clone(),
+                session_lost.clone(),
             );
             spawn_local(async move {
                 let loaded = http::load_snapshot().await;
                 let newest = tracker.borrow_mut().finish(ticket);
                 tracked.set(*tracker.borrow());
+                if loaded.as_ref().is_err_and(ApiError::is_unauthorized) {
+                    session_lost.emit(());
+                    return;
+                }
                 let result = loaded.map(|snapshot| {
                     // A slower, older load must not replace newer data.
                     if newest {
@@ -94,6 +157,20 @@ pub fn App() -> Html {
         })
     };
     let reload = sync.reform(|()| SyncKind::AfterSave);
+    let on_sign_out = {
+        let notify = notify.clone();
+        let on_signed_out = props.on_signed_out.clone();
+        Callback::from(move |()| {
+            let (notify, on_signed_out) = (notify.clone(), on_signed_out.clone());
+            spawn_local(async move {
+                let result = http::execute(&ApiRequest::sign_out()).await;
+                match Screen::after_sign_out(result.as_ref().copied()) {
+                    Ok(next) => on_signed_out.emit(next),
+                    Err(message) => notify.emit(message),
+                }
+            });
+        })
+    };
     {
         // The first load is silent on success, like an automatic sync.
         let sync = sync.clone();
@@ -159,6 +236,7 @@ pub fn App() -> Html {
         today,
         notify,
         reload,
+        session_lost,
     };
     let nav = Page::ALL.iter().map(|&target| {
         let page = page.clone();
@@ -193,7 +271,7 @@ pub fn App() -> Html {
         Page::Settings => html! {
             <SettingsPage ctx={ctx} theme={*theme} {on_theme} {dark}
                 start_page={*start_page} {on_start_page} sync={(*sync_setting).clone()}
-                {on_sync_minutes} palette={*colors} {on_color} />
+                {on_sync_minutes} palette={*colors} {on_color} {on_sign_out} />
         },
     };
     html! {
