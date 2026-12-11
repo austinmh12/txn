@@ -22,7 +22,7 @@ server, which also serves the web app. See [docker/README.md](docker/README.md):
 ```sh
 cp .env.example .env                 # set POSTGRES_PASSWORD and TXN_APP_PASSWORD
 docker compose up -d db
-txn-admin --database-url postgres://postgres:<password>@localhost:5432/transactions migrate
+txn-admin --database-url postgres://postgres:<password>@localhost:5433/transactions migrate
 txn-admin --database-url … add-user alice     # prompts for the password
 docker compose up -d server          # http://<host>:3000; put it behind HTTPS
 ```

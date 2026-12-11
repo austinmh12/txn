@@ -14,9 +14,12 @@ services:
     volumes:
       - db-data:/var/lib/postgresql/data
     # Published on the host's loopback only, so the admin can run
-    # `txn-admin migrate` from the host. Change or remove as needed.
+    # `txn-admin migrate` from the host. The host port defaults to 5433 so it
+    # doesn't clash with a Postgres already installed on the host (5432).
+    # Change TXN_DB_PORT in .env, or remove this if you always use
+    # `docker compose run`.
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${TXN_DB_PORT:-5433}:5432"
     # TCP, so it only passes once the init scripts are done (the image runs
     # them on a temporary socket-only server).
     healthcheck:

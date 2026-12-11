@@ -14,6 +14,9 @@ txn-admin [--database-url URL] <command>      # or set TXN_ADMIN_DATABASE_URL (n
   list-users                  # one username per line
 ```
 
+User-facing docs (install, usage, troubleshooting) are in [README.md](README.md); keep them
+in step with any command change.
+
 ## Layout
 
 - `src/lib.rs`: everything testable.

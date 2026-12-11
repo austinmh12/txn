@@ -19,8 +19,9 @@ Run everything from the repo root.
 
 1. **Secrets.** Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` and
    `TXN_APP_PASSWORD`. Compose reads `.env` next to `docker-compose.yml`. Never commit it.
-   `TXN_APP_PASSWORD` is only read when the database is first created. To change it later,
-   use `ALTER ROLE txn_app PASSWORD '…'` in `psql` as well.
+   Both passwords are only read when the database is first created (empty `db-data`
+   volume). Editing `.env` afterwards does not change them; see
+   [Changing the database passwords](#changing-the-database-passwords).
 
 2. **Start the database.**
 
@@ -29,13 +30,16 @@ Run everything from the repo root.
    ```
 
 3. **Migrate**, as the owner role. Either from the host (with a Rust toolchain; the `db`
-   port is published on `127.0.0.1:5432`):
+   port is published on `127.0.0.1:5433`, or `TXN_DB_PORT` from `.env`):
 
    ```sh
-   cargo run --release -p txn-admin -- --database-url postgres://postgres:PASSWORD@localhost:5432/transactions migrate
+   cargo run --release -p txn-admin -- --database-url postgres://postgres:PASSWORD@localhost:5433/transactions migrate
    ```
 
-   or inside the server image, which reaches the database as `db`:
+   Not `localhost:5432`: if Postgres is also installed on the host, that's where 5432 goes
+   (see [Troubleshooting](#troubleshooting)).
+
+   Or run it inside the server image, which reaches the database as `db` on its own port 5432:
 
    ```sh
    docker compose build server
@@ -88,6 +92,56 @@ docker compose exec -T db pg_restore -U postgres -d transactions --no-owner < tr
 `txn_app`'s rights on restored tables come from the default privileges, because the tables
 are recreated by the owner. Keep dumps somewhere other than the Docker host.
 
+## Troubleshooting
+
+**`password authentication failed for user "postgres"` even though the password is
+right.** Check that `txn-admin` is reaching the container and not another Postgres on
+the host. A Postgres installed on the host (e.g. the Windows service `postgresql-x64-17`)
+usually listens on 5432, so `localhost:5432` goes to it. The container is published on
+`127.0.0.1:5433` (`TXN_DB_PORT`). Use that port in `--database-url`. To see what's
+listening on a port:
+
+```powershell
+Get-NetTCPConnection -LocalPort 5432 -State Listen | Select-Object LocalAddress, OwningProcess, @{n='Process';e={(Get-Process -Id $_.OwningProcess).ProcessName}}
+```
+
+If the password really did change after the first start, see the next section.
+
+## Changing the database passwords
+
+The Postgres image applies `POSTGRES_PASSWORD` and `TXN_APP_PASSWORD` only on its first
+start, when the `db-data` volume is empty, and stores them in the database. Changing them
+in `.env` later has no effect on their own. The database keeps the old passwords, so
+`txn-admin` fails to sign in (`password authentication failed for user "postgres"`). If
+`TXN_APP_PASSWORD` changed, the server can't connect either.
+
+To switch to the new values, set them inside the database too. Inside the container, psql
+connects over the local socket without a password:
+
+```sh
+docker compose exec db psql -U postgres -d transactions
+```
+
+Then at the `transactions=#` prompt (each asks for the new password twice, without echo,
+and keeps it out of your shell history):
+
+```
+\password postgres
+\password txn_app
+\q
+```
+
+Use the values now in `.env`. Skip the `txn_app` line if only `POSTGRES_PASSWORD` changed.
+If `POSTGRES_USER` isn't `postgres`, use that name after `-U` and `\password`. Then
+run `docker compose up -d server` so the server reconnects with the new app password.
+
+If the database holds nothing worth keeping yet, you can start over instead:
+`docker compose down -v` deletes the volume (**all data**), then `docker compose up -d db`
+creates it again with the current `.env`.
+
+A password containing characters such as `@ : / # ? %` must be percent-encoded in a
+database URL, e.g. `p@ss` becomes `p%40ss` in `--database-url`.
+
 ## Upgrading
 
 1. Pull the new code: `git pull`.
@@ -100,9 +154,9 @@ Until step 3 runs, a new server refuses to start and says to run `txn-admin migr
 
 ## Notes
 
-- The `db` port is published on `127.0.0.1` only, so that `txn-admin` can run from the
-  host. Change it in `docker-compose.yml`, or remove it if you always use
-  `docker compose run`.
+- The `db` port is published on `127.0.0.1:5433` only (`TXN_DB_PORT` in `.env`), so that
+  `txn-admin` can run from the host without clashing with a Postgres installed there. Remove
+  it from `docker-compose.yml` if you always use `docker compose run`.
 - The server's settings come from its environment: `DATABASE_URL` (set by compose to the
   `txn_app` role), `TXN_SERVER_ADDR` (`0.0.0.0:3000` in the image), `TXN_WEB_DIST`,
   `TXN_SECURE_COOKIES`, `TXN_CORS_ORIGINS` and `RUST_LOG`.
