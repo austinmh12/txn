@@ -35,8 +35,11 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   Manual/Auto/AfterSave decides the status message; `SyncSetting`),
   `suggest` (`Suggest` open/highlight state and `Key` handling for the name
   suggestion list), `pie` (SVG geometry of the Details pies: `slice_path` annular sectors in a
-  200x200 viewBox, clockwise from 12 o'clock, full ring = two circles with `evenodd`; tooltip and
-  legend text), plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`,
+  200x200 viewBox, clockwise from 12 o'clock, full ring = two circles with `evenodd`;
+  `pie_point` maps a pointer in the drawn svg to `Pie::slice_at` coordinates; the hover tooltip
+  is core's `Slice::tooltip`, shown by `ui/details.rs` `PieFigure` on pointer move or tap.
+  It measures the svg through a `NodeRef`: yew delegates events to the app root, so
+  `event.current_target()` is not the svg. A touch `pointerleave` doesn't hide it), plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`,
   `format`, `error`).
 - **`src/state/api.rs`**: re-exports `ApiRequest`, `ApiError` and `Method` from
   `txn_core::api::request` (shared with `txn-client`; the builders and their tests live

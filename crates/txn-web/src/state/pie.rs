@@ -6,8 +6,6 @@
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
-use txn_core::details::{Period, Slice, format_share};
-
 /// `viewBox` side.
 pub const SIZE: f64 = 200.0;
 /// Centre of the pie on both axes.
@@ -64,15 +62,16 @@ pub fn slice_path(start: f64, end: f64, radii: (f64, f64)) -> String {
     path
 }
 
-/// Tooltip of a slice: "Groceries · Month · 40% · $123.45".
-pub fn slice_title(period: Period, slice: &Slice) -> String {
-    format!(
-        "{} · {} · {} · {}",
-        slice.name,
-        period.label(),
-        format_share(slice.fraction),
-        slice.amount
-    )
+/// The pie coordinates (`Pie::slice_at`: centre 0,0, outer radius 1, y
+/// down) of a pointer at (`x`, `y`) CSS pixels inside the SVG as drawn,
+/// `width` by `height` pixels. An empty box maps outside the pie.
+#[must_use]
+pub fn pie_point(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
+    if width <= 0.0 || height <= 0.0 {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    let to_pie = |offset: f64, size: f64| (offset / size * SIZE - CENTER) / RADIUS;
+    (to_pie(x, width), to_pie(y, height))
 }
 
 /// Accessible name of a pie: "Debit by category: month, year to date and all time".

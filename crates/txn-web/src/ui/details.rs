@@ -3,7 +3,7 @@
 //! date and all time (with a tiered pie per section), and month by month
 //! across its year.
 
-use txn_core::details::{Details, Line, RING_KEY, Section, Totals};
+use txn_core::details::{Details, Line, Pie, RING_KEY, Section, Totals};
 use txn_core::{MONTH_NAMES, Money};
 use yew::prelude::*;
 
@@ -110,25 +110,90 @@ fn pie_view(details: &Details, section: &Section) -> Html {
         return html! {};
     }
     let label = pie::aria_label(details.heading(section), details.view.label());
-    let rings = pie.rings.iter().flat_map(|ring| {
+    html! { <PieFigure {pie} {label} /> }
+}
+
+/// Props of [`PieFigure`].
+#[derive(Properties, PartialEq)]
+struct PieFigureProps {
+    pie: Pie,
+    label: AttrValue,
+}
+
+/// The slice under the pointer: its tooltip text and where to show it, in
+/// CSS pixels from the chart's top-left corner.
+#[derive(Clone, PartialEq)]
+struct Hover {
+    text: String,
+    left: f64,
+    top: f64,
+}
+
+/// A tiered pie, its legend and ring key. Moving the pointer over a slice
+/// (or tapping it on a touch screen) shows the slice's `Slice::tooltip`;
+/// tapping a gap or outside the rings hides it.
+#[component]
+fn PieFigure(props: &PieFigureProps) -> Html {
+    let hover = use_state(|| None::<Hover>);
+    // yew delegates events to the app root, so the event's current target is
+    // not the svg: measure the svg through its own reference.
+    let svg_ref = use_node_ref();
+    let track = {
+        let (hover, pie, svg_ref) = (hover.clone(), props.pie.clone(), svg_ref.clone());
+        Callback::from(move |event: PointerEvent| {
+            let Some(svg) = svg_ref.cast::<web_sys::Element>() else {
+                return;
+            };
+            let rect = svg.get_bounding_client_rect();
+            let left = f64::from(event.client_x()) - rect.left();
+            let top = f64::from(event.client_y()) - rect.top();
+            let (x, y) = pie::pie_point(left, top, rect.width(), rect.height());
+            let next = pie.slice_at(x, y).map(|(period, slice)| Hover {
+                text: slice.tooltip(period),
+                left,
+                top,
+            });
+            if *hover != next {
+                hover.set(next);
+            }
+        })
+    };
+    // A finger lifting off also "leaves" the svg; keep the tapped slice's
+    // tooltip until the next tap.
+    let onpointerleave = {
+        let hover = hover.clone();
+        Callback::from(move |event: PointerEvent| {
+            if event.pointer_type() != "touch" {
+                hover.set(None);
+            }
+        })
+    };
+    let rings = props.pie.rings.iter().flat_map(|ring| {
         let radii = ring.period.radii();
         ring.slices.iter().map(move |slice| {
             html! {
                 <path d={pie::slice_path(slice.start, slice.end, radii)} fill-rule="evenodd"
-                    fill={series_color(slice.slot)}>
-                    <title>{ pie::slice_title(ring.period, slice) }</title>
-                </path>
+                    fill={series_color(slice.slot)} />
             }
         })
     });
     let size = pie::SIZE;
     html! {
         <figure class="pie">
-            <svg viewBox={format!("0 0 {size} {size}")} role="img" aria-label={label}>
-                { for rings }
-            </svg>
+            <div class="pie-chart">
+                <svg ref={svg_ref} viewBox={format!("0 0 {size} {size}")} role="img"
+                    aria-label={props.label.clone()} onpointermove={track.clone()} onpointerdown={track} {onpointerleave}>
+                    { for rings }
+                </svg>
+                if let Some(hover) = &*hover {
+                    <div class="pie-tooltip" role="tooltip"
+                        style={format!("left: {:.0}px; top: {:.0}px", hover.left, hover.top)}>
+                        { hover.text.clone() }
+                    </div>
+                }
+            </div>
             <ul class="pie-legend">
-                { for pie.legend().into_iter().map(|entry| html! {
+                { for props.pie.legend().into_iter().map(|entry| html! {
                     <li>
                         <span class="swatch" style={format!("background: {}", series_color(entry.slot))}></span>
                         <span class="pie-name">{ entry.name.clone() }</span>

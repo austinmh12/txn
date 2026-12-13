@@ -480,6 +480,21 @@ pub struct LegendEntry {
     pub shares: [Option<f64>; 3],
 }
 
+impl Slice {
+    /// What hovering (or tapping) the slice shows, e.g.
+    /// "Groceries · Month · 40% · $123.45". `period` is the ring it is in.
+    #[must_use]
+    pub fn tooltip(&self, period: Period) -> String {
+        format!(
+            "{} · {} · {} · {}",
+            self.name,
+            period.label(),
+            format_share(self.fraction),
+            self.amount
+        )
+    }
+}
+
 impl LegendEntry {
     /// Its share in each ring, as legends show it: "M 40% · YTD 35% · All 20%",
     /// with "—" for a ring where the line has no money.
@@ -1364,6 +1379,22 @@ mod tests {
             assert_eq!(
                 entry([None, Some(0.02), Some(0.03)]).shares_text(),
                 "M — · YTD 2% · All 3%"
+            );
+        }
+
+        #[test]
+        fn slice_tooltip_names_the_slice_period_share_and_amount() {
+            let slice = Slice {
+                name: "Groceries".to_owned(),
+                slot: 0,
+                amount: Money::from_cents(12_345),
+                fraction: 0.4,
+                start: 0.0,
+                end: 0.4,
+            };
+            assert_eq!(
+                slice.tooltip(Period::Month),
+                "Groceries · Month · 40% · $123.45"
             );
         }
 

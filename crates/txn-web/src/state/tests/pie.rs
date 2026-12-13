@@ -1,18 +1,4 @@
-use txn_core::Money;
-use txn_core::details::{Period, Slice};
-
 use super::*;
-
-fn slice(fraction: f64) -> Slice {
-    Slice {
-        name: "Groceries".into(),
-        slot: 0,
-        amount: Money::from_cents(12_345),
-        fraction,
-        start: 0.0,
-        end: fraction,
-    }
-}
 
 mod slice_path {
     use super::*;
@@ -68,17 +54,49 @@ mod slice_path {
 }
 
 #[test]
-fn title_names_slice_period_share_and_amount() {
-    assert_eq!(
-        slice_title(Period::Month, &slice(0.4)),
-        "Groceries · Month · 40% · $123.45"
-    );
-}
-
-#[test]
 fn aria_label_names_the_section_and_rows() {
     assert_eq!(
         aria_label("Debit", "Category"),
         "Debit by category: month, year to date and all time"
     );
+}
+
+mod pie_point {
+    use super::*;
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    #[test]
+    fn centre_of_the_box_is_the_centre_of_the_pie() {
+        assert!(close(pie_point(90.0, 90.0, 180.0, 180.0), (0.0, 0.0)));
+    }
+
+    #[test]
+    fn right_edge_of_the_outer_ring_is_radius_one() {
+        // The outer radius is 96 of the 200-unit viewBox, drawn 180 px wide.
+        let x = 90.0 + 90.0 * RADIUS / CENTER;
+        assert!(close(pie_point(x, 90.0, 180.0, 180.0), (1.0, 0.0)));
+    }
+
+    #[test]
+    fn y_grows_downwards() {
+        let y = 90.0 + 45.0 * RADIUS / CENTER;
+        assert!(close(pie_point(90.0, y, 180.0, 180.0), (0.0, 0.5)));
+    }
+
+    #[test]
+    fn scales_with_the_drawn_size() {
+        assert!(close(
+            pie_point(50.0, 50.0, 100.0, 100.0),
+            pie_point(90.0, 90.0, 180.0, 180.0)
+        ));
+    }
+
+    #[test]
+    fn empty_box_maps_outside_the_pie() {
+        let (x, _) = pie_point(0.0, 0.0, 0.0, 0.0);
+        assert!(x.is_nan() || x.abs() > 1.0);
+    }
 }

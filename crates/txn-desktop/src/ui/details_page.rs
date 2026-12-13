@@ -3,7 +3,9 @@
 //! date and all time, each section beside a three-ring pie (month, year to
 //! date, all time), and month by month across its year. "Show all
 //! categories/accounts" also lists rows with nothing in the month.
+//! Hovering a pie slice shows its `Slice::tooltip` beside the cursor.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonGroup};
@@ -12,11 +14,14 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
+    App, AppContext as _, Bounds, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Point, Render, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, point,
     prelude::FluentBuilder as _, px, rgb,
 };
-use txn_core::details::{Details, DetailsView, Line, Pie, RING_KEY, RowScope, Section, Slice};
+use txn_core::details::{
+    Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope, Section, Slice,
+};
 use txn_core::{MONTH_NAMES, Money, Month, Snapshot};
 
 use crate::dates::today;
@@ -45,6 +50,8 @@ pub struct DetailsPage {
     /// Rows with money this month, or every category/account; kept like `view`.
     scope: RowScope,
     picker: Entity<MonthPicker>,
+    /// The pie slice under the mouse, if any (one across all pies).
+    hovered: Option<PieHover>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -54,6 +61,7 @@ impl DetailsPage {
         let picker = cx.new(|cx| MonthPicker::new(window, cx));
         let subscriptions = vec![cx.subscribe(&picker, |this, _, event: &MonthChanged, cx| {
             this.month = event.0;
+            this.hovered = None;
             cx.notify();
         })];
         Self {
@@ -62,6 +70,7 @@ impl DetailsPage {
             view: DetailsView::default(),
             scope: RowScope::default(),
             picker,
+            hovered: None,
             _subscriptions: subscriptions,
         }
     }
@@ -71,6 +80,7 @@ impl DetailsPage {
         self.picker
             .update(cx, |picker, cx| picker.set_data(&data, window, cx));
         self.data = data;
+        self.hovered = None;
         cx.notify();
     }
 
@@ -78,6 +88,7 @@ impl DetailsPage {
     #[cfg(test)]
     pub fn set_month(&mut self, month: Month, window: &mut Window, cx: &mut Context<Self>) {
         self.month = month;
+        self.hovered = None;
         self.picker
             .update(cx, |picker, cx| picker.show(month, window, cx));
         cx.notify();
@@ -86,6 +97,7 @@ impl DetailsPage {
     /// Shows rows of `view` (the Category | Account toggle).
     pub fn choose_view(&mut self, view: DetailsView, cx: &mut Context<Self>) {
         self.view = view;
+        self.hovered = None;
         cx.notify();
     }
 
@@ -108,6 +120,24 @@ impl DetailsPage {
             &self.data.categories,
             &self.data.accounts,
         )
+    }
+
+    /// Records what the mouse is over in `flow`'s pie (`None`: a ring gap,
+    /// outside the circle or out of the square). A `None` from one pie never
+    /// clears another pie's hover. Redraws only when something changed.
+    fn update_hover(&mut self, flow: Flow, hover: Option<PieHover>, cx: &mut Context<Self>) {
+        if hover.is_none() && self.hovered.as_ref().is_some_and(|h| h.flow != flow) {
+            return;
+        }
+        if self.hovered != hover {
+            self.hovered = hover;
+            cx.notify();
+        }
+    }
+
+    /// The hover of `flow`'s pie, if the mouse is over one of its slices.
+    fn hover_in(&self, flow: Flow) -> Option<&PieHover> {
+        self.hovered.as_ref().filter(|h| h.flow == flow)
     }
 
     /// The Category | Account toggle.
@@ -174,18 +204,128 @@ fn shown_pie(section: &Section) -> Option<Pie> {
     Some(section.pie()).filter(|pie| !pie.is_empty())
 }
 
+/// A pie slice under the mouse: which pie, where and what to show.
+#[derive(Debug, Clone, PartialEq)]
+struct PieHover {
+    /// The section whose pie it is.
+    flow: Flow,
+    /// The mouse relative to the pie square's top-left corner.
+    local: Point<Pixels>,
+    /// The slice's name (its legend row is highlighted).
+    name: String,
+    /// `Slice::tooltip` of the slice in its ring.
+    text: String,
+}
+
+/// `position` (window coordinates) in the pie coordinates of `Pie::slice_at`:
+/// centre of `bounds` is (0, 0), half the square's side is 1, x right, y down.
+/// `None` for an empty square.
+fn pie_coordinates(bounds: Bounds<Pixels>, position: Point<Pixels>) -> Option<(f64, f64)> {
+    let radius = f64::from(bounds.size.width.min(bounds.size.height)) / 2.;
+    if radius <= 0. {
+        return None;
+    }
+    let centre = bounds.center();
+    Some((
+        f64::from(position.x - centre.x) / radius,
+        f64::from(position.y - centre.y) / radius,
+    ))
+}
+
+/// What hovering `position` over `flow`'s pie drawn in `bounds` shows, or
+/// `None` outside the circle, in a gap between rings or over an empty ring.
+fn hover_at(
+    flow: Flow,
+    pie: &Pie,
+    bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+) -> Option<PieHover> {
+    let (x, y) = pie_coordinates(bounds, position)?;
+    let (period, slice) = pie.slice_at(x, y)?;
+    Some(PieHover {
+        flow,
+        local: point(position.x - bounds.origin.x, position.y - bounds.origin.y),
+        name: slice.name.clone(),
+        text: slice.tooltip(period),
+    })
+}
+
+/// The debug selector of `flow`'s pie square (for tests).
+const fn pie_selector(flow: Flow) -> &'static str {
+    match flow {
+        Flow::Income => "details-pie-income",
+        Flow::Debit => "details-pie-debit",
+        Flow::Transfer => "details-pie-transfer",
+    }
+}
+
+/// Gap between the cursor and the tooltip.
+const TOOLTIP_OFFSET: f32 = 12.;
+
+/// The floating box beside the cursor. It opens towards the pie's centre
+/// so it stays over the pie area.
+fn pie_tooltip(hover: &PieHover, cx: &App) -> Div {
+    let theme = cx.theme();
+    let half = px(PIE_SIZE / 2.);
+    let gap = px(TOOLTIP_OFFSET);
+    let PieHover { local, .. } = hover;
+    div()
+        .absolute()
+        .debug_selector(|| "details-pie-tooltip".into())
+        .map(|tip| {
+            if local.x > half {
+                tip.right(px(PIE_SIZE) - local.x + gap)
+            } else {
+                tip.left(local.x + gap)
+            }
+        })
+        .map(|tip| {
+            if local.y > half {
+                tip.bottom(px(PIE_SIZE) - local.y + gap)
+            } else {
+                tip.top(local.y + gap)
+            }
+        })
+        .px_2()
+        .py_1()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .shadow_sm()
+        .text_xs()
+        .whitespace_nowrap()
+        .child(hover.text.clone())
+}
+
 /// Three concentric rings, one `PieChart` per ring stacked in the same
 /// square (same centre). The library, like core, starts at 12 o'clock and
-/// goes clockwise, keeping the slice order.
-fn pie_rings(section: &Section, pie: &Pie, dark: bool) -> Div {
+/// goes clockwise, keeping the slice order. The charts are not interactive
+/// (stacked hitboxes would fight): the square tracks the mouse itself, with
+/// a `canvas` recording its on-screen bounds each frame, and hit-tests with
+/// `Pie::slice_at`.
+fn pie_rings(
+    section: &Section,
+    pie: &Rc<Pie>,
+    hover: Option<&PieHover>,
+    cx: &mut Context<DetailsPage>,
+) -> Stateful<Div> {
+    let dark = cx.theme().is_dark();
     let radius = PIE_SIZE / 2.;
+    let flow = section.flow;
+    let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::default();
+    let record = Rc::clone(&bounds);
+    let pie_for_mouse = Rc::clone(pie);
     div()
+        .id(row_id("details-pie", flow.label()))
+        .debug_selector(move || pie_selector(flow).into())
         .relative()
         .size(px(PIE_SIZE))
         .flex_shrink_0()
         .children(pie.rings.iter().map(|ring| {
             let (inner, outer) = ring.period.radii();
-            let id = format!("{}-{}", section.flow.label(), ring.period.label());
+            let id = format!("{}-{}", flow.label(), ring.period.label());
             let chart = PieChart::new(ring.slices.clone())
                 .id(row_id("details-pie", id))
                 .value(|slice: &Slice| to_f32(slice.fraction))
@@ -195,13 +335,41 @@ fn pie_rings(section: &Section, pie: &Pie, dark: bool) -> Div {
                 .interactive(false);
             div().absolute().inset_0().child(chart)
         }))
+        .child(
+            canvas(
+                move |square, _, _| record.set(Some(square)),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .on_mouse_move(cx.listener(move |page, event: &MouseMoveEvent, _, cx| {
+            let hover = bounds
+                .get()
+                .and_then(|square| hover_at(flow, &pie_for_mouse, square, event.position));
+            page.update_hover(flow, hover, cx);
+        }))
+        .on_hover(cx.listener(move |page, hovered: &bool, _, cx| {
+            if !*hovered {
+                page.update_hover(flow, None, cx);
+            }
+        }))
+        .when_some(hover, |square, hover| square.child(pie_tooltip(hover, cx)))
 }
 
 /// A section's pie with its legend underneath: swatch, name and its share
-/// of each ring.
-fn pie_block(section: &Section, pie: &Pie, cx: &App) -> Div {
+/// of each ring. The hovered slice's legend row is highlighted.
+fn pie_block(
+    section: &Section,
+    pie: Pie,
+    hover: Option<&PieHover>,
+    cx: &mut Context<DetailsPage>,
+) -> Div {
     let dark = cx.theme().is_dark();
     let muted = cx.theme().muted_foreground;
+    let highlight = cx.theme().list_hover;
+    let pie = Rc::new(pie);
+    let legend = pie.legend();
     v_flex()
         .w(px(PIE_BLOCK_WIDTH))
         .flex_shrink_0()
@@ -210,17 +378,21 @@ fn pie_block(section: &Section, pie: &Pie, cx: &App) -> Div {
         .child(
             h_flex()
                 .justify_center()
-                .child(pie_rings(section, pie, dark)),
+                .child(pie_rings(section, &pie, hover, cx)),
         )
         .child(div().text_xs().text_color(muted).child(RING_KEY))
         .child(
             v_flex()
                 .gap_1()
                 .text_sm()
-                .children(pie.legend().into_iter().map(|entry| {
+                .children(legend.into_iter().map(|entry| {
+                    let hovered = hover.is_some_and(|h| h.name == entry.name);
                     h_flex()
                         .gap_2()
+                        .px_1()
+                        .rounded_sm()
                         .items_center()
+                        .when(hovered, |row| row.bg(highlight))
                         .child(swatch(entry.slot, dark))
                         .child(div().flex_1().min_w_0().child(entry.name.clone()))
                         .child(
@@ -359,7 +531,7 @@ impl Render for DetailsPage {
                     .gap_4()
                     .child(month_table(&details, section, rows, cx))
                     .when_some(shown_pie(section), |row, pie| {
-                        row.child(pie_block(section, &pie, cx))
+                        row.child(pie_block(section, pie, self.hover_in(section.flow), cx))
                     })
             });
         let month_sections: Vec<Div> = month_sections.collect();
@@ -634,6 +806,204 @@ mod tests {
             });
             cx.run_until_parked();
             assert!(cx.debug_bounds("details-scope-toggle").is_some());
+        }
+    }
+
+    mod hover {
+        use gpui_kit::{Modifiers, size};
+        use txn_core::details::{Period, Ring};
+
+        use super::*;
+
+        fn slice(name: &str, start: f64, end: f64) -> Slice {
+            Slice {
+                name: name.to_owned(),
+                slot: 0,
+                amount: Money::from_cents(1_000),
+                fraction: end - start,
+                start,
+                end,
+            }
+        }
+
+        fn ring(period: Period, slices: Vec<Slice>) -> Ring {
+            Ring {
+                period,
+                total: Money::from_cents(1_000),
+                slices,
+            }
+        }
+
+        /// Month: "Gas" for the first quarter, then "Rent"; the other rings
+        /// are one "Food" slice.
+        fn pie() -> Pie {
+            Pie {
+                rings: [
+                    ring(
+                        Period::Month,
+                        vec![slice("Gas", 0.0, 0.25), slice("Rent", 0.25, 1.0)],
+                    ),
+                    ring(Period::YearToDate, vec![slice("Food", 0.0, 1.0)]),
+                    ring(Period::AllTime, vec![slice("Food", 0.0, 1.0)]),
+                ],
+            }
+        }
+
+        /// A 200 px square at (100, 50).
+        fn square() -> Bounds<Pixels> {
+            Bounds::new(point(px(100.), px(50.)), size(px(200.), px(200.)))
+        }
+
+        fn hover(x: f32, y: f32) -> Option<PieHover> {
+            hover_at(Flow::Debit, &pie(), square(), point(px(x), px(y)))
+        }
+
+        #[test]
+        fn centre_maps_to_the_origin() {
+            assert_eq!(
+                pie_coordinates(square(), point(px(200.), px(150.))),
+                Some((0.0, 0.0))
+            );
+        }
+
+        #[test]
+        fn right_edge_mid_height_maps_to_x_one() {
+            assert_eq!(
+                pie_coordinates(square(), point(px(300.), px(150.))),
+                Some((1.0, 0.0))
+            );
+        }
+
+        #[test]
+        fn top_edge_maps_to_y_minus_one() {
+            assert_eq!(
+                pie_coordinates(square(), point(px(200.), px(50.))),
+                Some((0.0, -1.0))
+            );
+        }
+
+        #[test]
+        fn empty_square_has_no_coordinates() {
+            let empty = Bounds::new(point(px(10.), px(10.)), size(px(0.), px(0.)));
+            assert_eq!(pie_coordinates(empty, point(px(10.), px(10.))), None);
+        }
+
+        #[test]
+        fn centre_is_the_all_time_ring() {
+            let text = hover(200., 150.).map(|h| h.text);
+            let expected = slice("Food", 0.0, 1.0).tooltip(Period::AllTime);
+            assert_eq!(text, Some(expected));
+        }
+
+        #[test]
+        fn just_inside_the_right_edge_is_the_month_ring_at_a_quarter_turn() {
+            let text = hover(299., 150.).map(|h| h.text);
+            let expected = slice("Rent", 0.25, 1.0).tooltip(Period::Month);
+            assert_eq!(text, Some(expected));
+        }
+
+        #[test]
+        fn upper_right_of_the_month_ring_is_the_first_slice() {
+            // 45° clockwise from 12 o'clock at radius 0.85.
+            let offset = 0.85 * 100. * std::f32::consts::FRAC_1_SQRT_2;
+            let name = hover(200. + offset, 150. - offset).map(|h| h.name);
+            assert_eq!(name.as_deref(), Some("Gas"));
+        }
+
+        #[test]
+        fn corner_of_the_square_is_nothing() {
+            assert_eq!(hover(101., 51.), None);
+        }
+
+        #[test]
+        fn gap_between_rings_is_nothing() {
+            // Radius 0.66: between Month (0.68) and Year to date (0.64).
+            assert_eq!(hover(266., 150.), None);
+        }
+
+        #[test]
+        fn hover_keeps_flow_and_position_in_the_square() {
+            let h = hover(200., 150.).unwrap();
+            assert_eq!((h.flow, h.local), (Flow::Debit, point(px(100.), px(100.))));
+        }
+
+        fn hovered(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) -> Option<String> {
+            page.read_with(cx, |page, _| page.hovered.as_ref().map(|h| h.text.clone()))
+        }
+
+        /// The income pie's centre: the All time ring (Employer → Checking,
+        /// category Other).
+        fn income_centre(cx: &mut VisualTestContext) -> Point<Pixels> {
+            cx.run_until_parked();
+            cx.debug_bounds(pie_selector(Flow::Income))
+                .expect("income pie drawn")
+                .center()
+        }
+
+        fn expected_income_tooltip(
+            page: &Entity<DetailsPage>,
+            cx: &mut VisualTestContext,
+        ) -> String {
+            page.read_with(cx, |page, _| {
+                let pie = page.details().income.pie();
+                let (period, slice) = pie.slice_at(0.0, 0.0).unwrap();
+                slice.tooltip(period)
+            })
+        }
+
+        #[gpui_kit::test]
+        fn moving_over_a_slice_shows_its_tooltip(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let centre = income_centre(cx);
+            cx.simulate_mouse_move(centre, None, Modifiers::default());
+            cx.run_until_parked();
+            let expected = expected_income_tooltip(&page, cx);
+            assert_eq!(hovered(&page, cx), Some(expected));
+        }
+
+        #[gpui_kit::test]
+        fn tooltip_is_drawn(cx: &mut TestAppContext) {
+            let (_page, cx) = mount(cx);
+            let centre = income_centre(cx);
+            cx.simulate_mouse_move(centre, None, Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("details-pie-tooltip").is_some());
+        }
+
+        #[gpui_kit::test]
+        fn moving_into_a_ring_gap_hides_it(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let centre = income_centre(cx);
+            cx.simulate_mouse_move(centre, None, Modifiers::default());
+            cx.run_until_parked();
+            let gap = point(centre.x + px(0.66 * PIE_SIZE / 2.), centre.y);
+            cx.simulate_mouse_move(gap, None, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(hovered(&page, cx), None);
+        }
+
+        #[gpui_kit::test]
+        fn leaving_the_square_hides_it(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let centre = income_centre(cx);
+            cx.simulate_mouse_move(centre, None, Modifiers::default());
+            cx.run_until_parked();
+            cx.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(hovered(&page, cx), None);
+        }
+
+        #[gpui_kit::test]
+        fn new_data_clears_it(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let centre = income_centre(cx);
+            cx.simulate_mouse_move(centre, None, Modifiers::default());
+            cx.run_until_parked();
+            let fresh = page.read_with(cx, |page, _| (*page.data).clone());
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(fresh), window, cx);
+            });
+            assert_eq!(hovered(&page, cx), None);
         }
     }
 

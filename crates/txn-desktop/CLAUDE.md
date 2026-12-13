@@ -112,10 +112,20 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 - Each section's month table has a tiered pie beside it (wraps below when narrow):
   `Section::pie()` drawn as three gpui-component `PieChart`s stacked absolutely in one
   200 px square, one per ring, radii from `Period::radii()`, colour by slot through
-  `style::series_color`, `interactive(false)` (no tooltips: stacked hitboxes would fight).
-  `PieChart` starts at 12 o'clock and goes clockwise in data order, like core. Under it a
-  ring key and a legend (swatch, name, "M 40% · YTD 35% · All —" via `format_share`).
-  Empty pies (`Pie::is_empty`) are skipped.
+  `style::series_color`, `interactive(false)` (their own tooltips would fight: stacked
+  hitboxes). `PieChart` starts at 12 o'clock and goes clockwise in data order, like core.
+  Under it a ring key and a legend (swatch, name, "M 40% · YTD 35% · All —" via
+  `format_share`). Empty pies (`Pie::is_empty`) are skipped.
+- **Hover:** the pie square (id + debug selector `pie_selector(flow)`) tracks the mouse
+  itself. A `canvas` child filling the square stores its window `Bounds` in an
+  `Rc<Cell<..>>` each prepaint; `on_mouse_move` maps `MouseMoveEvent::position` with the
+  pure `hover_at` (`pie_coordinates`: centre (0,0), half the side = 1, y down) and
+  `Pie::slice_at`. The page keeps one `hovered: Option<PieHover>` (flow, position in the
+  square, slice name, `Slice::tooltip(period)` text) across all pies and notifies only when
+  it changes; a ring gap, outside the circle or `on_hover(false)` clears it, and `set_data`,
+  month and view changes reset it. The tooltip (debug selector `details-pie-tooltip`) is an
+  absolute popover-styled box 12 px from the cursor, opening towards the pie's centre; the
+  slice's legend row gets `list_hover` as background.
 
 ### Transactions page (`ui/transactions_page.rs`)
 
