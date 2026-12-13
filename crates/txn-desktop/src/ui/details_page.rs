@@ -20,7 +20,7 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, rgb,
 };
 use txn_core::details::{
-    Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope, Section, Slice,
+    DEFAULT_PIE_SLICES, Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope, Section, Slice,
 };
 use txn_core::{MONTH_NAMES, Money, Month, Snapshot};
 
@@ -29,7 +29,7 @@ use crate::grid::Align;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
 use crate::ui::row_id;
 use crate::ui::style::{
-    SHEET_TEXT, header_cell, panel, series_color, sheet_row, swatch, text_cell, tint,
+    SHEET_TEXT, header_cell, panel, pie_color, sheet_row, swatch_of, text_cell, tint,
 };
 
 const CATEGORY_WIDTH: f32 = 170.;
@@ -52,6 +52,9 @@ pub struct DetailsPage {
     picker: Entity<MonthPicker>,
     /// The pie slice under the mouse, if any (one across all pies).
     hovered: Option<PieHover>,
+    /// How many lines each pie shows before "Everything else" (the user's
+    /// `pie_slices` setting).
+    pie_slices: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,7 +74,19 @@ impl DetailsPage {
             scope: RowScope::default(),
             picker,
             hovered: None,
+            pie_slices: DEFAULT_PIE_SLICES as usize,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Shows the top `slices` lines in each pie (the user's setting) and
+    /// redraws the pies.
+    pub fn set_pie_slices(&mut self, slices: u32, cx: &mut Context<Self>) {
+        let slices = slices as usize;
+        if self.pie_slices != slices {
+            self.pie_slices = slices;
+            self.hovered = None;
+            cx.notify();
         }
     }
 
@@ -110,6 +125,11 @@ impl DetailsPage {
     /// The totals shown for the selected month and view.
     pub fn details(&self) -> Details {
         self.data.details(self.month, today(), self.view)
+    }
+
+    /// `section`'s pie at the user's number of shown lines, if it has money.
+    fn pie(&self, section: &Section) -> Option<Pie> {
+        shown_pie(section, self.pie_slices)
     }
 
     /// The rows of `section` listed in both tables under the chosen scope.
@@ -199,9 +219,10 @@ fn to_f32(value: f64) -> f32 {
     value as f32
 }
 
-/// The section's pie, or `None` when no ring has any money (no pie is drawn).
-fn shown_pie(section: &Section) -> Option<Pie> {
-    Some(section.pie()).filter(|pie| !pie.is_empty())
+/// The section's pie of its top `limit` lines, or `None` when no ring has
+/// any money (no pie is drawn).
+fn shown_pie(section: &Section, limit: usize) -> Option<Pie> {
+    Some(section.pie(limit)).filter(|pie| !pie.is_empty())
 }
 
 /// A pie slice under the mouse: which pie, where and what to show.
@@ -329,7 +350,7 @@ fn pie_rings(
             let chart = PieChart::new(ring.slices.clone())
                 .id(row_id("details-pie", id))
                 .value(|slice: &Slice| to_f32(slice.fraction))
-                .color(move |slice: &Slice| series_color(slice.slot, dark))
+                .color(move |slice: &Slice| pie_color(slice.slot, slice.rest, dark))
                 .inner_radius(radius * to_f32(inner))
                 .outer_radius(radius * to_f32(outer))
                 .interactive(false);
@@ -393,7 +414,7 @@ fn pie_block(
                         .rounded_sm()
                         .items_center()
                         .when(hovered, |row| row.bg(highlight))
-                        .child(swatch(entry.slot, dark))
+                        .child(swatch_of(pie_color(entry.slot, entry.rest, dark)))
                         .child(div().flex_1().min_w_0().child(entry.name.clone()))
                         .child(
                             div()
@@ -530,7 +551,7 @@ impl Render for DetailsPage {
                     .items_start()
                     .gap_4()
                     .child(month_table(&details, section, rows, cx))
-                    .when_some(shown_pie(section), |row, pie| {
+                    .when_some(self.pie(section), |row, pie| {
                         row.child(pie_block(section, pie, self.hover_in(section.flow), cx))
                     })
             });
@@ -782,9 +803,83 @@ mod tests {
         fn every_section_with_money_gets_a_pie(cx: &mut TestAppContext) {
             let (page, cx) = mount(cx);
             let shown = page.read_with(cx, |page, _| {
-                page.details().sections().map(|s| shown_pie(s).is_some())
+                let details = page.details();
+                details.sections().map(|s| page.pie(s).is_some())
             });
             assert_eq!(shown, [true, true, true]);
+        }
+
+        /// Debit in April 2020 from three categories, biggest first.
+        fn mount_three_categories(
+            cx: &mut TestAppContext,
+        ) -> (Entity<DetailsPage>, &mut VisualTestContext) {
+            cx.update(gpui_kit::init);
+            let (page, cx) = cx.add_window_view(DetailsPage::new);
+            let checking = account(1, "Checking", true);
+            let shop = account(2, "Shop", false);
+            let transactions = [("Rent", 30_000), ("Food", 20_000), ("Fun", 10_000)]
+                .into_iter()
+                .zip(1..)
+                .map(|((name, cents), id)| {
+                    let mut t = txn(id, date(2020, 4, 5), cents, &checking, &shop);
+                    t.category = category(id + 10, name);
+                    t
+                })
+                .collect();
+            let data = Rc::new(Snapshot {
+                transactions,
+                accounts: vec![checking, shop],
+                ..Snapshot::default()
+            });
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(data, window, cx);
+                page.set_month(month(2020, 4), window, cx);
+            });
+            (page, cx)
+        }
+
+        fn debit_legend(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) -> Vec<String> {
+            page.read_with(cx, |page, _| {
+                let details = page.details();
+                page.pie(&details.debit)
+                    .expect("debit has money")
+                    .legend()
+                    .into_iter()
+                    .map(|entry| entry.name)
+                    .collect()
+            })
+        }
+
+        #[gpui_kit::test]
+        fn the_limit_folds_the_rest_into_everything_else(cx: &mut TestAppContext) {
+            let (page, cx) = mount_three_categories(cx);
+            page.update_in(cx, |page, _, cx| page.set_pie_slices(2, cx));
+            assert_eq!(
+                debit_legend(&page, cx),
+                ["Food", "Rent", txn_core::details::REST_NAME]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn a_limit_above_the_line_count_has_no_rest_entry(cx: &mut TestAppContext) {
+            let (page, cx) = mount_three_categories(cx);
+            page.update_in(cx, |page, _, cx| page.set_pie_slices(5, cx));
+            assert_eq!(debit_legend(&page, cx), ["Food", "Fun", "Rent"]);
+        }
+
+        #[gpui_kit::test]
+        fn changing_the_limit_clears_the_hover(cx: &mut TestAppContext) {
+            let (page, cx) = mount_three_categories(cx);
+            page.update_in(cx, |page, _, cx| {
+                page.hovered = Some(PieHover {
+                    flow: Flow::Debit,
+                    local: point(px(1.), px(1.)),
+                    name: "Rent".into(),
+                    text: String::new(),
+                });
+                page.set_pie_slices(2, cx);
+            });
+            assert_eq!(page.read_with(cx, |page, _| page.hovered.clone()), None);
         }
 
         #[gpui_kit::test]
@@ -792,7 +887,8 @@ mod tests {
             cx.update(gpui_kit::init);
             let (page, cx) = cx.add_window_view(DetailsPage::new);
             let shown = page.read_with(cx, |page, _| {
-                page.details().sections().map(|s| shown_pie(s).is_some())
+                let details = page.details();
+                details.sections().map(|s| page.pie(s).is_some())
             });
             assert_eq!(shown, [false, false, false]);
         }
@@ -819,6 +915,7 @@ mod tests {
             Slice {
                 name: name.to_owned(),
                 slot: 0,
+                rest: false,
                 amount: Money::from_cents(1_000),
                 fraction: end - start,
                 start,
@@ -945,7 +1042,7 @@ mod tests {
             cx: &mut VisualTestContext,
         ) -> String {
             page.read_with(cx, |page, _| {
-                let pie = page.details().income.pie();
+                let pie = page.details().income.pie(page.pie_slices);
                 let (period, slice) = pie.slice_at(0.0, 0.0).unwrap();
                 slice.tooltip(period)
             })

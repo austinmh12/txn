@@ -57,7 +57,7 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
   `ui/app.rs` `flatten` maps it to `Failure::SessionEnded`). `BadLogin` (wrong current
   password) is only a status-bar error.
 - **Settings** are the user's `txn_core::UserSettings`, loaded from the server right after
-  sign-in (start page ↔ `Page` via `From`, sync minutes, theme, colours). Each Settings page
+  sign-in (start page ↔ `Page` via `From`, sync minutes, pie slices, theme, colours). Each Settings page
   change applies at once and emits `SettingsChanged`; `TxnApp` saves the whole struct with
   `save_settings`, one save at a time (`SaveQueue`, newest waiting change wins), and shows
   the notice or "Settings not saved: …". Before sign-in no user is known, so the sign-in
@@ -91,7 +91,7 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 | `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
 | `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-bill-7`) |
-| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; grid from `grid::lookahead_grid`), transactions (see below), bills, categories, accounts, import (largest; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, Delete all data) |
+| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' Sync and pie-count boxes work the same; grid from `grid::lookahead_grid`), transactions (see below), bills, categories, accounts, import (largest; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, Delete all data) |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs |
 | `ui/table.rs` | `DataTable` delegate that draws a `Grid` (sheet styling, sortable headers, Edit/Delete) |
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark; `series_color`/`swatch` map a `txn_core::chart` colour slot to the light or dark series palette (Summary chart, Details pies) |
@@ -110,9 +110,9 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 - Both the month table and the year grid list `Details::rows(section, scope, categories,
   accounts)`; totals rows are always `section.total`.
 - Each section's month table has a tiered pie beside it (wraps below when narrow):
-  `Section::pie()` drawn as three gpui-component `PieChart`s stacked absolutely in one
-  200 px square, one per ring, radii from `Period::radii()`, colour by slot through
-  `style::series_color`, `interactive(false)` (their own tooltips would fight: stacked
+  `Section::pie(limit)` (limit = the user's `pie_slices`, kept in `DetailsPage::pie_slices`; `TxnApp` sets it at start and on every `SettingsChanged` via `set_pie_slices`, which clears the hover) drawn as three gpui-component `PieChart`s stacked absolutely in one
+  200 px square, one per ring, radii from `Period::radii()`, colour through
+  `style::pie_color(slot, rest, dark)` (the "Everything else" slice and legend swatch use `REST_COLOR_LIGHT/DARK`, other slices their slot colour), `interactive(false)` (their own tooltips would fight: stacked
   hitboxes). `PieChart` starts at 12 o'clock and goes clockwise in data order, like core.
   Under it a ring key and a legend (swatch, name, "M 40% · YTD 35% · All —" via
   `format_share`). Empty pies (`Pie::is_empty`) are skipped.

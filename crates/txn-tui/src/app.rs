@@ -248,6 +248,7 @@ impl App {
     pub fn with_settings(mut self, preferences: UserSettings) -> Self {
         self.page = preferences.start_page.into();
         self.settings.show_sync_minutes(preferences.sync_minutes);
+        self.settings.show_pie_slices(preferences.pie_slices);
         self.preferences = preferences;
         self
     }
@@ -375,6 +376,13 @@ impl App {
                     ..self.preferences
                 },
                 change: SettingChange::SyncMinutes(minutes),
+            }),
+            Reaction::SetPieSlices(slices) => Some(Command::SaveSettings {
+                settings: UserSettings {
+                    pie_slices: slices,
+                    ..self.preferences
+                },
+                change: SettingChange::PieSlices(slices),
             }),
         }
     }
@@ -1577,6 +1585,109 @@ mod tests {
             let mut app = on_sync_item(UserSettings::default());
             enter(&mut app, "61");
             assert_eq!(app.preferences.sync_minutes, 60);
+        }
+    }
+
+    mod pie_setting {
+        use txn_core::details::PieSlicesError;
+
+        use super::*;
+        use crate::command::{Outcome, SettingChange};
+
+        /// Pie item of the Settings page with `saved` settings.
+        fn on_pie_item(saved: UserSettings) -> App {
+            let mut app = App::new(today()).with_settings(saved);
+            app.set_data(data());
+            app.page = Page::Settings;
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// Types `text` over the pie input and presses Enter.
+        fn enter(app: &mut App, text: &str) -> Option<Command> {
+            app.handle_key(ctrl('u'));
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+            app.handle_key(key(KeyCode::Enter))
+        }
+
+        fn showing(slices: u32) -> UserSettings {
+            UserSettings {
+                pie_slices: slices,
+                ..UserSettings::default()
+            }
+        }
+
+        #[test]
+        fn saved_count_is_shown() {
+            let app = App::new(today()).with_settings(showing(3));
+            assert_eq!(app.settings.pie_input, "3");
+        }
+
+        #[test]
+        fn enter_saves_the_whole_settings_with_the_count() {
+            let saved = UserSettings {
+                start_page: StartPage::Bills,
+                sync_minutes: 20,
+                ..UserSettings::default()
+            };
+            let mut app = on_pie_item(saved);
+            assert_eq!(
+                enter(&mut app, "3"),
+                Some(Command::SaveSettings {
+                    settings: UserSettings {
+                        pie_slices: 3,
+                        ..saved
+                    },
+                    change: SettingChange::PieSlices(3),
+                })
+            );
+        }
+
+        #[test]
+        fn unchanged_value_is_not_saved() {
+            let mut app = on_pie_item(UserSettings::default());
+            assert_eq!(enter(&mut app, "5"), None);
+        }
+
+        #[test]
+        fn invalid_value_shows_the_error() {
+            let mut app = on_pie_item(UserSettings::default());
+            enter(&mut app, "9");
+            assert_eq!(app.status, Some(Status::error(PieSlicesError.to_string())));
+        }
+
+        #[test]
+        fn invalid_value_is_not_saved() {
+            let mut app = on_pie_item(UserSettings::default());
+            assert_eq!(enter(&mut app, "0"), None);
+        }
+
+        #[test]
+        fn saved_count_takes_effect_and_is_reported() {
+            let mut app = on_pie_item(UserSettings::default());
+            let command = enter(&mut app, "3").unwrap();
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::SettingsSaved(SettingChange::PieSlices(3)),
+                }),
+            );
+            assert_eq!(
+                (app.preferences.pie_slices, app.status),
+                (3, Some(Status::info(txn_core::messages::pie_slices_set(3))))
+            );
+        }
+
+        #[test]
+        fn failed_save_keeps_the_old_count() {
+            let mut app = on_pie_item(UserSettings::default());
+            let command = enter(&mut app, "3").unwrap();
+            app.complete(&command, Err("Server down".into()));
+            assert_eq!(app.preferences.pie_slices, 5);
         }
     }
 

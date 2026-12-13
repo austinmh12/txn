@@ -353,8 +353,9 @@ mod settings {
 
     fn custom() -> UserSettings {
         UserSettings {
-            start_page: StartPage::Lookahead,
             sync_minutes: 15,
+            start_page: StartPage::Lookahead,
+            pie_slices: 3,
             theme: Theme::Dark,
             colors: Palette {
                 accent: Some(Rgb::from_u32(0x00b7_e1cd)),

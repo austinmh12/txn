@@ -11,7 +11,8 @@ use std::fmt;
 
 use txn_core::api::PasswordChange;
 use txn_core::colors::{ColorRole, Rgb};
-use txn_core::messages::{BAD_LOGIN, PASSWORD_CHANGED};
+use txn_core::details::{PieSlicesError, parse_pie_slices};
+use txn_core::messages::{BAD_LOGIN, PASSWORD_CHANGED, SETTINGS_SAVED, pie_slices_set};
 use txn_core::model::{OTHER_CATEGORY, START_CATEGORY};
 use txn_core::settings::UserSettings;
 use txn_core::{PasswordError, validate_new_password};
@@ -40,13 +41,75 @@ pub enum SettingsEdit {
     StartPage(Page),
     /// Minutes between automatic syncs (already checked).
     SyncMinutes(u32),
+    /// How many categories or accounts the Details pies show (already checked).
+    PieSlices(u32),
     /// A role's custom colour, or `None` for the theme default.
     Color(ColorRole, Option<Rgb>),
+}
+
+/// The status line after `edit` was saved.
+pub fn save_message(edit: SettingsEdit) -> String {
+    match edit {
+        SettingsEdit::PieSlices(n) => pie_slices_set(n),
+        _ => SETTINGS_SAVED.to_owned(),
+    }
+}
+
+/// The "Pie charts show the top [N] categories or accounts" input: what is
+/// typed and why it was refused, if it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PieSlicesSetting {
+    /// What is in the input, exactly as typed.
+    pub text: String,
+    /// Why the current input was refused, if it was.
+    pub error: Option<PieSlicesError>,
+}
+
+impl PieSlicesSetting {
+    /// The input showing the user's saved count.
+    pub fn new(slices: u32) -> Self {
+        Self {
+            text: slices.to_string(),
+            error: None,
+        }
+    }
+
+    /// Records new input text and whether it is acceptable.
+    pub fn set_text(&mut self, text: String) {
+        self.error = parse_pie_slices(&text).err();
+        self.text = text;
+    }
+
+    /// The message for refused input, shown beside it.
+    pub fn error_text(&self) -> Option<String> {
+        self.error.map(|error| error.to_string())
+    }
+}
+
+/// What committing the pie slices input (Enter, leaving it, the arrows) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieSlicesCommit {
+    /// A new valid count: save it.
+    Save(u32),
+    /// Valid but already the saved count: nothing to do.
+    Unchanged,
+    /// Refused: show the error.
+    Invalid(PieSlicesError),
+}
+
+/// Decides what committing `text` does when `current` is saved.
+pub fn pie_slices_commit(text: &str, current: u32) -> PieSlicesCommit {
+    match parse_pie_slices(text) {
+        Ok(n) if n == current => PieSlicesCommit::Unchanged,
+        Ok(n) => PieSlicesCommit::Save(n),
+        Err(error) => PieSlicesCommit::Invalid(error),
+    }
 }
 
 /// `settings` with `edit` applied.
 pub fn edited(mut settings: UserSettings, edit: SettingsEdit) -> UserSettings {
     match edit {
+        SettingsEdit::PieSlices(n) => settings.pie_slices = n,
         SettingsEdit::Theme(theme) => settings.theme = theme.into(),
         SettingsEdit::StartPage(page) => settings.start_page = page.into(),
         SettingsEdit::SyncMinutes(minutes) => settings.sync_minutes = minutes,

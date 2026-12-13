@@ -4,6 +4,8 @@
 
 use chrono::{Datelike, NaiveDate};
 
+use thiserror::Error;
+
 use crate::chart::MAX_SERIES;
 use crate::model::{Account, Category, Transaction};
 use crate::money::Money;
@@ -15,6 +17,51 @@ pub const INCOME_COLOR: u32 = 0x0057_bb8a;
 pub const DEBIT_COLOR: u32 = 0x00e0_6666;
 /// Bar and shading colour of the Transfers section (`0xRRGGBB`).
 pub const TRANSFER_COLOR: u32 = 0x006d_9eeb;
+
+/// Fewest categories or accounts a pie may show.
+pub const MIN_PIE_SLICES: u32 = 1;
+/// Most categories or accounts a pie may show: one per chart colour
+/// ([`MAX_SERIES`]), so shown lines always have distinct colours.
+pub const MAX_PIE_SLICES: u32 = 8;
+/// Categories or accounts a pie shows when nothing else is saved.
+pub const DEFAULT_PIE_SLICES: u32 = 5;
+
+const _: () = assert!(MAX_PIE_SLICES as usize == MAX_SERIES);
+
+/// Name of the combined slice holding every line a pie does not show.
+pub const REST_NAME: &str = "Everything else";
+/// Colour of the combined "Everything else" slice in light themes (`0xRRGGBB`), a neutral
+/// grey outside the series colours.
+pub const REST_COLOR_LIGHT: u32 = 0x009a_a0a6;
+/// Colour of the combined "Everything else" slice in dark themes (`0xRRGGBB`).
+pub const REST_COLOR_DARK: u32 = 0x005f_6368;
+
+/// Why the typed number of pie slices was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error(
+    "Pie charts must show a whole number of categories or accounts from {MIN_PIE_SLICES} to {MAX_PIE_SLICES}"
+)]
+pub struct PieSlicesError;
+
+/// Parses the "Pie chart shows top … " input: a whole number from
+/// [`MIN_PIE_SLICES`] to [`MAX_PIE_SLICES`], ignoring surrounding spaces.
+///
+/// # Errors
+///
+/// [`PieSlicesError`] for blank, non-numeric or out-of-range input.
+pub fn parse_pie_slices(text: &str) -> Result<u32, PieSlicesError> {
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (MIN_PIE_SLICES..=MAX_PIE_SLICES).contains(n))
+        .ok_or(PieSlicesError)
+}
+
+/// `n` brought into [`MIN_PIE_SLICES`] to [`MAX_PIE_SLICES`].
+#[must_use]
+pub fn clamp_pie_slices(n: u32) -> u32 {
+    n.clamp(MIN_PIE_SLICES, MAX_PIE_SLICES)
+}
 
 /// Which section a transaction counts toward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -441,11 +488,16 @@ impl Period {
 pub struct Slice {
     /// Category or account name.
     pub name: String,
-    /// Colour slot: the line's index in `Section::lines` modulo `chart::MAX_SERIES`, so a
-    /// category has the same colour in all three rings. UIs map it with
-    /// `chart::SERIES_COLORS_LIGHT/DARK`.
+    /// Colour slot: the line's position among the pie's shown lines (in `Section::lines`
+    /// order), so a line has the same colour in all three rings and at most
+    /// `chart::MAX_SERIES` slots are used. UIs map it with
+    /// `chart::SERIES_COLORS_LIGHT/DARK`. Always 0 for the rest slice, which is
+    /// coloured with [`REST_COLOR_LIGHT`]/[`REST_COLOR_DARK`] instead.
     pub slot: usize,
-    /// The line's amount in the ring's period.
+    /// True only for the combined "Everything else" slice ([`REST_NAME`]).
+    pub rest: bool,
+    /// The line's amount in the ring's period (the rest slice: the sum of the lines
+    /// that are not shown).
     pub amount: Money,
     /// Share of the ring's total, 0..=1.
     pub fraction: f64,
@@ -463,8 +515,8 @@ pub struct Ring {
     pub period: Period,
     /// Sum of the ring's slices.
     pub total: Money,
-    /// Non-zero lines only, in `Section::lines` order. Empty when nothing moved in the
-    /// period.
+    /// The shown lines with money, in `Section::lines` order, then the rest slice if
+    /// non-zero. Empty when nothing moved in the period.
     pub slices: Vec<Slice>,
 }
 
@@ -475,6 +527,8 @@ pub struct LegendEntry {
     pub name: String,
     /// Colour slot (as in [`Slice::slot`]).
     pub slot: usize,
+    /// True for the "Everything else" entry (colour it as the rest slice).
+    pub rest: bool,
     /// Share in Month, `YearToDate`, `AllTime` (`Period::ALL` order); `None` where the
     /// line has no money in that period.
     pub shares: [Option<f64>; 3],
@@ -523,20 +577,39 @@ pub struct Pie {
 }
 
 impl Ring {
-    fn build(period: Period, lines: &[Line]) -> Self {
-        let positive: Vec<(usize, &Line, Money)> = lines
+    /// `shown[i]` is the colour slot of line `i` when it is shown, `None` when it is
+    /// folded into the rest slice.
+    fn build(period: Period, lines: &[Line], shown: &[Option<usize>]) -> Self {
+        let amounts: Vec<Money> = lines
             .iter()
-            .enumerate()
-            .map(|(i, l)| (i, l, period.amount(&l.totals)))
-            .filter(|(_, _, a)| a.cents() > 0)
+            .map(|l| period.amount(&l.totals))
+            .map(|a| if a.cents() > 0 { a } else { Money::ZERO })
             .collect();
-        let total: Money = positive.iter().map(|(_, _, a)| *a).sum();
-        let count = positive.len();
+        let total: Money = amounts.iter().copied().sum();
+        let mut parts: Vec<(&str, usize, bool, Money)> = lines
+            .iter()
+            .zip(&amounts)
+            .zip(shown)
+            .filter_map(|((line, amount), slot)| {
+                slot.filter(|_| amount.cents() > 0)
+                    .map(|slot| (line.name.as_str(), slot, false, *amount))
+            })
+            .collect();
+        let rest: Money = amounts
+            .iter()
+            .zip(shown)
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(a, _)| *a)
+            .sum();
+        if rest.cents() > 0 {
+            parts.push((REST_NAME, 0, true, rest));
+        }
+        let count = parts.len();
         let mut running = 0_i64;
-        let slices = positive
+        let slices = parts
             .into_iter()
             .enumerate()
-            .map(|(n, (i, line, amount))| {
+            .map(|(n, (name, slot, is_rest, amount))| {
                 let start = cents_fraction(running, total);
                 running += amount.cents();
                 let end = if n + 1 == count {
@@ -545,8 +618,9 @@ impl Ring {
                     cents_fraction(running, total)
                 };
                 Slice {
-                    name: line.name.clone(),
-                    slot: i % MAX_SERIES,
+                    name: name.to_owned(),
+                    slot,
+                    rest: is_rest,
                     amount,
                     fraction: cents_fraction(amount.cents(), total),
                     start,
@@ -578,8 +652,9 @@ impl Pie {
         self.rings.iter().all(|r| r.slices.is_empty())
     }
 
-    /// Every line that appears in at least one ring, in `Section::lines` order
-    /// (alphabetical ignoring case).
+    /// The shown lines that appear in at least one ring, in `Section::lines` order
+    /// (alphabetical ignoring case), then one "Everything else" entry if any ring has
+    /// a rest slice.
     #[must_use]
     pub fn legend(&self) -> Vec<LegendEntry> {
         let mut entries: Vec<LegendEntry> = Vec::new();
@@ -587,11 +662,12 @@ impl Pie {
             for slice in &ring.slices {
                 let pos = entries
                     .iter()
-                    .position(|e| e.name == slice.name)
+                    .position(|e| e.rest == slice.rest && e.name == slice.name)
                     .unwrap_or_else(|| {
                         entries.push(LegendEntry {
                             name: slice.name.clone(),
                             slot: slice.slot,
+                            rest: slice.rest,
                             shares: [None; 3],
                         });
                         entries.len() - 1
@@ -599,7 +675,7 @@ impl Pie {
                 entries[pos].shares[ring_index] = Some(slice.fraction);
             }
         }
-        entries.sort_by_cached_key(|e| e.name.to_lowercase());
+        entries.sort_by_cached_key(|e| (e.rest, e.name.to_lowercase()));
         entries
     }
 
@@ -626,11 +702,36 @@ impl Pie {
 
 impl Section {
     /// The section's tiered pie: month, year to date and all time, outermost first,
-    /// using every line (ignoring [`RowScope`]).
+    /// using every line (ignoring [`RowScope`]) but showing only the top `limit` of
+    /// them (at least 1); the rest are combined into one [`REST_NAME`] slice per ring.
+    ///
+    /// Lines with money in any period are ranked by month, then year to date, then
+    /// all time, largest first (ties keep `Section::lines` order). The same lines are
+    /// shown in all three rings.
     #[must_use]
-    pub fn pie(&self) -> Pie {
+    pub fn pie(&self, limit: usize) -> Pie {
+        let limit = limit.max(1);
+        let mut ranked: Vec<usize> = (0..self.lines.len())
+            .filter(|&i| {
+                let t = &self.lines[i].totals;
+                [t.month, t.year_to_date, t.all_time]
+                    .iter()
+                    .any(|a| a.cents() > 0)
+            })
+            .collect();
+        // Stable, so ties keep `Section::lines` order.
+        ranked.sort_by_key(|&i| {
+            let t = &self.lines[i].totals;
+            std::cmp::Reverse((t.month, t.year_to_date, t.all_time))
+        });
+        ranked.truncate(limit);
+        ranked.sort_unstable();
+        let mut shown = vec![None; self.lines.len()];
+        for (slot, &i) in ranked.iter().enumerate() {
+            shown[i] = Some(slot);
+        }
         Pie {
-            rings: Period::ALL.map(|p| Ring::build(p, &self.lines)),
+            rings: Period::ALL.map(|p| Ring::build(p, &self.lines, &shown)),
         }
     }
 }
@@ -1145,7 +1246,7 @@ mod tests {
         use super::*;
 
         fn pie() -> Pie {
-            november().debit.pie()
+            november().debit.pie(5)
         }
 
         #[test]
@@ -1197,27 +1298,6 @@ mod tests {
         }
 
         #[test]
-        fn slot_wraps_at_max_series() {
-            let shop = untracked(4, "Shop");
-            let checking = account(1, "Checking");
-            let txns: Vec<Transaction> = (0..9)
-                .map(|i| {
-                    let mut t = transaction(i, date(2026, 11, 2), "x", 100, &checking, &shop);
-                    t.category = category(100 + i, &format!("Cat{i}"));
-                    t
-                })
-                .collect();
-            let d = Details::build(
-                &txns,
-                Month::new(2026, 11).unwrap(),
-                today(),
-                DetailsView::Category,
-            );
-            let pie = d.debit.pie();
-            assert_eq!(pie.rings[0].slices[8].slot, 0);
-        }
-
-        #[test]
         fn fractions_sum_to_one_in_each_non_empty_ring() {
             for ring in pie().rings {
                 let sum: f64 = ring.slices.iter().map(|s| s.fraction).sum();
@@ -1241,10 +1321,10 @@ mod tests {
             let d = november();
             // Transfers: only a car loan payment in November; nothing is a slice
             // in an empty section.
-            let p = empty().income.pie();
+            let p = empty().income.pie(5);
             assert!(p.rings.iter().all(|r| r.slices.is_empty()));
             assert!(p.is_empty());
-            assert!(!d.debit.pie().is_empty());
+            assert!(!d.debit.pie(5).is_empty());
         }
 
         #[test]
@@ -1286,7 +1366,7 @@ mod tests {
 
         #[test]
         fn empty_ring_is_none() {
-            let p = empty().income.pie();
+            let p = empty().income.pie(5);
             assert!(p.slice_at(0.0, 0.0).is_none());
         }
 
@@ -1313,6 +1393,229 @@ mod tests {
             let p = pie();
             let (_, slice) = p.slice_at(-0.8, 0.0).unwrap();
             assert_eq!(slice.name, "Groceries");
+        }
+    }
+
+    mod top_n {
+        use super::*;
+
+        /// Debit section with one category per `(name, month, ytd, all)` row, amounts in
+        /// cents. Month is November 2026; "today" is Nov 25 2026. A row's money is
+        /// placed so each period gets exactly the wanted amount.
+        fn section(rows: &[(&str, i64, i64, i64)]) -> Section {
+            let checking = account(1, "Checking");
+            let shop = untracked(4, "Shop");
+            let mut txns = Vec::new();
+            let mut id = 0;
+            for (name, month, ytd, all) in rows {
+                let id_cat = 100 + id;
+                for (day, cents) in [
+                    ((2026, 11, 2), *month),
+                    ((2026, 3, 2), ytd - month),
+                    ((2025, 3, 2), all - ytd),
+                ] {
+                    if cents > 0 {
+                        id += 1;
+                        let mut t = transaction(
+                            id,
+                            date(day.0, day.1, day.2),
+                            "x",
+                            cents,
+                            &checking,
+                            &shop,
+                        );
+                        t.category = category(id_cat, name);
+                        txns.push(t);
+                    }
+                }
+                id += 1;
+            }
+            Details::build(
+                &txns,
+                Month::new(2026, 11).unwrap(),
+                today(),
+                DetailsView::Category,
+            )
+            .debit
+        }
+
+        fn four() -> Section {
+            // Alphabetical: A, B, C, D.
+            section(&[
+                ("A", 100, 100, 100),
+                ("B", 400, 400, 400),
+                ("C", 300, 300, 300),
+                ("D", 200, 200, 200),
+            ])
+        }
+
+        fn slice_names(ring: &Ring) -> Vec<&str> {
+            ring.slices.iter().map(|s| s.name.as_str()).collect()
+        }
+
+        #[test]
+        fn limit_above_line_count_has_no_rest_slice() {
+            let pie = four().pie(8);
+            assert!(pie.rings.iter().all(|r| r.slices.iter().all(|s| !s.rest)));
+            assert_eq!(slice_names(&pie.rings[0]), ["A", "B", "C", "D"]);
+        }
+
+        #[test]
+        fn limit_two_shows_top_two_and_one_rest_slice_last() {
+            let pie = four().pie(2);
+            for ring in &pie.rings {
+                assert_eq!(slice_names(ring), ["B", "C", "Everything else"]);
+                assert!(ring.slices[2].rest);
+                assert!(!ring.slices[0].rest);
+            }
+        }
+
+        #[test]
+        fn rest_amount_sums_the_hidden_lines() {
+            let pie = four().pie(2);
+            assert_eq!(cents(pie.rings[0].slices[2].amount), 300);
+        }
+
+        #[test]
+        fn fractions_of_the_full_total_sum_to_one_with_a_rest_slice() {
+            let pie = four().pie(2);
+            for ring in &pie.rings {
+                let sum: f64 = ring.slices.iter().map(|s| s.fraction).sum();
+                assert!((sum - 1.0).abs() < 1e-9);
+                assert!((ring.slices[2].end - 1.0).abs() < f64::EPSILON);
+                assert_eq!(cents(ring.total), 1_000);
+            }
+        }
+
+        #[test]
+        fn rest_slice_uses_slot_zero_and_the_rest_name() {
+            let slice = four().pie(2).rings[0].slices[2].clone();
+            assert_eq!((slice.slot, slice.name.as_str()), (0, REST_NAME));
+        }
+
+        #[test]
+        fn shown_slots_follow_alphabetical_position_among_shown() {
+            let pie = four().pie(2);
+            let slots: Vec<usize> = pie.rings[0].slices.iter().take(2).map(|s| s.slot).collect();
+            assert_eq!(slots, [0, 1]);
+        }
+
+        #[test]
+        fn month_ranks_before_year_to_date() {
+            // X leads the month; Y leads year to date and all time.
+            let s = section(&[("X", 50, 60, 60), ("Y", 10, 900, 900)]);
+            assert_eq!(slice_names(&s.pie(1).rings[0]), ["X", "Everything else"]);
+        }
+
+        #[test]
+        fn year_to_date_breaks_a_month_tie() {
+            let s = section(&[("X", 50, 60, 900), ("Y", 50, 70, 70)]);
+            assert_eq!(slice_names(&s.pie(1).rings[0]), ["Y", "Everything else"]);
+        }
+
+        #[test]
+        fn all_time_breaks_a_year_to_date_tie() {
+            let s = section(&[("X", 50, 60, 70), ("Y", 50, 60, 80)]);
+            assert_eq!(slice_names(&s.pie(1).rings[0]), ["Y", "Everything else"]);
+        }
+
+        #[test]
+        fn full_ties_keep_alphabetical_order() {
+            let s = section(&[("X", 50, 60, 70), ("Y", 50, 60, 70)]);
+            assert_eq!(slice_names(&s.pie(1).rings[0]), ["X", "Everything else"]);
+        }
+
+        #[test]
+        fn same_lines_are_shown_in_every_ring_even_with_no_money_in_one() {
+            // Q has only all-time money but still ranks top of its own; with limit 2,
+            // the month ring shows P and the rest, and Q has no slice in it.
+            let s = section(&[("P", 500, 500, 500), ("Q", 0, 0, 400), ("R", 0, 0, 100)]);
+            let pie = s.pie(2);
+            assert_eq!(slice_names(&pie.rings[0]), ["P"]);
+            assert_eq!(slice_names(&pie.rings[2]), ["P", "Q", "Everything else"]);
+        }
+
+        #[test]
+        fn legend_lists_shown_lines_then_the_rest_entry() {
+            let legend = four().pie(2).legend();
+            let names: Vec<&str> = legend.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["B", "C", "Everything else"]);
+            assert_eq!(
+                legend.iter().map(|e| e.rest).collect::<Vec<_>>(),
+                [false, false, true]
+            );
+            assert!((legend[2].shares[0].unwrap() - 0.3).abs() < 1e-9);
+        }
+
+        #[test]
+        fn legend_rest_entry_has_none_where_a_ring_has_no_rest() {
+            let s = section(&[("P", 500, 500, 500), ("Q", 0, 0, 400), ("R", 0, 0, 100)]);
+            let legend = s.pie(2).legend();
+            assert_eq!(legend[2].shares[0], None);
+            assert!(legend[2].shares[2].is_some());
+        }
+
+        #[test]
+        fn legend_has_no_rest_entry_without_a_rest_slice() {
+            assert!(four().pie(8).legend().iter().all(|e| !e.rest));
+        }
+
+        #[test]
+        fn limit_zero_behaves_as_one() {
+            assert_eq!(four().pie(0), four().pie(1));
+        }
+
+        #[test]
+        fn rest_tooltip_reads_like_any_slice() {
+            let pie = four().pie(2);
+            assert_eq!(
+                pie.rings[0].slices[2].tooltip(Period::Month),
+                "Everything else · Month · 30% · $3.00"
+            );
+        }
+
+        #[test]
+        fn max_pie_slices_matches_the_series_colours() {
+            assert_eq!(MAX_PIE_SLICES as usize, MAX_SERIES);
+        }
+
+        #[test]
+        fn parse_pie_slices_accepts_range_and_spaces() {
+            assert_eq!(
+                [
+                    parse_pie_slices("1"),
+                    parse_pie_slices(" 5 "),
+                    parse_pie_slices("8")
+                ],
+                [Ok(1), Ok(5), Ok(8)]
+            );
+        }
+
+        #[test]
+        fn parse_pie_slices_refuses_bad_input() {
+            for text in ["0", "9", "", "x", "-1", "2.5"] {
+                assert_eq!(parse_pie_slices(text), Err(PieSlicesError), "{text:?}");
+            }
+        }
+
+        #[test]
+        fn pie_slices_error_names_the_range() {
+            assert_eq!(
+                PieSlicesError.to_string(),
+                "Pie charts must show a whole number of categories or accounts from 1 to 8"
+            );
+        }
+
+        #[test]
+        fn clamp_pie_slices_brings_values_into_range() {
+            assert_eq!(
+                [
+                    clamp_pie_slices(0),
+                    clamp_pie_slices(5),
+                    clamp_pie_slices(99)
+                ],
+                [1, 5, 8]
+            );
         }
     }
 
@@ -1357,6 +1660,7 @@ mod tests {
             LegendEntry {
                 name: "Groceries".to_owned(),
                 slot: 0,
+                rest: false,
                 shares,
             }
         }
@@ -1387,6 +1691,7 @@ mod tests {
             let slice = Slice {
                 name: "Groceries".to_owned(),
                 slot: 0,
+                rest: false,
                 amount: Money::from_cents(12_345),
                 fraction: 0.4,
                 start: 0.0,

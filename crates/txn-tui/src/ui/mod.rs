@@ -181,6 +181,9 @@ fn hints(app: &App) -> &'static str {
             SettingsItem::SyncMinutes => {
                 "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
             }
+            SettingsItem::PieSlices => {
+                "Type a number (1-8) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
+            }
             SettingsItem::ChangePassword => {
                 "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
             }
@@ -1679,11 +1682,36 @@ soon,PAYROLL,1500
             app
         }
 
-        /// Settings page with "Change password" selected.
-        fn on_change_password() -> App {
+        /// Settings page with the pie size item selected.
+        fn on_pie() -> App {
             let mut app = on_sync();
             app.handle_key(key(KeyCode::Down));
             app
+        }
+
+        /// Settings page with "Change password" selected.
+        fn on_change_password() -> App {
+            let mut app = on_pie();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        #[test]
+        fn pie_item_shows_its_input() {
+            assert!(
+                screen(&draw(&on_page()))
+                    .contains("Pie charts show the top [5] categories or accounts")
+            );
+        }
+
+        #[test]
+        fn pie_item_is_marked_when_selected() {
+            assert!(row_with(&on_pie(), "Pie charts").contains('▸'));
+        }
+
+        #[test]
+        fn footer_explains_the_pie_item() {
+            assert!(screen(&draw(&on_pie())).contains("Type a number (1-8)"));
         }
 
         /// Settings page with "Delete all data" selected.

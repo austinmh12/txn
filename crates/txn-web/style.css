@@ -36,6 +36,8 @@
      not stand out against the light or dark page. */
   --accent-text: var(--accent-text-light, var(--accent));
   --shadow: rgba(0, 0, 0, 0.12);
+  /* Pie slice and legend swatch for "Everything else" (REST_COLOR_LIGHT). */
+  --pie-rest: #9aa0a6;
   color-scheme: light;
   font-family: Arial, Helvetica, sans-serif;
   font-size: 13px;
@@ -75,6 +77,7 @@
   --flat: #5a4a14;
   --accent-text: var(--accent-text-dark, var(--accent));
   --shadow: rgba(0, 0, 0, 0.5);
+  --pie-rest: #5f6368; /* REST_COLOR_DARK */
   color-scheme: dark;
 }
 
@@ -107,6 +110,7 @@
     --flat: #5a4a14;
     --accent-text: var(--accent-text-dark, var(--accent));
     --shadow: rgba(0, 0, 0, 0.5);
+    --pie-rest: #5f6368; /* REST_COLOR_DARK */
     color-scheme: dark;
   }
 }

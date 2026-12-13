@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use txn_core::chart::{SERIES_COLORS_DARK, SERIES_COLORS_LIGHT};
 use txn_core::colors::Palette;
+use txn_core::details::{REST_COLOR_DARK, REST_COLOR_LIGHT};
 use txn_core::{Money, Tone};
 
 use crate::grid::Align;
@@ -55,13 +56,35 @@ pub fn series_color(slot: usize, dark: bool) -> Hsla {
     rgb(palette[slot % palette.len()]).into()
 }
 
+/// The grey of a pie's combined "Everything else" slice on a light or
+/// `dark` window background.
+pub fn rest_color(dark: bool) -> Hsla {
+    rgb(if dark {
+        REST_COLOR_DARK
+    } else {
+        REST_COLOR_LIGHT
+    })
+    .into()
+}
+
+/// The colour of a pie slice or legend entry: the rest grey when `rest`,
+/// otherwise its series `slot` colour.
+pub fn pie_color(slot: usize, rest: bool, dark: bool) -> Hsla {
+    if rest {
+        rest_color(dark)
+    } else {
+        series_color(slot, dark)
+    }
+}
+
 /// A small filled circle in the series colour, for chart legends.
 pub fn swatch(slot: usize, dark: bool) -> Div {
-    div()
-        .size(px(10.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(series_color(slot, dark))
+    swatch_of(series_color(slot, dark))
+}
+
+/// A small filled circle in `color`, for chart legends.
+pub fn swatch_of(color: Hsla) -> Div {
+    div().size(px(10.)).flex_shrink_0().rounded_full().bg(color)
 }
 
 /// Background and text colour of header cells and panel title bars: the
@@ -264,6 +287,25 @@ mod tests {
                 series_color(1, true),
                 Hsla::from(rgb(SERIES_COLORS_DARK[1]))
             );
+        }
+    }
+
+    mod pie_color {
+        use super::*;
+
+        #[test]
+        fn rest_is_grey_in_light_mode() {
+            assert_eq!(pie_color(3, true, false), Hsla::from(rgb(REST_COLOR_LIGHT)));
+        }
+
+        #[test]
+        fn rest_is_grey_in_dark_mode() {
+            assert_eq!(pie_color(3, true, true), Hsla::from(rgb(REST_COLOR_DARK)));
+        }
+
+        #[test]
+        fn shown_lines_use_their_slot() {
+            assert_eq!(pie_color(2, false, true), series_color(2, true));
         }
     }
 

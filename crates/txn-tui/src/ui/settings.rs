@@ -1,4 +1,4 @@
-//! Settings page: the startup tab, the sync interval, changing the password,
+//! Settings page: the startup tab, the sync interval, the pie size, changing the password,
 //! what is stored, the delete-all dialog and signing out.
 
 use ratatui::Frame;
@@ -6,6 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
+use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::messages::{plural, signed_in};
 use txn_core::signin::MIN_PASSWORD_LENGTH;
 use txn_core::sync::{MAX_MINUTES, MIN_MINUTES};
@@ -49,6 +50,16 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             Style::new().add_modifier(Modifier::BOLD),
         ),
         Line::from(Span::styled(sync_note(app), dim)),
+        Line::default(),
+        item_line(
+            selected == SettingsItem::PieSlices,
+            format!(
+                "Pie charts show the top [{}] categories or accounts",
+                app.settings.pie_input
+            ),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(pie_note(app), dim)),
         Line::default(),
         item_line(
             selected == SettingsItem::ChangePassword,
@@ -175,6 +186,21 @@ fn sync_note(app: &App) -> String {
     } else {
         format!(
             "    F12 syncs now; synced automatically, {MIN_MINUTES} to {MAX_MINUTES} minutes apart"
+        )
+    }
+}
+
+/// The line under the pie item: the allowed range, or that typed digits
+/// still need Enter.
+fn pie_note(app: &App) -> String {
+    if app.settings.is_pie_pending(app.preferences.pie_slices) {
+        format!(
+            "    Enter to apply (now the top {})",
+            app.preferences.pie_slices
+        )
+    } else {
+        format!(
+            "    The rest are combined as \"Everything else\"; {MIN_PIE_SLICES} to {MAX_PIE_SLICES}"
         )
     }
 }

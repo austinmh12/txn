@@ -7,16 +7,26 @@ use txn_core::details::{Details, Line, Pie, RING_KEY, Section, Totals};
 use txn_core::{MONTH_NAMES, Money};
 use yew::prelude::*;
 
-use super::PageProps;
+use super::Ctx;
 use super::input_checked;
 use super::month_picker::MonthPicker;
 use crate::state::details::{DetailsAction, DetailsState, shade_style};
-use crate::state::format::series_color;
+use crate::state::format::slice_color;
 use crate::state::pie;
+
+/// Props of the Details page.
+#[derive(Properties, Clone, PartialEq)]
+pub struct DetailsProps {
+    /// Shared app context.
+    pub ctx: Ctx,
+    /// How many categories or accounts each pie shows (the user's setting).
+    pub pie_slices: u32,
+}
 
 /// The Details page.
 #[component]
-pub fn DetailsPage(props: &PageProps) -> Html {
+pub fn DetailsPage(props: &DetailsProps) -> Html {
+    let limit = usize::try_from(props.pie_slices).unwrap_or(usize::MAX);
     let ctx = &props.ctx;
     let state = use_state(|| DetailsState::new(ctx.today));
     let on_action = {
@@ -57,7 +67,7 @@ pub fn DetailsPage(props: &PageProps) -> Html {
                             <div class="table-scroll"><table class="sheet">
                                 { month_section(&details, section, &rows) }
                             </table></div>
-                            { pie_view(&details, section) }
+                            { pie_view(&details, section, limit) }
                         </div>
                     }
                 }) }
@@ -104,8 +114,8 @@ fn month_section(details: &Details, section: &Section, rows: &[Line]) -> Html {
 }
 
 /// The section's tiered pie with its legend; nothing when no money moved.
-fn pie_view(details: &Details, section: &Section) -> Html {
-    let pie = section.pie();
+fn pie_view(details: &Details, section: &Section, limit: usize) -> Html {
+    let pie = section.pie(limit);
     if pie.is_empty() {
         return html! {};
     }
@@ -173,7 +183,7 @@ fn PieFigure(props: &PieFigureProps) -> Html {
         ring.slices.iter().map(move |slice| {
             html! {
                 <path d={pie::slice_path(slice.start, slice.end, radii)} fill-rule="evenodd"
-                    fill={series_color(slice.slot)} />
+                    fill={slice_color(slice.slot, slice.rest)} />
             }
         })
     });
@@ -195,7 +205,7 @@ fn PieFigure(props: &PieFigureProps) -> Html {
             <ul class="pie-legend">
                 { for props.pie.legend().into_iter().map(|entry| html! {
                     <li>
-                        <span class="swatch" style={format!("background: {}", series_color(entry.slot))}></span>
+                        <span class="swatch" style={format!("background: {}", slice_color(entry.slot, entry.rest))}></span>
                         <span class="pie-name">{ entry.name.clone() }</span>
                         <span class="pie-shares">{ entry.shares_text() }</span>
                     </li>

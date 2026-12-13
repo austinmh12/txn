@@ -67,6 +67,20 @@ mod change_class {
     }
 }
 
+mod slice_color {
+    use super::*;
+
+    #[test]
+    fn a_shown_slice_uses_its_series_colour() {
+        assert_eq!(slice_color(2, false), "var(--series-2)");
+    }
+
+    #[test]
+    fn the_rest_slice_is_neutral_grey() {
+        assert_eq!(slice_color(5, true), "var(--pie-rest)");
+    }
+}
+
 mod series_color {
     use super::*;
 

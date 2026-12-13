@@ -221,9 +221,14 @@ impl TxnApp {
     ) -> Self {
         let start_page = Page::from(settings.start_page);
         let sync = SyncState::new(settings.sync_minutes);
+        let pie_slices = settings.pie_slices;
         let settings = cx.new(|cx| SettingsPage::new(settings, window, cx));
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
-        let details = cx.new(|cx| DetailsPage::new(window, cx));
+        let details = cx.new(|cx| {
+            let mut page = DetailsPage::new(window, cx);
+            page.set_pie_slices(pie_slices, cx);
+            page
+        });
         let entry = cx.new(|cx| EntryPage::new(window, cx));
         let lookahead = cx.new(|cx| LookaheadPage::new(window, cx));
         let bills = cx.new(|cx| BillsPage::new(window, cx));
@@ -257,6 +262,9 @@ impl TxnApp {
                 &settings,
                 window,
                 |this, _, event: &SettingsChanged, window, cx| {
+                    let slices = event.settings.pie_slices;
+                    this.details
+                        .update(cx, |page, cx| page.set_pie_slices(slices, cx));
                     this.save_settings(event.clone(), window, cx);
                 },
             ),

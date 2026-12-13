@@ -26,6 +26,8 @@ pub enum SettingChange {
     StartPage(Page),
     /// Automatic syncs now happen this many minutes apart.
     SyncMinutes(u32),
+    /// Details pies now show this many lines.
+    PieSlices(u32),
 }
 
 /// An action for the event loop.
@@ -253,6 +255,9 @@ impl Outcome {
             Self::SettingsSaved(SettingChange::SyncMinutes(minutes)) => {
                 sync::interval_set(*minutes)
             }
+            Self::SettingsSaved(SettingChange::PieSlices(slices)) => {
+                messages::pie_slices_set(*slices)
+            }
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
         };
         Some(text)
@@ -463,6 +468,14 @@ mod tests {
         assert_eq!(
             Outcome::SettingsSaved(SettingChange::StartPage(Page::Bills)).message(),
             Some("Startup tab set to Bills".into())
+        );
+    }
+
+    #[test]
+    fn pie_change_names_the_count() {
+        assert_eq!(
+            Outcome::SettingsSaved(SettingChange::PieSlices(3)).message(),
+            Some(messages::pie_slices_set(3))
         );
     }
 

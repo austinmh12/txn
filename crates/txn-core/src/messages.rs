@@ -13,6 +13,18 @@ pub fn plural(count: usize, noun: &str) -> String {
     format!("{count} {noun}{suffix}")
 }
 
+/// Status line after the user saves the number of pie slices, e.g.
+/// "Pie charts show the top 5 categories or accounts" (n = 1: "Pie charts show the top
+/// category or account").
+#[must_use]
+pub fn pie_slices_set(n: u32) -> String {
+    if n == 1 {
+        "Pie charts show the top category or account".to_owned()
+    } else {
+        format!("Pie charts show the top {n} categories or accounts")
+    }
+}
+
 /// `text` with its first letter in upper case, for showing an error
 /// message on its own.
 #[must_use]
@@ -277,6 +289,22 @@ pub const fn schema_out_of_date() -> &'static str {
 mod tests {
     use super::*;
     use crate::model::fixtures::{account, category, date, transaction};
+
+    #[test]
+    fn pie_slices_set_names_the_count() {
+        assert_eq!(
+            pie_slices_set(5),
+            "Pie charts show the top 5 categories or accounts"
+        );
+    }
+
+    #[test]
+    fn pie_slices_set_uses_the_singular_for_one() {
+        assert_eq!(
+            pie_slices_set(1),
+            "Pie charts show the top category or account"
+        );
+    }
 
     #[test]
     fn transactions_exported_counts_and_names_the_file() {

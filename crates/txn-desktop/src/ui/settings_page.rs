@@ -7,7 +7,9 @@
 //! settings; the app saves them on the server and reports the result.
 //!
 //! "Sync every" applies like the Lookahead page's Days box: on Enter or when
-//! the box loses focus, checked by [`txn_core::sync::parse_minutes`].
+//! the box loses focus, checked by [`txn_core::sync::parse_minutes`]. The
+//! "Pie charts show the top" box works the same with
+//! [`txn_core::details::parse_pie_slices`].
 
 use std::rc::Rc;
 
@@ -26,7 +28,8 @@ use gpui_kit::{
 };
 use txn_core::api::PasswordChange;
 use txn_core::colors::{ColorRole, Palette, Rgb};
-use txn_core::messages::plural;
+use txn_core::details::parse_pie_slices;
+use txn_core::messages::{pie_slices_set, plural};
 use txn_core::sync::{interval_set, parse_minutes};
 use txn_core::{
     OTHER_CATEGORY, START_CATEGORY, Snapshot, Theme, UserSettings, validate_new_password,
@@ -58,6 +61,10 @@ pub struct SettingsPage {
     /// The "Sync every" text last applied or rejected, so Enter followed by
     /// the box losing focus acts (and reports an error) only once.
     sync_committed: String,
+    /// The "Pie charts show the top … categories or accounts" box.
+    pie_input: Entity<InputState>,
+    /// The pie box text last applied or rejected (like `sync_committed`).
+    pie_committed: String,
     /// Change password: the current password, the new one and its
     /// confirmation (all masked).
     current_password: Entity<InputState>,
@@ -156,16 +163,21 @@ impl SettingsPage {
             pickers.push((role, picker));
         }
         let sync_committed = settings.sync_minutes.to_string();
-        let initial = sync_committed.clone();
-        let sync_input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
-        subscriptions.push(cx.subscribe_in(
-            &sync_input,
+        let sync_input = applying_box(
+            &sync_committed,
+            Self::apply_sync_minutes,
+            &mut subscriptions,
             window,
-            |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::PressEnter { .. } | InputEvent::Blur => this.apply_sync_minutes(cx),
-                InputEvent::Change | InputEvent::Focus => {}
-            },
-        ));
+            cx,
+        );
+        let pie_committed = settings.pie_slices.to_string();
+        let pie_input = applying_box(
+            &pie_committed,
+            Self::apply_pie_slices,
+            &mut subscriptions,
+            window,
+            cx,
+        );
         let masked = |cx: &mut Context<Self>, window: &mut Window| {
             cx.new(|cx| InputState::new(window, cx).masked(true))
         };
@@ -188,6 +200,8 @@ impl SettingsPage {
             settings,
             sync_input,
             sync_committed,
+            pie_input,
+            pie_committed,
             start_page,
             pickers,
             current_password,
@@ -255,6 +269,24 @@ impl SettingsPage {
                 self.settings.sync_minutes = minutes;
                 cx.emit(SyncIntervalChanged(minutes));
                 self.save_and_report(interval_set(minutes), cx);
+            }
+            Err(error) => cx.emit(PageEvent::Error(error.to_string())),
+        }
+    }
+
+    /// Applies the typed number of pie lines: saves it, or keeps the old
+    /// value and reports why the text was refused. Does nothing when the
+    /// text is as last applied or rejected.
+    pub fn apply_pie_slices(&mut self, cx: &mut Context<Self>) {
+        let text = self.pie_input.read(cx).value().to_string();
+        if text == self.pie_committed {
+            return;
+        }
+        self.pie_committed.clone_from(&text);
+        match parse_pie_slices(&text) {
+            Ok(slices) => {
+                self.settings.pie_slices = slices;
+                self.save_and_report(pie_slices_set(slices), cx);
             }
             Err(error) => cx.emit(PageEvent::Error(error.to_string())),
         }
@@ -441,6 +473,31 @@ impl SettingsPage {
         )
     }
 
+    fn render_pies(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        panel("Details pie charts", cx).w(px(PANEL_WIDTH)).child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child("Pie charts show the top"),
+                        )
+                        .child(div().w(px(70.)).child(Input::new(&self.pie_input).small()))
+                        .child(div().text_sm().child("categories or accounts")),
+                )
+                .child(note(
+                    "1 to 8; the rest are combined into \"Everything else\". Applies on Enter or \
+                     when the box loses focus.",
+                    cx,
+                )),
+        )
+    }
+
     fn render_colors(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.pickers.iter().map(|(role, picker)| {
             let role = *role;
@@ -597,6 +654,7 @@ impl Render for SettingsPage {
                     .child(self.render_theme(cx))
                     .child(self.render_startup(cx))
                     .child(self.render_sync(cx))
+                    .child(self.render_pies(cx))
                     .child(self.render_colors(cx))
                     .child(self.render_password(cx))
                     .child(Self::render_account(cx))
@@ -604,6 +662,28 @@ impl Render for SettingsPage {
             )
             .overflow_y_scrollbar()
     }
+}
+
+/// A number box showing `initial` that calls `apply` on Enter and when it
+/// loses focus; its subscription goes into `subscriptions`.
+fn applying_box(
+    initial: &str,
+    apply: fn(&mut SettingsPage, &mut Context<SettingsPage>),
+    subscriptions: &mut Vec<Subscription>,
+    window: &mut Window,
+    cx: &mut Context<SettingsPage>,
+) -> Entity<InputState> {
+    let initial = initial.to_owned();
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+    subscriptions.push(cx.subscribe_in(
+        &input,
+        window,
+        move |this, _, event: &InputEvent, _, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => apply(this, cx),
+            InputEvent::Change | InputEvent::Focus => {}
+        },
+    ));
+    input
 }
 
 /// Small muted explanatory text.
@@ -1136,6 +1216,88 @@ mod tests {
                 page.set_data(Rc::default(), window, cx);
             });
             assert_eq!(input_text(&page, cx), "4");
+        }
+    }
+
+    mod pie_slices {
+        use super::*;
+
+        /// Types `text` into the pie box and applies it (as blur would).
+        fn apply(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, text: &str) {
+            let input = page.read_with(cx, |page, _| page.pie_input.clone());
+            input.update_in(cx, |input, window, cx| input.set_value(text, window, cx));
+            page.update_in(cx, |page, _, cx| page.apply_pie_slices(cx));
+        }
+
+        fn with(n: u32) -> UserSettings {
+            UserSettings {
+                pie_slices: n,
+                ..UserSettings::default()
+            }
+        }
+
+        #[gpui_kit::test]
+        fn shows_the_saved_count(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, with(3));
+            let input = page.read_with(cx, |page, _| page.pie_input.clone());
+            assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "3");
+        }
+
+        #[gpui_kit::test]
+        fn a_valid_count_is_saved(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
+            apply(&page, cx, "7");
+            assert_eq!(
+                last_saved(&seen).map(|settings| settings.pie_slices),
+                Some(7)
+            );
+        }
+
+        #[gpui_kit::test]
+        fn a_valid_count_is_reported(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
+            apply(&page, cx, "7");
+            assert_eq!(notices(&seen), [pie_slices_set(7)]);
+        }
+
+        #[gpui_kit::test]
+        fn an_invalid_count_is_reported_and_not_saved(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, with(4));
+            let seen = changes(&page, cx);
+            apply(&page, cx, "9");
+            let kept = page.read_with(cx, |page, _| page.settings().pie_slices);
+            assert_eq!(
+                (events.borrow().as_slice(), seen.borrow().len(), kept),
+                (
+                    [PageEvent::Error(
+                        parse_pie_slices("9").unwrap_err().to_string()
+                    )]
+                    .as_slice(),
+                    0,
+                    4
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn an_unchanged_count_does_nothing(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, with(4));
+            let seen = changes(&page, cx);
+            page.update_in(cx, |page, _, cx| page.apply_pie_slices(cx));
+            assert_eq!((events.borrow().len(), seen.borrow().len()), (0, 0));
+        }
+
+        #[gpui_kit::test]
+        fn reload_keeps_a_half_typed_count(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let input = page.read_with(cx, |page, _| page.pie_input.clone());
+            input.update_in(cx, |input, window, cx| input.set_value("6", window, cx));
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::default(), window, cx);
+            });
+            assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "6");
         }
     }
 

@@ -10,6 +10,7 @@
 
 use txn_core::api::DataReset;
 use txn_core::colors::{ColorRole, Palette, Rgb};
+use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::settings::UserSettings;
 use txn_core::sync::{MAX_MINUTES, MIN_MINUTES, parse_minutes};
 use wasm_bindgen_futures::spawn_local;
@@ -22,9 +23,11 @@ use crate::state::api::ApiRequest;
 use crate::state::colors::{palette_properties, picker_value};
 use crate::state::pages::Page;
 use crate::state::settings::{
-    LEGACY_STORAGE_KEYS, PasswordEdit, PasswordField, PasswordForm, PasswordOutcome, SettingsEdit,
-    appearance_cache, reset_prompt,
+    LEGACY_STORAGE_KEYS, PasswordEdit, PasswordField, PasswordForm, PasswordOutcome,
+    PieSlicesCommit, PieSlicesSetting, SettingsEdit, appearance_cache, pie_slices_commit,
+    reset_prompt,
 };
+use crate::state::status::Status;
 use crate::state::sync::SyncSetting;
 use crate::state::theme::Theme;
 
@@ -170,6 +173,28 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
         })
     };
     let sync_error = props.sync.error_text();
+    let pie_setting = use_state(|| PieSlicesSetting::new(props.settings.pie_slices));
+    let on_pie_slices = {
+        let pie_setting = pie_setting.clone();
+        Callback::from(move |event: InputEvent| {
+            let mut next = (*pie_setting).clone();
+            next.set_text(input_value(&event));
+            pie_setting.set(next);
+        })
+    };
+    // Like the sync input: committed on Enter, leaving it or the arrows.
+    let on_pie_commit = {
+        let (on_edit, notify) = (props.on_edit.clone(), props.ctx.notify.clone());
+        let current = props.settings.pie_slices;
+        Callback::from(
+            move |event: Event| match pie_slices_commit(&input_value(&event), current) {
+                PieSlicesCommit::Save(n) => on_edit.emit(SettingsEdit::PieSlices(n)),
+                PieSlicesCommit::Unchanged => {}
+                PieSlicesCommit::Invalid(error) => notify.emit(Status::error(&error)),
+            },
+        )
+    };
+    let pie_error = pie_setting.error_text();
     let colors = ColorRole::ALL.iter().map(|&role| color_row(props, role));
     let delete_all = {
         let ctx = props.ctx.clone();
@@ -218,6 +243,21 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                     { " minutes" }
                 </label>
                 if let Some(error) = sync_error {
+                    <p class="note error">{ error }</p>
+                }
+            </section>
+            <section class="panel">
+                <h2>{ "Details pie charts" }</h2>
+                <label class="sync-minutes">
+                    { "Pie charts show the top " }
+                    <input type="number" min={MIN_PIE_SLICES.to_string()} max={MAX_PIE_SLICES.to_string()}
+                        step="1" class={classes!(pie_error.is_some().then_some("invalid"))}
+                        aria-invalid={pie_error.is_some().to_string()}
+                        value={pie_setting.text.clone()} oninput={on_pie_slices}
+                        onchange={on_pie_commit} />
+                    { " categories or accounts" }
+                </label>
+                if let Some(error) = pie_error {
                     <p class="note error">{ error }</p>
                 }
             </section>

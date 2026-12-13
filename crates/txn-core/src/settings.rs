@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::colors::Palette;
+use crate::details;
 use crate::sync;
 
 /// Everything a user can choose on the Settings page.
@@ -23,6 +24,10 @@ pub struct UserSettings {
     /// [`sync::MIN_MINUTES`] to [`sync::MAX_MINUTES`].
     #[serde(deserialize_with = "minutes")]
     pub sync_minutes: u32,
+    /// How many categories or accounts each Details pie shows before combining
+    /// the rest, kept from [`details::MIN_PIE_SLICES`] to [`details::MAX_PIE_SLICES`].
+    #[serde(deserialize_with = "pie_slices")]
+    pub pie_slices: u32,
     /// Light, dark or follow the system.
     #[serde(deserialize_with = "or_default")]
     pub theme: Theme,
@@ -36,6 +41,7 @@ impl Default for UserSettings {
         Self {
             start_page: StartPage::default(),
             sync_minutes: sync::DEFAULT_MINUTES,
+            pie_slices: details::DEFAULT_PIE_SLICES,
             theme: Theme::default(),
             colors: Palette::default(),
         }
@@ -43,12 +49,14 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
-    /// These settings with `sync_minutes` brought into the allowed range
-    /// ([`sync::clamp_minutes`]). The store saves this form.
+    /// These settings with `sync_minutes` and `pie_slices` brought into their allowed
+    /// ranges ([`sync::clamp_minutes`], [`details::clamp_pie_slices`]). The store saves
+    /// this form.
     #[must_use]
     pub fn clamped(self) -> Self {
         Self {
             sync_minutes: sync::clamp_minutes(self.sync_minutes),
+            pie_slices: details::clamp_pie_slices(self.pie_slices),
             ..self
         }
     }
@@ -183,6 +191,15 @@ fn minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> 
     })
 }
 
+/// Reads `pie_slices`: clamped into range, or the default when unreadable.
+fn pie_slices<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value.as_u64() {
+        Some(n) => details::clamp_pie_slices(u32::try_from(n).unwrap_or(u32::MAX)),
+        None => details::DEFAULT_PIE_SLICES,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -204,6 +221,7 @@ mod tests {
                 UserSettings {
                     start_page: StartPage::Summary,
                     sync_minutes: 60,
+                    pie_slices: 5,
                     theme: Theme::System,
                     colors: Palette::default(),
                 }
@@ -250,6 +268,44 @@ mod tests {
         }
     }
 
+    mod pie_slices {
+        use super::*;
+
+        #[test]
+        fn missing_field_reads_as_five() {
+            assert_eq!(read(json!({ "sync_minutes": 10 })).pie_slices, 5);
+        }
+
+        #[test]
+        fn large_values_are_clamped_to_eight() {
+            assert_eq!(read(json!({ "pie_slices": 99 })).pie_slices, 8);
+        }
+
+        #[test]
+        fn zero_reads_as_one() {
+            assert_eq!(read(json!({ "pie_slices": 0 })).pie_slices, 1);
+        }
+
+        #[test]
+        fn unreadable_reads_as_five() {
+            assert_eq!(read(json!({ "pie_slices": "x" })).pie_slices, 5);
+        }
+
+        #[test]
+        fn a_valid_value_is_kept() {
+            assert_eq!(read(json!({ "pie_slices": 3 })).pie_slices, 3);
+        }
+
+        #[test]
+        fn clamped_brings_them_into_range() {
+            let settings = UserSettings {
+                pie_slices: 99,
+                ..UserSettings::default()
+            };
+            assert_eq!(settings.clamped().pie_slices, 8);
+        }
+    }
+
     mod sync_minutes {
         use super::*;
 
@@ -278,6 +334,7 @@ mod tests {
         let settings = UserSettings {
             start_page: StartPage::Lookahead,
             sync_minutes: 15,
+            pie_slices: 3,
             theme: Theme::Light,
             colors: Palette {
                 accent: Some(Rgb::from_u32(0x00b7_e1cd)),

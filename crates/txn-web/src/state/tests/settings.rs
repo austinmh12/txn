@@ -15,6 +15,77 @@ fn prompt_says_built_in_categories_are_kept() {
     assert!(reset_prompt().contains("\"Other\" and \"Start\" categories are kept"));
 }
 
+mod pie_slices {
+    use txn_core::details::DEFAULT_PIE_SLICES;
+    use txn_core::messages::SETTINGS_SAVED;
+
+    use super::*;
+
+    fn typed(text: &str) -> PieSlicesSetting {
+        let mut setting = PieSlicesSetting::new(DEFAULT_PIE_SLICES);
+        setting.set_text(text.to_owned());
+        setting
+    }
+
+    #[test]
+    fn starts_with_the_users_count() {
+        assert_eq!(PieSlicesSetting::new(3).text, "3");
+    }
+
+    #[test]
+    fn starts_without_an_error() {
+        assert_eq!(PieSlicesSetting::new(3).error_text(), None);
+    }
+
+    #[test]
+    fn invalid_text_shows_the_core_message() {
+        assert_eq!(typed("9").error_text(), Some(PieSlicesError.to_string()));
+    }
+
+    #[test]
+    fn invalid_text_is_kept_as_typed() {
+        assert_eq!(typed("abc").text, "abc");
+    }
+
+    #[test]
+    fn valid_text_clears_the_error() {
+        let mut setting = typed("0");
+        setting.set_text("4".into());
+        assert_eq!(setting.error_text(), None);
+    }
+
+    #[test]
+    fn a_new_valid_count_is_saved() {
+        assert_eq!(pie_slices_commit("3", 5), PieSlicesCommit::Save(3));
+    }
+
+    #[test]
+    fn the_same_count_is_not_saved_again() {
+        assert_eq!(pie_slices_commit(" 5 ", 5), PieSlicesCommit::Unchanged);
+    }
+
+    #[test]
+    fn a_refused_count_is_an_error() {
+        assert_eq!(
+            pie_slices_commit("0", 5),
+            PieSlicesCommit::Invalid(PieSlicesError)
+        );
+    }
+
+    #[test]
+    fn saving_pie_slices_reports_the_count() {
+        assert_eq!(
+            save_message(SettingsEdit::PieSlices(3)),
+            "Pie charts show the top 3 categories or accounts"
+        );
+    }
+
+    #[test]
+    fn saving_anything_else_reports_saved() {
+        assert_eq!(save_message(SettingsEdit::SyncMinutes(5)), SETTINGS_SAVED);
+    }
+}
+
 mod edited {
     use txn_core::colors::{ColorRole, Rgb};
     use txn_core::settings::{StartPage, Theme as Setting, UserSettings};
@@ -42,6 +113,19 @@ mod edited {
     fn sets_the_sync_minutes() {
         let next = edited(UserSettings::default(), SettingsEdit::SyncMinutes(5));
         assert_eq!(next.sync_minutes, 5);
+    }
+
+    #[test]
+    fn sets_the_pie_slices() {
+        let next = edited(UserSettings::default(), SettingsEdit::PieSlices(3));
+        assert_eq!(next.pie_slices, 3);
+    }
+
+    #[test]
+    fn a_pie_slices_edit_leaves_the_sync_minutes() {
+        let before = UserSettings::default();
+        let next = edited(before, SettingsEdit::PieSlices(3));
+        assert_eq!(next.sync_minutes, before.sync_minutes);
     }
 
     #[test]

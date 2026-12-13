@@ -1,11 +1,12 @@
-//! Settings page: the startup tab, how often to sync with the server
-//! (both saved on the server as the user's [`UserSettings`]), changing the
+//! Settings page: the startup tab, how often to sync with the server, how
+//! many lines the Details pies show (all saved on the server as the user's [`UserSettings`]), changing the
 //! password, deleting all data behind a typed confirmation and signing out.
 
 use std::fmt;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::api::PasswordChange;
+use txn_core::details::{self, parse_pie_slices};
 use txn_core::signin::{PasswordError, validate_new_password};
 use txn_core::{UserSettings, sync};
 
@@ -33,6 +34,8 @@ pub enum SettingsItem {
     StartPage,
     /// Minutes between automatic syncs with the server.
     SyncMinutes,
+    /// How many categories or accounts the Details pies show.
+    PieSlices,
     /// Changing the password.
     ChangePassword,
     /// Deleting all data.
@@ -43,9 +46,10 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::StartPage,
         Self::SyncMinutes,
+        Self::PieSlices,
         Self::ChangePassword,
         Self::DeleteAll,
         Self::SignOut,
@@ -182,6 +186,8 @@ pub struct SettingsPage {
     pub password: Option<PasswordDialog>,
     /// Text of the "Sync every … minutes" input as typed.
     pub sync_input: String,
+    /// Text of the "Pie charts show the top … " input as typed.
+    pub pie_input: String,
 }
 
 impl Default for SettingsPage {
@@ -191,6 +197,7 @@ impl Default for SettingsPage {
             confirm: None,
             password: None,
             sync_input: sync::DEFAULT_MINUTES.to_string(),
+            pie_input: details::DEFAULT_PIE_SLICES.to_string(),
         }
     }
 }
@@ -227,6 +234,11 @@ impl SettingsPage {
         }
         if self.selected == SettingsItem::SyncMinutes
             && let Some(reaction) = self.handle_sync_key(key, preferences.sync_minutes)
+        {
+            return reaction;
+        }
+        if self.selected == SettingsItem::PieSlices
+            && let Some(reaction) = self.handle_pie_key(key, preferences.pie_slices)
         {
             return reaction;
         }
@@ -284,6 +296,40 @@ impl SettingsPage {
             KeyCode::Char(c) if is_plain(key) && !c.is_ascii_digit() => None,
             _ => edit_text(&mut self.sync_input, key).then_some(Reaction::Handled),
         }
+    }
+
+    /// The pie item's keys, like [`Self::handle_sync_key`]; Enter on the
+    /// saved value changes nothing.
+    fn handle_pie_key(&mut self, key: &KeyEvent, saved: u32) -> Option<Reaction> {
+        match key.code {
+            KeyCode::Enter => Some(match parse_pie_slices(&self.pie_input) {
+                Ok(slices) => {
+                    self.show_pie_slices(slices);
+                    if slices == saved {
+                        Reaction::Handled
+                    } else {
+                        Reaction::SetPieSlices(slices)
+                    }
+                }
+                Err(error) => Reaction::Error(error.to_string()),
+            }),
+            KeyCode::Esc => {
+                self.show_pie_slices(saved);
+                Some(Reaction::Handled)
+            }
+            KeyCode::Char(c) if is_plain(key) && !c.is_ascii_digit() => None,
+            _ => edit_text(&mut self.pie_input, key).then_some(Reaction::Handled),
+        }
+    }
+
+    /// Shows the saved pie size `slices` in the pie input.
+    pub fn show_pie_slices(&mut self, slices: u32) {
+        self.pie_input = slices.to_string();
+    }
+
+    /// Whether the pie input differs from the saved `slices`.
+    pub fn is_pie_pending(&self, slices: u32) -> bool {
+        parse_pie_slices(&self.pie_input) != Ok(slices)
     }
 
     /// Shows the saved interval `minutes` in the sync input.
@@ -348,9 +394,26 @@ mod tests {
         page
     }
 
+    /// Page with "Pie charts show the top …" selected.
+    fn on_pie() -> SettingsPage {
+        let mut page = on_sync();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
+    /// Page with the pie item selected, its input cleared and `text` typed.
+    fn pie_typed(text: &str) -> SettingsPage {
+        let mut page = on_pie();
+        press(&mut page, &ctrl('u'));
+        for c in text.chars() {
+            press(&mut page, &ch(c));
+        }
+        page
+    }
+
     /// Page with "Change password" selected.
     fn on_change_password() -> SettingsPage {
-        let mut page = on_sync();
+        let mut page = on_pie();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -643,6 +706,132 @@ mod tests {
         #[test]
         fn saved_value_is_not_pending() {
             assert!(!sync_typed("60").is_sync_pending(60));
+        }
+    }
+
+    mod pie_slices {
+        use txn_core::details::PieSlicesError;
+
+        use super::*;
+
+        fn enter(page: &mut SettingsPage) -> Reaction {
+            press(page, &key(KeyCode::Enter))
+        }
+
+        #[test]
+        fn input_starts_at_the_default() {
+            assert_eq!(SettingsPage::default().pie_input, "5");
+        }
+
+        #[test]
+        fn down_from_sync_selects_the_pie_item() {
+            assert_eq!(on_pie().selected, SettingsItem::PieSlices);
+        }
+
+        #[test]
+        fn down_from_the_pie_item_selects_change_password() {
+            assert_eq!(on_change_password().selected, SettingsItem::ChangePassword);
+        }
+
+        #[test]
+        fn digits_are_typed() {
+            assert_eq!(pie_typed("7").pie_input, "7");
+        }
+
+        #[test]
+        fn digits_do_not_reach_the_sync_input() {
+            assert_eq!(pie_typed("7").sync_input, "60");
+        }
+
+        #[test]
+        fn backspace_deletes() {
+            let mut page = pie_typed("12");
+            press(&mut page, &key(KeyCode::Backspace));
+            assert_eq!(page.pie_input, "1");
+        }
+
+        #[test]
+        fn letters_are_left_for_shortcuts() {
+            assert_eq!(press(&mut on_pie(), &ch('q')), Reaction::Ignored);
+        }
+
+        #[test]
+        fn s_still_signs_out() {
+            assert_eq!(
+                press(&mut on_pie(), &ch('s')),
+                Reaction::Run(Command::SignOut)
+            );
+        }
+
+        #[test]
+        fn enter_applies_a_changed_value() {
+            assert_eq!(enter(&mut pie_typed("3")), Reaction::SetPieSlices(3));
+        }
+
+        #[test]
+        fn applied_value_is_tidied() {
+            let mut page = pie_typed("03");
+            enter(&mut page);
+            assert_eq!(page.pie_input, "3");
+        }
+
+        #[test]
+        fn enter_on_the_saved_value_changes_nothing() {
+            assert_eq!(enter(&mut pie_typed("5")), Reaction::Handled);
+        }
+
+        #[test]
+        fn zero_is_refused() {
+            assert_eq!(
+                enter(&mut pie_typed("0")),
+                Reaction::Error(PieSlicesError.to_string())
+            );
+        }
+
+        #[test]
+        fn nine_is_refused() {
+            assert_eq!(
+                enter(&mut pie_typed("9")),
+                Reaction::Error(PieSlicesError.to_string())
+            );
+        }
+
+        #[test]
+        fn blank_is_refused() {
+            assert_eq!(
+                enter(&mut pie_typed("")),
+                Reaction::Error(PieSlicesError.to_string())
+            );
+        }
+
+        #[test]
+        fn refused_value_stays_in_the_input() {
+            let mut page = pie_typed("99");
+            enter(&mut page);
+            assert_eq!(page.pie_input, "99");
+        }
+
+        #[test]
+        fn esc_puts_back_the_saved_value() {
+            let mut page = pie_typed("99");
+            page.handle_key(
+                &key(KeyCode::Esc),
+                &UserSettings {
+                    pie_slices: 4,
+                    ..UserSettings::default()
+                },
+            );
+            assert_eq!(page.pie_input, "4");
+        }
+
+        #[test]
+        fn typed_value_is_pending() {
+            assert!(pie_typed("3").is_pie_pending(5));
+        }
+
+        #[test]
+        fn saved_value_is_not_pending() {
+            assert!(!pie_typed("5").is_pie_pending(5));
         }
     }
 

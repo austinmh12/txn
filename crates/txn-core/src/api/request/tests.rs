@@ -394,6 +394,7 @@ mod settings {
                 json!({
                     "start_page": "bills",
                     "sync_minutes": 5,
+                    "pie_slices": 5,
                     "theme": "dark",
                     "colors": {},
                 })

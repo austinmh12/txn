@@ -9,7 +9,9 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Points};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
-use txn_core::details::{Details, DetailsView, Pie, RING_KEY, RowScope, Section, Totals};
+use txn_core::details::{
+    Details, DetailsView, Pie, REST_COLOR_DARK, RING_KEY, RowScope, Section, Totals,
+};
 use txn_core::{MONTH_NAMES, Money, Snapshot};
 
 use crate::app::App;
@@ -71,8 +73,9 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         DetailsTable::Month => month_table(&details, page.scope, &app.data, active),
         DetailsTable::Year => year_table(&details, page.scope, &app.data, active),
     };
-    let pies =
-        page.table == DetailsTable::Month && details.sections().iter().any(|s| !s.pie().is_empty());
+    let limit = pie_limit(app);
+    let pies = page.table == DetailsTable::Month
+        && details.sections().iter().any(|s| !s.pie(limit).is_empty());
     let (table_area, pie_area) = if pies {
         split_for_pies(table_area)
     } else {
@@ -81,11 +84,27 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let mut state = TableState::default().with_offset(page.scroll);
     frame.render_stateful_widget(table, table_area, &mut state);
     if let Some(pie_area) = pie_area {
-        render_pies(frame, pie_area, &details);
+        render_pies(frame, pie_area, &details, limit);
     }
 
     if let Some(prompt) = &page.picker.prompt {
         render_prompt(frame, area, month_picker::PROMPT_TITLE, &prompt.text);
+    }
+}
+
+/// How many lines each pie shows: the user's `pie_slices` setting.
+fn pie_limit(app: &App) -> usize {
+    usize::try_from(app.preferences.pie_slices).unwrap_or(usize::MAX)
+}
+
+/// Colour of a pie slice or legend swatch: the shared grey for the combined
+/// "Everything else" slice, otherwise the series colour of its `slot`.
+fn slice_color(slot: usize, rest: bool) -> Color {
+    if rest {
+        let [r, g, b] = rgb_bytes(REST_COLOR_DARK);
+        Color::Rgb(r, g, b)
+    } else {
+        series_color(slot)
     }
 }
 
@@ -172,11 +191,11 @@ fn split_for_pies(area: Rect) -> (Rect, Option<Rect>) {
 }
 
 /// One bordered pie and legend per non-empty section, then the ring key.
-fn render_pies(frame: &mut Frame, area: Rect, details: &Details) {
+fn render_pies(frame: &mut Frame, area: Rect, details: &Details, limit: usize) {
     let sections: Vec<&Section> = details
         .sections()
         .into_iter()
-        .filter(|s| !s.pie().is_empty())
+        .filter(|s| !s.pie(limit).is_empty())
         .collect();
     let mut constraints = vec![Constraint::Fill(1); sections.len()];
     constraints.push(Constraint::Length(2));
@@ -185,7 +204,7 @@ fn render_pies(frame: &mut Frame, area: Rect, details: &Details) {
         let block = Block::bordered().title(details.heading(section));
         let inner = block.inner(*area);
         frame.render_widget(block, *area);
-        render_pie(frame, inner, &section.pie());
+        render_pie(frame, inner, &section.pie(limit));
     }
     if let Some(key_area) = areas.last() {
         let key = RING_KEY;
@@ -219,10 +238,10 @@ fn render_pie(frame: &mut Frame, area: Rect, pie: &Pie) {
             .x_bounds([-1.0, 1.0])
             .y_bounds([-1.0, 1.0])
             .paint(|ctx| {
-                for (slot, coords) in &groups {
+                for ((slot, rest), coords) in &groups {
                     ctx.draw(&Points {
                         coords,
-                        color: series_color(*slot),
+                        color: slice_color(*slot, *rest),
                     });
                 }
             });
@@ -239,12 +258,15 @@ fn render_pie(frame: &mut Frame, area: Rect, pie: &Pie) {
     }
 }
 
+/// A slice's colour: its slot and whether it is the "Everything else" slice.
+type PieKey = (usize, bool);
+
 /// Every Braille dot of a `dots_w` x `dots_h` canvas covering the pie's
-/// square, grouped by the colour slot of the slice it falls in, as canvas
+/// square, grouped by the colour (see [`PieKey`]) of the slice it falls in, as canvas
 /// coordinates (x right, y up, both -1..=1). The dots are square, so a canvas
 /// twice as many cells wide as tall draws a circle.
-fn pie_dots(pie: &Pie, dots_w: usize, dots_h: usize) -> Vec<(usize, Vec<(f64, f64)>)> {
-    let mut groups: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
+fn pie_dots(pie: &Pie, dots_w: usize, dots_h: usize) -> Vec<(PieKey, Vec<(f64, f64)>)> {
+    let mut groups: Vec<(PieKey, Vec<(f64, f64)>)> = Vec::new();
     if dots_w < 2 || dots_h < 2 {
         return groups;
     }
@@ -267,9 +289,10 @@ fn pie_dots(pie: &Pie, dots_w: usize, dots_h: usize) -> Vec<(usize, Vec<(f64, f6
             let Some((_, slice)) = pie.slice_at(x, y_down) else {
                 continue;
             };
-            match groups.iter_mut().find(|(slot, _)| *slot == slice.slot) {
+            let key = (slice.slot, slice.rest);
+            match groups.iter_mut().find(|(group, _)| *group == key) {
                 Some((_, coords)) => coords.push((x, -y_down)),
-                None => groups.push((slice.slot, vec![(x, -y_down)])),
+                None => groups.push((key, vec![(x, -y_down)])),
             }
         }
     }
@@ -290,7 +313,7 @@ fn legend_lines(pie: &Pie) -> Vec<Line<'static>> {
         .map(|entry| {
             let shares = entry.shares_text();
             Line::from(vec![
-                Span::styled("● ", Style::new().fg(series_color(entry.slot))),
+                Span::styled("● ", Style::new().fg(slice_color(entry.slot, entry.rest))),
                 Span::raw(format!("{:<width$}  {shares}", entry.name)),
             ])
         })
@@ -408,7 +431,36 @@ mod tests {
             today(),
             DetailsView::Category,
         );
-        details.debit.pie()
+        details.debit.pie(usize::MAX)
+    }
+
+    /// The November debit pie with three spending categories, showing
+    /// only the top `limit` lines.
+    fn three_category_pie(limit: usize) -> Pie {
+        use crate::test_support::{account, category, date, transaction};
+        let (bank, shop) = (account(1, "Bank", true), account(2, "Shop", false));
+        let mut data = crate::test_support::data();
+        data.transactions = [("Food", 30_000), ("Fuel", 20_000), ("Fun", 10_000)]
+            .into_iter()
+            .zip(1..)
+            .map(|((name, cents), id)| {
+                let mut t = transaction(id, date(2026, 11, 3), name, cents, &bank, &shop);
+                t.category = category(10 + id, name);
+                t
+            })
+            .collect();
+        data.categories = vec![
+            category(11, "Food"),
+            category(12, "Fuel"),
+            category(13, "Fun"),
+        ];
+        data.details(
+            Month::new(2026, 11).unwrap(),
+            today(),
+            DetailsView::Category,
+        )
+        .debit
+        .pie(limit)
     }
 
     #[test]
@@ -439,5 +491,61 @@ mod tests {
             plain(Money::from_cents(122_925)),
             Cell::from(Line::from("1,229.25").right_aligned())
         );
+    }
+
+    fn legend_text(pie: &Pie) -> Vec<String> {
+        legend_lines(pie)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn limit_combines_the_rest_in_the_legend() {
+        let text = legend_text(&three_category_pie(2));
+        assert!(
+            text.last().unwrap().contains(txn_core::details::REST_NAME),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn rest_swatch_uses_the_rest_colour() {
+        let line = &legend_lines(&three_category_pie(2)).pop().unwrap();
+        assert_eq!(line.spans[0].style.fg, Some(slice_color(0, true)));
+    }
+
+    #[test]
+    fn limit_keeps_the_top_lines_in_the_legend() {
+        assert_eq!(legend_text(&three_category_pie(2)).len(), 3);
+    }
+
+    #[test]
+    fn no_rest_entry_when_all_lines_fit() {
+        assert!(
+            !legend_text(&three_category_pie(3))
+                .iter()
+                .any(|l| l.contains(txn_core::details::REST_NAME))
+        );
+    }
+
+    #[test]
+    fn rest_colour_differs_from_the_first_series() {
+        assert_ne!(slice_color(0, true), slice_color(0, false));
+    }
+
+    #[test]
+    fn rest_dots_are_grouped_apart_from_slot_zero() {
+        let groups = pie_dots(&three_category_pie(2), 32, 32);
+        assert!(groups.iter().any(|((_, rest), _)| *rest));
+    }
+
+    #[test]
+    fn page_limit_comes_from_the_user_setting() {
+        let app = crate::app::App::new(today()).with_settings(txn_core::UserSettings {
+            pie_slices: 3,
+            ..txn_core::UserSettings::default()
+        });
+        assert_eq!(pie_limit(&app), 3);
     }
 }

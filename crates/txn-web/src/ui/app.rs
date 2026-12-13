@@ -21,7 +21,6 @@ use std::rc::Rc;
 use chrono::Local;
 use gloo_timers::callback::Timeout;
 use txn_core::Snapshot;
-use txn_core::messages::SETTINGS_SAVED;
 use txn_core::settings::UserSettings;
 use txn_core::sync::interval;
 use wasm_bindgen_futures::spawn_local;
@@ -46,7 +45,7 @@ use crate::state::api::{ApiError, ApiRequest};
 use crate::state::export::ExportState;
 use crate::state::import::{ImportState, draft_storage_key};
 use crate::state::pages::Page;
-use crate::state::settings::{SettingsEdit, edited};
+use crate::state::settings::{SettingsEdit, edited, save_message};
 use crate::state::signin::Screen;
 use crate::state::status::Status;
 use crate::state::sync::{SyncKind, SyncSetting, SyncTracker, sync_status};
@@ -54,14 +53,19 @@ use crate::state::theme::{Theme, series_palette_css};
 
 /// Sends the whole `settings` to the server, reporting the outcome in the
 /// status line (or returning to sign-in if the session ended).
-fn save_settings(settings: &UserSettings, notify: Callback<Status>, session_lost: Callback<()>) {
+fn save_settings(
+    settings: &UserSettings,
+    saved: String,
+    notify: Callback<Status>,
+    session_lost: Callback<()>,
+) {
     let request = match ApiRequest::save_settings(settings) {
         Ok(request) => request,
         Err(error) => return notify.emit(Status::error(&error)),
     };
     spawn_local(async move {
         match http::execute(&request).await {
-            Ok(()) => notify.emit(Status::success(SETTINGS_SAVED)),
+            Ok(()) => notify.emit(Status::success(saved)),
             Err(error) if error.is_unauthorized() => session_lost.emit(()),
             Err(error) => notify.emit(Status::error(&error)),
         }
@@ -256,7 +260,12 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                 *current.borrow_mut() = next;
                 settings.set(next);
                 if save {
-                    save_settings(&next, notify.clone(), session_lost.clone());
+                    save_settings(
+                        &next,
+                        save_message(edit),
+                        notify.clone(),
+                        session_lost.clone(),
+                    );
                 }
             })
         }
@@ -302,7 +311,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     };
     let body = match *page {
         Page::Summary => html! { <SummaryPage ctx={ctx} /> },
-        Page::Details => html! { <DetailsPage ctx={ctx} /> },
+        Page::Details => html! { <DetailsPage ctx={ctx} pie_slices={settings.pie_slices} /> },
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
         Page::Lookahead => html! { <LookaheadPage ctx={ctx} /> },
         Page::Bills => html! { <BillsPage ctx={ctx} /> },

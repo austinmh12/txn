@@ -30,6 +30,16 @@ pub fn series_color(slot: usize) -> String {
     format!("var(--series-{})", slot % MAX_SERIES)
 }
 
+/// CSS colour of a pie slice or legend swatch: the neutral `--pie-rest`
+/// for the combined "Everything else" slice, otherwise [`series_color`].
+pub fn slice_color(slot: usize, rest: bool) -> String {
+    if rest {
+        "var(--pie-rest)".to_owned()
+    } else {
+        series_color(slot)
+    }
+}
+
 /// A `0xRRGGBB` colour as CSS, e.g. `#57bb8a`.
 pub fn rgb_hex(color: u32) -> String {
     format!("#{color:06x}")

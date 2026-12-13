@@ -25,7 +25,10 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   checkbox (`RowScope`; both tables list `DetailsState::rows`); held in the page's `use_state`, so it
   survives syncs but resets on leaving the page, like the month; section header cells use core's
   `Details::first_column_heading`, e.g. "Debit · Category"), `lookahead`,
-  `settings` (`SettingsEdit` + `edited` on the user's `UserSettings`, `appearance_cache`,
+  `settings` (`SettingsEdit` (incl. `PieSlices`) + `edited` on the user's `UserSettings`,
+  `save_message` (status after saving an edit: `pie_slices_set(n)` or `SETTINGS_SAVED`),
+  `PieSlicesSetting` (typed text + error of the "Pie charts show the top [N]" input) and
+  `pie_slices_commit` (`Save`/`Unchanged`/`Invalid`), `appearance_cache`,
   `PasswordForm` for Change password with `PasswordOutcome`, `LEGACY_STORAGE_KEYS`),
   `signin` (`SignInState` over core's `SignInForm` with no Server field: `server` stays
   empty and `first_focus` replaces `first_empty_field`; `Screen` = sign-in page or app
@@ -37,7 +40,10 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   suggestion list), `pie` (SVG geometry of the Details pies: `slice_path` annular sectors in a
   200x200 viewBox, clockwise from 12 o'clock, full ring = two circles with `evenodd`;
   `pie_point` maps a pointer in the drawn svg to `Pie::slice_at` coordinates; the hover tooltip
-  is core's `Slice::tooltip`, shown by `ui/details.rs` `PieFigure` on pointer move or tap.
+  is core's `Slice::tooltip`; `DetailsPage` gets the user's `pie_slices` as a prop (not in
+  `Ctx`) and calls `Section::pie(limit)`; the combined "Everything else" slice/legend swatch
+  (`rest`) is coloured `format::slice_color` = `var(--pie-rest)` (grey, set in both dark
+  blocks of `style.css`), shown by `ui/details.rs` `PieFigure` on pointer move or tap.
   It measures the svg through a `NodeRef`: yew delegates events to the app root, so
   `event.current_target()` is not the svg. A touch `pointerleave` doesn't hide it), plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`,
   `format`, `error`).

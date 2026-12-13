@@ -34,6 +34,8 @@ pub enum Reaction {
     /// Sync with the database every this many minutes and save the
     /// settings file.
     SetSyncMinutes(u32),
+    /// Show this many lines in each Details pie and save the settings.
+    SetPieSlices(u32),
 }
 
 impl Reaction {
