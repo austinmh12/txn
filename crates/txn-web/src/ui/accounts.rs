@@ -5,7 +5,7 @@ use txn_core::api::TrackedResponse;
 use txn_core::{Account, BalanceSheet, format_date, messages};
 use yew::prelude::*;
 
-use super::widgets::money_cell;
+use super::widgets::{Modal, money_cell, rename_modal};
 use super::{PageProps, confirm, input_checked, input_value, on_input};
 use crate::state::accounts::{AccountsState, PatternAction, RenamePlan, toggle_tracked_request};
 use crate::state::api::ApiRequest;
@@ -87,8 +87,11 @@ pub fn AccountsPage(props: &PageProps) -> Html {
             Some(Ok(text)) => html! { <p class="note">{ text }</p> },
             Some(Err(text)) => html! { <p class="note error">{ text }</p> },
         };
+        let close = on_pattern.reform(|()| PatternAction::Toggle);
         html! {
-            <form class="rename-panel" onsubmit={on_pattern_submit.clone()}>
+            <Modal label="Rename Accounts" on_close={close.clone()}>
+            <form class="panel rename-panel" onsubmit={on_pattern_submit.clone()}>
+                <h2>{ "Rename Accounts" }</h2>
                 <div class="rename-row">
                     <label>
                         <span>{ "Pattern (regular expression)" }</span>
@@ -100,10 +103,14 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                         <input type="text" placeholder="e.g. Amazon" value={rename.name.clone()}
                             oninput={on_input(&on_pattern, PatternAction::Name)} />
                     </label>
-                    <button type="submit" class="primary">{ "Rename" }</button>
                 </div>
                 { note }
+                <div class="buttons">
+                    <button type="submit" class="primary">{ "Rename" }</button>
+                    <button type="button" onclick={close.reform(|_: MouseEvent| ())}>{ "Cancel" }</button>
+                </div>
             </form>
+            </Modal>
         }
     });
     let on_track_all = {
@@ -162,7 +169,7 @@ pub fn AccountsPage(props: &PageProps) -> Html {
     };
     let cancel_rename = {
         let cancel = change(AccountsState::cancel_rename);
-        Callback::from(move |_: MouseEvent| cancel())
+        Callback::from(move |()| cancel())
     };
     let start_rename = |account: &Account| {
         let state = state.clone();
@@ -183,41 +190,31 @@ pub fn AccountsPage(props: &PageProps) -> Html {
         })
     };
 
+    let renaming_id = state.renaming.as_ref().map(|rename| rename.id);
     let account_row = |account: &Account| {
-        let renaming = state
-            .renaming
-            .as_ref()
-            .filter(|rename| rename.id == account.id)
-            .map(|rename| rename.text.clone());
-        let name_cell = match renaming {
-            Some(name) => html! {
-                <td colspan="2">
-                    <form class="inline" onsubmit={on_rename.clone()}>
-                        <input type="text" value={name} oninput={on_rename_text.clone()} />
-                        <button type="submit" class="primary">{ "Save" }</button>
-                        <button type="button" onclick={cancel_rename.clone()}>{ "Cancel" }</button>
-                    </form>
-                </td>
-            },
-            None => html! {
-                <>
-                    <td>{ account.name.clone() }</td>
-                    <td class="actions">
-                        <button onclick={start_rename(account)}>{ "Rename" }</button>
-                    </td>
-                </>
-            },
-        };
         html! {
-            <tr>
+            <tr class={classes!((renaming_id == Some(account.id)).then_some("selected"))}>
                 <td class="center">
                     <input type="checkbox" checked={account.tracked}
                         onchange={toggle_tracked(account)} />
                 </td>
-                { name_cell }
+                <td>{ account.name.clone() }</td>
+                <td class="actions">
+                    <button onclick={start_rename(account)}>{ "Rename" }</button>
+                </td>
             </tr>
         }
     };
+    let rename_dialog = state.renaming.as_ref().map(|rename| {
+        rename_modal(
+            "Rename Account",
+            rename,
+            on_rename_text.clone(),
+            on_rename.clone(),
+            &cancel_rename,
+            Some("Renaming an account to another account's name merges them."),
+        )
+    });
 
     let shown = state.filtered(&ctx.data.accounts);
     let shown_accounts: Vec<Account> = shown.iter().map(|a| (*a).clone()).collect();
@@ -245,7 +242,7 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                     }
                 </div>
                 { for pattern_panel }
-                <table class="sheet">
+                <div class="table-scroll"><table class="sheet">
                     <tr><th>{ "Tracked" }</th><th>{ "Name" }</th><th></th></tr>
                     { for shown.iter().copied().map(account_row) }
                     if ctx.data.accounts.is_empty() {
@@ -253,8 +250,9 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                     } else if shown.is_empty() {
                         <tr><td colspan="3" class="empty">{ "No matching accounts" }</td></tr>
                     }
-                </table>
+                </table></div>
                 <p class="note">{ "Renaming an account to another account's name merges them." }</p>
+                { for rename_dialog }
             </section>
             <section class="panel grow scroll">
                 <h2>

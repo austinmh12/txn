@@ -65,7 +65,7 @@ pub fn SummaryPage(props: &PageProps) -> Html {
             <div class="summary-grid">
                 <section class="panel">
                     <h2>{ format!("Accounts · {}", summary.month) }</h2>
-                    <table class="sheet">
+                    <div class="table-scroll"><table class="sheet">
                         <tr>
                             <th title="Shown on chart">{ "Chart" }</th>
                             <th>{ "Account" }</th>
@@ -77,7 +77,7 @@ pub fn SummaryPage(props: &PageProps) -> Html {
                         if summary.lines.is_empty() {
                             <tr><td colspan="4" class="empty">{ "No tracked accounts" }</td></tr>
                         }
-                    </table>
+                    </table></div>
                 </section>
                 <section class="panel chart-panel">
                     <h2>

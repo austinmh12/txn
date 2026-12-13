@@ -4,6 +4,7 @@ use txn_core::api::DeleteCategoryResponse;
 use txn_core::{Category, filter_by_name, messages};
 use yew::prelude::*;
 
+use super::widgets::rename_modal;
 use super::{PageProps, confirm, input_value};
 use crate::state::api::ApiRequest;
 use crate::state::categories::{CategoryEditor, delete_prompt};
@@ -76,7 +77,7 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
     };
     let cancel_rename = {
         let editor = editor.clone();
-        Callback::from(move |_: MouseEvent| {
+        Callback::from(move |()| {
             let mut next = (*editor).clone();
             next.cancel_rename();
             editor.set(next);
@@ -99,12 +100,8 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
         })
     };
 
+    let renaming_id = editor.renaming.as_ref().map(|rename| rename.id);
     let row = |category: &Category| {
-        let renaming = editor
-            .renaming
-            .as_ref()
-            .filter(|rename| rename.id == category.id)
-            .map(|rename| rename.text.clone());
         if category.is_protected {
             html! {
                 <tr class="locked">
@@ -112,21 +109,9 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
                     <td class="actions"><span class="lock">{ "Locked" }</span></td>
                 </tr>
             }
-        } else if let Some(name) = renaming {
-            html! {
-                <tr class="selected">
-                    <td colspan="2">
-                        <form class="inline" onsubmit={on_rename.clone()}>
-                            <input type="text" value={name} oninput={on_rename_text.clone()} />
-                            <button type="submit" class="primary">{ "Save" }</button>
-                            <button type="button" onclick={cancel_rename.clone()}>{ "Cancel" }</button>
-                        </form>
-                    </td>
-                </tr>
-            }
         } else {
             html! {
-                <tr>
+                <tr class={classes!((renaming_id == Some(category.id)).then_some("selected"))}>
                     <td>{ category.name.clone() }</td>
                     <td class="actions">
                         <button onclick={start_rename(category)}>{ "Rename" }</button>
@@ -136,6 +121,16 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
             }
         }
     };
+    let rename_dialog = editor.renaming.as_ref().map(|rename| {
+        rename_modal(
+            "Rename Category",
+            rename,
+            on_rename_text.clone(),
+            on_rename.clone(),
+            &cancel_rename,
+            None,
+        )
+    });
 
     html! {
         <section class="panel narrow">
@@ -147,10 +142,11 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
             </form>
             <input type="search" class="list-filter" placeholder="Filter categories"
                 value={(*filter).clone()} oninput={on_filter} />
-            <table class="sheet">
+            <div class="table-scroll"><table class="sheet">
                 <tr><th>{ "Name" }</th><th></th></tr>
                 { for filter_by_name(&ctx.data.categories, &filter).into_iter().map(row) }
-            </table>
+            </table></div>
+            { for rename_dialog }
         </section>
     }
 }

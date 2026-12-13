@@ -896,30 +896,55 @@ input.skip-rows.invalid {
   outline: 2px solid var(--danger);
 }
 
-.bad-rows tr.editing input {
-  width: 100%;
-  min-width: 6em;
-  box-sizing: border-box;
-}
-
+/* Dialogs (ui/widgets.rs Modal): every edit on the web, and Close import.
+   The backdrop scrolls when a dialog is taller than the screen; the page
+   behind stops scrolling. */
 .modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 10;
   display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 16px;
-  background: var(--shadow);
+  overflow-y: auto;
+  background: rgba(0, 0, 0, 0.4);
 }
 
-.panel.modal {
-  max-width: 460px;
+.modal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 520px;
+  margin: auto;
+}
+
+.modal > .panel {
   box-shadow: 0 6px 24px var(--shadow);
 }
 
-.panel.modal p {
+.modal p {
   margin: 4px 0 8px;
+}
+
+.modal .rename-row input {
+  min-width: 0;
+  width: 100%;
+}
+
+.modal .rename-row label {
+  flex: 1 1 14em;
+}
+
+.modal ul.problems {
+  margin-bottom: 8px;
+}
+
+table.form tr.problem input {
+  outline: 2px solid var(--danger);
+}
+
+body:has(.modal-backdrop) {
+  overflow: hidden;
 }
 
 /* ---- apply edit to matching transactions ------------------------------- */
@@ -931,6 +956,7 @@ label.apply-matching {
   padding: 8px 12px;
   background: var(--flat);
   color: var(--flat-text);
+  margin: 8px 0;
   cursor: pointer;
 }
 
@@ -1207,4 +1233,122 @@ main.sign-in {
 
 .panel-actions {
   padding: 0 8px 4px;
+}
+
+/* ---- name suggestions ------------------------------------------------------ */
+
+/* Our own list under account and category inputs (ui/widgets.rs NameInput):
+   a <datalist> shows badly or not at all on phones. */
+.suggest {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+
+.suggest input {
+  width: 100%;
+}
+
+.suggest ul {
+  position: absolute;
+  z-index: 20;
+  top: 100%;
+  left: 0;
+  right: 0;
+  min-width: 12em;
+  max-height: 14em;
+  overflow-y: auto;
+  margin: 2px 0 0;
+  padding: 2px 0;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  box-shadow: 0 2px 6px var(--shadow);
+}
+
+.suggest li {
+  padding: 5px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.suggest li:hover {
+  background: var(--hover);
+}
+
+.suggest li.highlight {
+  background: var(--selected);
+}
+
+/* ---- phones ----------------------------------------------------------------- */
+
+@media (max-width: 700px) {
+  /* The tabs wrap onto several rows instead of running off the side. */
+  nav {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px;
+  }
+
+  nav button {
+    flex: 1 1 auto;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    border-radius: 4px;
+  }
+
+  nav button.active {
+    top: 0;
+    border-color: var(--accent);
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+
+  nav button.sync {
+    margin: 0;
+  }
+
+  main {
+    padding: 8px;
+  }
+
+  /* Panels fit the screen; a wide table scrolls sideways inside its panel.
+     (Its header then sticks only within the table, not to the page.) */
+  .entry-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .table-scroll {
+    overflow-x: auto;
+  }
+
+  .summary-grid > .panel:first-child {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .list-tools {
+    flex-wrap: wrap;
+  }
+
+  .list-tools .list-filter {
+    flex-basis: 100%;
+  }
+
+  .modal-backdrop {
+    padding: 8px;
+  }
+
+  /* Under 16px, iOS zooms the page whenever an input gets focus. */
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+
+  .suggest li {
+    padding: 10px 12px;
+  }
 }

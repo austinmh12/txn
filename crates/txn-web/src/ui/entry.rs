@@ -75,10 +75,10 @@ pub fn EntryPage(props: &PageProps) -> Html {
     let check_result = match comparison {
         Some(found) => html! {
             <>
-                <table class="sheet">
+                <div class="table-scroll"><table class="sheet">
                     <tr><td>{ "Balance" }</td>{ money_cell(found.balance) }</tr>
                     <tr class="total"><td>{ "Difference" }</td>{ money_cell(found.difference) }</tr>
-                </table>
+                </table></div>
                 <p class="note">{ found.note() }</p>
             </>
         },
@@ -103,7 +103,7 @@ pub fn EntryPage(props: &PageProps) -> Html {
             <div class="stack">
             <section class="panel">
                 <h2>{ "Balances" }</h2>
-                <table class="sheet">
+                <div class="table-scroll"><table class="sheet">
                     <tr><th>{ "Account" }</th><th>{ format_date(ctx.today) }</th></tr>
                     if let Some((amounts, sum)) = lines {
                         { for balances.accounts.iter().zip(amounts).map(|(account, balance)| html! {
@@ -111,13 +111,13 @@ pub fn EntryPage(props: &PageProps) -> Html {
                         }) }
                         <tr class="total"><td>{ "Total" }</td>{ money_cell(sum) }</tr>
                     }
-                </table>
+                </table></div>
             </section>
             <section class="panel check">
                 <h2>{ "Check Balance" }</h2>
                 <div class="check-form">
                     { account_input(ctx, "check-account", &check.account,
-                        on_input(&on_check, CheckAction::Account)) }
+                        on_check.reform(CheckAction::Account)) }
                     <input type="text" inputmode="decimal" class="money" placeholder="Balance"
                         value={check.amount.clone()}
                         oninput={on_input(&on_check, CheckAction::Amount)}
@@ -140,13 +140,13 @@ fn listing(title: &str, rows: &[&Transaction]) -> Html {
     html! {
         <section class="panel">
             <h2>{ title.to_owned() }<span class="sum">{ sum.to_string() }</span></h2>
-            <table class="sheet">
+            <div class="table-scroll"><table class="sheet">
                 { transaction_header(0) }
                 { for rows.iter().map(|txn| html! { <tr>{ transaction_cells(txn) }</tr> }) }
                 if rows.is_empty() {
                     <tr><td colspan="6" class="empty">{ "None" }</td></tr>
                 }
-            </table>
+            </table></div>
         </section>
     }
 }

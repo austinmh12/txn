@@ -20,6 +20,7 @@ pub mod rename;
 pub mod settings;
 pub mod signin;
 pub mod status;
+pub mod suggest;
 pub mod summary;
 pub mod sync;
 pub mod theme;

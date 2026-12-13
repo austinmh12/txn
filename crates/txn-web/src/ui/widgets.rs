@@ -2,11 +2,103 @@
 
 use txn_core::schedule::{Interval, end_of_year};
 use txn_core::{Category, CategoryId, Money, Named, Transaction, completions, format_date};
+use web_sys::HtmlElement;
+use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use super::{Ctx, on_input, on_select};
 use crate::state::entry::{EntryAction, EntryState};
 use crate::state::format::{date_input_value, money_class};
+use crate::state::rename::Rename;
+use crate::state::suggest::{Key, Suggest};
+
+/// Props of [`Modal`].
+#[derive(Properties, PartialEq)]
+pub struct ModalProps {
+    /// The dialog's accessible name (its heading's text).
+    pub label: AttrValue,
+    /// Esc was pressed (and nothing inside used it, like a suggestion list).
+    pub on_close: Callback<()>,
+    /// The dialog's panels.
+    pub children: Html,
+}
+
+/// A dialog over the page, used for every edit on the web: the page behind
+/// is dimmed and stops scrolling. Focuses the first field when it opens.
+/// Clicking outside does nothing, so a stray tap can't lose an edit.
+#[component]
+pub fn Modal(props: &ModalProps) -> Html {
+    let dialog = use_node_ref();
+    {
+        let dialog = dialog.clone();
+        use_effect_with((), move |()| {
+            let first = dialog
+                .cast::<web_sys::Element>()
+                .and_then(|dialog| {
+                    dialog
+                        .query_selector("input:not([type=checkbox]), select, textarea")
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|field| field.dyn_into::<HtmlElement>().ok());
+            if let Some(field) = first {
+                let _ = field.focus();
+            }
+        });
+    }
+    let onkeydown = {
+        let on_close = props.on_close.clone();
+        Callback::from(move |event: KeyboardEvent| {
+            if event.key() == "Escape" && !event.default_prevented() {
+                event.prevent_default();
+                on_close.emit(());
+            }
+        })
+    };
+    html! {
+        <div class="modal-backdrop" {onkeydown}>
+            <div class="modal" role="dialog" aria-modal="true" aria-label={props.label.clone()}
+                ref={dialog}>
+                { props.children.clone() }
+            </div>
+        </div>
+    }
+}
+
+/// The Rename dialog of the Categories and Accounts pages: one name field
+/// with Save and Cancel, plus an optional `footnote` under the field.
+pub fn rename_modal<Id>(
+    title: &'static str,
+    rename: &Rename<Id>,
+    oninput: Callback<InputEvent>,
+    onsubmit: Callback<SubmitEvent>,
+    on_cancel: &Callback<()>,
+    footnote: Option<&'static str>,
+) -> Html {
+    html! {
+        <Modal label={title} on_close={on_cancel.clone()}>
+            <form class="panel" {onsubmit}>
+                <h2>{ title }</h2>
+                <table class="form">
+                    <tr><th>{ "Current" }</th><td>{ rename.original.clone() }</td></tr>
+                    <tr>
+                        <th>{ "New name" }</th>
+                        <td><input type="text" value={rename.text.clone()} {oninput} /></td>
+                    </tr>
+                </table>
+                if let Some(text) = footnote {
+                    <p class="note">{ text }</p>
+                }
+                <div class="buttons">
+                    <button type="submit" class="primary">{ "Save" }</button>
+                    <button type="button" onclick={on_cancel.reform(|_: MouseEvent| ())}>
+                        { "Cancel" }
+                    </button>
+                </div>
+            </form>
+        </Modal>
+    }
+}
 
 /// Most names offered by an autocomplete list.
 const SUGGESTION_LIMIT: usize = 20;
@@ -66,42 +158,123 @@ pub fn category_select(
     }
 }
 
-/// A free-text input with a `<datalist>` of matching names from `items`
-/// (leaving out a name that has been typed exactly). A name that does not
-/// exist yet is created by the server on save.
+/// Props of [`NameInput`].
+#[derive(Properties, PartialEq)]
+struct NameInputProps {
+    /// Id of the suggestion list, unique on the page.
+    list_id: AttrValue,
+    /// The text in the input.
+    value: AttrValue,
+    /// Names offered for `value`.
+    suggestions: Vec<AttrValue>,
+    /// Receives the new text, typed or picked.
+    onchange: Callback<String>,
+}
+
+/// A free-text input with its own suggestion list underneath (a
+/// `<datalist>` barely works on phones). See `state::suggest`.
+#[component]
+fn NameInput(props: &NameInputProps) -> Html {
+    let suggest = use_state(Suggest::default);
+    let count = props.suggestions.len();
+    let pick = {
+        let (suggest, onchange) = (suggest.clone(), props.onchange.clone());
+        let suggestions = props.suggestions.clone();
+        move |index: usize| {
+            if let Some(name) = suggestions.get(index) {
+                suggest.set(Suggest::closed());
+                onchange.emit(name.to_string());
+            }
+        }
+    };
+    let oninput = {
+        let (suggest, onchange) = (suggest.clone(), props.onchange.clone());
+        Callback::from(move |event: InputEvent| {
+            suggest.set(Suggest::opened());
+            onchange.emit(super::input_value(&event));
+        })
+    };
+    let onfocus = {
+        let suggest = suggest.clone();
+        Callback::from(move |_: FocusEvent| suggest.set(Suggest::opened()))
+    };
+    let onblur = {
+        let suggest = suggest.clone();
+        Callback::from(move |_: FocusEvent| suggest.set(Suggest::closed()))
+    };
+    let onkeydown = {
+        let (suggest, pick) = (suggest.clone(), pick.clone());
+        Callback::from(move |event: KeyboardEvent| {
+            let Some(key) = Key::from_name(&event.key()) else {
+                return;
+            };
+            let outcome = suggest.key(key, count);
+            if outcome.handled {
+                event.prevent_default();
+            }
+            suggest.set(outcome.state);
+            if let Some(index) = outcome.picked {
+                pick(index);
+            }
+        })
+    };
+    let open = suggest.is_open() && count > 0;
+    let option_id = |index: usize| format!("{}-{index}", props.list_id);
+    let items = props.suggestions.iter().enumerate().map(|(index, name)| {
+        let selected = suggest.highlight() == Some(index);
+        // Keep focus in the input so its blur doesn't close the list first.
+        let onmousedown = Callback::from(|event: MouseEvent| event.prevent_default());
+        let onclick = {
+            let pick = pick.clone();
+            Callback::from(move |_: MouseEvent| pick(index))
+        };
+        html! {
+            <li id={option_id(index)} role="option" aria-selected={selected.to_string()}
+                class={classes!(selected.then_some("highlight"))} {onmousedown} {onclick}>
+                { name.clone() }
+            </li>
+        }
+    });
+    html! {
+        <span class="suggest">
+            <input type="text" value={props.value.clone()} {oninput} {onfocus} {onblur} {onkeydown}
+                autocomplete="off" role="combobox" aria-autocomplete="list"
+                aria-expanded={open.to_string()} aria-controls={props.list_id.clone()}
+                aria-activedescendant={suggest.highlight().filter(|_| open).map(option_id)} />
+            if open {
+                <ul id={props.list_id.clone()} role="listbox">{ for items }</ul>
+            }
+        </span>
+    }
+}
+
+/// A [`NameInput`] suggesting names from `items` that match `value`
+/// (leaving out a name typed exactly). A name that does not exist yet is
+/// created by the server on save.
 fn name_input<T: Named>(
     items: &[T],
     list_id: &str,
     value: &str,
-    oninput: Callback<InputEvent>,
+    onchange: Callback<String>,
 ) -> Html {
+    let suggestions: Vec<AttrValue> = completions(items, value, SUGGESTION_LIMIT)
+        .into_iter()
+        .map(|item| AttrValue::from(item.name().to_owned()))
+        .collect();
     html! {
-        <>
-            <input type="text" list={list_id.to_owned()} value={value.to_owned()} {oninput}
-                autocomplete="off" />
-            <datalist id={list_id.to_owned()}>
-                { for completions(items, value, SUGGESTION_LIMIT).into_iter().map(|item| html! {
-                    <option value={item.name().to_owned()} />
-                }) }
-            </datalist>
-        </>
+        <NameInput list_id={list_id.to_owned()} value={value.to_owned()} {suggestions} {onchange} />
     }
 }
 
 /// A free-text account input suggesting existing account names.
-pub fn account_input(ctx: &Ctx, list_id: &str, value: &str, oninput: Callback<InputEvent>) -> Html {
-    name_input(&ctx.data.accounts, list_id, value, oninput)
+pub fn account_input(ctx: &Ctx, list_id: &str, value: &str, onchange: Callback<String>) -> Html {
+    name_input(&ctx.data.accounts, list_id, value, onchange)
 }
 
 /// A free-text category input suggesting existing category names; blank
 /// saves as "Other".
-pub fn category_input(
-    ctx: &Ctx,
-    list_id: &str,
-    value: &str,
-    oninput: Callback<InputEvent>,
-) -> Html {
-    name_input(&ctx.data.categories, list_id, value, oninput)
+pub fn category_input(ctx: &Ctx, list_id: &str, value: &str, onchange: Callback<String>) -> Html {
+    name_input(&ctx.data.categories, list_id, value, onchange)
 }
 
 /// What is still missing before a form can be saved, shown beside its
@@ -135,6 +308,9 @@ pub struct TransactionFormProps {
     /// Offers the Repeat, Every and Until fields (new entries only).
     #[prop_or_default]
     pub repeatable: bool,
+    /// Extra content between the fields and the buttons.
+    #[prop_or_default]
+    pub children: Html,
 }
 
 /// Repeat, Every and Until rows plus a note saying what Save creates.
@@ -234,22 +410,23 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
                 <tr>
                     <th>{ "Category" }</th>
                     <td>{ category_input(&props.ctx, &format!("{}-category", props.id_prefix),
-                        &form.category, on_input(send, EntryAction::Category)) }</td>
+                        &form.category, send.reform(EntryAction::Category)) }</td>
                 </tr>
                 <tr>
                     <th>{ "From" }</th>
                     <td>{ account_input(&props.ctx, &format!("{}-from", props.id_prefix),
-                        &form.from_account, on_input(send, EntryAction::From)) }</td>
+                        &form.from_account, send.reform(EntryAction::From)) }</td>
                 </tr>
                 <tr>
                     <th>{ "To" }</th>
                     <td>{ account_input(&props.ctx, &format!("{}-to", props.id_prefix),
-                        &form.to_account, on_input(send, EntryAction::To)) }</td>
+                        &form.to_account, send.reform(EntryAction::To)) }</td>
                 </tr>
                 if props.repeatable {
                     { repeat_rows(&props.state, send) }
                 }
             </table>
+            { props.children.clone() }
             <div class="buttons">
                 <button type="submit" class="primary" disabled={!can_save}>{ "Save" }</button>
                 { for clear }

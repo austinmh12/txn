@@ -32,8 +32,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   `signed_in`/`session_lost`/`after_sign_out`, remembered JSON),
   `sync` (`SyncTracker` tickets so stale loads never overwrite newer data; `SyncKind`
   Manual/Auto/AfterSave decides the status message; `SyncSetting`),
-  plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`, `format`,
-  `error`).
+  `suggest` (`Suggest` open/highlight state and `Key` handling for the name
+  suggestion list), plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`,
+  `format`, `error`).
 - **`src/state/api.rs`**: re-exports `ApiRequest`, `ApiError` and `Method` from
   `txn_core::api::request` (shared with `txn-client`; the builders and their tests live
   there). `ApiError::is_unauthorized()` = status 401; a 401 whose message is `BAD_LOGIN`
@@ -61,6 +62,12 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   - The session is an `HttpOnly` cookie set by the server; fetches are same-origin (also
     through trunk's proxy), so the browser sends it automatically.
   - `ui/widgets.rs`: pieces shared by several pages. Each other file is one page.
+    `account_input`/`category_input` render `NameInput`, our own suggestion list under
+    the input (`Callback<String>` for typed or picked text), never a `<datalist>`: phones
+    show a datalist badly or not at all.
+    `Modal` is the dialog every edit opens in (focuses the first field, Esc calls
+    `on_close` unless something inside used the key, page behind stops scrolling);
+    `rename_modal` is the Categories/Accounts Rename dialog. New-item forms stay on the page.
   - `ui/import.rs` has the only file-saving helper, `download` (a Blob URL on a temporary
     `<a download>`), used by Save copy and Export transactions. Export needs no server
     route: it runs `ExportForm::export` on `ctx.data.transactions`.
@@ -105,6 +112,11 @@ access must fall back quietly to the default.
 
 ## Gotchas
 
+- Phones: `style.css` has a `max-width: 700px` block (tabs wrap; inputs at 16px so iOS
+  doesn't zoom on focus; `.table-scroll` scrolls sideways). Wrap every new `table.sheet`
+  in `<div class="table-scroll">` so its panel fits the screen; the balance grids sit in
+  `.scroll` panels instead (a wrapper would unpin their sticky header and Date column).
+  Check new layouts at phone width.
 - chrono needs the `wasmbind` feature so `Local::now()` reads the browser clock. Use
   `Ctx::today` in components rather than calling the clock directly.
 - Add any new `web-sys` API to the feature list in `Cargo.toml`.

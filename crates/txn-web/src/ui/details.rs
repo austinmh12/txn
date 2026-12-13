@@ -41,16 +41,16 @@ pub fn DetailsPage(props: &PageProps) -> Html {
             </div>
             <section class="panel month-to-date">
                 <h2>{ format!("Month to Date · {}", details.month) }</h2>
-                <table class="sheet">
+                <div class="table-scroll"><table class="sheet">
                     { for details.sections().into_iter().map(|section| month_section(&details, section)) }
-                </table>
+                </table></div>
             </section>
             <section class="panel">
                 <h2>{ format!("Year to Date · {}", details.month.year()) }</h2>
                 <div class="year-grid">
-                    <table class="sheet">
+                    <div class="table-scroll"><table class="sheet">
                         { for details.sections().into_iter().map(|section| year_section(&details, section)) }
-                    </table>
+                    </table></div>
                 </div>
             </section>
             if details.income.lines.is_empty() && details.debit.lines.is_empty() {

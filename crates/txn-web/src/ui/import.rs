@@ -20,7 +20,7 @@ use web_sys::wasm_bindgen::{JsCast, JsValue};
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
 
-use super::widgets::{account_input, category_input};
+use super::widgets::{Modal, account_input, category_input};
 use super::{Ctx, confirm, on_input};
 use crate::http;
 use crate::state::export::{ExportState, exported_message};
@@ -198,7 +198,9 @@ pub fn ImportPage(props: &ImportProps) -> Html {
             Some(Ok(text)) => html! { <p class="note">{ text }</p> },
             Some(Err(text)) => html! { <p class="note error">{ text }</p> },
         };
+        let close = send.reform(|()| ImportAction::ToggleRename);
         html! {
+            <Modal label="Rename Descriptions" on_close={close.clone()}>
             <form class="panel rename-panel" onsubmit={on_rename.clone()}>
                 <h2>{ "Rename Descriptions" }</h2>
                 <div class="rename-row">
@@ -212,10 +214,14 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                         <input type="text" placeholder="e.g. Amazon" value={rename.description.clone()}
                             oninput={on_input(&send, ImportAction::RenameDescription)} />
                     </label>
-                    <button type="submit" class="primary">{ "Change descriptions" }</button>
                 </div>
                 { note }
+                <div class="buttons">
+                    <button type="submit" class="primary">{ "Change descriptions" }</button>
+                    <button type="button" onclick={close.reform(|_: MouseEvent| ())}>{ "Cancel" }</button>
+                </div>
             </form>
+            </Modal>
         }
     });
     let on_answer = send.reform(|event: SubmitEvent| {
@@ -259,7 +265,7 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                     <strong>{ session.question(index, side) }</strong>
                     <div class="question-row">
                         { account_input(ctx, "import-answer", &state.answer,
-                            on_input(&send, ImportAction::SetAnswer)) }
+                            send.reform(ImportAction::SetAnswer)) }
                         <button type="submit" class="primary">{ "Use account" }</button>
                         <button type="button" title="Use the description as the account"
                             onclick={click(ImportAction::Skip)}>{ "Skip" }</button>
@@ -275,7 +281,7 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                     <label>
                         <span>{ "Default account" }</span>
                         { account_input(ctx, "import-default", &state.default_account,
-                            on_input(&send, ImportAction::SetDefault)) }
+                            send.reform(ImportAction::SetDefault)) }
                     </label>
                     <span class="note">{ "Fills From on negative amounts and To on positive ones." }</span>
                 </div>
@@ -326,7 +332,8 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                     { for state.problems.iter().map(|problem| html! { <li>{ problem.clone() }</li> }) }
                 </ul>
             }
-            { for state.session.as_ref().map(|session| bad_rows(ctx, state, session, &send)) }
+            { for state.session.as_ref().map(|session| bad_rows(state, session, &send)) }
+            { for bad_row_editor(ctx, state, &send) }
             { for rename_panel }
             { for row_editor(ctx, state, &send) }
             { for state.session.as_ref().map(|session| preview(session, &send)) }
@@ -512,7 +519,7 @@ fn column_mapping(state: &ImportState, send: &Callback<ImportAction>) -> Html {
     let preview = (!loaded).then(|| {
         html! {
             <div class="mapping-preview">
-                <table class="sheet">
+                <div class="table-scroll"><table class="sheet">
                     <tr>
                         <th class="money">{ "Line" }</th>
                         { for names.iter().enumerate().map(|(column, name)| html! {
@@ -530,7 +537,7 @@ fn column_mapping(state: &ImportState, send: &Callback<ImportAction>) -> Html {
                             { for (0..names.len()).map(|column| html! { <td>{ record.cell(column) }</td> }) }
                         </tr>
                     }) }
-                </table>
+                </table></div>
                 <p class="note">
                     { format!("Showing {} of {}", records.len(), plural(table.records().len(), "record")) }
                 </p>
@@ -555,16 +562,45 @@ fn column_mapping(state: &ImportState, send: &Callback<ImportAction>) -> Html {
     }
 }
 
-/// The rows that could not be read, each editable in place or removable.
-fn bad_rows(
+/// Label of `field` in the row editors.
+const fn field_label(field: RowField) -> &'static str {
+    match field {
+        RowField::Date => "Date",
+        RowField::Memo => "Description",
+        RowField::Amount => "Amount",
+        RowField::Category => "Category",
+        RowField::From => "From",
+        RowField::To => "To",
+    }
+}
+
+/// The input for `field` in a row editor: a name input with suggestions for
+/// Category, From and To, plain text otherwise. `onchange` gets the new text.
+fn row_field_input(
     ctx: &Ctx,
-    state: &ImportState,
-    session: &ImportSession,
-    send: &Callback<ImportAction>,
+    id_prefix: &str,
+    field: RowField,
+    value: &str,
+    onchange: Callback<String>,
 ) -> Html {
+    let list_id = format!("{id_prefix}-{}", field_label(field).to_lowercase());
+    match field {
+        RowField::Category => category_input(ctx, &list_id, value, onchange),
+        RowField::From | RowField::To => account_input(ctx, &list_id, value, onchange),
+        RowField::Date | RowField::Memo | RowField::Amount => {
+            let oninput = onchange.reform(|event: InputEvent| super::input_value(&event));
+            let class = classes!((field == RowField::Amount).then_some("money"));
+            html! { <input type="text" {class} value={value.to_owned()} {oninput} /> }
+        }
+    }
+}
+
+/// The rows that could not be read, each fixable (in a dialog) or removable.
+fn bad_rows(state: &ImportState, session: &ImportSession, send: &Callback<ImportAction>) -> Html {
     if session.bad_rows().is_empty() {
         return Html::default();
     }
+    let editing = state.editing_bad.as_ref().map(|(index, _)| *index);
     let rows = session.bad_rows().iter().enumerate().map(|(index, bad)| {
         let cell_class = |field: RowField| classes!(bad.has_problem(field.field()).then_some("problem"));
         let problems = bad
@@ -574,65 +610,26 @@ fn bad_rows(
             .collect::<Vec<_>>()
             .join("; ");
         let remove = send.reform(move |_: MouseEvent| ImportAction::RemoveBadRow(index));
-        match &state.editing_bad {
-            Some((editing, form)) if *editing == index => {
-                let input = |field: RowField| {
-                    let oninput = send.reform(move |event: InputEvent| {
-                        ImportAction::BadRowField(field, super::input_value(&event))
-                    });
-                    let value = field.text(form);
-                    match field {
-                        RowField::Category => category_input(ctx, "bad-category", value, oninput),
-                        RowField::From => account_input(ctx, "bad-from", value, oninput),
-                        RowField::To => account_input(ctx, "bad-to", value, oninput),
-                        RowField::Date | RowField::Memo | RowField::Amount => html! {
-                            <input type="text" value={value.to_owned()} {oninput} />
-                        },
-                    }
-                };
-                let onkeydown = maybe(send, |event: KeyboardEvent| {
-                    (event.key() == "Enter").then_some(ImportAction::SaveBadRow)
-                });
-                html! {
-                    <tr class="editing" {onkeydown}>
-                        <td class="money">{ bad.line }</td>
-                        { for RowField::ALL.into_iter().map(|field| html! {
-                            <td class={cell_class(field)}>{ input(field) }</td>
-                        }) }
-                        <td>{ problems }</td>
-                        <td class="actions">
-                            <button class="primary" onclick={send.reform(|_: MouseEvent| ImportAction::SaveBadRow)}>
-                                { "Save" }
-                            </button>
-                            <button onclick={send.reform(|_: MouseEvent| ImportAction::CancelBadRow)}>
-                                { "Cancel" }
-                            </button>
-                            <button class="danger" onclick={remove}>{ "Remove" }</button>
-                        </td>
-                    </tr>
-                }
-            }
-            _ => html! {
-                <tr>
-                    <td class="money">{ bad.line }</td>
-                    { for RowField::ALL.into_iter().map(|field| html! {
-                        <td class={cell_class(field)}>{ field.text(&bad.form).to_owned() }</td>
-                    }) }
-                    <td>{ problems }</td>
-                    <td class="actions">
-                        <button onclick={send.reform(move |_: MouseEvent| ImportAction::EditBadRow(index))}>
-                            { "Fix" }
-                        </button>
-                        <button class="danger" onclick={remove}>{ "Remove" }</button>
-                    </td>
-                </tr>
-            },
+        html! {
+            <tr class={classes!((editing == Some(index)).then_some("selected"))}>
+                <td class="money">{ bad.line }</td>
+                { for RowField::ALL.into_iter().map(|field| html! {
+                    <td class={cell_class(field)}>{ field.text(&bad.form).to_owned() }</td>
+                }) }
+                <td>{ problems }</td>
+                <td class="actions">
+                    <button onclick={send.reform(move |_: MouseEvent| ImportAction::EditBadRow(index))}>
+                        { "Fix" }
+                    </button>
+                    <button class="danger" onclick={remove}>{ "Remove" }</button>
+                </td>
+            </tr>
         }
     });
     html! {
         <section class="panel bad-rows">
             <h2>{ state.bad_rows_note().unwrap_or_default() }</h2>
-            <table class="sheet">
+            <div class="table-scroll"><table class="sheet">
                 <tr>
                     <th class="money">{ "Line" }</th>
                     <th>{ "Date" }</th>
@@ -645,9 +642,52 @@ fn bad_rows(
                     <th></th>
                 </tr>
                 { for rows }
-            </table>
+            </table></div>
         </section>
     }
+}
+
+/// The Fix Row dialog for the bad row being edited: its fields (those with a
+/// problem outlined), the problems, and Save, Remove and Cancel.
+fn bad_row_editor(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -> Option<Html> {
+    let (index, form) = state.editing_bad.as_ref()?;
+    let index = *index;
+    let bad = state.session.as_ref()?.bad_rows().get(index)?;
+    let title = format!("Fix Row {}", bad.line);
+    let onsubmit = send.reform(|event: SubmitEvent| {
+        event.prevent_default();
+        ImportAction::SaveBadRow
+    });
+    let close = send.reform(|()| ImportAction::CancelBadRow);
+    let fields = RowField::ALL.into_iter().map(|field| {
+        let onchange = send.reform(move |text: String| ImportAction::BadRowField(field, text));
+        let class = classes!(bad.has_problem(field.field()).then_some("problem"));
+        html! {
+            <tr {class}>
+                <th>{ field_label(field) }</th>
+                <td>{ row_field_input(ctx, "bad", field, field.text(form), onchange) }</td>
+            </tr>
+        }
+    });
+    Some(html! {
+        <Modal label={title.clone()} on_close={close.clone()}>
+            <form class="panel bad-row-editor" {onsubmit}>
+                <h2>{ title }</h2>
+                <ul class="problems">
+                    { for bad.problems.iter().map(|p| html! { <li>{ p.message.clone() }</li> }) }
+                </ul>
+                <table class="form">{ for fields }</table>
+                <div class="buttons">
+                    <button type="submit" class="primary">{ "Save" }</button>
+                    <button type="button" class="danger"
+                        onclick={send.reform(move |_: MouseEvent| ImportAction::RemoveBadRow(index))}>
+                        { "Remove" }
+                    </button>
+                    <button type="button" onclick={close.reform(|_: MouseEvent| ())}>{ "Cancel" }</button>
+                </div>
+            </form>
+        </Modal>
+    })
 }
 
 /// "Close import": save a copy to a file, discard, or keep working.
@@ -673,9 +713,9 @@ fn close_choice(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -
     let on_cancel = send.reform(|_: MouseEvent| ImportAction::CancelClose);
     let name = state.file_name.clone().unwrap_or_default();
     html! {
-        <div class="modal-backdrop">
-            <section class="panel modal" role="dialog" aria-modal="true" aria-labelledby="close-import-title">
-                <h2 id="close-import-title">{ "Close Import" }</h2>
+        <Modal label="Close Import" on_close={send.reform(|()| ImportAction::CancelClose)}>
+            <section class="panel">
+                <h2>{ "Close Import" }</h2>
                 <p>
                     { format!("Save a copy of the unfinished import of \"{name}\" as a CSV file to finish later, or discard it?") }
                 </p>
@@ -685,49 +725,43 @@ fn close_choice(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -
                     <button onclick={on_cancel}>{ "Cancel" }</button>
                 </div>
             </section>
-        </div>
+        </Modal>
     }
 }
 
-/// The form editing one row before import, while a row is being edited.
+/// The Edit Row dialog, while a row is being edited before import.
 fn row_editor(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -> Option<Html> {
     let (index, form) = state.editing_row.as_ref()?;
     let line = state.session.as_ref()?.rows().get(*index)?.line;
-    let field = |field: RowField| {
-        send.reform(move |event: InputEvent| {
-            ImportAction::RowField(field, super::input_value(&event))
-        })
-    };
+    let title = format!("Edit Row {line}");
     let onsubmit = send.reform(|event: SubmitEvent| {
         event.prevent_default();
         ImportAction::SaveRow
     });
-    let cancel = send.reform(|_: MouseEvent| ImportAction::CancelRow);
+    let close = send.reform(|()| ImportAction::CancelRow);
+    let fields = RowField::ALL.into_iter().map(|field| {
+        let onchange = send.reform(move |text: String| ImportAction::RowField(field, text));
+        let amount_hint = (field == RowField::Amount)
+            .then(|| html! { <small class="note">{ " negative leaves the default account" }</small> });
+        html! {
+            <tr>
+                <th>{ field_label(field) }</th>
+                <td>{ row_field_input(ctx, "row", field, field.text(form), onchange) }{ for amount_hint }</td>
+            </tr>
+        }
+    });
     Some(html! {
-        <form class="panel row-editor" {onsubmit}>
-            <h2>{ format!("Edit Row {line}") }</h2>
-            <table class="form">
-                <tr><th>{ "Date" }</th>
-                    <td><input type="text" value={form.date.clone()} oninput={field(RowField::Date)} /></td></tr>
-                <tr><th>{ "Description" }</th>
-                    <td><input type="text" value={form.memo.clone()} oninput={field(RowField::Memo)} /></td></tr>
-                <tr><th>{ "Amount" }</th>
-                    <td><input type="text" class="money" value={form.amount.clone()}
-                        oninput={field(RowField::Amount)} />
-                        <small class="note">{ " negative leaves the default account" }</small></td></tr>
-                <tr><th>{ "Category" }</th>
-                    <td>{ category_input(ctx, "row-category", &form.category, field(RowField::Category)) }</td></tr>
-                <tr><th>{ "From" }</th>
-                    <td>{ account_input(ctx, "row-from", &form.from, field(RowField::From)) }</td></tr>
-                <tr><th>{ "To" }</th>
-                    <td>{ account_input(ctx, "row-to", &form.to, field(RowField::To)) }</td></tr>
-            </table>
-            <div class="buttons">
-                <button type="submit" class="primary">{ "Save row" }</button>
-                <button type="button" onclick={cancel}>{ "Cancel" }</button>
-                <span class="hint">{ "Blank accounts are asked about again." }</span>
-            </div>
-        </form>
+        <Modal label={title.clone()} on_close={close.clone()}>
+            <form class="panel row-editor" {onsubmit}>
+                <h2>{ title }</h2>
+                <table class="form">{ for fields }</table>
+                <div class="buttons">
+                    <button type="submit" class="primary">{ "Save row" }</button>
+                    <button type="button" onclick={close.reform(|_: MouseEvent| ())}>{ "Cancel" }</button>
+                    <span class="hint">{ "Blank accounts are asked about again." }</span>
+                </div>
+            </form>
+        </Modal>
     })
 }
 
@@ -750,7 +784,7 @@ fn preview(session: &ImportSession, send: &Callback<ImportAction>) -> Html {
     html! {
         <section class="panel">
             <h2>{ format!("Preview · {}", plural(session.rows().len(), "row")) }</h2>
-            <table class="sheet">
+            <div class="table-scroll"><table class="sheet">
                 <tr>
                     <th class="money">{ "Line" }</th>
                     <th>{ "Date" }</th>
@@ -777,7 +811,7 @@ fn preview(session: &ImportSession, send: &Callback<ImportAction>) -> Html {
                         </td>
                     </tr>
                 }) }
-            </table>
+            </table></div>
         </section>
     }
 }

@@ -4,7 +4,7 @@ use txn_core::bulk::{BulkEdited, DescriptionRename, UpdatedWithMatching, descrip
 use txn_core::{SortColumn, Transaction, TransactionView, messages};
 use yew::prelude::*;
 
-use super::widgets::{TransactionForm, category_select, transaction_cells};
+use super::widgets::{Modal, TransactionForm, category_select, transaction_cells};
 use super::{PageProps, confirm, input_checked, on_input, on_select};
 use crate::state::api::ApiRequest;
 use crate::state::entry::{EntryAction, EntryState};
@@ -32,14 +32,15 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
             }
         })
     };
-    let toggle_rename = {
+    let open_rename = {
         let renaming = renaming.clone();
         Callback::from(move |_: MouseEvent| {
-            renaming.set(match *renaming {
-                Some(_) => None,
-                None => Some(DescriptionRename::default()),
-            });
+            renaming.set(Some(DescriptionRename::default()));
         })
+    };
+    let close_rename = {
+        let renaming = renaming.clone();
+        Callback::from(move |()| renaming.set(None))
     };
     let on_rename = {
         let renaming = renaming.clone();
@@ -179,10 +180,11 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
                 <label>{ "To " }<input type="date" value={date_value(f.date_to)}
                     oninput={on_input(&filter, FilterAction::DateTo)} /></label>
                 <button onclick={filter.reform(|_: MouseEvent| FilterAction::Clear)}>{ "Clear" }</button>
-                <button onclick={toggle_rename}>{ "Rename descriptions…" }</button>
+                <button onclick={open_rename}>{ "Rename descriptions…" }</button>
                 <span class="count">{ format!("{count} shown") }</span>
             </section>
             if let Some(rename) = &*renaming {
+                <Modal label="Rename Descriptions" on_close={close_rename.clone()}>
                 <form class="panel rename-panel" onsubmit={on_rename}>
                     <h2>{ "Rename Descriptions" }</h2>
                     <div class="rename-row">
@@ -196,20 +198,27 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
                             <input type="text" placeholder="e.g. Amazon" value={rename.description.clone()}
                                 oninput={on_input(&on_rename_action, RenameAction::Description)} />
                         </label>
-                        <button type="submit" class="primary">{ "Change descriptions" }</button>
                     </div>
                     { match rename_note(rename, &ctx.data) {
                         None => html! { <p class="note">{ "The whole description must match, ignoring case." }</p> },
                         Some(Ok(text)) => html! { <p class="note">{ text }</p> },
                         Some(Err(text)) => html! { <p class="note error">{ text }</p> },
                     } }
+                    <div class="buttons">
+                        <button type="submit" class="primary">{ "Change descriptions" }</button>
+                        <button type="button" onclick={close_rename.reform(|_: MouseEvent| ())}>
+                            { "Cancel" }
+                        </button>
+                    </div>
                 </form>
+                </Modal>
             }
             if let Some(state) = &*editing {
+                <Modal label={state.title()} on_close={on_cancel.clone()}>
                 <TransactionForm ctx={ctx.clone()} state={state.clone()} {on_action} {on_save}
-                    on_cancel={Some(on_cancel)} id_prefix="edit" />
+                    on_cancel={Some(on_cancel)} id_prefix="edit">
                 if let Some(label) = apply_label(state, &ctx.data) {
-                    <label class="panel apply-matching">
+                    <label class="apply-matching">
                         <input type="checkbox" checked={*apply_matching}
                             onchange={on_apply_matching} />
                         <span>
@@ -218,9 +227,11 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
                         </span>
                     </label>
                 }
+                </TransactionForm>
+                </Modal>
             }
             <section class="panel">
-                <table class="sheet">
+                <div class="table-scroll"><table class="sheet">
                     <tr>
                         { for SortColumn::ALL.into_iter().map(header) }
                         <th></th>
@@ -237,7 +248,7 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
                     if count == 0 {
                         <tr><td colspan="7" class="empty">{ "No matching transactions" }</td></tr>
                     }
-                </table>
+                </table></div>
             </section>
         </div>
     }
