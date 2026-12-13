@@ -351,11 +351,110 @@ impl BillView {
     }
 }
 
+/// Index in `rows` (display order, as from `TransactionView::apply`) of the row the
+/// Transactions table scrolls to when first shown after the app starts: the first row
+/// dated `today`; if no row has that date, the first row with the latest date before
+/// `today`. `None` when every row is dated after `today` (or there are no rows).
+/// Works for any sort column and direction.
+#[must_use]
+pub fn launch_row(rows: &[&Transaction], today: NaiveDate) -> Option<usize> {
+    if let Some(i) = rows.iter().position(|t| t.date == today) {
+        return Some(i);
+    }
+    let latest = rows.iter().map(|t| t.date).filter(|d| *d < today).max()?;
+    rows.iter().position(|t| t.date == latest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::TransactionId;
     use crate::model::fixtures::{account, category, date, transaction};
+
+    mod launch_row {
+        use super::*;
+
+        fn on(id: i64, d: (i32, u32, u32)) -> Transaction {
+            transaction(
+                id,
+                date(d.0, d.1, d.2),
+                "x",
+                100,
+                &account(1, "A"),
+                &account(2, "B"),
+            )
+        }
+
+        fn pick(txns: &[Transaction], today: (i32, u32, u32)) -> Option<usize> {
+            let rows: Vec<&Transaction> = txns.iter().collect();
+            launch_row(&rows, date(today.0, today.1, today.2))
+        }
+
+        #[test]
+        fn first_row_dated_today_in_descending_order() {
+            let t = [
+                on(1, (2026, 12, 20)),
+                on(2, (2026, 12, 13)),
+                on(3, (2026, 12, 13)),
+                on(4, (2026, 12, 1)),
+            ];
+            assert_eq!(pick(&t, (2026, 12, 13)), Some(1));
+        }
+
+        #[test]
+        fn first_row_dated_today_in_ascending_order() {
+            let t = [
+                on(1, (2026, 12, 1)),
+                on(2, (2026, 12, 13)),
+                on(3, (2026, 12, 13)),
+                on(4, (2026, 12, 20)),
+            ];
+            assert_eq!(pick(&t, (2026, 12, 13)), Some(1));
+        }
+
+        #[test]
+        fn nearest_earlier_date_when_none_is_today() {
+            let t = [
+                on(1, (2026, 12, 20)),
+                on(2, (2026, 12, 10)),
+                on(3, (2026, 12, 10)),
+                on(4, (2026, 12, 1)),
+            ];
+            assert_eq!(pick(&t, (2026, 12, 13)), Some(1));
+        }
+
+        #[test]
+        fn only_earlier_dates_pick_the_latest() {
+            let t = [
+                on(1, (2026, 1, 1)),
+                on(2, (2026, 3, 1)),
+                on(3, (2026, 2, 1)),
+            ];
+            assert_eq!(pick(&t, (2026, 12, 13)), Some(1));
+        }
+
+        #[test]
+        fn all_future_is_none() {
+            let t = [on(1, (2027, 1, 1)), on(2, (2027, 2, 1))];
+            assert_eq!(pick(&t, (2026, 12, 13)), None);
+        }
+
+        #[test]
+        fn no_rows_is_none() {
+            assert_eq!(pick(&[], (2026, 12, 13)), None);
+        }
+
+        #[test]
+        fn unsorted_by_date_still_finds_the_row() {
+            let t = [
+                on(1, (2026, 12, 1)),
+                on(2, (2027, 1, 1)),
+                on(3, (2026, 12, 10)),
+                on(4, (2026, 11, 1)),
+            ];
+            assert_eq!(pick(&t, (2026, 12, 13)), Some(2));
+        }
+    }
 
     fn sample() -> Vec<Transaction> {
         let checking = account(1, "Empower Checking");

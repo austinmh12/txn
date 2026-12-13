@@ -1,5 +1,5 @@
 use txn_core::Month;
-use txn_core::details::{Details, DetailsView};
+use txn_core::details::{Details, DetailsView, RowScope};
 
 use super::*;
 use crate::state::month::MonthAction;
@@ -14,19 +14,6 @@ fn debit() -> Section {
         DetailsView::Category,
     )
     .debit
-}
-
-#[test]
-fn bar_width_is_share_as_percent() {
-    assert_eq!(
-        bar_style(&debit(), 0.25),
-        "width: 25.0%; background: #e06666"
-    );
-}
-
-#[test]
-fn bar_width_is_clamped() {
-    assert!(bar_style(&debit(), 1.5).starts_with("width: 100.0%"));
 }
 
 #[test]
@@ -76,6 +63,83 @@ mod state {
     #[test]
     fn starts_on_category_view() {
         assert_eq!(state().view, DetailsView::Category);
+    }
+
+    #[test]
+    fn starts_with_active_rows() {
+        assert_eq!(state().scope, RowScope::Active);
+    }
+
+    #[test]
+    fn show_all_action_selects_all_rows() {
+        assert_eq!(
+            after(vec![DetailsAction::ShowAll(true)]).scope,
+            RowScope::All
+        );
+    }
+
+    #[test]
+    fn show_all_off_returns_to_active_rows() {
+        let state = after(vec![
+            DetailsAction::ShowAll(true),
+            DetailsAction::ShowAll(false),
+        ]);
+        assert_eq!(state.scope, RowScope::Active);
+    }
+
+    #[test]
+    fn scope_survives_month_and_view_changes() {
+        let state = after(vec![
+            DetailsAction::ShowAll(true),
+            DetailsAction::Month(MonthAction::Previous),
+            DetailsAction::View(DetailsView::Account),
+        ]);
+        assert_eq!(state.scope, RowScope::All);
+    }
+
+    #[test]
+    fn checkbox_label_follows_view() {
+        let state = after(vec![DetailsAction::View(DetailsView::Account)]);
+        assert_eq!(state.scope_label(), "Show all accounts");
+    }
+
+    #[test]
+    fn checkbox_is_ticked_only_for_all() {
+        assert_eq!(
+            (
+                state().show_all(),
+                after(vec![DetailsAction::ShowAll(true)]).show_all()
+            ),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn all_scope_lists_categories_without_money() {
+        // "Subscription" has no transaction in the fixture data.
+        let mut state = state();
+        state.apply(DetailsAction::ShowAll(true));
+        let data = data();
+        let details = state.details(&data, date(2026, 11, 25));
+        let names: Vec<String> = state
+            .rows(&details, &details.debit, &data)
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert!(names.contains(&"Subscription".to_owned()));
+    }
+
+    #[test]
+    fn active_scope_hides_categories_without_money() {
+        let state = state();
+        let data = data();
+        let details = state.details(&data, date(2026, 11, 25));
+        let names: Vec<String> = state
+            .rows(&details, &details.debit, &data)
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert!(!names.contains(&"Subscription".to_owned()));
     }
 
     #[test]

@@ -99,7 +99,7 @@ const SUMMARY_HINT: &str = concat!(
 /// Footer hint of the Details page.
 const DETAILS_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
-    " · Tab month/year · a category/account · ↑↓ scroll · q quit"
+    " · Tab month/year · a category/account · s all rows · ↑↓ scroll · q quit"
 );
 
 /// Footer hint of the Lookahead page.
@@ -534,7 +534,11 @@ mod tests {
     }
 
     fn draw(app: &App) -> Buffer {
-        let mut terminal = Terminal::new(TestBackend::new(160, 32)).unwrap();
+        draw_sized(app, 160, 32)
+    }
+
+    fn draw_sized(app: &App, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| render(app, frame)).unwrap();
         terminal.backend().buffer().clone()
     }
@@ -740,6 +744,8 @@ mod tests {
     }
 
     mod details {
+        use txn_core::chart::SERIES_COLORS_DARK;
+
         use super::*;
 
         fn on_page() -> App {
@@ -780,9 +786,117 @@ mod tests {
         }
 
         #[test]
-        fn month_view_draws_share_bar_in_debit_colour() {
-            let [r, g, b] = rgb_bytes(txn_core::details::DEBIT_COLOR);
-            assert_eq!(fg_at(&draw(&on_page()), "█"), Some(Color::Rgb(r, g, b)));
+        fn month_view_has_no_share_bar_column() {
+            assert!(!screen(&draw(&on_page())).contains("Share of month"));
+        }
+
+        #[test]
+        fn pie_legend_shows_shares_of_each_ring() {
+            let screen = screen(&draw(&on_page()));
+            assert!(
+                screen.contains("Groceries  M 100% · YTD 100% · All 100%"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn pie_legend_swatch_uses_series_colour() {
+            let [r, g, b] = rgb_bytes(SERIES_COLORS_DARK[0]);
+            let buffer = draw(&on_page());
+            assert_eq!(buffer[find(&buffer, "● Groceries")].fg, Color::Rgb(r, g, b));
+        }
+
+        #[test]
+        fn pie_is_drawn_in_braille_dots() {
+            assert!(
+                screen(&draw(&on_page()))
+                    .chars()
+                    .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+            );
+        }
+
+        #[test]
+        fn pie_key_names_the_rings() {
+            assert!(
+                screen(&draw(&on_page()))
+                    .contains("Outer: Month · Middle: Year to date · Inner: All time")
+            );
+        }
+
+        #[test]
+        fn year_view_has_no_pie() {
+            let mut app = on_page();
+            app.handle_key(key(KeyCode::Tab));
+            assert!(!screen(&draw(&app)).contains("Outer: Month"));
+        }
+
+        #[test]
+        fn no_data_has_no_pie() {
+            let mut app = App::new(today());
+            app.page = Page::Details;
+            assert!(!screen(&draw(&app)).contains("Outer: Month"));
+        }
+
+        #[test]
+        fn pies_sit_below_the_table_on_a_narrow_tall_terminal() {
+            let buffer = draw_sized(&on_page(), 100, 60);
+            let screen = screen(&buffer);
+            assert!(
+                screen.contains("Outer: Month") && find(&buffer, "Outer: Month").0 < 50,
+                "{screen}"
+            );
+            assert!(find(&buffer, "Outer: Month").1 > find(&buffer, "Month to Date").1 + 14);
+        }
+
+        #[test]
+        fn small_terminal_does_not_panic_and_keeps_the_table() {
+            let screen = screen(&draw_sized(&on_page(), 80, 24));
+            assert!(screen.contains("Groceries"), "{screen}");
+        }
+
+        #[test]
+        fn tiny_terminal_does_not_panic() {
+            draw_sized(&on_page(), 20, 6);
+            draw_sized(&on_page(), 120, 8);
+        }
+
+        #[test]
+        fn wide_terminal_draws_pies_beside_the_table() {
+            let buffer = draw_sized(&on_page(), 160, 48);
+            assert!(find(&buffer, "Outer: Month").0 >= 60);
+        }
+
+        #[test]
+        fn header_shows_the_row_scope_toggle_unchecked() {
+            assert!(screen(&draw(&on_page())).contains("s: Show all categories [ ]"));
+        }
+
+        #[test]
+        fn s_checks_the_toggle_and_lists_every_category() {
+            let mut app = on_page();
+            app.handle_key(ch('s'));
+            let screen = screen(&draw(&app));
+            assert!(
+                screen.contains("s: Show all categories [x]") && screen.contains("Subscription"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn account_view_toggle_names_accounts() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            assert!(screen(&draw(&app)).contains("s: Show all accounts [ ]"));
+        }
+
+        #[test]
+        fn active_rows_leave_out_idle_categories() {
+            assert!(!screen(&draw(&on_page())).contains("Subscription"));
+        }
+
+        #[test]
+        fn footer_explains_the_row_scope_key() {
+            assert!(screen(&draw(&on_page())).contains("s all rows"));
         }
 
         #[test]

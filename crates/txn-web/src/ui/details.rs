@@ -1,14 +1,18 @@
 //! Details page: income, debit and transfers per category or per tracked
 //! account (the Category | Account toggle) for the chosen month, its year to
-//! date and all time (with share bars), and month by month across its year.
+//! date and all time (with a tiered pie per section), and month by month
+//! across its year.
 
-use txn_core::details::{Details, Section, Totals};
+use txn_core::details::{Details, Line, RING_KEY, Section, Totals};
 use txn_core::{MONTH_NAMES, Money};
 use yew::prelude::*;
 
 use super::PageProps;
+use super::input_checked;
 use super::month_picker::MonthPicker;
-use crate::state::details::{DetailsAction, DetailsState, bar_style, shade_style};
+use crate::state::details::{DetailsAction, DetailsState, shade_style};
+use crate::state::format::series_color;
+use crate::state::pie;
 
 /// The Details page.
 #[component]
@@ -38,18 +42,33 @@ pub fn DetailsPage(props: &PageProps) -> Html {
                         </button>
                     }) }
                 </div>
+                <label class="show-all">
+                    <input type="checkbox" checked={state.show_all()}
+                        onchange={on_action.reform(|event: Event| DetailsAction::ShowAll(input_checked(&event)))} />
+                    { state.scope_label() }
+                </label>
             </div>
             <section class="panel month-to-date">
                 <h2>{ format!("Month to Date · {}", details.month) }</h2>
-                <div class="table-scroll"><table class="sheet">
-                    { for details.sections().into_iter().map(|section| month_section(&details, section)) }
-                </table></div>
+                { for details.sections().into_iter().map(|section| {
+                    let rows = state.rows(&details, section, &ctx.data);
+                    html! {
+                        <div class="month-block">
+                            <div class="table-scroll"><table class="sheet">
+                                { month_section(&details, section, &rows) }
+                            </table></div>
+                            { pie_view(&details, section) }
+                        </div>
+                    }
+                }) }
             </section>
             <section class="panel">
                 <h2>{ format!("Year to Date · {}", details.month.year()) }</h2>
                 <div class="year-grid">
                     <div class="table-scroll"><table class="sheet">
-                        { for details.sections().into_iter().map(|section| year_section(&details, section)) }
+                        { for details.sections().into_iter().map(|section| {
+                            year_section(&details, section, &state.rows(&details, section, &ctx.data))
+                        }) }
                     </table></div>
                 </div>
             </section>
@@ -61,8 +80,7 @@ pub fn DetailsPage(props: &PageProps) -> Html {
 }
 
 /// A section's rows of the month table: header, rows, total.
-fn month_section(details: &Details, section: &Section) -> Html {
-    let heading = details.heading(section);
+fn month_section(details: &Details, section: &Section, rows: &[Line]) -> Html {
     html! {
         <>
             <tr class="section">
@@ -70,26 +88,56 @@ fn month_section(details: &Details, section: &Section) -> Html {
                 <th class="money">{ "Month" }</th>
                 <th class="money">{ "YTD" }</th>
                 <th class="money">{ "All Time" }</th>
-                <th class="bar-cell">{ "Share of month" }</th>
             </tr>
-            { for section.lines.iter().map(|line| {
-                let share = line.totals.share_of(section.total.month);
-                html! {
-                    <tr>
-                        <td>{ line.name.clone() }</td>
-                        { period_cells(&line.totals) }
-                        <td class="bar-cell" title={format!("{:.0}% of {heading} this month", share * 100.0)}>
-                            <span class="bar" style={bar_style(section, share)}></span>
-                        </td>
-                    </tr>
-                }
+            { for rows.iter().map(|line| html! {
+                <tr>
+                    <td>{ line.name.clone() }</td>
+                    { period_cells(&line.totals) }
+                </tr>
             }) }
             <tr class="total">
                 <td>{ "Total" }</td>
                 { period_cells(&section.total) }
-                <td></td>
             </tr>
         </>
+    }
+}
+
+/// The section's tiered pie with its legend; nothing when no money moved.
+fn pie_view(details: &Details, section: &Section) -> Html {
+    let pie = section.pie();
+    if pie.is_empty() {
+        return html! {};
+    }
+    let label = pie::aria_label(details.heading(section), details.view.label());
+    let rings = pie.rings.iter().flat_map(|ring| {
+        let radii = ring.period.radii();
+        ring.slices.iter().map(move |slice| {
+            html! {
+                <path d={pie::slice_path(slice.start, slice.end, radii)} fill-rule="evenodd"
+                    fill={series_color(slice.slot)}>
+                    <title>{ pie::slice_title(ring.period, slice) }</title>
+                </path>
+            }
+        })
+    });
+    let size = pie::SIZE;
+    html! {
+        <figure class="pie">
+            <svg viewBox={format!("0 0 {size} {size}")} role="img" aria-label={label}>
+                { for rings }
+            </svg>
+            <ul class="pie-legend">
+                { for pie.legend().into_iter().map(|entry| html! {
+                    <li>
+                        <span class="swatch" style={format!("background: {}", series_color(entry.slot))}></span>
+                        <span class="pie-name">{ entry.name.clone() }</span>
+                        <span class="pie-shares">{ entry.shares_text() }</span>
+                    </li>
+                }) }
+            </ul>
+            <figcaption>{ RING_KEY }</figcaption>
+        </figure>
     }
 }
 
@@ -104,7 +152,7 @@ fn period_cells(totals: &Totals) -> Html {
 }
 
 /// A section's rows of the year grid: header, rows, total.
-fn year_section(details: &Details, section: &Section) -> Html {
+fn year_section(details: &Details, section: &Section, rows: &[Line]) -> Html {
     html! {
         <>
             <tr class="section">
@@ -112,7 +160,7 @@ fn year_section(details: &Details, section: &Section) -> Html {
                 { for MONTH_NAMES.iter().map(|name| html! { <th class="money">{ *name }</th> }) }
                 <th class="money">{ "Total" }</th>
             </tr>
-            { for section.lines.iter().map(|line| html! {
+            { for rows.iter().map(|line| html! {
                 <tr>
                     <td>{ line.name.clone() }</td>
                     { for line.totals.by_month.iter().map(|value| {

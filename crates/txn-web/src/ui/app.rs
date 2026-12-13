@@ -15,6 +15,7 @@
 //! their own state in their components, which stay mounted while the
 //! snapshot changes, so a sync never resets a form, filter or open edit.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use chrono::Local;
@@ -141,6 +142,8 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let data = use_state(|| Rc::new(Snapshot::default()));
     let status = use_state(|| Some(props.status.clone()));
     let today = *use_state(|| Local::now().date_naive());
+    // Whether the Transactions table already scrolled to today; per sign-in.
+    let launch_scrolled = use_memo((), |()| Cell::new(false));
     let palette = use_memo((), |()| series_palette_css());
     // `current` is the source of truth for edits (read synchronously, so
     // two quick changes both land); `settings` is its copy for rendering.
@@ -305,7 +308,9 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         Page::Bills => html! { <BillsPage ctx={ctx} /> },
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },
-        Page::Transactions => html! { <TransactionsPage ctx={ctx} /> },
+        Page::Transactions => {
+            html! { <TransactionsPage ctx={ctx} scrolled={launch_scrolled} /> }
+        }
         Page::Import => html! {
             <ImportPage ctx={ctx} state={import} {export} draft_key={(*draft_key).clone()} />
         },

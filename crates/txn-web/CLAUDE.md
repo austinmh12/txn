@@ -19,9 +19,10 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   runs in ordinary host tests. Each page has a state module (`entry`, `bills`,
   `categories`, `accounts`, `transactions`, `import`, `export` (Import page's Export
   transactions: `ExportState` over core's `ExportForm`, keeps the last `ExportError` to
-  highlight its date box), `summary`, `details` (`DetailsState { month, view }` with
-  `DetailsAction::{Month, View}`: the month picker and the Category | Account toggle,
-  `aria-pressed` buttons from `view_buttons()`; held in the page's `use_state`, so it
+  highlight its date box), `summary`, `details` (`DetailsState { month, view, scope }` with
+  `DetailsAction::{Month, View, ShowAll}`: the month picker, the Category | Account toggle
+  (`aria-pressed` buttons from `view_buttons()`) and the "Show all categories/accounts"
+  checkbox (`RowScope`; both tables list `DetailsState::rows`); held in the page's `use_state`, so it
   survives syncs but resets on leaving the page, like the month; section header cells use core's
   `Details::first_column_heading`, e.g. "Debit · Category"), `lookahead`,
   `settings` (`SettingsEdit` + `edited` on the user's `UserSettings`, `appearance_cache`,
@@ -33,7 +34,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   `sync` (`SyncTracker` tickets so stale loads never overwrite newer data; `SyncKind`
   Manual/Auto/AfterSave decides the status message; `SyncSetting`),
   `suggest` (`Suggest` open/highlight state and `Key` handling for the name
-  suggestion list), plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`,
+  suggestion list), `pie` (SVG geometry of the Details pies: `slice_path` annular sectors in a
+  200x200 viewBox, clockwise from 12 o'clock, full ring = two circles with `evenodd`; tooltip and
+  legend text), plus `month`, `rename`, `chart`, `colors`, `theme`, `pages`, `status`,
   `format`, `error`).
 - **`src/state/api.rs`**: re-exports `ApiRequest`, `ApiError` and `Method` from
   `txn_core::api::request` (shared with `txn-client`; the builders and their tests live
@@ -68,6 +71,11 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     `Modal` is the dialog every edit opens in (focuses the first field, Esc calls
     `on_close` unless something inside used the key, page behind stops scrolling);
     `rename_modal` is the Categories/Accounts Rename dialog. New-item forms stay on the page.
+  - `ui/transactions.rs` scrolls to today once per sign-in: `state::transactions::launch_scroll`
+    picks the row (core's `launch_row`) until `scrolled`, an `Rc<Cell<bool>>` owned by
+    `SignedInApp` (the page unmounts when you leave it), is set by the effect that calls
+    `scrollIntoView({ block: "center" })` on that row's `NodeRef`. An empty table (first load
+    still running) or only future rows doesn't use it up.
   - `ui/import.rs` has the only file-saving helper, `download` (a Blob URL on a temporary
     `<a download>`), used by Save copy and Export transactions. Export needs no server
     route: it runs `ExportForm::export` on `ctx.data.transactions`.

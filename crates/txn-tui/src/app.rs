@@ -191,6 +191,11 @@ pub struct App {
     /// Server address and username signed in with (shown on the Settings
     /// page); `None` before [`App::with_session`].
     pub session: Option<Remembered>,
+    /// Data has been loaded at least once.
+    data_loaded: bool,
+    /// The Transactions table has already scrolled to today once this
+    /// session.
+    launch_scrolled: bool,
 }
 
 impl App {
@@ -217,6 +222,8 @@ impl App {
             settings: SettingsPage::default(),
             preferences: UserSettings::default(),
             session: None,
+            data_loaded: false,
+            launch_scrolled: false,
         }
     }
 
@@ -271,6 +278,22 @@ impl App {
         self.transactions.clamp(&self.data);
         let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
         self.lookahead.column = self.lookahead.column.min(columns.saturating_sub(1));
+        self.data_loaded = true;
+        self.scroll_to_today_once();
+    }
+
+    /// The first time the Transactions table is shown with loaded data,
+    /// selects the row for today (see [`txn_core::launch_row`]). Later shows,
+    /// syncs and edits keep the user's position.
+    fn scroll_to_today_once(&mut self) {
+        if self.launch_scrolled || !self.data_loaded || self.page != Page::Transactions {
+            return;
+        }
+        self.launch_scrolled = true;
+        let rows = self.transactions.rows(&self.data);
+        if let Some(row) = txn_core::launch_row(&rows, self.today) {
+            self.transactions.selected = row;
+        }
     }
 
     /// Handles a key press and returns a command for the event loop, if any.
@@ -295,6 +318,7 @@ impl App {
         }
         if let Some(page) = page_shortcut(&key) {
             self.page = page;
+            self.scroll_to_today_once();
             return None;
         }
         let reaction = match self.page {
@@ -695,6 +719,88 @@ mod tests {
         fn s_on_entry_is_typed_not_signing_out() {
             let mut app = loaded();
             assert_eq!(app.handle_key(ch('s')), None);
+        }
+    }
+
+    mod launch_scroll {
+        use super::*;
+        use crate::test_support::{account, date, transaction};
+
+        fn loaded_on(page: Page) -> App {
+            let mut app = App::new(today());
+            app.page = page;
+            app.set_data(data());
+            app
+        }
+
+        fn expected_row() -> usize {
+            let snapshot = data();
+            let app = App::new(today());
+            let rows = app.transactions.rows(&snapshot);
+            txn_core::launch_row(&rows, today()).unwrap()
+        }
+
+        #[test]
+        fn fixture_has_today_below_the_top() {
+            assert_ne!(expected_row(), 0);
+        }
+
+        #[test]
+        fn opening_the_page_the_first_time_selects_today() {
+            let mut app = loaded_on(Page::Summary);
+            app.handle_key(key(KeyCode::F(8)));
+            assert_eq!(app.page, Page::Transactions);
+            assert_eq!(app.transactions.selected, expected_row());
+        }
+
+        #[test]
+        fn starting_on_transactions_selects_today_once_data_arrives() {
+            assert_eq!(
+                loaded_on(Page::Transactions).transactions.selected,
+                expected_row()
+            );
+        }
+
+        #[test]
+        fn data_arriving_elsewhere_does_not_use_up_the_scroll() {
+            let mut app = App::new(today());
+            app.page = Page::Transactions;
+            assert_eq!(app.transactions.selected, 0);
+            app.set_data(data());
+            assert_eq!(app.transactions.selected, expected_row());
+        }
+
+        #[test]
+        fn a_later_show_keeps_the_position() {
+            let mut app = loaded_on(Page::Summary);
+            app.handle_key(key(KeyCode::F(8)));
+            app.handle_key(key(KeyCode::Up));
+            app.handle_key(key(KeyCode::F(1)));
+            app.handle_key(key(KeyCode::F(8)));
+            assert_eq!(app.transactions.selected, expected_row() - 1);
+        }
+
+        #[test]
+        fn a_sync_keeps_the_position() {
+            let mut app = loaded_on(Page::Transactions);
+            app.handle_key(key(KeyCode::Up));
+            app.set_data(data());
+            assert_eq!(app.transactions.selected, expected_row() - 1);
+        }
+
+        #[test]
+        fn all_future_rows_stay_at_the_top() {
+            let checking = account(1, "Empower Checking", true);
+            let grid = account(3, "Nat Grid", false);
+            let mut future = data();
+            future.transactions = vec![
+                transaction(1, date(2026, 12, 1), "Rent", 50_000, &checking, &grid),
+                transaction(2, date(2026, 12, 2), "Gas", 5_000, &checking, &grid),
+            ];
+            let mut app = App::new(today());
+            app.page = Page::Transactions;
+            app.set_data(future);
+            assert_eq!(app.transactions.selected, 0);
         }
     }
 
@@ -1137,6 +1243,7 @@ mod tests {
             app.page = Page::Details;
             app.handle_key(key(KeyCode::Left));
             app.handle_key(ch('a'));
+            app.handle_key(ch('s'));
             app.page = Page::Lookahead;
             app.handle_key(ctrl('u'));
             app.handle_key(ch('4'));
@@ -1265,6 +1372,12 @@ mod tests {
             // `busy` pressed `a` on the Details page.
             let after = synced_with(busy(), with_new_transaction());
             assert_eq!(after.details.view, txn_core::details::DetailsView::Account);
+        }
+
+        #[test]
+        fn keeps_the_details_row_scope() {
+            let after = synced_with(busy(), with_new_transaction());
+            assert_eq!(after.details.scope, txn_core::details::RowScope::All);
         }
 
         #[test]

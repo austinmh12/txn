@@ -1,23 +1,32 @@
 //! Details page: income and debit per category or per tracked account for
-//! the chosen month (with share bars) or across its year, one table at a
-//! time.
+//! the chosen month (with a tiered pie per section) or across its year, one
+//! table at a time.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
-use txn_core::details::{Details, DetailsView, Section, Totals};
-use txn_core::{MONTH_NAMES, Money};
+use ratatui::widgets::canvas::{Canvas, Points};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
+use txn_core::details::{Details, DetailsView, Pie, RING_KEY, RowScope, Section, Totals};
+use txn_core::{MONTH_NAMES, Money, Snapshot};
 
 use crate::app::App;
 use crate::pages::details::DetailsTable;
 use crate::pages::month_picker;
-use crate::ui::{panel, render_prompt, rgb_bytes};
+use crate::ui::{panel, render_prompt, rgb_bytes, series_color};
 
 const CATEGORY_WIDTH: u16 = 18;
 const MONEY_WIDTH: u16 = 13;
-const BAR_WIDTH: u16 = 20;
+/// Width of the month table: its columns plus the panel border.
+const MONTH_TABLE_WIDTH: u16 = CATEGORY_WIDTH + 3 * MONEY_WIDTH + 1 + 2;
+/// Terminal width from which the pies sit beside the month table.
+const WIDE: u16 = 110;
+/// Rows the month table keeps when the pies go below it.
+const MIN_TABLE_HEIGHT: u16 = 14;
+/// Fewest rows worth giving to the pies below the table.
+const MIN_PIES_HEIGHT: u16 = 10;
 /// Year view: narrower columns so thirteen fit in 160 columns.
 const YEAR_CATEGORY_WIDTH: u16 = 14;
 const YEAR_MONEY_WIDTH: u16 = 10;
@@ -43,15 +52,37 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Span::styled(format!("    {table} (Tab)    "), hint),
     ];
     picker.extend(view_toggle(page.view));
-    frame.render_widget(Paragraph::new(Line::from(picker)), picker_area);
+    let checkbox = if page.scope == RowScope::All {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    let scope = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            format!("s: {} {checkbox}", RowScope::toggle_label(page.view)),
+            hint,
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(vec![Line::from(picker), scope]), picker_area);
 
     let active = page.picker.prompt.is_none();
     let table = match page.table {
-        DetailsTable::Month => month_table(&details, active),
-        DetailsTable::Year => year_table(&details, active),
+        DetailsTable::Month => month_table(&details, page.scope, &app.data, active),
+        DetailsTable::Year => year_table(&details, page.scope, &app.data, active),
+    };
+    let pies =
+        page.table == DetailsTable::Month && details.sections().iter().any(|s| !s.pie().is_empty());
+    let (table_area, pie_area) = if pies {
+        split_for_pies(table_area)
+    } else {
+        (table_area, None)
     };
     let mut state = TableState::default().with_offset(page.scroll);
     frame.render_stateful_widget(table, table_area, &mut state);
+    if let Some(pie_area) = pie_area {
+        render_pies(frame, pie_area, &details);
+    }
 
     if let Some(prompt) = &page.picker.prompt {
         render_prompt(frame, area, month_picker::PROMPT_TITLE, &prompt.text);
@@ -77,24 +108,23 @@ fn view_toggle(active: DetailsView) -> Vec<Span<'static>> {
     spans
 }
 
-/// Category (or Account) | Month | YTD | All Time | share bar, per section.
-fn month_table(details: &Details, active: bool) -> Table<'_> {
+/// Category (or Account) | Month | YTD | All Time, per section.
+fn month_table<'a>(
+    details: &'a Details,
+    scope: RowScope,
+    data: &Snapshot,
+    active: bool,
+) -> Table<'a> {
     let mut rows = Vec::new();
-    let header = column_header(details.view, ["Month", "YTD", "All Time", "Share of month"]);
+    let header = column_header(details.view, ["Month", "YTD", "All Time"]);
     for section in details.sections() {
         rows.push(section_header(details, section));
-        let color = section_color(section);
-        for line in &section.lines {
-            let share = line.totals.share_of(section.total.month);
+        for line in details.rows(section, scope, &data.categories, &data.accounts) {
             rows.push(Row::new([
-                Cell::from(line.name.as_str()),
+                Cell::from(line.name),
                 money(line.totals.month),
                 money(line.totals.year_to_date),
                 money(line.totals.all_time),
-                Cell::from(Span::styled(
-                    bar(share, usize::from(BAR_WIDTH)),
-                    Style::new().fg(color),
-                )),
             ]));
         }
         rows.push(
@@ -103,7 +133,6 @@ fn month_table(details: &Details, active: bool) -> Table<'_> {
                 money(section.total.month),
                 money(section.total.year_to_date),
                 money(section.total.all_time),
-                Cell::from(""),
             ])
             .style(Style::new().add_modifier(Modifier::BOLD)),
         );
@@ -115,16 +144,167 @@ fn month_table(details: &Details, active: bool) -> Table<'_> {
             Constraint::Length(MONEY_WIDTH),
             Constraint::Length(MONEY_WIDTH),
             Constraint::Length(MONEY_WIDTH + 1),
-            Constraint::Length(BAR_WIDTH),
         ],
     )
     .header(header)
     .block(panel(&format!("Month to Date · {}", details.month), active))
 }
 
+/// The table and, when there is room, the area for the pies: beside the
+/// table on a wide terminal, below it on a tall one.
+fn split_for_pies(area: Rect) -> (Rect, Option<Rect>) {
+    if area.width >= WIDE {
+        let [table, pies] =
+            Layout::horizontal([Constraint::Length(MONTH_TABLE_WIDTH), Constraint::Fill(1)])
+                .areas(area);
+        return (table, Some(pies));
+    }
+    let height = area
+        .height
+        .saturating_sub(MIN_TABLE_HEIGHT)
+        .min(area.height / 2);
+    if height < MIN_PIES_HEIGHT {
+        return (area, None);
+    }
+    let [table, pies] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
+    (table, Some(pies))
+}
+
+/// One bordered pie and legend per non-empty section, then the ring key.
+fn render_pies(frame: &mut Frame, area: Rect, details: &Details) {
+    let sections: Vec<&Section> = details
+        .sections()
+        .into_iter()
+        .filter(|s| !s.pie().is_empty())
+        .collect();
+    let mut constraints = vec![Constraint::Fill(1); sections.len()];
+    constraints.push(Constraint::Length(2));
+    let areas = Layout::vertical(constraints).split(area);
+    for (section, area) in sections.iter().zip(areas.iter()) {
+        let block = Block::bordered().title(details.heading(section));
+        let inner = block.inner(*area);
+        frame.render_widget(block, *area);
+        render_pie(frame, inner, &section.pie());
+    }
+    if let Some(key_area) = areas.last() {
+        let key = RING_KEY;
+        frame.render_widget(
+            Paragraph::new(key)
+                .style(Style::new().fg(Color::DarkGray))
+                .wrap(Wrap { trim: true }),
+            *key_area,
+        );
+    }
+}
+
+/// The pie at the left of `area` (as round as the cells allow) and its
+/// legend to the right.
+fn render_pie(frame: &mut Frame, area: Rect, pie: &Pie) {
+    // A cell is about twice as tall as wide, so a round pie is twice as many
+    // cells wide as tall.
+    let width = area
+        .width
+        .saturating_sub(1)
+        .min(area.height.saturating_mul(2))
+        / 2
+        * 2;
+    let height = width / 2;
+    let legend_x = width + 1;
+    if height > 0 {
+        let pie_area = Rect::new(area.x, area.y, width, height);
+        let groups = pie_dots(pie, usize::from(width) * 2, usize::from(height) * 4);
+        let canvas = Canvas::default()
+            .marker(Marker::Braille)
+            .x_bounds([-1.0, 1.0])
+            .y_bounds([-1.0, 1.0])
+            .paint(|ctx| {
+                for (slot, coords) in &groups {
+                    ctx.draw(&Points {
+                        coords,
+                        color: series_color(*slot),
+                    });
+                }
+            });
+        frame.render_widget(canvas, pie_area);
+    }
+    if area.width > legend_x {
+        let legend_area = Rect::new(
+            area.x + legend_x,
+            area.y,
+            area.width - legend_x,
+            area.height,
+        );
+        frame.render_widget(Paragraph::new(legend_lines(pie)), legend_area);
+    }
+}
+
+/// Every Braille dot of a `dots_w` x `dots_h` canvas covering the pie's
+/// square, grouped by the colour slot of the slice it falls in, as canvas
+/// coordinates (x right, y up, both -1..=1). The dots are square, so a canvas
+/// twice as many cells wide as tall draws a circle.
+fn pie_dots(pie: &Pie, dots_w: usize, dots_h: usize) -> Vec<(usize, Vec<(f64, f64)>)> {
+    let mut groups: Vec<(usize, Vec<(f64, f64)>)> = Vec::new();
+    if dots_w < 2 || dots_h < 2 {
+        return groups;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "dot counts are a few hundred at most"
+    )]
+    let (span_x, span_y) = ((dots_w - 1) as f64, (dots_h - 1) as f64);
+    for j in 0..dots_h {
+        for i in 0..dots_w {
+            // A quarter dot in, so the canvas's truncation lands on this dot.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "dot indexes are a few hundred at most"
+            )]
+            let (x, y_down) = (
+                (i as f64 + 0.25) / span_x * 2.0 - 1.0,
+                (j as f64 + 0.25) / span_y * 2.0 - 1.0,
+            );
+            let Some((_, slice)) = pie.slice_at(x, y_down) else {
+                continue;
+            };
+            match groups.iter_mut().find(|(slot, _)| *slot == slice.slot) {
+                Some((_, coords)) => coords.push((x, -y_down)),
+                None => groups.push((slice.slot, vec![(x, -y_down)])),
+            }
+        }
+    }
+    groups
+}
+
+/// "● Groceries  M 40% · YTD 35% · All 20%" per line of the pie.
+fn legend_lines(pie: &Pie) -> Vec<Line<'static>> {
+    let entries = pie.legend();
+    let width = entries
+        .iter()
+        .map(|e| e.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(18);
+    entries
+        .into_iter()
+        .map(|entry| {
+            let shares = entry.shares_text();
+            Line::from(vec![
+                Span::styled("● ", Style::new().fg(series_color(entry.slot))),
+                Span::raw(format!("{:<width$}  {shares}", entry.name)),
+            ])
+        })
+        .collect()
+}
+
 /// Category (or Account) | Jan … Dec | Total, per section; larger months in
 /// bold.
-fn year_table(details: &Details, active: bool) -> Table<'_> {
+fn year_table<'a>(
+    details: &'a Details,
+    scope: RowScope,
+    data: &Snapshot,
+    active: bool,
+) -> Table<'a> {
     let labels = MONTH_NAMES
         .iter()
         .map(|name| &name[..3])
@@ -134,8 +314,8 @@ fn year_table(details: &Details, active: bool) -> Table<'_> {
     for section in details.sections() {
         rows.push(section_header(details, section));
         let color = section_color(section);
-        for line in &section.lines {
-            let mut cells = vec![Cell::from(line.name.as_str())];
+        for line in details.rows(section, scope, &data.categories, &data.accounts) {
+            let mut cells = vec![Cell::from(line.name)];
             cells.extend(line.totals.by_month.iter().map(|amount| {
                 let mut style = Style::new();
                 if amount.is_positive() {
@@ -216,45 +396,41 @@ fn plain(amount: Money) -> Cell<'static> {
     Cell::from(Line::from(text).right_aligned())
 }
 
-/// A horizontal bar `fraction` of `width` cells long, in eighths of a cell.
-fn bar(fraction: f64, width: usize) -> String {
-    const PARTIAL: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "clamped to 0..=width*8, a few hundred at most"
-    )]
-    let eighths = (fraction.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
-    let mut text = "█".repeat(eighths / 8);
-    if !eighths.is_multiple_of(8) {
-        text.push(PARTIAL[eighths % 8]);
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::today;
+    use txn_core::Month;
 
-    #[test]
-    fn full_bar_fills_width() {
-        assert_eq!(bar(1.0, 4), "████");
+    fn debit_pie() -> Pie {
+        let details = crate::test_support::data().details(
+            Month::new(2026, 11).unwrap(),
+            today(),
+            DetailsView::Category,
+        );
+        details.debit.pie()
     }
 
     #[test]
-    fn half_bar_fills_half() {
-        assert_eq!(bar(0.5, 4), "██");
+    fn pie_dots_fill_a_disc_not_the_corners() {
+        let groups = pie_dots(&debit_pie(), 32, 32);
+        let dots: Vec<(f64, f64)> = groups.into_iter().flat_map(|(_, c)| c).collect();
+        assert!(!dots.is_empty() && dots.iter().all(|(x, y)| x.hypot(*y) <= 1.0));
     }
 
     #[test]
-    fn partial_cells_use_eighth_blocks() {
-        assert_eq!(bar(0.25, 2), "▌");
+    fn pie_dots_of_a_zero_size_canvas_are_empty() {
+        assert_eq!(pie_dots(&debit_pie(), 0, 0).len(), 0);
     }
 
     #[test]
-    fn empty_share_draws_nothing() {
-        assert_eq!(bar(0.0, 4), "");
+    fn legend_lists_each_share() {
+        let text: String = legend_lines(&debit_pie())[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(text, "● Groceries  M 100% · YTD 100% · All 100%");
     }
 
     #[test]

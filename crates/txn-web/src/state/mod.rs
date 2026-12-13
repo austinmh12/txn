@@ -16,6 +16,7 @@ pub mod import;
 pub mod lookahead;
 pub mod month;
 pub mod pages;
+pub mod pie;
 pub mod rename;
 pub mod settings;
 pub mod signin;

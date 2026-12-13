@@ -85,5 +85,6 @@ pub use snapshot::{CategoryUsage, Snapshot, total};
 pub use store::{SESSION_IDLE_DAYS, SessionToken, Store, StoreError, UserStore};
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{
-    BillColumn, BillView, SortColumn, SortDirection, TextSearch, TransactionFilter, TransactionView,
+    BillColumn, BillView, SortColumn, SortDirection, TextSearch, TransactionFilter,
+    TransactionView, launch_row,
 };

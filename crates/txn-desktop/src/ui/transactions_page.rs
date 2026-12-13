@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use chrono::NaiveDate;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
@@ -18,11 +19,11 @@ use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::messages::{capitalise, confirm_delete_transaction};
 use txn_core::{
     AccountId, CategoryId, EntryForm, Snapshot, SortColumn, Transaction, TransactionDraft,
-    TransactionFilter, TransactionId, TransactionView,
+    TransactionFilter, TransactionId, TransactionView, launch_row,
 };
 
 use crate::command::Command;
-use crate::dates::{PICKER_DATE_FORMAT, from_civil};
+use crate::dates::{PICKER_DATE_FORMAT, from_civil, today};
 use crate::grid::transaction_grid;
 use crate::ui::PageEvent;
 use crate::ui::choice::{Choice, account_choices, category_choices};
@@ -32,6 +33,38 @@ use crate::ui::transaction_form::{FormEvent, TransactionForm};
 
 type CategorySelect = SelectState<Vec<Choice<CategoryId>>>;
 type AccountSelect = SelectState<Vec<Choice<AccountId>>>;
+
+/// The one-off scroll to today's rows the first time the table is shown with
+/// data. A page lives for one signed-in session, so signing in again starts over.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum LaunchScroll {
+    /// No data loaded yet.
+    #[default]
+    AwaitingData,
+    /// Data loaded but the table not yet shown.
+    Pending,
+    /// Already shown: syncs, edits and page switches keep the user's position.
+    Done,
+}
+
+impl LaunchScroll {
+    /// Notes that data arrived (every reload calls this; only the first counts).
+    fn data_loaded(&mut self) {
+        if *self == Self::AwaitingData {
+            *self = Self::Pending;
+        }
+    }
+
+    /// The row to scroll to as the table is shown with `rows` (display order):
+    /// `launch_row` the first time after data arrived, `None` before and after.
+    fn take(&mut self, rows: &[&Transaction], today: NaiveDate) -> Option<usize> {
+        if *self != Self::Pending {
+            return None;
+        }
+        *self = Self::Done;
+        launch_row(rows, today)
+    }
+}
 
 /// The Transactions page view.
 pub struct TransactionsPage {
@@ -54,6 +87,8 @@ pub struct TransactionsPage {
     rename_description: Entity<InputState>,
     /// Whether the rename dialog is open.
     renaming: bool,
+    /// Scrolls to today the first time the table is shown with data.
+    launch: LaunchScroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -150,6 +185,7 @@ impl TransactionsPage {
             rename_pattern,
             rename_description,
             renaming: false,
+            launch: LaunchScroll::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -229,7 +265,22 @@ impl TransactionsPage {
         self.edit_form
             .update(cx, |form, cx| form.set_data(&data, cx));
         self.data = data;
+        self.launch.data_loaded();
         self.refresh_table(cx);
+    }
+
+    /// On the first render with data, scrolls the table to today's rows
+    /// (`txn_core::launch_row`). The table's scroll is applied when it is laid
+    /// out later in the same frame, so it works before the first layout.
+    fn scroll_to_today_once(&mut self, cx: &mut Context<Self>) {
+        if self.launch != LaunchScroll::Pending {
+            return;
+        }
+        let rows = self.view.apply(&self.data.transactions);
+        if let Some(row) = self.launch.take(&rows, today()) {
+            self.table
+                .update(cx, |table, cx| table.scroll_to_row(row, cx));
+        }
     }
 
     /// Closes the edit dialog once its changes were saved.
@@ -499,6 +550,7 @@ impl TransactionsPage {
 
 impl Render for TransactionsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scroll_to_today_once(cx);
         let shown = self.row_count(cx);
         let total = self.data.transactions.len();
         let filters = h_flex()
@@ -602,13 +654,8 @@ mod tests {
         })
     }
 
-    fn mount(
-        cx: &mut TestAppContext,
-    ) -> (
-        Entity<TransactionsPage>,
-        Rc<RefCell<Vec<PageEvent>>>,
-        &mut VisualTestContext,
-    ) {
+    /// The page in a window, with no data loaded yet.
+    fn open(cx: &mut TestAppContext) -> (Entity<TransactionsPage>, &mut VisualTestContext) {
         cx.update(gpui_kit::init);
         // The edit dialog needs the window's Root, so open it like the app does.
         let (window, page) = cx.update(|cx| {
@@ -617,7 +664,17 @@ mod tests {
             })
             .unwrap()
         });
-        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        (page, VisualTestContext::from_window(window, cx).into_mut())
+    }
+
+    fn mount(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<TransactionsPage>,
+        Rc<RefCell<Vec<PageEvent>>>,
+        &mut VisualTestContext,
+    ) {
+        let (page, cx) = open(cx);
         page.update_in(cx, |page, window, cx| page.set_data(data(), window, cx));
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink = events.clone();
@@ -933,5 +990,111 @@ mod tests {
             events.borrow().as_slice(),
             [PageEvent::Run(Command::DeleteTransaction(first))]
         );
+    }
+
+    /// The table scrolls to today the first time it is shown after sign-in.
+    mod launch_scroll {
+        use chrono::{Days, NaiveDate};
+
+        use super::*;
+        use crate::dates::today;
+
+        fn rows(dates: &[NaiveDate]) -> Vec<Transaction> {
+            let checking = account(1, "Checking", true);
+            let store = account(2, "Store", false);
+            (1..)
+                .zip(dates)
+                .map(|(id, day)| txn(id, *day, 100, &checking, &store))
+                .collect()
+        }
+
+        fn pick(launch: &mut LaunchScroll, txns: &[Transaction]) -> Option<usize> {
+            let shown: Vec<&Transaction> = txns.iter().collect();
+            launch.take(&shown, date(2026, 12, 13))
+        }
+
+        #[test]
+        fn waits_for_data() {
+            let txns = rows(&[date(2026, 12, 13)]);
+            assert_eq!(pick(&mut LaunchScroll::default(), &txns), None);
+        }
+
+        #[test]
+        fn first_show_with_data_picks_the_launch_row() {
+            let txns = rows(&[date(2026, 12, 20), date(2026, 12, 13), date(2026, 12, 1)]);
+            let mut launch = LaunchScroll::default();
+            launch.data_loaded();
+            assert_eq!(pick(&mut launch, &txns), Some(1));
+        }
+
+        #[test]
+        fn fires_only_once() {
+            let txns = rows(&[date(2026, 12, 20), date(2026, 12, 13)]);
+            let mut launch = LaunchScroll::default();
+            launch.data_loaded();
+            pick(&mut launch, &txns);
+            launch.data_loaded();
+            assert_eq!(pick(&mut launch, &txns), None);
+        }
+
+        #[test]
+        fn all_future_rows_stay_at_the_top_and_count_as_shown() {
+            let future = rows(&[date(2027, 1, 1)]);
+            let mut launch = LaunchScroll::default();
+            launch.data_loaded();
+            pick(&mut launch, &future);
+            let later = rows(&[date(2026, 12, 13)]);
+            assert_eq!(pick(&mut launch, &later), None);
+        }
+
+        /// 40 future rows above today's (newest first), 60 older below.
+        fn long_data() -> Rc<Snapshot> {
+            let now = today();
+            let dates: Vec<NaiveDate> = (1..=40)
+                .map(|n| now.checked_add_days(Days::new(n)).unwrap())
+                .chain((0..60).map(|n| now.checked_sub_days(Days::new(n)).unwrap()))
+                .collect();
+            let mut snapshot = (*data()).clone();
+            snapshot.transactions = rows(&dates);
+            Rc::new(snapshot)
+        }
+
+        fn scroll_y(page: &Entity<TransactionsPage>, cx: &mut VisualTestContext) -> f32 {
+            page.read_with(cx, |page, cx| {
+                let handle = &page.table.read(cx).vertical_scroll_handle;
+                f32::from(handle.0.borrow().base_handle.offset().y)
+            })
+        }
+
+        fn show_long_data(
+            cx: &mut TestAppContext,
+        ) -> (Entity<TransactionsPage>, &mut VisualTestContext) {
+            let (page, cx) = open(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(long_data(), window, cx);
+            });
+            cx.run_until_parked();
+            (page, cx)
+        }
+
+        #[gpui_kit::test]
+        fn first_render_scrolls_down_to_today(cx: &mut TestAppContext) {
+            let (page, cx) = show_long_data(cx);
+            assert!(scroll_y(&page, cx) < 0.0);
+        }
+
+        #[gpui_kit::test]
+        fn a_later_sync_keeps_the_position(cx: &mut TestAppContext) {
+            let (page, cx) = show_long_data(cx);
+            page.update_in(cx, |page, _, cx| {
+                page.table.update(cx, |t, cx| t.scroll_to_row(0, cx));
+            });
+            cx.run_until_parked();
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(long_data(), window, cx);
+            });
+            cx.run_until_parked();
+            assert!(scroll_y(&page, cx).abs() < f32::EPSILON);
+        }
     }
 }

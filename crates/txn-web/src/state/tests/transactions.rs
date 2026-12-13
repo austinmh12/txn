@@ -232,3 +232,50 @@ mod rename_descriptions {
         );
     }
 }
+
+mod launch_scroll {
+    use super::*;
+    use crate::state::tests::fixtures::{checking, grid, txn};
+
+    fn rows_on(days: &[u32]) -> Vec<Transaction> {
+        days.iter()
+            .enumerate()
+            .map(|(i, d)| {
+                txn(
+                    i64::try_from(i).unwrap(),
+                    date(2026, 12, *d),
+                    "x",
+                    100,
+                    &checking(),
+                    &grid(),
+                )
+            })
+            .collect()
+    }
+
+    fn pick(done: bool, days: &[u32]) -> Option<usize> {
+        let owned = rows_on(days);
+        let rows: Vec<&Transaction> = owned.iter().collect();
+        launch_scroll(done, &rows, date(2026, 12, 13))
+    }
+
+    #[test]
+    fn first_show_with_rows_scrolls_to_today() {
+        assert_eq!(pick(false, &[20, 13, 1]), Some(1));
+    }
+
+    #[test]
+    fn after_it_fired_never_scrolls_again() {
+        assert_eq!(pick(true, &[20, 13, 1]), None);
+    }
+
+    #[test]
+    fn no_rows_does_not_scroll() {
+        assert_eq!(pick(false, &[]), None);
+    }
+
+    #[test]
+    fn only_future_rows_do_not_scroll() {
+        assert_eq!(pick(false, &[20, 25]), None);
+    }
+}

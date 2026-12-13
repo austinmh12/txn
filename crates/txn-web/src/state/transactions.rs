@@ -1,6 +1,7 @@
 //! Filter bar, sortable headers and "apply to matching" edits of the
 //! Transactions page.
 
+use chrono::NaiveDate;
 use txn_core::bulk::{self, BulkEdit, DescriptionRename, UpdateWithMatching};
 use txn_core::messages::capitalise;
 use txn_core::{
@@ -133,6 +134,19 @@ pub fn rename_request(
 fn editing_transaction<'a>(state: &EntryState, data: &'a Snapshot) -> Option<&'a Transaction> {
     let id = state.editing?;
     data.transactions.iter().find(|t| t.id == id)
+}
+
+/// The displayed row to scroll into view when the Transactions table is
+/// shown, or `None`. `done` is whether the app already scrolled this session.
+///
+/// The scroll fires at the first show that has a `launch_row` (so an empty
+/// table while the first load is in flight does not use it up); the caller
+/// then sets its flag so syncs, edits and reopening the page never scroll.
+pub fn launch_scroll(done: bool, rows: &[&Transaction], today: NaiveDate) -> Option<usize> {
+    if done {
+        return None;
+    }
+    txn_core::launch_row(rows, today)
 }
 
 #[cfg(test)]

@@ -9,18 +9,18 @@ use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, Hsla, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px, rgb,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
     transparent_black,
 };
-use txn_core::chart::{
-    Axis, ChartSelection, ChartSeries, SERIES_COLORS_DARK, SERIES_COLORS_LIGHT, compact_dollars,
-};
+use txn_core::chart::{Axis, ChartSelection, ChartSeries, compact_dollars};
 use txn_core::{AccountId, Money, Month, MonthSummary, Movement, Snapshot};
 
 use crate::grid::Align;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
-use crate::ui::style::{change_cell, empty_note, header_cell, panel, sheet_row, text_cell};
+use crate::ui::style::{
+    change_cell, empty_note, header_cell, panel, series_color, sheet_row, swatch, text_cell,
+};
 use crate::ui::{PageEvent, row_id};
 
 const MONEY_WIDTH: f32 = 130.;
@@ -131,25 +131,6 @@ fn dollars(amount: Money) -> f64 {
 )]
 fn from_dollars(value: f64) -> Money {
     Money::from_cents((value * 100.0).round() as i64)
-}
-
-/// The colour of chart series `slot` on a light or `dark` window background.
-fn series_color(slot: usize, dark: bool) -> Hsla {
-    let palette = if dark {
-        &SERIES_COLORS_DARK
-    } else {
-        &SERIES_COLORS_LIGHT
-    };
-    rgb(palette[slot % palette.len()]).into()
-}
-
-/// A small filled circle in the series colour.
-fn swatch(slot: usize, dark: bool) -> Div {
-    div()
-        .size(px(10.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(series_color(slot, dark))
 }
 
 /// Daily balances of the charted accounts on one shared dollar axis, with a
@@ -306,28 +287,6 @@ mod tests {
     use super::*;
     use crate::dates::today;
     use crate::fixtures::{account, date, txn};
-
-    mod series_color {
-        use txn_core::chart::SERIES_COLORS_DARK;
-
-        use super::*;
-
-        #[test]
-        fn light_mode_uses_light_palette() {
-            assert_eq!(
-                series_color(1, false),
-                Hsla::from(rgb(SERIES_COLORS_LIGHT[1]))
-            );
-        }
-
-        #[test]
-        fn dark_mode_uses_dark_palette() {
-            assert_eq!(
-                series_color(1, true),
-                Hsla::from(rgb(SERIES_COLORS_DARK[1]))
-            );
-        }
-    }
 
     fn month(year: i32, number: u32) -> Month {
         Month::new(year, number).unwrap()

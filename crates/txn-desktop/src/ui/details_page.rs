@@ -1,30 +1,40 @@
 //! Details page: income and debit per category (or per tracked account,
 //! with the Category | Account toggle) for the chosen month, its year to
-//! date and all time (with share bars), and month by month across its year.
+//! date and all time, each section beside a three-ring pie (month, year to
+//! date, all time), and month by month across its year. "Show all
+//! categories/accounts" also lists rows with nothing in the month.
 
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonGroup};
+use gpui_kit::component::chart::PieChart;
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, relative, rgb,
+    prelude::FluentBuilder as _, px, rgb,
 };
-use txn_core::details::{Details, DetailsView, Section};
+use txn_core::details::{Details, DetailsView, Line, Pie, RING_KEY, RowScope, Section, Slice};
 use txn_core::{MONTH_NAMES, Money, Month, Snapshot};
 
 use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
 use crate::ui::row_id;
-use crate::ui::style::{SHEET_TEXT, header_cell, panel, sheet_row, text_cell, tint};
+use crate::ui::style::{
+    SHEET_TEXT, header_cell, panel, series_color, sheet_row, swatch, text_cell, tint,
+};
 
 const CATEGORY_WIDTH: f32 = 170.;
 const MONEY_WIDTH: f32 = 115.;
 const YEAR_CATEGORY_WIDTH: f32 = 150.;
 const YEAR_MONEY_WIDTH: f32 = 92.;
+/// Width and height of a section's pie.
+const PIE_SIZE: f32 = 200.;
+/// Width of the pie with its legend underneath.
+const PIE_BLOCK_WIDTH: f32 = 320.;
 
 /// The Details page view.
 pub struct DetailsPage {
@@ -32,6 +42,8 @@ pub struct DetailsPage {
     month: Month,
     /// Category or Account rows; kept through month changes and syncs.
     view: DetailsView,
+    /// Rows with money this month, or every category/account; kept like `view`.
+    scope: RowScope,
     picker: Entity<MonthPicker>,
     _subscriptions: Vec<Subscription>,
 }
@@ -48,6 +60,7 @@ impl DetailsPage {
             data: Rc::default(),
             month: picker.read(cx).month(),
             view: DetailsView::default(),
+            scope: RowScope::default(),
             picker,
             _subscriptions: subscriptions,
         }
@@ -76,9 +89,25 @@ impl DetailsPage {
         cx.notify();
     }
 
+    /// Lists only active rows or every category/account (the "Show all" checkbox).
+    pub fn choose_scope(&mut self, scope: RowScope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        cx.notify();
+    }
+
     /// The totals shown for the selected month and view.
     pub fn details(&self) -> Details {
         self.data.details(self.month, today(), self.view)
+    }
+
+    /// The rows of `section` listed in both tables under the chosen scope.
+    pub fn rows(&self, details: &Details, section: &Section) -> Vec<Line> {
+        details.rows(
+            section,
+            self.scope,
+            &self.data.categories,
+            &self.data.accounts,
+        )
     }
 
     /// The Category | Account toggle.
@@ -95,6 +124,23 @@ impl DetailsPage {
                     this.choose_view(*view, cx);
                 }
             }))
+    }
+
+    /// The "Show all categories/accounts" checkbox (checked = every row).
+    fn scope_toggle(&self, cx: &mut Context<Self>) -> Checkbox {
+        let page = cx.entity().downgrade();
+        Checkbox::new("details-scope")
+            .label(RowScope::toggle_label(self.view))
+            .checked(self.scope == RowScope::All)
+            .on_click(move |checked: &bool, _, cx| {
+                let scope = if *checked {
+                    RowScope::All
+                } else {
+                    RowScope::Active
+                };
+                // Ignoring the error is fine: it only fails once the page is gone.
+                let _ = page.update(cx, |page, cx| page.choose_scope(scope, cx));
+            })
     }
 }
 
@@ -114,27 +160,86 @@ fn section_color(section: &Section, alpha: f32) -> Hsla {
     tint(section.flow.color(), alpha)
 }
 
-/// A bar `share` of the cell wide, in the section's colour.
-fn share_bar(section: &Section, share: f64) -> Div {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a fraction between 0 and 1"
-    )]
-    let share = share as f32;
-    h_flex().flex_1().min_w(px(80.)).h(px(28.)).px_2().child(
-        div()
-            .h(px(14.))
-            .w(relative(share))
-            .when(share > 0.0, |bar| bar.min_w(px(2.)))
-            .bg(section_color(section, 1.0)),
-    )
+/// A pie fraction or radius as gpui's `f32`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "pie fractions and radii are small and need no f64 precision"
+)]
+fn to_f32(value: f64) -> f32 {
+    value as f32
 }
 
-/// Category | Month | YTD | All Time | share bar, for each section.
-fn month_table(details: &Details, cx: &App) -> Div {
-    let mut table = v_flex();
-    for section in details.sections() {
-        table = table.child(
+/// The section's pie, or `None` when no ring has any money (no pie is drawn).
+fn shown_pie(section: &Section) -> Option<Pie> {
+    Some(section.pie()).filter(|pie| !pie.is_empty())
+}
+
+/// Three concentric rings, one `PieChart` per ring stacked in the same
+/// square (same centre). The library, like core, starts at 12 o'clock and
+/// goes clockwise, keeping the slice order.
+fn pie_rings(section: &Section, pie: &Pie, dark: bool) -> Div {
+    let radius = PIE_SIZE / 2.;
+    div()
+        .relative()
+        .size(px(PIE_SIZE))
+        .flex_shrink_0()
+        .children(pie.rings.iter().map(|ring| {
+            let (inner, outer) = ring.period.radii();
+            let id = format!("{}-{}", section.flow.label(), ring.period.label());
+            let chart = PieChart::new(ring.slices.clone())
+                .id(row_id("details-pie", id))
+                .value(|slice: &Slice| to_f32(slice.fraction))
+                .color(move |slice: &Slice| series_color(slice.slot, dark))
+                .inner_radius(radius * to_f32(inner))
+                .outer_radius(radius * to_f32(outer))
+                .interactive(false);
+            div().absolute().inset_0().child(chart)
+        }))
+}
+
+/// A section's pie with its legend underneath: swatch, name and its share
+/// of each ring.
+fn pie_block(section: &Section, pie: &Pie, cx: &App) -> Div {
+    let dark = cx.theme().is_dark();
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .w(px(PIE_BLOCK_WIDTH))
+        .flex_shrink_0()
+        .gap_2()
+        .p_2()
+        .child(
+            h_flex()
+                .justify_center()
+                .child(pie_rings(section, pie, dark)),
+        )
+        .child(div().text_xs().text_color(muted).child(RING_KEY))
+        .child(
+            v_flex()
+                .gap_1()
+                .text_sm()
+                .children(pie.legend().into_iter().map(|entry| {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(swatch(entry.slot, dark))
+                        .child(div().flex_1().min_w_0().child(entry.name.clone()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(entry.shares_text()),
+                        )
+                })),
+        )
+}
+
+/// Category | Month | YTD | All Time for one section, with its total.
+fn month_table(details: &Details, section: &Section, rows: &[Line], cx: &App) -> Div {
+    let mut table = v_flex()
+        .w(px(CATEGORY_WIDTH + 3. * MONEY_WIDTH))
+        .flex_shrink_0()
+        .child(
             sheet_row(cx)
                 .child(header_cell(
                     details.first_column_heading(section),
@@ -144,45 +249,40 @@ fn month_table(details: &Details, cx: &App) -> Div {
                 ))
                 .child(header_cell("Month", Some(MONEY_WIDTH), Align::Right, cx))
                 .child(header_cell("YTD", Some(MONEY_WIDTH), Align::Right, cx))
-                .child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right, cx))
-                .child(header_cell("Share of month", None, Align::Left, cx)),
+                .child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right, cx)),
         );
-        for line in &section.lines {
-            let totals = &line.totals;
-            table = table.child(
-                sheet_row(cx)
-                    .child(text_cell(
-                        line.name.clone(),
-                        Some(CATEGORY_WIDTH),
-                        Align::Left,
-                    ))
-                    .child(amount_cell(totals.month, Some(MONEY_WIDTH)))
-                    .child(amount_cell(totals.year_to_date, Some(MONEY_WIDTH)))
-                    .child(amount_cell(totals.all_time, Some(MONEY_WIDTH)))
-                    .child(share_bar(section, totals.share_of(section.total.month))),
-            );
-        }
-        let total = &section.total;
+    for line in rows {
+        let totals = &line.totals;
         table = table.child(
             sheet_row(cx)
-                .font_weight(FontWeight::BOLD)
-                .child(text_cell("Total", Some(CATEGORY_WIDTH), Align::Left))
-                .child(amount_cell(total.month, Some(MONEY_WIDTH)))
-                .child(amount_cell(total.year_to_date, Some(MONEY_WIDTH)))
-                .child(amount_cell(total.all_time, Some(MONEY_WIDTH)))
-                .child(div().flex_1()),
+                .child(text_cell(
+                    line.name.clone(),
+                    Some(CATEGORY_WIDTH),
+                    Align::Left,
+                ))
+                .child(amount_cell(totals.month, Some(MONEY_WIDTH)))
+                .child(amount_cell(totals.year_to_date, Some(MONEY_WIDTH)))
+                .child(amount_cell(totals.all_time, Some(MONEY_WIDTH))),
         );
     }
-    table
+    let total = &section.total;
+    table.child(
+        sheet_row(cx)
+            .font_weight(FontWeight::BOLD)
+            .child(text_cell("Total", Some(CATEGORY_WIDTH), Align::Left))
+            .child(amount_cell(total.month, Some(MONEY_WIDTH)))
+            .child(amount_cell(total.year_to_date, Some(MONEY_WIDTH)))
+            .child(amount_cell(total.all_time, Some(MONEY_WIDTH))),
+    )
 }
 
 /// Category | January … December | Total, for each section; month cells
 /// shaded by size relative to the section's largest month.
-fn year_table(details: &Details, cx: &App) -> Div {
+fn year_table(details: &Details, rows: &[Vec<Line>; 3], cx: &App) -> Div {
     let mut table = v_flex()
         .w_full()
         .min_w(px(YEAR_CATEGORY_WIDTH + 13. * YEAR_MONEY_WIDTH));
-    for section in details.sections() {
+    for (section, rows) in details.sections().into_iter().zip(rows) {
         table = table.child(
             sheet_row(cx)
                 .child(header_cell(
@@ -198,7 +298,7 @@ fn year_table(details: &Details, cx: &App) -> Div {
                 )
                 .child(header_cell("Total", None, Align::Right, cx)),
         );
-        for line in &section.lines {
+        for line in rows {
             table = table.child(
                 sheet_row(cx)
                     .child(text_cell(
@@ -244,6 +344,25 @@ fn year_table(details: &Details, cx: &App) -> Div {
 impl Render for DetailsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let details = self.details();
+        let rows = details
+            .sections()
+            .map(|section| self.rows(&details, section));
+        // Each pie sits right of its table when there is room, else wraps below it.
+        let month_sections = details
+            .sections()
+            .into_iter()
+            .zip(&rows)
+            .map(|(section, rows)| {
+                h_flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_4()
+                    .child(month_table(&details, section, rows, cx))
+                    .when_some(shown_pie(section), |row, pie| {
+                        row.child(pie_block(section, &pie, cx))
+                    })
+            });
+        let month_sections: Vec<Div> = month_sections.collect();
         div()
             .id("details-page")
             .size_full()
@@ -262,12 +381,16 @@ impl Render for DetailsPage {
                                 div()
                                     .debug_selector(|| "details-view-toggle".into())
                                     .child(self.view_toggle(cx)),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(|| "details-scope-toggle".into())
+                                    .child(self.scope_toggle(cx)),
                             ),
                     )
                     .child(
                         panel(format!("Month to Date · {}", details.month), cx)
-                            .max_w(px(CATEGORY_WIDTH + 3. * MONEY_WIDTH + 320.))
-                            .child(month_table(&details, cx)),
+                            .child(v_flex().gap_4().children(month_sections)),
                     )
                     .child(
                         panel(format!("Year to Date · {}", details.month.year()), cx).child(
@@ -275,7 +398,7 @@ impl Render for DetailsPage {
                                 .id("year-grid")
                                 .w_full()
                                 .overflow_x_scrollbar()
-                                .child(year_table(&details, cx)),
+                                .child(year_table(&details, &rows, cx)),
                         ),
                     ),
             )
@@ -288,7 +411,7 @@ mod tests {
     use txn_core::details::Flow;
 
     use super::*;
-    use crate::fixtures::{account, date, txn};
+    use crate::fixtures::{account, category, date, txn};
 
     fn month(year: i32, number: u32) -> Month {
         Month::new(year, number).unwrap()
@@ -308,6 +431,11 @@ mod tests {
                 txn(3, date(2020, 4, 20), 3_000, &checking, &savings),
             ],
             accounts: vec![checking, employer, shop, savings],
+            categories: vec![
+                category(1, txn_core::OTHER_CATEGORY),
+                category(2, txn_core::START_CATEGORY),
+                category(3, "Groceries"),
+            ],
             ..Snapshot::default()
         });
         page.update_in(cx, |page, window, cx| page.set_data(data, window, cx));
@@ -358,16 +486,155 @@ mod tests {
         assert_eq!(flows, [Flow::Income, Flow::Debit, Flow::Transfer]);
     }
 
-    fn debit_rows(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) -> Vec<String> {
+    fn rows(
+        page: &Entity<DetailsPage>,
+        cx: &mut VisualTestContext,
+        section: fn(&Details) -> &Section,
+    ) -> Vec<String> {
         page.read_with(cx, |page, _| {
             let details = page.details();
-            details
-                .debit
-                .lines
-                .iter()
-                .map(|line| line.name.clone())
+            page.rows(&details, section(&details))
+                .into_iter()
+                .map(|line| line.name)
                 .collect()
         })
+    }
+
+    fn debit_rows(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) -> Vec<String> {
+        rows(page, cx, |details| &details.debit)
+    }
+
+    fn scope(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) -> RowScope {
+        page.read_with(cx, |page, _| page.scope)
+    }
+
+    /// April 2020 with "Show all" ticked.
+    fn show_all_in_april(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) {
+        page.update_in(cx, |page, window, cx| {
+            page.set_month(month(2020, 4), window, cx);
+            page.choose_scope(RowScope::All, cx);
+        });
+    }
+
+    mod row_scope {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn starts_on_active_rows(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            assert_eq!(scope(&page, cx), RowScope::Active);
+        }
+
+        #[gpui_kit::test]
+        fn active_rows_need_money_in_the_month(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.set_month(month(2020, 4), window, cx);
+            });
+            // Income has year-to-date money in April but none in the month.
+            assert_eq!(
+                rows(&page, cx, |details| &details.income),
+                Vec::<String>::new()
+            );
+        }
+
+        #[gpui_kit::test]
+        fn show_all_lists_every_category_but_start(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            show_all_in_april(&page, cx);
+            assert_eq!(
+                debit_rows(&page, cx),
+                ["Groceries", txn_core::OTHER_CATEGORY]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn show_all_lists_every_tracked_account(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            show_all_in_april(&page, cx);
+            page.update_in(cx, |page, _, cx| page.choose_view(DetailsView::Account, cx));
+            assert_eq!(debit_rows(&page, cx), ["Checking", "Savings"]);
+        }
+
+        #[gpui_kit::test]
+        fn show_all_keeps_section_totals(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            show_all_in_april(&page, cx);
+            let total = page.read_with(cx, |page, _| page.details().debit.total.month.cents());
+            assert_eq!(total, 2_500);
+        }
+
+        #[gpui_kit::test]
+        fn clicking_the_checkbox_shows_all(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            cx.run_until_parked();
+            let checkbox = cx.debug_bounds("details-scope-toggle").unwrap();
+            cx.simulate_click(checkbox.center(), gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(scope(&page, cx), RowScope::All);
+        }
+
+        #[gpui_kit::test]
+        fn clicking_the_checkbox_again_shows_active_rows(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            page.update_in(cx, |page, _, cx| page.choose_scope(RowScope::All, cx));
+            cx.run_until_parked();
+            let checkbox = cx.debug_bounds("details-scope-toggle").unwrap();
+            cx.simulate_click(checkbox.center(), gpui_kit::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(scope(&page, cx), RowScope::Active);
+        }
+
+        #[gpui_kit::test]
+        fn kept_through_sync_month_and_view_changes(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            page.update_in(cx, |page, _, cx| page.choose_scope(RowScope::All, cx));
+            let fresh = page.read_with(cx, |page, _| (*page.data).clone());
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(fresh), window, cx);
+                page.choose_view(DetailsView::Account, cx);
+            });
+            let picker = page.read_with(cx, |page, _| page.picker.clone());
+            picker.update_in(cx, |picker, window, cx| {
+                picker.choose(month(2020, 3), window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(scope(&page, cx), RowScope::All);
+        }
+    }
+
+    mod pie {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn every_section_with_money_gets_a_pie(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let shown = page.read_with(cx, |page, _| {
+                page.details().sections().map(|s| shown_pie(s).is_some())
+            });
+            assert_eq!(shown, [true, true, true]);
+        }
+
+        #[gpui_kit::test]
+        fn no_pie_without_money(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            let (page, cx) = cx.add_window_view(DetailsPage::new);
+            let shown = page.read_with(cx, |page, _| {
+                page.details().sections().map(|s| shown_pie(s).is_some())
+            });
+            assert_eq!(shown, [false, false, false]);
+        }
+
+        #[gpui_kit::test]
+        fn page_draws_with_pies(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.set_month(month(2020, 4), window, cx);
+                page.choose_scope(RowScope::All, cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("details-scope-toggle").is_some());
+        }
     }
 
     #[gpui_kit::test]

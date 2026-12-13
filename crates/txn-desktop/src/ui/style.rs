@@ -13,6 +13,7 @@ use gpui_kit::{
     App, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div,
     prelude::FluentBuilder as _, px, rgb,
 };
+use txn_core::chart::{SERIES_COLORS_DARK, SERIES_COLORS_LIGHT};
 use txn_core::colors::Palette;
 use txn_core::{Money, Tone};
 
@@ -41,6 +42,26 @@ pub fn tint(color: u32, alpha: f32) -> Hsla {
         b: over_white(base.b),
         a: 1.0,
     })
+}
+
+/// The colour of chart series `slot` (Summary chart lines, Details pie
+/// slices) on a light or `dark` window background.
+pub fn series_color(slot: usize, dark: bool) -> Hsla {
+    let palette = if dark {
+        &SERIES_COLORS_DARK
+    } else {
+        &SERIES_COLORS_LIGHT
+    };
+    rgb(palette[slot % palette.len()]).into()
+}
+
+/// A small filled circle in the series colour, for chart legends.
+pub fn swatch(slot: usize, dark: bool) -> Div {
+    div()
+        .size(px(10.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(series_color(slot, dark))
 }
 
 /// Background and text colour of header cells and panel title bars: the
@@ -225,6 +246,26 @@ pub fn empty_note(text: &'static str, cx: &App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod series_color {
+        use super::*;
+
+        #[test]
+        fn light_mode_uses_light_palette() {
+            assert_eq!(
+                series_color(1, false),
+                Hsla::from(rgb(SERIES_COLORS_LIGHT[1]))
+            );
+        }
+
+        #[test]
+        fn dark_mode_uses_dark_palette() {
+            assert_eq!(
+                series_color(1, true),
+                Hsla::from(rgb(SERIES_COLORS_DARK[1]))
+            );
+        }
+    }
 
     mod tint {
         use super::*;

@@ -1,11 +1,10 @@
-//! State of the Details page (month and Category | Account view) and the
-//! inline styles of its share bars and shaded year cells.
+//! State of the Details page (month, Category | Account view and row scope)
+//! and the inline style of its shaded year cells.
 
 use chrono::NaiveDate;
-use txn_core::details::{Details, DetailsView, Section};
+use txn_core::details::{Details, DetailsView, Line, RowScope, Section};
 use txn_core::{Money, Month, Snapshot};
 
-use super::format::rgb_hex;
 use super::month::MonthAction;
 
 /// Something the user did on the Details page.
@@ -15,6 +14,8 @@ pub enum DetailsAction {
     Month(MonthAction),
     /// A button of the Category | Account toggle.
     View(DetailsView),
+    /// The "Show all ..." checkbox (`true` = every row).
+    ShowAll(bool),
 }
 
 /// Details page state. It is kept apart from the snapshot, so a sync keeps
@@ -25,6 +26,8 @@ pub struct DetailsState {
     pub month: Month,
     /// Whether rows are categories or tracked accounts.
     pub view: DetailsView,
+    /// Whether the tables list only active rows or all of them.
+    pub scope: RowScope,
 }
 
 impl DetailsState {
@@ -33,6 +36,7 @@ impl DetailsState {
         Self {
             month: Month::containing(today),
             view: DetailsView::default(),
+            scope: RowScope::default(),
         }
     }
 
@@ -41,6 +45,9 @@ impl DetailsState {
         match action {
             DetailsAction::Month(action) => self.month = action.apply(self.month),
             DetailsAction::View(view) => self.view = view,
+            DetailsAction::ShowAll(all) => {
+                self.scope = if all { RowScope::All } else { RowScope::Active };
+            }
         }
     }
 
@@ -55,14 +62,21 @@ impl DetailsState {
     }
 }
 
-/// Style of a share bar `share` (0.0 to 1.0) of its cell wide, in the
-/// section's colour.
-pub fn bar_style(section: &Section, share: f64) -> String {
-    format!(
-        "width: {:.1}%; background: {}",
-        share.clamp(0.0, 1.0) * 100.0,
-        rgb_hex(section.flow.color())
-    )
+impl DetailsState {
+    /// The checkbox's label for the chosen view.
+    pub fn scope_label(self) -> &'static str {
+        RowScope::toggle_label(self.view)
+    }
+
+    /// Whether the checkbox is ticked (every row listed).
+    pub fn show_all(self) -> bool {
+        self.scope == RowScope::All
+    }
+
+    /// The rows of `section` to list under the chosen scope.
+    pub fn rows(self, details: &Details, section: &Section, data: &Snapshot) -> Vec<Line> {
+        details.rows(section, self.scope, &data.categories, &data.accounts)
+    }
 }
 
 /// Background of a year-grid cell: the section's colour, deeper for larger

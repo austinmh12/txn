@@ -1,24 +1,39 @@
 //! Transactions page: filter bar, sortable table, edit and delete.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use txn_core::bulk::{BulkEdited, DescriptionRename, UpdatedWithMatching, descriptions_renamed};
 use txn_core::{SortColumn, Transaction, TransactionView, messages};
+use web_sys::{Element, ScrollIntoViewOptions, ScrollLogicalPosition};
 use yew::prelude::*;
 
 use super::widgets::{Modal, TransactionForm, category_select, transaction_cells};
-use super::{PageProps, confirm, input_checked, on_input, on_select};
+use super::{Ctx, confirm, input_checked, on_input, on_select};
 use crate::state::api::ApiRequest;
 use crate::state::entry::{EntryAction, EntryState};
 use crate::state::format::date_input_value;
 use crate::state::status::Status;
 use crate::state::transactions::{
-    FilterAction, RenameAction, apply_filter, apply_label, apply_rename, header_label, rename_note,
-    rename_request, save_with_matching_request,
+    FilterAction, RenameAction, apply_filter, apply_label, apply_rename, header_label,
+    launch_scroll, rename_note, rename_request, save_with_matching_request,
 };
+
+/// Props of [`TransactionsPage`].
+#[derive(Properties, Clone, PartialEq)]
+pub struct TransactionsProps {
+    /// Shared app context.
+    pub ctx: Ctx,
+    /// Set once the table has scrolled to today this session. It lives in
+    /// the signed-in app because this page unmounts when you leave it.
+    pub scrolled: Rc<Cell<bool>>,
+}
 
 /// The Transactions page.
 #[component]
-pub fn TransactionsPage(props: &PageProps) -> Html {
+pub fn TransactionsPage(props: &TransactionsProps) -> Html {
     let ctx = &props.ctx;
+    let launch_row = use_node_ref();
     let view = use_state(TransactionView::default);
     let editing = use_state(|| None::<EntryState>);
     let apply_matching = use_state(|| false);
@@ -161,6 +176,22 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
     let editing_id = editing.as_ref().and_then(|state| state.editing);
     let rows = view.apply(&ctx.data.transactions);
     let count = rows.len();
+    let target = launch_scroll(props.scrolled.get(), &rows, ctx.today);
+    {
+        // After the render that first shows today's row: centre it, once.
+        let scrolled = props.scrolled.clone();
+        let launch_row = launch_row.clone();
+        use_effect(move || {
+            if target.is_some()
+                && let Some(row) = launch_row.cast::<Element>()
+            {
+                scrolled.set(true);
+                let options = ScrollIntoViewOptions::new();
+                options.set_block(ScrollLogicalPosition::Center);
+                row.scroll_into_view_with_scroll_into_view_options(&options);
+            }
+        });
+    }
 
     html! {
         <div class="stack">
@@ -236,8 +267,9 @@ pub fn TransactionsPage(props: &PageProps) -> Html {
                         { for SortColumn::ALL.into_iter().map(header) }
                         <th></th>
                     </tr>
-                    { for rows.into_iter().map(|txn| html! {
-                        <tr class={classes!((editing_id == Some(txn.id)).then_some("selected"))}>
+                    { for rows.into_iter().enumerate().map(|(index, txn)| html! {
+                        <tr class={classes!((editing_id == Some(txn.id)).then_some("selected"))}
+                            ref={if target == Some(index) { launch_row.clone() } else { NodeRef::default() }}>
                             { transaction_cells(txn) }
                             <td class="actions">
                                 <button onclick={edit(txn)}>{ "Edit" }</button>

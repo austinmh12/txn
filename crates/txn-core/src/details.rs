@@ -4,7 +4,8 @@
 
 use chrono::{Datelike, NaiveDate};
 
-use crate::model::Transaction;
+use crate::chart::MAX_SERIES;
+use crate::model::{Account, Category, Transaction};
 use crate::money::Money;
 use crate::summary::Month;
 
@@ -133,20 +134,6 @@ impl Totals {
     #[must_use]
     pub fn year(&self) -> Money {
         self.by_month.iter().copied().sum()
-    }
-
-    /// This month's amount as a fraction of `total` (0.0 to 1.0), for the
-    /// inline bar. Zero when `total` is zero.
-    #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a bar length does not need cent precision"
-    )]
-    pub fn share_of(&self, total: Money) -> f64 {
-        if total.cents() == 0 {
-            return 0.0;
-        }
-        (self.month.cents() as f64 / total.cents() as f64).clamp(0.0, 1.0)
     }
 
     fn add(&mut self, txn: &Transaction, month: Month, today: NaiveDate) {
@@ -305,6 +292,343 @@ impl Details {
     pub fn first_column_heading(&self, section: &Section) -> String {
         format!("{} · {}", self.heading(section), self.view.label())
     }
+}
+
+/// Which rows the Details tables (month and year) list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RowScope {
+    /// Only categories (or tracked accounts) with money moved in the selected month.
+    /// The default.
+    #[default]
+    Active,
+    /// Every category except the built-in "Start" (Category view), or every tracked
+    /// account (Account view), in every section, with zero totals where nothing moved.
+    All,
+}
+
+impl RowScope {
+    /// The other scope.
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Active => Self::All,
+            Self::All => Self::Active,
+        }
+    }
+
+    /// Label of the checkbox (checked = `All`): "Show all categories" in the Category
+    /// view, "Show all accounts" in the Account view.
+    #[must_use]
+    pub const fn toggle_label(view: DetailsView) -> &'static str {
+        match view {
+            DetailsView::Category => "Show all categories",
+            DetailsView::Account => "Show all accounts",
+        }
+    }
+}
+
+impl Details {
+    /// The rows of `section` to list under `scope`, alphabetical ignoring case (same
+    /// order as `Section::lines`). `Active`: the lines whose `totals.month` is non-zero.
+    /// `All`: every line of the section plus a zero-totals `Line` for each category
+    /// (Category view; never "Start") or tracked account (Account view) in
+    /// `categories`/`accounts` that has no line yet, matched by id. Section totals
+    /// (`section.total`) are unchanged by the scope.
+    #[must_use]
+    pub fn rows(
+        &self,
+        section: &Section,
+        scope: RowScope,
+        categories: &[Category],
+        accounts: &[Account],
+    ) -> Vec<Line> {
+        match scope {
+            RowScope::Active => section
+                .lines
+                .iter()
+                .filter(|l| l.totals.month != Money::ZERO)
+                .cloned()
+                .collect(),
+            RowScope::All => {
+                let mut rows = section.lines.clone();
+                let known: Vec<(i64, &str)> = match self.view {
+                    DetailsView::Category => categories
+                        .iter()
+                        .filter(|c| !c.is_start())
+                        .map(|c| (c.id.0, c.name.as_str()))
+                        .collect(),
+                    DetailsView::Account => accounts
+                        .iter()
+                        .filter(|a| a.tracked)
+                        .map(|a| (a.id.0, a.name.as_str()))
+                        .collect(),
+                };
+                for (id, name) in known {
+                    if !section.lines.iter().any(|l| l.id == id) {
+                        rows.push(Line {
+                            name: name.to_owned(),
+                            totals: Totals::default(),
+                            id,
+                        });
+                    }
+                }
+                rows.sort_by_cached_key(|l| l.name.to_lowercase());
+                rows
+            }
+        }
+    }
+}
+
+/// A ring of the Details pie, outermost first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Period {
+    /// The selected month.
+    Month,
+    /// The year to date.
+    YearToDate,
+    /// All time.
+    AllTime,
+}
+
+impl Period {
+    /// Every ring, outermost first.
+    pub const ALL: [Self; 3] = [Self::Month, Self::YearToDate, Self::AllTime];
+
+    /// "Month", "Year to date", "All time".
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Month => "Month",
+            Self::YearToDate => "Year to date",
+            Self::AllTime => "All time",
+        }
+    }
+
+    /// The short name used in legends: "M", "YTD", "All".
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Month => "M",
+            Self::YearToDate => "YTD",
+            Self::AllTime => "All",
+        }
+    }
+
+    /// The amount of `totals` for this period.
+    #[must_use]
+    pub const fn amount(self, totals: &Totals) -> Money {
+        match self {
+            Self::Month => totals.month,
+            Self::YearToDate => totals.year_to_date,
+            Self::AllTime => totals.all_time,
+        }
+    }
+
+    /// Inner and outer radius of this ring as fractions of the pie's radius (0..=1).
+    /// The innermost ring is a full disc; the gaps separate the rings.
+    #[must_use]
+    pub const fn radii(self) -> (f64, f64) {
+        match self {
+            Self::Month => (0.68, 1.0),
+            Self::YearToDate => (0.36, 0.64),
+            Self::AllTime => (0.0, 0.32),
+        }
+    }
+}
+
+/// One coloured piece of a ring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slice {
+    /// Category or account name.
+    pub name: String,
+    /// Colour slot: the line's index in `Section::lines` modulo `chart::MAX_SERIES`, so a
+    /// category has the same colour in all three rings. UIs map it with
+    /// `chart::SERIES_COLORS_LIGHT/DARK`.
+    pub slot: usize,
+    /// The line's amount in the ring's period.
+    pub amount: Money,
+    /// Share of the ring's total, 0..=1.
+    pub fraction: f64,
+    /// Where the slice starts, as a fraction of a full turn (0..=1), clockwise from
+    /// 12 o'clock.
+    pub start: f64,
+    /// Where the slice ends (same units). Consecutive slices touch; the last ends at 1.0.
+    pub end: f64,
+}
+
+/// One ring of the pie.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ring {
+    /// The period this ring shows.
+    pub period: Period,
+    /// Sum of the ring's slices.
+    pub total: Money,
+    /// Non-zero lines only, in `Section::lines` order. Empty when nothing moved in the
+    /// period.
+    pub slices: Vec<Slice>,
+}
+
+/// One legend row: a line of the section with its share in each ring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegendEntry {
+    /// Category or account name.
+    pub name: String,
+    /// Colour slot (as in [`Slice::slot`]).
+    pub slot: usize,
+    /// Share in Month, `YearToDate`, `AllTime` (`Period::ALL` order); `None` where the
+    /// line has no money in that period.
+    pub shares: [Option<f64>; 3],
+}
+
+impl LegendEntry {
+    /// Its share in each ring, as legends show it: "M 40% · YTD 35% · All 20%",
+    /// with "—" for a ring where the line has no money.
+    #[must_use]
+    pub fn shares_text(&self) -> String {
+        Period::ALL
+            .iter()
+            .zip(self.shares)
+            .map(|(period, share)| {
+                let share = share.map_or_else(|| "—".to_owned(), format_share);
+                format!("{} {share}", period.short_label())
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+/// Which ring of a Details pie is which, shown under each pie.
+pub const RING_KEY: &str = "Outer: Month · Middle: Year to date · Inner: All time";
+
+/// The three-ring pie of a section.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pie {
+    /// Month, year to date, all time (outermost first).
+    pub rings: [Ring; 3],
+}
+
+impl Ring {
+    fn build(period: Period, lines: &[Line]) -> Self {
+        let positive: Vec<(usize, &Line, Money)> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, l, period.amount(&l.totals)))
+            .filter(|(_, _, a)| a.cents() > 0)
+            .collect();
+        let total: Money = positive.iter().map(|(_, _, a)| *a).sum();
+        let count = positive.len();
+        let mut running = 0_i64;
+        let slices = positive
+            .into_iter()
+            .enumerate()
+            .map(|(n, (i, line, amount))| {
+                let start = cents_fraction(running, total);
+                running += amount.cents();
+                let end = if n + 1 == count {
+                    1.0
+                } else {
+                    cents_fraction(running, total)
+                };
+                Slice {
+                    name: line.name.clone(),
+                    slot: i % MAX_SERIES,
+                    amount,
+                    fraction: cents_fraction(amount.cents(), total),
+                    start,
+                    end,
+                }
+            })
+            .collect();
+        Self {
+            period,
+            total,
+            slices,
+        }
+    }
+}
+
+/// `cents` as a fraction of `total` (positive).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a pie angle does not need cent precision"
+)]
+fn cents_fraction(cents: i64, total: Money) -> f64 {
+    cents as f64 / total.cents() as f64
+}
+
+impl Pie {
+    /// True when every ring is empty (the UI then shows no pie).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rings.iter().all(|r| r.slices.is_empty())
+    }
+
+    /// Every line that appears in at least one ring, in `Section::lines` order
+    /// (alphabetical ignoring case).
+    #[must_use]
+    pub fn legend(&self) -> Vec<LegendEntry> {
+        let mut entries: Vec<LegendEntry> = Vec::new();
+        for (ring_index, ring) in self.rings.iter().enumerate() {
+            for slice in &ring.slices {
+                let pos = entries
+                    .iter()
+                    .position(|e| e.name == slice.name)
+                    .unwrap_or_else(|| {
+                        entries.push(LegendEntry {
+                            name: slice.name.clone(),
+                            slot: slice.slot,
+                            shares: [None; 3],
+                        });
+                        entries.len() - 1
+                    });
+                entries[pos].shares[ring_index] = Some(slice.fraction);
+            }
+        }
+        entries.sort_by_cached_key(|e| e.name.to_lowercase());
+        entries
+    }
+
+    /// The ring and slice under a point given in pie coordinates: centre (0, 0),
+    /// radius 1, x to the right, y DOWN (screen convention). `None` outside the pie, in
+    /// a gap between rings, or over an empty ring. Angles are clockwise from 12 o'clock
+    /// (the point (0,-1) is angle 0, (1,0) is 0.25).
+    #[must_use]
+    pub fn slice_at(&self, x: f64, y: f64) -> Option<(Period, &Slice)> {
+        let radius = x.hypot(y);
+        let ring = self.rings.iter().find(|r| {
+            let (inner, outer) = r.period.radii();
+            radius >= inner && radius <= outer
+        })?;
+        let turn = (x.atan2(-y) / std::f64::consts::TAU).rem_euclid(1.0);
+        let slice = ring
+            .slices
+            .iter()
+            .find(|s| turn >= s.start && turn < s.end)
+            .or_else(|| ring.slices.last().filter(|s| turn >= s.start))?;
+        Some((ring.period, slice))
+    }
+}
+
+impl Section {
+    /// The section's tiered pie: month, year to date and all time, outermost first,
+    /// using every line (ignoring [`RowScope`]).
+    #[must_use]
+    pub fn pie(&self) -> Pie {
+        Pie {
+            rings: Period::ALL.map(|p| Ring::build(p, &self.lines)),
+        }
+    }
+}
+
+/// A share as shown in legends and tooltips: whole percent ("12%"), "<1%" for a
+/// non-zero share under 0.5%, "100%" for 1.0.
+#[must_use]
+pub fn format_share(fraction: f64) -> String {
+    let percent = fraction * 100.0;
+    if percent > 0.0 && percent < 0.5 {
+        return "<1%".to_owned();
+    }
+    format!("{percent:.0}%")
 }
 
 #[cfg(test)]
@@ -599,20 +923,8 @@ mod tests {
         }
     }
 
-    mod share_and_intensity {
+    mod intensity {
         use super::*;
-
-        #[test]
-        fn share_is_month_over_section_month_total() {
-            let details = november();
-            let share = line(&details.debit, "Groceries").share_of(details.debit.total.month);
-            assert!((share - 0.8).abs() < 1e-9);
-        }
-
-        #[test]
-        fn share_of_zero_total_is_zero() {
-            assert!(Totals::default().share_of(Money::ZERO).abs() < f64::EPSILON);
-        }
 
         #[test]
         fn largest_cell_has_full_intensity() {
@@ -695,6 +1007,372 @@ mod tests {
         #[test]
         fn details_remember_their_view() {
             assert_eq!(by_account().view, DetailsView::Account);
+        }
+    }
+
+    mod row_scope {
+        use super::*;
+
+        fn cats() -> Vec<Category> {
+            vec![
+                category(10, "Paycheck"),
+                category(11, "Groceries"),
+                category(13, "Fees"),
+                category(14, "Gas"),
+                category(15, "Zoo"),
+                category(16, "alpha"),
+                category(2, crate::model::START_CATEGORY),
+            ]
+        }
+
+        fn accounts() -> Vec<Account> {
+            vec![
+                account(1, "Checking"),
+                account(2, "Car Loan"),
+                account(9, "Brokerage"),
+                untracked(3, "Employer"),
+                untracked(4, "Shop"),
+            ]
+        }
+
+        fn row_names(rows: &[Line]) -> Vec<&str> {
+            rows.iter().map(|l| l.name.as_str()).collect()
+        }
+
+        #[test]
+        fn default_scope_is_active() {
+            assert_eq!(RowScope::default(), RowScope::Active);
+        }
+
+        #[test]
+        fn toggles_between_the_two() {
+            assert_eq!(
+                (RowScope::Active.toggled(), RowScope::All.toggled()),
+                (RowScope::All, RowScope::Active)
+            );
+        }
+
+        #[test]
+        fn labels_follow_the_view() {
+            assert_eq!(
+                DetailsView::ALL.map(RowScope::toggle_label),
+                ["Show all categories", "Show all accounts"]
+            );
+        }
+
+        #[test]
+        fn active_lists_only_lines_with_money_this_month() {
+            let d = november();
+            let rows = d.rows(&d.debit, RowScope::Active, &cats(), &accounts());
+            assert_eq!(row_names(&rows), ["Gas", "Groceries"]);
+        }
+
+        #[test]
+        fn all_adds_every_category_but_start_sorted_ignoring_case() {
+            let d = november();
+            let rows = d.rows(&d.debit, RowScope::All, &cats(), &accounts());
+            assert_eq!(
+                row_names(&rows),
+                ["alpha", "Fees", "Gas", "Groceries", "Paycheck", "Zoo"]
+            );
+        }
+
+        #[test]
+        fn all_gives_added_rows_zero_totals() {
+            let d = november();
+            let rows = d.rows(&d.debit, RowScope::All, &cats(), &accounts());
+            let zoo = rows.iter().find(|l| l.name == "Zoo").unwrap();
+            assert_eq!(zoo.totals, Totals::default());
+        }
+
+        #[test]
+        fn all_keeps_real_totals_of_existing_lines() {
+            let d = november();
+            let rows = d.rows(&d.debit, RowScope::All, &cats(), &accounts());
+            let gas = rows.iter().find(|l| l.name == "Gas").unwrap();
+            assert_eq!(cents(gas.totals.month), 2_000);
+        }
+
+        #[test]
+        fn all_matches_by_id_not_name() {
+            let d = november();
+            // Same id as the Gas line, different name: not added again.
+            let mut cs = cats();
+            cs.push(category(14, "Renamed"));
+            let rows = d.rows(&d.debit, RowScope::All, &cs, &accounts());
+            assert!(!rows.iter().any(|l| l.name == "Renamed"));
+        }
+
+        #[test]
+        fn all_does_not_change_section_totals() {
+            let d = november();
+            let before = d.debit.total;
+            let _ = d.rows(&d.debit, RowScope::All, &cats(), &accounts());
+            assert_eq!(d.debit.total, before);
+        }
+
+        #[test]
+        fn account_view_all_lists_tracked_accounts_only() {
+            let d = by_account();
+            let rows = d.rows(&d.debit, RowScope::All, &cats(), &accounts());
+            assert_eq!(row_names(&rows), ["Brokerage", "Car Loan", "Checking"]);
+        }
+
+        #[test]
+        fn account_view_active_lists_accounts_with_money() {
+            let d = by_account();
+            let rows = d.rows(&d.debit, RowScope::Active, &cats(), &accounts());
+            assert_eq!(row_names(&rows), ["Checking"]);
+        }
+    }
+
+    mod pie {
+        use super::*;
+
+        fn pie() -> Pie {
+            november().debit.pie()
+        }
+
+        #[test]
+        fn period_labels() {
+            assert_eq!(
+                Period::ALL.map(Period::label),
+                ["Month", "Year to date", "All time"]
+            );
+        }
+
+        #[test]
+        fn period_amounts_pick_the_matching_total() {
+            let t = november().debit.total;
+            assert_eq!(
+                Period::ALL.map(|p| cents(p.amount(&t))),
+                [10_000, 7_000, 8_500]
+            );
+        }
+
+        #[test]
+        fn rings_are_month_year_all_time() {
+            assert_eq!(pie().rings.map(|r| r.period), Period::ALL);
+        }
+
+        #[test]
+        fn ring_total_is_the_sum_of_its_slices() {
+            assert_eq!(cents(pie().rings[0].total), 10_000);
+        }
+
+        #[test]
+        fn zero_lines_are_not_slices() {
+            let p = pie();
+            let names: Vec<&str> = p.rings[0].slices.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["Gas", "Groceries"]);
+        }
+
+        #[test]
+        fn slot_is_stable_across_rings() {
+            let p = pie();
+            let slot = |ring: usize| {
+                p.rings[ring]
+                    .slices
+                    .iter()
+                    .find(|s| s.name == "Groceries")
+                    .unwrap()
+                    .slot
+            };
+            assert_eq!((slot(0), slot(1), slot(2)), (2, 2, 2));
+        }
+
+        #[test]
+        fn slot_wraps_at_max_series() {
+            let shop = untracked(4, "Shop");
+            let checking = account(1, "Checking");
+            let txns: Vec<Transaction> = (0..9)
+                .map(|i| {
+                    let mut t = transaction(i, date(2026, 11, 2), "x", 100, &checking, &shop);
+                    t.category = category(100 + i, &format!("Cat{i}"));
+                    t
+                })
+                .collect();
+            let d = Details::build(
+                &txns,
+                Month::new(2026, 11).unwrap(),
+                today(),
+                DetailsView::Category,
+            );
+            let pie = d.debit.pie();
+            assert_eq!(pie.rings[0].slices[8].slot, 0);
+        }
+
+        #[test]
+        fn fractions_sum_to_one_in_each_non_empty_ring() {
+            for ring in pie().rings {
+                let sum: f64 = ring.slices.iter().map(|s| s.fraction).sum();
+                assert!((sum - 1.0).abs() < 1e-9, "{:?}", ring.period);
+            }
+        }
+
+        #[test]
+        fn slices_are_contiguous_and_end_at_one() {
+            for ring in pie().rings {
+                assert!(ring.slices[0].start.abs() < f64::EPSILON);
+                for pair in ring.slices.windows(2) {
+                    assert!((pair[0].end - pair[1].start).abs() < 1e-12);
+                }
+                assert!((ring.slices.last().unwrap().end - 1.0).abs() < f64::EPSILON);
+            }
+        }
+
+        #[test]
+        fn ring_with_no_money_has_no_slices() {
+            let d = november();
+            // Transfers: only a car loan payment in November; nothing is a slice
+            // in an empty section.
+            let p = empty().income.pie();
+            assert!(p.rings.iter().all(|r| r.slices.is_empty()));
+            assert!(p.is_empty());
+            assert!(!d.debit.pie().is_empty());
+        }
+
+        #[test]
+        fn legend_lists_every_line_with_shares_or_none() {
+            let legend = pie().legend();
+            let names: Vec<&str> = legend.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, ["Fees", "Gas", "Groceries"]);
+            let fees = &legend[0];
+            assert_eq!(fees.shares[0], None);
+            assert_eq!(fees.shares[1], None);
+            assert!((fees.shares[2].unwrap() - 1_500.0 / 8_500.0).abs() < 1e-9);
+        }
+
+        #[test]
+        fn legend_carries_slots() {
+            let legend = pie().legend();
+            assert_eq!(legend.iter().map(|e| e.slot).collect::<Vec<_>>(), [0, 1, 2]);
+        }
+
+        #[test]
+        fn centre_is_the_all_time_ring() {
+            let p = pie();
+            let (period, slice) = p.slice_at(0.0, 0.0).unwrap();
+            assert_eq!(
+                (period, slice.name.as_str()),
+                (Period::AllTime, "Groceries")
+            );
+        }
+
+        #[test]
+        fn gap_between_rings_is_none() {
+            assert!(pie().slice_at(0.0, -0.66).is_none());
+        }
+
+        #[test]
+        fn outside_the_pie_is_none() {
+            assert!(pie().slice_at(0.0, -1.1).is_none());
+        }
+
+        #[test]
+        fn empty_ring_is_none() {
+            let p = empty().income.pie();
+            assert!(p.slice_at(0.0, 0.0).is_none());
+        }
+
+        #[test]
+        fn top_right_quadrant_picks_slice_at_angle_one_eighth() {
+            let r = 0.8_f64;
+            let a = std::f64::consts::FRAC_PI_4;
+            let p = pie();
+            let (period, slice) = p.slice_at(r * a.sin(), -r * a.cos()).unwrap();
+            // Month ring: Gas covers 0..0.2.
+            assert_eq!((period, slice.name.as_str()), (Period::Month, "Gas"));
+        }
+
+        #[test]
+        fn angle_zero_is_straight_up_and_a_quarter_turn_is_right() {
+            let p = pie();
+            let up = p.slice_at(0.0, -0.8).unwrap().1.name.clone();
+            let right = p.slice_at(0.8, 0.0).unwrap().1.name.clone();
+            assert_eq!((up.as_str(), right.as_str()), ("Gas", "Groceries"));
+        }
+
+        #[test]
+        fn left_of_centre_is_the_last_slice() {
+            let p = pie();
+            let (_, slice) = p.slice_at(-0.8, 0.0).unwrap();
+            assert_eq!(slice.name, "Groceries");
+        }
+    }
+
+    mod share_format {
+        use super::*;
+
+        #[test]
+        fn whole_percent() {
+            assert_eq!(format_share(0.123), "12%");
+        }
+
+        #[test]
+        fn rounds_to_nearest() {
+            assert_eq!(format_share(0.126), "13%");
+        }
+
+        #[test]
+        fn tiny_non_zero_share() {
+            assert_eq!(format_share(0.003), "<1%");
+        }
+
+        #[test]
+        fn half_a_percent_rounds_up_to_one() {
+            assert_eq!(format_share(0.0051), "1%");
+        }
+
+        #[test]
+        fn full_share() {
+            assert_eq!(format_share(1.0), "100%");
+        }
+
+        #[test]
+        fn zero_share() {
+            assert_eq!(format_share(0.0), "0%");
+        }
+    }
+
+    mod legend_text {
+        use super::*;
+
+        fn entry(shares: [Option<f64>; 3]) -> LegendEntry {
+            LegendEntry {
+                name: "Groceries".to_owned(),
+                slot: 0,
+                shares,
+            }
+        }
+
+        #[test]
+        fn short_labels_name_the_rings() {
+            assert_eq!(Period::ALL.map(Period::short_label), ["M", "YTD", "All"]);
+        }
+
+        #[test]
+        fn shares_text_lists_every_ring() {
+            assert_eq!(
+                entry([Some(0.4), Some(0.35), Some(0.2)]).shares_text(),
+                "M 40% · YTD 35% · All 20%"
+            );
+        }
+
+        #[test]
+        fn shares_text_dashes_a_ring_without_money() {
+            assert_eq!(
+                entry([None, Some(0.02), Some(0.03)]).shares_text(),
+                "M — · YTD 2% · All 3%"
+            );
+        }
+
+        #[test]
+        fn ring_key_names_the_rings_outermost_first() {
+            assert_eq!(
+                RING_KEY,
+                "Outer: Month · Middle: Year to date · Inner: All time"
+            );
         }
     }
 
