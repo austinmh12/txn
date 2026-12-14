@@ -281,7 +281,7 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
             <section class="panel danger-zone">
                 <h2>{ "Delete all data" }</h2>
                 <p>
-                    { "Permanently deletes every transaction, bill, category and account. \
+                    { "Permanently deletes every transaction, category and account. \
                        The built-in \"Other\" and \"Start\" categories are kept. This cannot be undone." }
                 </p>
                 <button class="danger solid" onclick={delete_all}>{ "Delete all data" }</button>

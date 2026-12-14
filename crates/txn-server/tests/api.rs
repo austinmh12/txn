@@ -724,22 +724,6 @@ async fn create_transaction(app: &Router, category: &str) -> Value {
     body
 }
 
-fn bill_body(category: &str) -> Value {
-    json!({
-        "memo": "Spotify",
-        "amount": 2199,
-        "category": category,
-        "from_account": "Empower Checking",
-        "to_account": null,
-    })
-}
-
-async fn create_bill(app: &Router, category: &str) -> Value {
-    let (status, body) = send(app, Method::POST, "/api/bills", Some(bill_body(category))).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body
-}
-
 mod categories {
     use super::*;
 
@@ -1051,150 +1035,6 @@ mod accounts {
     }
 }
 
-mod bills {
-    use super::*;
-
-    #[tokio::test]
-    async fn create_returns_bill_with_accounts() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let bill = create_bill(&app, "Other").await;
-        assert_eq!(
-            (&bill["from"]["name"], &bill["to"]),
-            (&json!("Empower Checking"), &Value::Null)
-        );
-    }
-
-    #[tokio::test]
-    async fn create_with_new_category_name_creates_the_category() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        create_bill(&app, "Subscription").await;
-        assert_eq!(
-            category_names(&app).await,
-            [json!("Other"), json!("Start"), json!("Subscription")]
-        );
-    }
-
-    #[tokio::test]
-    async fn create_with_blank_category_saves_as_other() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let bill = create_bill(&app, "").await;
-        assert_eq!(bill["category"]["name"], json!("Other"));
-    }
-
-    #[tokio::test]
-    async fn create_without_category_field_saves_as_other() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let mut body = bill_body("Ignored");
-        body.as_object_mut().unwrap().remove("category");
-        let (status, bill) = send(&app, Method::POST, "/api/bills", Some(body)).await;
-        assert_eq!(
-            (status, &bill["category"]["name"]),
-            (StatusCode::CREATED, &json!("Other"))
-        );
-    }
-
-    #[tokio::test]
-    async fn update_with_new_category_name_creates_the_category() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let id = create_bill(&app, "Other").await["id"].as_i64().unwrap();
-        send(
-            &app,
-            Method::PUT,
-            &format!("/api/bills/{id}"),
-            Some(bill_body("Music")),
-        )
-        .await;
-        assert_eq!(
-            category_names(&app).await,
-            [json!("Music"), json!("Other"), json!("Start")]
-        );
-    }
-
-    #[tokio::test]
-    async fn create_zero_amount_is_unprocessable() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let mut body = bill_body("Other");
-        body["amount"] = json!(0);
-        let (status, _) = send(&app, Method::POST, "/api/bills", Some(body)).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[tokio::test]
-    async fn create_duplicate_memo_is_conflict() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        create_bill(&app, "Other").await;
-        let (status, _) = send(&app, Method::POST, "/api/bills", Some(bill_body("Other"))).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-    }
-
-    #[tokio::test]
-    async fn list_returns_created_bills() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        create_bill(&app, "Other").await;
-        let bills = get(&app, "/api/bills").await;
-        assert_eq!(bills[0]["memo"], json!("Spotify"));
-    }
-
-    #[tokio::test]
-    async fn update_replaces_fields() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let id = create_bill(&app, "Other").await["id"].as_i64().unwrap();
-        let mut body = bill_body("Other");
-        body["amount"] = json!(2599);
-        let (status, bill) = send(&app, Method::PUT, &format!("/api/bills/{id}"), Some(body)).await;
-        assert_eq!((status, &bill["amount"]), (StatusCode::OK, &json!(2599)));
-    }
-
-    #[tokio::test]
-    async fn update_missing_is_not_found() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let (status, _) = send(
-            &app,
-            Method::PUT,
-            "/api/bills/999",
-            Some(bill_body("Other")),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn delete_returns_no_content() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let id = create_bill(&app, "Other").await["id"].as_i64().unwrap();
-        let (status, _) = send(&app, Method::DELETE, &format!("/api/bills/{id}"), None).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-    }
-
-    #[tokio::test]
-    async fn delete_removes_bill() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let id = create_bill(&app, "Other").await["id"].as_i64().unwrap();
-        send(&app, Method::DELETE, &format!("/api/bills/{id}"), None).await;
-        assert_eq!(get(&app, "/api/bills").await, json!([]));
-    }
-
-    #[tokio::test]
-    async fn delete_missing_is_not_found() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let (status, _) = send(&app, Method::DELETE, "/api/bills/999", None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-}
-
 mod transactions {
     use super::*;
 
@@ -1415,14 +1255,7 @@ mod snapshot {
         let db = TestDb::new().await;
         let app = app(&db).await;
         let snap = snapshot(&app).await;
-        assert_eq!(
-            (
-                snap.accounts.len(),
-                snap.bills.len(),
-                snap.transactions.len()
-            ),
-            (0, 0, 0)
-        );
+        assert_eq!((snap.accounts.len(), snap.transactions.len()), (0, 0));
     }
 
     #[tokio::test]
@@ -1430,13 +1263,11 @@ mod snapshot {
         let db = TestDb::new().await;
         let app = app(&db).await;
         create_transaction(&app, "Other").await;
-        create_bill(&app, "Other").await;
         assert_eq!(
             get(&app, "/api/snapshot").await,
             json!({
                 "categories": get(&app, "/api/categories").await,
                 "accounts": get(&app, "/api/accounts").await,
-                "bills": get(&app, "/api/bills").await,
                 "transactions": get(&app, "/api/transactions").await,
                 "repeats": [],
                 "reconciliations": [],
@@ -1483,7 +1314,7 @@ mod request_errors {
     async fn non_numeric_id_is_bad_request() {
         let db = TestDb::new().await;
         let app = app(&db).await;
-        let (status, body) = send(&app, Method::DELETE, "/api/bills/abc", None).await;
+        let (status, body) = send(&app, Method::DELETE, "/api/transactions/abc", None).await;
         assert_eq!(
             (status, body["error"].is_string()),
             (StatusCode::BAD_REQUEST, true)
@@ -1494,11 +1325,19 @@ mod request_errors {
     async fn wrong_method_is_method_not_allowed_with_error_body() {
         let db = TestDb::new().await;
         let app = app(&db).await;
-        let (status, body) = send(&app, Method::GET, "/api/bills/1", None).await;
+        let (status, body) = send(&app, Method::GET, "/api/transactions/1", None).await;
         assert_eq!(
             (status, body["error"].is_string()),
             (StatusCode::METHOD_NOT_ALLOWED, true)
         );
+    }
+
+    #[tokio::test]
+    async fn bills_routes_are_gone() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(&app, Method::GET, "/api/bills", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -1906,13 +1745,12 @@ mod reset_data {
         let db = TestDb::new().await;
         let app = app(&db).await;
         create_transaction(&app, "Utilities").await;
-        create_bill(&app, "Utilities").await;
         let (status, body) = send(&app, Method::DELETE, "/api/data", None).await;
         assert_eq!(
             (status, body),
             (
                 StatusCode::OK,
-                json!({ "transactions": 1, "bills": 1, "accounts": 2, "categories": 1 })
+                json!({ "transactions": 1, "accounts": 2, "categories": 1 })
             )
         );
     }

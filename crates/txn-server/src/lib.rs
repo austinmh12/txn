@@ -59,11 +59,6 @@ pub fn router_with(state: AppState) -> Router {
         .route("/accounts/rename", post(routes::rename_accounts))
         .route("/accounts/{id}/merge", post(routes::merge_account))
         .route("/accounts/{id}/reconcile", post(routes::reconcile_account))
-        .route("/bills", get(routes::list_bills).post(routes::create_bill))
-        .route(
-            "/bills/{id}",
-            put(routes::update_bill).delete(routes::delete_bill),
-        )
         .route(
             "/transactions",
             get(routes::list_transactions).post(routes::create_transaction),

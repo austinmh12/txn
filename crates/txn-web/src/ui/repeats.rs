@@ -1,4 +1,4 @@
-//! The Bills page's Repeats table: sortable columns, and Edit (in a modal)
+//! The Repeats page: sortable columns, and Edit (in a modal)
 //! and Delete for each repeat.
 
 use txn_core::api::{RepeatDeleted, RepeatSaved};
@@ -107,9 +107,9 @@ fn repeat_form(
     }
 }
 
-/// The Repeats table and its Edit Repeat dialog.
+/// The Repeats page: the repeats table and its Edit Repeat dialog.
 #[component]
-pub fn RepeatsPanel(props: &PageProps) -> Html {
+pub fn RepeatsPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
     let view = use_state(RepeatView::default);
     let editor = use_state(|| None::<RepeatEditor>);

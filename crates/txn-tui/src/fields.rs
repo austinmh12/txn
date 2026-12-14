@@ -1,4 +1,4 @@
-//! Behaviour shared by the form fields of the Entry, Bills and
+//! Behaviour shared by the form fields of the Entry and
 //! Transactions pages: name autocomplete for the category and account fields.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};

@@ -1,4 +1,4 @@
-//! The repeat editor shown in a dialog from the Bills page's Repeats table.
+//! The repeat editor shown in a dialog from the Repeats page.
 //! Field state lives in [`RepeatForm`]; this view only mirrors it into
 //! gpui-component inputs.
 

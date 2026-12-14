@@ -4,7 +4,7 @@
 use chrono::NaiveDate;
 use txn_core::schedule::Interval;
 use txn_core::{
-    BalanceCheck, Bill, EntryForm, EntrySave, Transaction, TransactionId, messages, parse_date,
+    BalanceCheck, EntryForm, EntrySave, Transaction, TransactionId, messages, parse_date,
 };
 
 use super::api::ApiRequest;
@@ -15,7 +15,7 @@ use super::error::UiError;
 pub enum EntryAction {
     /// New `<input type="date">` value.
     Date(String),
-    /// New description; may auto-fill from a matching bill.
+    /// New description.
     Memo(String),
     /// New amount text.
     Amount(String),
@@ -105,8 +105,8 @@ impl EntryState {
         }
     }
 
-    /// Applies a field change. `bills` are matched against a new memo.
-    pub fn apply(&mut self, action: EntryAction, bills: &[Bill]) {
+    /// Applies a field change.
+    pub fn apply(&mut self, action: EntryAction) {
         let form = &mut self.form;
         match action {
             EntryAction::Date(value) => {
@@ -114,9 +114,7 @@ impl EntryState {
                     form.date = date;
                 }
             }
-            EntryAction::Memo(memo) => {
-                form.set_memo(memo, bills);
-            }
+            EntryAction::Memo(memo) => form.memo = memo,
             EntryAction::Amount(amount) => form.amount = amount,
             EntryAction::RoundAmount => form.round_amount(),
             EntryAction::Category(name) => form.category = name,

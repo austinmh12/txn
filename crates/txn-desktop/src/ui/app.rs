@@ -37,13 +37,13 @@ use crate::save_queue::SaveQueue;
 use crate::sync_state::{Reason, Report, SyncState, Ticket};
 use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
-use crate::ui::bills_page::BillsPage;
 use crate::ui::categories_page::CategoriesPage;
 use crate::ui::countdown::repeat_every;
 use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
+use crate::ui::repeats_page::RepeatsPage;
 use crate::ui::settings_page::{
     ChangePasswordRequested, SettingsChanged, SettingsPage, SignOutRequested, SyncIntervalChanged,
 };
@@ -63,8 +63,8 @@ pub enum Page {
     Entry,
     /// Tracked accounts' balances for today and the next few days.
     Lookahead,
-    /// Recurring bill templates.
-    Bills,
+    /// Repeating transactions.
+    Repeats,
     /// Category management.
     Categories,
     /// Per-day account balances and account settings.
@@ -84,7 +84,7 @@ impl Page {
         Self::Details,
         Self::Entry,
         Self::Lookahead,
-        Self::Bills,
+        Self::Repeats,
         Self::Categories,
         Self::Accounts,
         Self::Transactions,
@@ -99,7 +99,7 @@ impl Page {
             Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
-            Self::Bills => "Bills",
+            Self::Repeats => "Repeats",
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
@@ -116,7 +116,7 @@ impl From<StartPage> for Page {
             StartPage::Details => Self::Details,
             StartPage::Entry => Self::Entry,
             StartPage::Lookahead => Self::Lookahead,
-            StartPage::Bills => Self::Bills,
+            StartPage::Repeats => Self::Repeats,
             StartPage::Categories => Self::Categories,
             StartPage::Accounts => Self::Accounts,
             StartPage::Transactions => Self::Transactions,
@@ -133,7 +133,7 @@ impl From<Page> for StartPage {
             Page::Details => Self::Details,
             Page::Entry => Self::Entry,
             Page::Lookahead => Self::Lookahead,
-            Page::Bills => Self::Bills,
+            Page::Repeats => Self::Repeats,
             Page::Categories => Self::Categories,
             Page::Accounts => Self::Accounts,
             Page::Transactions => Self::Transactions,
@@ -189,7 +189,7 @@ pub struct TxnApp {
     details: Entity<DetailsPage>,
     entry: Entity<EntryPage>,
     lookahead: Entity<LookaheadPage>,
-    bills: Entity<BillsPage>,
+    repeats: Entity<RepeatsPage>,
     categories: Entity<CategoriesPage>,
     accounts: Entity<AccountsPage>,
     transactions: Entity<TransactionsPage>,
@@ -231,7 +231,7 @@ impl TxnApp {
         });
         let entry = cx.new(|cx| EntryPage::new(window, cx));
         let lookahead = cx.new(|cx| LookaheadPage::new(window, cx));
-        let bills = cx.new(|cx| BillsPage::new(window, cx));
+        let repeats = cx.new(|cx| RepeatsPage::new(window, cx));
         let categories = cx.new(|cx| CategoriesPage::new(window, cx));
         let accounts = cx.new(|cx| AccountsPage::new(window, cx));
         let transactions = cx.new(|cx| TransactionsPage::new(window, cx));
@@ -241,7 +241,7 @@ impl TxnApp {
             subscribe_page(&summary, window, cx),
             subscribe_page(&entry, window, cx),
             subscribe_page(&lookahead, window, cx),
-            subscribe_page(&bills, window, cx),
+            subscribe_page(&repeats, window, cx),
             subscribe_page(&categories, window, cx),
             subscribe_page(&accounts, window, cx),
             subscribe_page(&transactions, window, cx),
@@ -284,7 +284,7 @@ impl TxnApp {
             details,
             entry,
             lookahead,
-            bills,
+            repeats,
             categories,
             accounts,
             transactions,
@@ -475,7 +475,7 @@ impl TxnApp {
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.lookahead
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
-        self.bills
+        self.repeats
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.categories
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
@@ -533,7 +533,7 @@ impl TxnApp {
     ) {
         self.entry
             .update(cx, |page, cx| page.command_succeeded(command, window, cx));
-        self.bills
+        self.repeats
             .update(cx, |page, cx| page.command_succeeded(command, window, cx));
         self.categories
             .update(cx, |page, cx| page.command_succeeded(command, window, cx));
@@ -551,7 +551,7 @@ impl TxnApp {
             Page::Details => self.details.clone().into_any_element(),
             Page::Entry => self.entry.clone().into_any_element(),
             Page::Lookahead => self.lookahead.clone().into_any_element(),
-            Page::Bills => self.bills.clone().into_any_element(),
+            Page::Repeats => self.repeats.clone().into_any_element(),
             Page::Categories => self.categories.clone().into_any_element(),
             Page::Accounts => self.accounts.clone().into_any_element(),
             Page::Transactions => self.transactions.clone().into_any_element(),
@@ -661,7 +661,7 @@ mod tests {
                     "Details",
                     "Entry",
                     "Lookahead",
-                    "Bills",
+                    "Repeats",
                     "Categories",
                     "Accounts",
                     "Transactions",
@@ -672,10 +672,10 @@ mod tests {
         }
 
         #[test]
-        fn lookahead_sits_between_entry_and_bills() {
+        fn lookahead_sits_between_entry_and_repeats() {
             let at = |page| Page::ALL.iter().position(|p| *p == page);
             assert_eq!(at(Page::Lookahead), at(Page::Entry).map(|i| i + 1));
-            assert_eq!(at(Page::Bills), at(Page::Lookahead).map(|i| i + 1));
+            assert_eq!(at(Page::Repeats), at(Page::Lookahead).map(|i| i + 1));
         }
 
         #[test]

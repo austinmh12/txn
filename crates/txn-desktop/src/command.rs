@@ -11,8 +11,8 @@ use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::messages;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Repeat, RepeatDraft,
-    RepeatId, Transaction, TransactionDraft, TransactionId,
+    Account, AccountId, Category, CategoryId, Repeat, RepeatDraft, RepeatId, Transaction,
+    TransactionDraft, TransactionId,
 };
 
 /// A change to the database requested by a page.
@@ -50,12 +50,6 @@ pub enum Command {
     },
     /// Delete a transaction.
     DeleteTransaction(Transaction),
-    /// Save a new bill.
-    CreateBill(BillDraft),
-    /// Replace an existing bill.
-    UpdateBill(BillId, BillDraft),
-    /// Delete a bill.
-    DeleteBill(Bill),
     /// Add a category.
     CreateCategory(String),
     /// Rename a category.
@@ -67,7 +61,7 @@ pub enum Command {
         /// New name.
         name: String,
     },
-    /// Delete a category, moving its transactions and bills to "Other".
+    /// Delete a category, moving its transactions to "Other".
     DeleteCategory(Category),
     /// Include or exclude an account from balance totals.
     SetAccountTracked {
@@ -110,7 +104,7 @@ pub enum Command {
         /// Statement date, balance and the ticked transactions.
         request: ReconcileRequest,
     },
-    /// Delete every transaction, bill, account and user category, keeping
+    /// Delete every transaction, account and user category, keeping
     /// the built-in "Other" and "Start" categories.
     ResetAll,
 }
@@ -159,12 +153,6 @@ pub enum Outcome {
     },
     /// A transaction was deleted.
     TransactionDeleted(Transaction),
-    /// A bill was created.
-    BillCreated(Bill),
-    /// A bill was updated.
-    BillUpdated(Bill),
-    /// A bill was deleted.
-    BillDeleted(Bill),
     /// A category was added.
     CategoryCreated(Category),
     /// A category was renamed from `old_name`.
@@ -244,9 +232,6 @@ impl Outcome {
                 matching,
             } => messages::transactions_updated(transaction, *matching),
             Self::TransactionDeleted(txn) => messages::transaction_deleted(txn),
-            Self::BillCreated(bill) => messages::bill_created(bill),
-            Self::BillUpdated(bill) => messages::bill_updated(bill),
-            Self::BillDeleted(bill) => messages::bill_deleted(bill),
             Self::CategoryCreated(category) => messages::category_created(category),
             Self::CategoryRenamed { old_name, category } => {
                 messages::category_renamed(old_name, category)
@@ -336,14 +321,6 @@ impl Command {
                 store.delete_transaction(txn.id).await?;
                 Outcome::TransactionDeleted(txn)
             }
-            Self::CreateBill(draft) => Outcome::BillCreated(store.create_bill(&draft).await?),
-            Self::UpdateBill(id, draft) => {
-                Outcome::BillUpdated(store.update_bill(id, &draft).await?)
-            }
-            Self::DeleteBill(bill) => {
-                store.delete_bill(bill.id).await?;
-                Outcome::BillDeleted(bill)
-            }
             Self::CreateCategory(name) => {
                 Outcome::CategoryCreated(store.create_category(&name).await?)
             }
@@ -398,7 +375,7 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{account, category, date, rent_repeat, spotify_bill, txn};
+    use crate::fixtures::{account, category, date, rent_repeat, txn};
 
     #[test]
     fn import_message_counts_saved_and_skipped_rows() {
@@ -472,14 +449,6 @@ mod tests {
             assert_eq!(
                 outcome.message(),
                 "Deleted repeat \"Rent\" ($1,200.00) and 12 upcoming transactions"
-            );
-        }
-
-        #[test]
-        fn bill_deleted_names_memo() {
-            assert_eq!(
-                Outcome::BillDeleted(spotify_bill()).message(),
-                "Deleted bill \"Spotify\""
             );
         }
 
@@ -561,13 +530,12 @@ mod tests {
         fn data_reset_counts_everything_removed() {
             let outcome = Outcome::DataReset(DataReset {
                 transactions: 12,
-                bills: 1,
                 accounts: 3,
                 categories: 2,
             });
             assert_eq!(
                 outcome.message(),
-                "Deleted all data: 12 transactions, 1 bill, 3 accounts and 2 categories"
+                "Deleted all data: 12 transactions, 3 accounts and 2 categories"
             );
         }
 
@@ -579,7 +547,7 @@ mod tests {
             });
             assert_eq!(
                 outcome.message(),
-                "Deleted all data: 0 transactions, 0 bills, 0 accounts and 1 category"
+                "Deleted all data: 0 transactions, 0 accounts and 1 category"
             );
         }
 

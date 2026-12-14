@@ -14,8 +14,8 @@ use txn_core::api::{
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, RepeatDraft,
-    RepeatId, Snapshot, StoreError, Transaction, TransactionDraft, TransactionId, UserSettings,
+    Account, AccountId, Category, CategoryId, Credentials, RepeatDraft, RepeatId, Snapshot,
+    StoreError, Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath};
@@ -234,36 +234,6 @@ pub async fn update_account(
     ApiJson(update): ApiJson<AccountUpdate>,
 ) -> ApiResult<Json<Account>> {
     Ok(Json(store.update_account(id, &update).await?))
-}
-
-// ---- bills ----------------------------------------------------------------
-
-pub async fn list_bills(Session { store, .. }: Session) -> ApiResult<Json<Vec<Bill>>> {
-    Ok(Json(store.bills().await?))
-}
-
-pub async fn create_bill(
-    Session { store, .. }: Session,
-    ApiJson(draft): ApiJson<BillDraft>,
-) -> ApiResult<Created<Bill>> {
-    let bill = store.create_bill(&draft).await?;
-    Ok((StatusCode::CREATED, Json(bill)))
-}
-
-pub async fn update_bill(
-    Session { store, .. }: Session,
-    ApiPath(id): ApiPath<BillId>,
-    ApiJson(draft): ApiJson<BillDraft>,
-) -> ApiResult<Json<Bill>> {
-    Ok(Json(store.update_bill(id, &draft).await?))
-}
-
-pub async fn delete_bill(
-    Session { store, .. }: Session,
-    ApiPath(id): ApiPath<BillId>,
-) -> ApiResult<StatusCode> {
-    store.delete_bill(id).await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---- transactions ---------------------------------------------------------

@@ -40,9 +40,8 @@ use txn_core::api::{
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, Repeat,
-    RepeatDraft, RepeatId, ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId,
-    UserSettings,
+    Account, AccountId, Category, CategoryId, Credentials, Repeat, RepeatDraft, RepeatId,
+    ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
 pub use error::ClientError;
@@ -169,7 +168,7 @@ impl Client {
 
     // ---- everything at once -------------------------------------------------
 
-    /// Every category, account, bill and transaction.
+    /// Every category, account, transaction, repeat and reconciliation.
     ///
     /// # Errors
     ///
@@ -178,7 +177,7 @@ impl Client {
         self.call(ApiRequest::snapshot()).await
     }
 
-    /// Deletes every transaction, bill, account and user category of this
+    /// Deletes every transaction, repeat, account and user category of this
     /// user (the built-in "Other" and "Start" stay).
     ///
     /// # Errors
@@ -303,44 +302,6 @@ impl Client {
         let response: txn_core::api::ReconcileResponse =
             self.call(ApiRequest::reconcile(account, request)?).await?;
         Ok((response.reconciliation, response.cleared))
-    }
-
-    // ---- bills --------------------------------------------------------------
-
-    /// Every bill.
-    ///
-    /// # Errors
-    ///
-    /// See [`ClientError`].
-    pub async fn bills(&self) -> Result<Vec<Bill>> {
-        self.call(ApiRequest::bills()).await
-    }
-
-    /// Creates a bill (and any new category or accounts it names).
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Server`] with 409 or 422, or see [`ClientError`].
-    pub async fn create_bill(&self, draft: &BillDraft) -> Result<Bill> {
-        self.call(ApiRequest::create_bill(draft)?).await
-    }
-
-    /// Replaces a bill's fields.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Server`] with 404, 409 or 422, or see [`ClientError`].
-    pub async fn update_bill(&self, id: BillId, draft: &BillDraft) -> Result<Bill> {
-        self.call(ApiRequest::update_bill(id, draft)?).await
-    }
-
-    /// Deletes a bill.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Server`] with 404, or see [`ClientError`].
-    pub async fn delete_bill(&self, id: BillId) -> Result<()> {
-        self.call_empty(ApiRequest::delete_bill(id)).await
     }
 
     // ---- transactions -------------------------------------------------------

@@ -2,7 +2,7 @@
 //!
 //! [`Store`] is a cheap-to-clone handle around a connection pool. It runs
 //! and checks migrations and manages users and sessions. Everything else
-//! (categories, accounts, bills, transactions, settings) belongs to one user
+//! (categories, accounts, transactions, repeats, settings) belongs to one user
 //! and goes through [`UserStore`], from [`Store::for_user`].
 
 mod data;

@@ -1,6 +1,6 @@
-//! Case-insensitive lookup and autocomplete for accounts, categories and bills.
+//! Case-insensitive lookup and autocomplete for accounts and categories.
 
-use crate::model::{Account, Bill, Category, names_match};
+use crate::model::{Account, Category, names_match};
 
 /// Something with a display name that users type to select it.
 pub trait Named {
@@ -17,12 +17,6 @@ impl Named for Account {
 impl Named for Category {
     fn name(&self) -> &str {
         &self.name
-    }
-}
-
-impl Named for Bill {
-    fn name(&self) -> &str {
-        &self.memo
     }
 }
 

@@ -21,7 +21,7 @@ pub const CONFIRM_WORD: &str = "DELETE";
 /// What deleting all data removes, one line each in the confirmation
 /// dialog.
 pub const RESET_WARNING: [&str; 3] = [
-    "This permanently deletes all transactions, bills, categories and accounts.",
+    "This permanently deletes all transactions, categories and accounts.",
     "The built-in \"Other\" and \"Start\" categories are kept.",
     "This cannot be undone.",
 ];
@@ -1187,7 +1187,6 @@ mod tests {
         assert!(
             [
                 "transactions",
-                "bills",
                 "categories",
                 "accounts",
                 "\"Other\"",

@@ -221,14 +221,8 @@ impl AccountsPage {
                 let page = entity.read(cx);
                 let rename = &page.pattern_rename;
                 let data = &page.data;
-                let preview = (!rename.pattern.trim().is_empty()).then(|| {
-                    rename.preview(
-                        &data.accounts,
-                        &data.transactions,
-                        &data.bills,
-                        &data.repeats,
-                    )
-                });
+                let preview = (!rename.pattern.trim().is_empty())
+                    .then(|| rename.preview(&data.accounts, &data.transactions, &data.repeats));
                 let ready = rename.plan(&data.accounts).is_ok();
                 match preview {
                     None => (None, None, ready),
@@ -342,7 +336,6 @@ impl AccountsPage {
         if let Some(into) = merge_target(&self.data.accounts, account.id, &name) {
             let preview = MergePreview::new(
                 &self.data.transactions,
-                &self.data.bills,
                 &self.data.repeats,
                 account.id,
                 into.id,

@@ -14,8 +14,8 @@ use txn_core::api::{AccountUpdate, DataReset, PasswordChange, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, Repeat, RepeatDraft, RepeatId, Snapshot,
-    Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
+    Account, AccountId, Category, Repeat, RepeatDraft, RepeatId, Snapshot, Transaction,
+    TransactionDraft, TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;
@@ -76,17 +76,11 @@ pub enum Command {
     },
     /// Delete a transaction.
     DeleteTransaction(Transaction),
-    /// Save a new bill.
-    CreateBill(BillDraft),
-    /// Replace an existing bill.
-    UpdateBill(BillId, BillDraft),
-    /// Delete a bill.
-    DeleteBill(Bill),
     /// Add a category.
     CreateCategory(String),
     /// Rename a category to the given name.
     RenameCategory(Category, String),
-    /// Delete a category, moving its transactions and bills to "Other".
+    /// Delete a category, moving its transactions to "Other".
     DeleteCategory(Category),
     /// Mark an account tracked (`true`) or untracked.
     SetAccountTracked(AccountId, bool),
@@ -114,7 +108,7 @@ pub enum Command {
         /// Rows left out as duplicates, for the status message.
         duplicates: usize,
     },
-    /// Delete every transaction, bill, account and user category.
+    /// Delete every transaction, account and user category.
     ResetAll,
     /// Save the user's settings on the server (all of them, so the theme
     /// and colours the terminal doesn't show are kept).
@@ -176,12 +170,6 @@ pub enum Outcome {
     },
     /// A transaction was deleted.
     TransactionDeleted(Transaction),
-    /// A bill was created.
-    BillCreated(Bill),
-    /// A bill was edited.
-    BillUpdated(Bill),
-    /// A bill was deleted.
-    BillDeleted(Bill),
     /// A category was added.
     CategoryCreated(Category),
     /// A category was renamed from `old_name`.
@@ -267,9 +255,6 @@ impl Outcome {
                 matching,
             } => messages::transactions_updated(transaction, *matching),
             Self::TransactionDeleted(txn) => messages::transaction_deleted(txn),
-            Self::BillCreated(bill) => messages::bill_created(bill),
-            Self::BillUpdated(bill) => messages::bill_updated(bill),
-            Self::BillDeleted(bill) => messages::bill_deleted(bill),
             Self::CategoryCreated(category) => messages::category_created(category),
             Self::CategoryRenamed { old_name, category } => {
                 messages::category_renamed(old_name, category)
@@ -380,14 +365,6 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         Command::DeleteTransaction(txn) => {
             client.delete_transaction(txn.id).await?;
             Outcome::TransactionDeleted(txn.clone())
-        }
-        Command::CreateBill(draft) => Outcome::BillCreated(client.create_bill(draft).await?),
-        Command::UpdateBill(id, draft) => {
-            Outcome::BillUpdated(client.update_bill(*id, draft).await?)
-        }
-        Command::DeleteBill(bill) => {
-            client.delete_bill(bill.id).await?;
-            Outcome::BillDeleted(bill.clone())
         }
         Command::CreateCategory(name) => {
             Outcome::CategoryCreated(client.create_category(name).await?)
@@ -587,8 +564,8 @@ mod tests {
     #[test]
     fn start_page_change_names_the_page() {
         assert_eq!(
-            Outcome::SettingsSaved(SettingChange::StartPage(Page::Bills)).message(),
-            Some("Startup tab set to Bills".into())
+            Outcome::SettingsSaved(SettingChange::StartPage(Page::Repeats)).message(),
+            Some("Startup tab set to Repeats".into())
         );
     }
 
@@ -633,13 +610,12 @@ mod tests {
     fn data_reset_reports_every_count() {
         let outcome = Outcome::DataReset(DataReset {
             transactions: 12,
-            bills: 1,
             accounts: 4,
             categories: 0,
         });
         assert_eq!(
             outcome.message(),
-            Some("Deleted all data: 12 transactions, 1 bill, 4 accounts and 0 categories".into())
+            Some("Deleted all data: 12 transactions, 4 accounts and 0 categories".into())
         );
     }
 }

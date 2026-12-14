@@ -107,11 +107,12 @@ mod delete_prompt {
     use super::*;
 
     #[test]
-    fn counts_bills_that_will_move() {
-        let data = data();
+    fn counts_transactions_that_will_move() {
+        let mut data = data();
+        data.transactions[0].category = category(5, "Subscription");
         assert_eq!(
             delete_prompt(&data, &category(5, "Subscription")),
-            "Delete category \"Subscription\"? 1 bill will move to \"Other\"."
+            "Delete category \"Subscription\"? 1 transaction will move to \"Other\"."
         );
     }
 

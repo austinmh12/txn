@@ -1,7 +1,7 @@
-//! Keyboard-driven transaction, bill and repeat forms.
+//! Keyboard-driven transaction and repeat forms.
 //!
 //! [`EntryEditor`] backs the Entry page and the Transactions page's edit
-//! dialog; [`BillEditor`] and [`RepeatEditor`] back the Bills page. All wrap
+//! dialog; [`RepeatEditor`] backs the Repeats page. Both wrap
 //! the shared `txn_core` form state and implement [`FormEditor`] so they
 //! share key handling and rendering.
 
@@ -9,8 +9,8 @@ use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use txn_core::schedule::Interval;
 use txn_core::{
-    BalanceCheck, Bill, BillForm, BillId, EntryForm, EntrySave, Repeat, RepeatForm, RepeatId,
-    Snapshot, Transaction, TransactionId, messages,
+    BalanceCheck, EntryForm, EntrySave, Repeat, RepeatForm, RepeatId, Snapshot, Transaction,
+    TransactionId, messages,
 };
 
 use crate::command::Command;
@@ -131,16 +131,6 @@ const REPEAT_CHOICES: [Option<Interval>; 5] = [
     Some(Interval::Year),
 ];
 
-/// Fields of the bill form, in Tab order.
-pub const BILL_FIELDS: [Field; 6] = [
-    Field::Memo,
-    Field::Amount,
-    Field::Category,
-    Field::From,
-    Field::To,
-    Field::Save,
-];
-
 /// Fields of the repeat form, in Tab order. The first date is fixed; the
 /// Repeat field is the unit (Day to Year) and can't be Never.
 pub const REPEAT_FIELDS: [Field; 9] = [
@@ -155,7 +145,7 @@ pub const REPEAT_FIELDS: [Field; 9] = [
     Field::Save,
 ];
 
-/// State and behaviour common to the transaction, bill and repeat forms.
+/// State and behaviour common to the transaction and repeat forms.
 pub trait FormEditor {
     /// Panel title, e.g. "New Transaction".
     fn title(&self) -> &'static str;
@@ -479,14 +469,7 @@ impl FormEditor for EntryEditor {
     fn handle_field_key(&mut self, key: &KeyEvent, data: &Snapshot) -> bool {
         match self.focus {
             Field::Date => self.date_input.handle_key(&mut self.form.date, key),
-            Field::Memo => {
-                let mut memo = self.form.memo.clone();
-                let consumed = edit_text(&mut memo, key);
-                if consumed {
-                    self.form.set_memo(memo, &data.bills);
-                }
-                consumed
-            }
+            Field::Memo => edit_text(&mut self.form.memo, key),
             Field::Amount => edit_text(&mut self.form.amount, key),
             Field::Category => handle_autocomplete_key(
                 &mut self.form.category,
@@ -566,142 +549,7 @@ impl FormEditor for EntryEditor {
     }
 }
 
-/// The create/edit form of the Bills page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BillEditor {
-    /// Field values.
-    pub form: BillForm,
-    /// Focused field.
-    pub focus: Field,
-    /// Highlighted suggestion.
-    pub highlighted: usize,
-    /// The bill being edited, or `None` for a new one.
-    pub editing: Option<BillId>,
-}
-
-impl BillEditor {
-    /// A blank form for a new bill.
-    pub fn new() -> Self {
-        Self {
-            form: BillForm::default(),
-            focus: Field::Memo,
-            highlighted: 0,
-            editing: None,
-        }
-    }
-
-    /// A form pre-filled to edit `bill`.
-    pub fn edit(bill: &Bill) -> Self {
-        Self {
-            form: BillForm::from_bill(bill),
-            editing: Some(bill.id),
-            ..Self::new()
-        }
-    }
-}
-
-impl FormEditor for BillEditor {
-    fn title(&self) -> &'static str {
-        if self.editing.is_some() {
-            "Edit Bill"
-        } else {
-            "New Bill"
-        }
-    }
-
-    fn fields(&self) -> &'static [Field] {
-        &BILL_FIELDS
-    }
-
-    fn focus(&self) -> Field {
-        self.focus
-    }
-
-    fn highlighted(&self) -> usize {
-        self.highlighted
-    }
-
-    fn value(&self, field: Field) -> &str {
-        match field {
-            Field::Memo => &self.form.memo,
-            Field::Amount => &self.form.amount,
-            Field::Category => &self.form.category,
-            Field::From => &self.form.from_account,
-            Field::To => &self.form.to_account,
-            Field::Save => "Save",
-            Field::Date
-            | Field::Repeat
-            | Field::Every
-            | Field::Until
-            | Field::CheckAccount
-            | Field::CheckAmount
-            | Field::ClearedFrom
-            | Field::ClearedTo => "",
-        }
-    }
-
-    fn save_hint(&self) -> Option<String> {
-        self.form.save_hint()
-    }
-
-    fn set_focus(&mut self, field: Field) -> Result<(), String> {
-        if std::mem::replace(&mut self.focus, field) == Field::Amount {
-            self.form.round_amount();
-        }
-        self.highlighted = 0;
-        Ok(())
-    }
-
-    fn handle_field_key(&mut self, key: &KeyEvent, data: &Snapshot) -> bool {
-        match self.focus {
-            Field::Memo => edit_text(&mut self.form.memo, key),
-            Field::Amount => edit_text(&mut self.form.amount, key),
-            Field::Category => handle_autocomplete_key(
-                &mut self.form.category,
-                &mut self.highlighted,
-                &data.categories,
-                key,
-            ),
-            Field::From => handle_autocomplete_key(
-                &mut self.form.from_account,
-                &mut self.highlighted,
-                &data.accounts,
-                key,
-            ),
-            Field::To => handle_autocomplete_key(
-                &mut self.form.to_account,
-                &mut self.highlighted,
-                &data.accounts,
-                key,
-            ),
-            Field::Date
-            | Field::Save
-            | Field::Repeat
-            | Field::Every
-            | Field::Until
-            | Field::CheckAccount
-            | Field::CheckAmount
-            | Field::ClearedFrom
-            | Field::ClearedTo => false,
-        }
-    }
-
-    fn submit(&mut self) -> Reaction {
-        self.form.round_amount();
-        if let Some(hint) = self.form.save_hint() {
-            return Reaction::Error(hint);
-        }
-        match self.form.to_draft() {
-            Ok(draft) => Reaction::Run(match self.editing {
-                Some(id) => Command::UpdateBill(id, draft),
-                None => Command::CreateBill(draft),
-            }),
-            Err(err) => Reaction::Error(err.to_string()),
-        }
-    }
-}
-
-/// The edit form of a repeat on the Bills page. Saving replaces the repeat's
+/// The edit form of a repeat on the Repeats page. Saving replaces the repeat's
 /// upcoming transactions; past ones and ones edited on their own stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeatEditor {
@@ -867,7 +715,7 @@ impl FormEditor for RepeatEditor {
 
 #[cfg(test)]
 mod tests {
-    use txn_core::{BillDraft, Money, TransactionDraft};
+    use txn_core::{Money, TransactionDraft};
 
     use super::*;
     use crate::test_support::{ch, ctrl, data, date, key, today};
@@ -978,17 +826,16 @@ mod tests {
         use super::*;
 
         #[test]
-        fn typing_bill_memo_fills_amount() {
+        fn typing_a_memo_does_not_fill_other_fields() {
             let mut editor = EntryEditor::new(today());
-            type_text(&mut editor, "spotify");
-            assert_eq!(editor.form.amount, "21.99");
-        }
-
-        #[test]
-        fn typing_bill_memo_fills_from_account() {
-            let mut editor = EntryEditor::new(today());
-            type_text(&mut editor, "spotify");
-            assert_eq!(editor.form.from_account, "Empower Checking");
+            type_text(&mut editor, "Spotify");
+            assert_eq!(
+                (
+                    editor.form.amount.as_str(),
+                    editor.form.from_account.as_str()
+                ),
+                ("", "")
+            );
         }
 
         #[test]
@@ -1035,13 +882,6 @@ mod tests {
             type_text(&mut editor, "99");
             press(&mut editor, KeyCode::Tab);
             assert_eq!(editor.form.date, today());
-        }
-
-        #[test]
-        fn typing_bill_memo_fills_category_text() {
-            let mut editor = EntryEditor::new(today());
-            type_text(&mut editor, "spotify");
-            assert_eq!(editor.form.category, "Subscription");
         }
 
         #[test]
@@ -1499,98 +1339,6 @@ mod tests {
         fn ctrl_l_is_not_typed_into_the_description() {
             let mut editor = EntryEditor::new(today());
             assert_eq!(editor.handle_key(&ctrl('l'), &data()), Reaction::Ignored);
-        }
-    }
-
-    mod bill_editor {
-        use super::*;
-
-        #[test]
-        fn has_no_date_field() {
-            assert!(!BillEditor::new().fields().contains(&Field::Date));
-        }
-
-        #[test]
-        fn ctrl_s_creates_bill() {
-            let mut editor = BillEditor::new();
-            type_text(&mut editor, "Netflix");
-            editor.form.amount = "15.49".into();
-            assert_eq!(
-                editor.handle_key(&ctrl('s'), &data()),
-                Reaction::Run(Command::CreateBill(BillDraft {
-                    memo: "Netflix".into(),
-                    amount: Money::from_cents(1549),
-                    category: String::new(),
-                    from_account: None,
-                    to_account: None,
-                }))
-            );
-        }
-
-        #[test]
-        fn typed_category_is_saved_in_bill_draft() {
-            let mut editor = BillEditor::new();
-            type_text(&mut editor, "Netflix");
-            editor.form.amount = "15.49".into();
-            editor.focus = Field::Category;
-            type_text(&mut editor, "Streaming");
-            assert!(matches!(
-                editor.handle_key(&ctrl('s'), &data()),
-                Reaction::Run(Command::CreateBill(draft)) if draft.category == "Streaming"
-            ));
-        }
-
-        #[test]
-        fn enter_on_bill_category_accepts_suggestion() {
-            let mut editor = BillEditor::new();
-            editor.focus = Field::Category;
-            type_text(&mut editor, "sub");
-            press(&mut editor, KeyCode::Enter);
-            assert_eq!(editor.form.category, "Subscription");
-        }
-
-        #[test]
-        fn editing_bill_fills_category_text() {
-            assert_eq!(
-                BillEditor::edit(&data().bills[0]).form.category,
-                "Subscription"
-            );
-        }
-
-        #[test]
-        fn editing_existing_bill_updates_it() {
-            let bill = &data().bills[0];
-            let mut editor = BillEditor::edit(bill);
-            assert!(matches!(
-                editor.handle_key(&ctrl('s'), &data()),
-                Reaction::Run(Command::UpdateBill(id, _)) if id == bill.id
-            ));
-        }
-
-        #[test]
-        fn save_without_amount_reports_error() {
-            let mut editor = BillEditor::new();
-            type_text(&mut editor, "Netflix");
-            assert_eq!(
-                editor.handle_key(&ctrl('s'), &data()),
-                Reaction::Error("Fill in amount to save".into())
-            );
-        }
-
-        #[test]
-        fn leaving_amount_rounds_it() {
-            let mut editor = BillEditor::new();
-            editor.focus = Field::Amount;
-            type_text(&mut editor, "9.999");
-            press(&mut editor, KeyCode::Tab);
-            assert_eq!(editor.form.amount, "10.00");
-        }
-
-        #[test]
-        fn typing_matching_bill_memo_does_not_autofill() {
-            let mut editor = BillEditor::new();
-            type_text(&mut editor, "Spotify");
-            assert_eq!(editor.form.amount, "");
         }
     }
 

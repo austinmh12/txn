@@ -96,7 +96,6 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
                 .preview(
                     &app.data.accounts,
                     &app.data.transactions,
-                    &app.data.bills,
                     &app.data.repeats,
                 )
                 .map(|preview| preview.note())

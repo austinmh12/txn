@@ -8,11 +8,11 @@ use crate::command::{Command, Completion, SettingChange};
 use crate::draft::DraftStore;
 use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::accounts::AccountsPage;
-use crate::pages::bills::BillsPage;
 use crate::pages::categories::CategoriesPage;
 use crate::pages::details::DetailsPage;
 use crate::pages::import::ImportPage;
 use crate::pages::lookahead::LookaheadPage;
+use crate::pages::repeats::RepeatsPage;
 use crate::pages::settings::SettingsPage;
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
@@ -30,8 +30,8 @@ pub enum Page {
     Entry,
     /// Tracked accounts' end-of-day balances for today and the days ahead.
     Lookahead,
-    /// Recurring bill templates.
-    Bills,
+    /// Recurring transaction templates.
+    Repeats,
     /// Category list.
     Categories,
     /// Per-day account balance grid.
@@ -51,7 +51,7 @@ impl Page {
         Self::Details,
         Self::Entry,
         Self::Lookahead,
-        Self::Bills,
+        Self::Repeats,
         Self::Categories,
         Self::Accounts,
         Self::Transactions,
@@ -66,7 +66,7 @@ impl Page {
             Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
-            Self::Bills => "Bills",
+            Self::Repeats => "Repeats",
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
@@ -97,7 +97,7 @@ impl From<StartPage> for Page {
             StartPage::Details => Self::Details,
             StartPage::Entry => Self::Entry,
             StartPage::Lookahead => Self::Lookahead,
-            StartPage::Bills => Self::Bills,
+            StartPage::Repeats => Self::Repeats,
             StartPage::Categories => Self::Categories,
             StartPage::Accounts => Self::Accounts,
             StartPage::Transactions => Self::Transactions,
@@ -114,7 +114,7 @@ impl From<Page> for StartPage {
             Page::Details => Self::Details,
             Page::Entry => Self::Entry,
             Page::Lookahead => Self::Lookahead,
-            Page::Bills => Self::Bills,
+            Page::Repeats => Self::Repeats,
             Page::Categories => Self::Categories,
             Page::Accounts => Self::Accounts,
             Page::Transactions => Self::Transactions,
@@ -174,8 +174,8 @@ pub struct App {
     pub balances: BalanceSheet,
     /// Lookahead page.
     pub lookahead: LookaheadPage,
-    /// Bills page.
-    pub bills: BillsPage,
+    /// Repeats page.
+    pub repeats: RepeatsPage,
     /// Categories page.
     pub categories: CategoriesPage,
     /// Accounts page.
@@ -214,7 +214,7 @@ impl App {
             entry: EntryEditor::new(today),
             balances: Snapshot::default().balances_on(today),
             lookahead: LookaheadPage::default(),
-            bills: BillsPage::default(),
+            repeats: RepeatsPage::default(),
             categories: CategoriesPage::default(),
             accounts: AccountsPage::default(),
             transactions: TransactionsPage::default(),
@@ -283,8 +283,7 @@ impl App {
         self.accounts.rebuild(&self.data, self.today);
         self.accounts.refresh_reconcile(&self.data);
         self.summary.clamp(&self.data);
-        self.bills
-            .clamp(self.data.bills.len(), self.data.repeats.len());
+        self.repeats.clamp(self.data.repeats.len());
         self.categories.clamp(&self.data);
         self.transactions.clamp(&self.data);
         let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
@@ -348,7 +347,7 @@ impl App {
                 let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
                 self.lookahead.handle_key(&key, columns)
             }
-            Page::Bills => self.bills.handle_key(&key, &self.data, self.today),
+            Page::Repeats => self.repeats.handle_key(&key, &self.data, self.today),
             Page::Categories => self.categories.handle_key(&key, &self.data),
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
@@ -433,8 +432,7 @@ impl App {
             Command::UpdateTransaction(..) | Command::UpdateTransactionWithMatching { .. } => {
                 self.transactions.editor = None;
             }
-            Command::CreateBill(_) | Command::UpdateBill(..) => self.bills.editor = None,
-            Command::UpdateRepeat(..) => self.bills.repeat_editor = None,
+            Command::UpdateRepeat(..) => self.repeats.editor = None,
             Command::CreateCategory(_) | Command::RenameCategory(..) => {
                 self.categories.prompt = None;
             }
@@ -454,7 +452,6 @@ impl App {
             | Command::Reload
             | Command::Sync
             | Command::DeleteTransaction(_)
-            | Command::DeleteBill(_)
             | Command::DeleteRepeat(_)
             | Command::DeleteCategory(_)
             | Command::SetAccountTracked(..)
@@ -488,13 +485,13 @@ fn page_shortcut(key: &KeyEvent) -> Option<Page> {
 
 #[cfg(test)]
 mod tests {
-    use txn_core::{BillDraft, Money};
+    use txn_core::Money;
 
     use super::*;
     use crate::command::Outcome;
-    use crate::editor::{BillEditor, Field};
+    use crate::editor::Field;
     use crate::prompt::NamePrompt;
-    use crate::test_support::{alt, category, ch, ctrl, data, key, spotify, today};
+    use crate::test_support::{alt, category, ch, ctrl, data, key, today};
 
     /// Loaded data, on the Entry page where most key tests start.
     fn loaded() -> App {
@@ -553,10 +550,10 @@ mod tests {
         }
 
         #[test]
-        fn f5_opens_bills() {
+        fn f5_opens_repeats() {
             let mut app = loaded();
             app.handle_key(key(KeyCode::F(5)));
-            assert_eq!(app.page, Page::Bills);
+            assert_eq!(app.page, Page::Repeats);
         }
 
         #[test]
@@ -593,11 +590,11 @@ mod tests {
         }
 
         #[test]
-        fn lookahead_comes_between_entry_and_bills() {
+        fn lookahead_comes_between_entry_and_repeats() {
             let at = Page::Lookahead.index();
             assert_eq!(
                 (Page::ALL[at - 1], Page::ALL[at + 1]),
-                (Page::Entry, Page::Bills)
+                (Page::Entry, Page::Repeats)
             );
         }
 
@@ -877,8 +874,8 @@ mod tests {
 
         #[test]
         fn remembers_the_saved_settings() {
-            let app = App::new(today()).with_settings(saved(Page::Bills));
-            assert_eq!(app.preferences, saved(Page::Bills));
+            let app = App::new(today()).with_settings(saved(Page::Repeats));
+            assert_eq!(app.preferences, saved(Page::Repeats));
         }
 
         #[test]
@@ -1081,9 +1078,9 @@ mod tests {
         #[test]
         fn f12_stays_on_the_page() {
             let mut app = loaded();
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             app.handle_key(f12());
-            assert_eq!(app.page, Page::Bills);
+            assert_eq!(app.page, Page::Repeats);
         }
 
         #[test]
@@ -1136,7 +1133,7 @@ mod tests {
         #[test]
         fn f12_syncs_while_confirming() {
             let mut app = loaded();
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             app.handle_key(ch('d'));
             assert_eq!(app.handle_key(f12()), Some(Command::Sync));
         }
@@ -1144,7 +1141,7 @@ mod tests {
         #[test]
         fn f12_keeps_the_confirmation_open() {
             let mut app = loaded();
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             app.handle_key(ch('d'));
             app.handle_key(f12());
             assert!(app.confirm.is_some());
@@ -1182,9 +1179,9 @@ mod tests {
         #[test]
         fn automatic_sync_keeps_the_status_line() {
             let mut app = loaded();
-            app.status = Some(Status::info("Saved bill"));
+            app.status = Some(Status::info("Saved repeat"));
             app.complete(&Command::Reload, Ok(completion()));
-            assert_eq!(app.status, Some(Status::info("Saved bill")));
+            assert_eq!(app.status, Some(Status::info("Saved repeat")));
         }
 
         #[test]
@@ -1271,9 +1268,9 @@ mod tests {
             app.page = Page::Categories;
             app.handle_key(ch('n'));
             app.handle_key(ch('G'));
-            app.page = Page::Bills;
-            app.handle_key(ch('n'));
-            app.handle_key(ch('N'));
+            app.page = Page::Repeats;
+            app.handle_key(ch('e'));
+            app.handle_key(ch('x'));
             app.page = Page::Transactions;
             app.handle_key(key(KeyCode::Down));
             app.handle_key(ch('e'));
@@ -1355,10 +1352,12 @@ mod tests {
         }
 
         #[test]
-        fn keeps_the_bill_form() {
+        fn keeps_the_repeat_form() {
             let before = busy();
             let after = synced_with(before.clone(), with_new_transaction());
-            assert!(after.bills.editor.is_some() && after.bills.editor == before.bills.editor);
+            assert!(
+                after.repeats.editor.is_some() && after.repeats.editor == before.repeats.editor
+            );
         }
 
         #[test]
@@ -1452,12 +1451,12 @@ mod tests {
         }
 
         #[test]
-        fn clamps_the_bills_selection_when_bills_disappear() {
+        fn clamps_the_repeats_selection_when_repeats_disappear() {
             let mut app = loaded();
-            app.bills.selected = 1;
+            app.repeats.selected = 1;
             let mut fewer = data();
-            fewer.bills.clear();
-            assert_eq!(synced_with(app, fewer).bills.selected, 0);
+            fewer.repeats.clear();
+            assert_eq!(synced_with(app, fewer).repeats.selected, 0);
         }
 
         #[test]
@@ -1546,14 +1545,14 @@ mod tests {
         #[test]
         fn saving_keeps_the_startup_tab() {
             let saved = UserSettings {
-                start_page: StartPage::Bills,
+                start_page: StartPage::Repeats,
                 ..UserSettings::default()
             };
             let mut app = on_sync_item(saved);
             let Some(Command::SaveSettings { settings, .. }) = enter(&mut app, "15") else {
                 panic!("no save");
             };
-            assert_eq!(settings.start_page, StartPage::Bills);
+            assert_eq!(settings.start_page, StartPage::Repeats);
         }
 
         #[test]
@@ -1646,7 +1645,7 @@ mod tests {
         #[test]
         fn enter_saves_the_whole_settings_with_the_count() {
             let saved = UserSettings {
-                start_page: StartPage::Bills,
+                start_page: StartPage::Repeats,
                 sync_minutes: 20,
                 ..UserSettings::default()
             };
@@ -1779,7 +1778,7 @@ mod tests {
 
         fn confirming() -> App {
             let mut app = loaded();
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             app.handle_key(ch('d'));
             app
         }
@@ -1787,7 +1786,7 @@ mod tests {
         #[test]
         fn delete_waits_for_confirmation() {
             let mut app = loaded();
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             assert_eq!(app.handle_key(ch('d')), None);
         }
 
@@ -1800,7 +1799,7 @@ mod tests {
         fn y_runs_confirmed_command() {
             assert_eq!(
                 confirming().handle_key(ch('y')),
-                Some(Command::DeleteBill(spotify()))
+                Some(Command::DeleteRepeat(crate::test_support::rent_repeat()))
             );
         }
 
@@ -1837,7 +1836,7 @@ mod tests {
         fn page_keys_are_blocked_while_confirming() {
             let mut app = confirming();
             app.handle_key(key(KeyCode::F(1)));
-            assert_eq!(app.page, Page::Bills);
+            assert_eq!(app.page, Page::Repeats);
         }
     }
 
@@ -1866,7 +1865,6 @@ mod tests {
         fn reset() -> DataReset {
             DataReset {
                 transactions: 3,
-                bills: 1,
                 accounts: 3,
                 categories: 2,
             }
@@ -1928,12 +1926,11 @@ mod tests {
             assert_eq!(
                 (
                     app.data.transactions.len(),
-                    app.data.bills.len(),
                     app.data.accounts.len(),
                     app.balances.accounts.len(),
                     app.accounts.sheet.accounts.len(),
                 ),
-                (0, 0, 0, 0, 0)
+                (0, 0, 0, 0)
             );
         }
 
@@ -1947,7 +1944,7 @@ mod tests {
             assert_eq!(
                 completed().status,
                 Some(Status::info(
-                    "Deleted all data: 3 transactions, 1 bill, 3 accounts and 2 categories"
+                    "Deleted all data: 3 transactions, 3 accounts and 2 categories"
                 ))
             );
         }
@@ -2030,7 +2027,7 @@ mod tests {
         fn reload_loads_data_without_message() {
             let mut app = App::new(today());
             app.complete(&Command::Reload, Ok(completion()));
-            assert_eq!((app.data.bills.len(), app.status), (1, None));
+            assert_eq!((app.data.transactions.len(), app.status), (3, None));
         }
 
         #[test]
@@ -2199,8 +2196,7 @@ mod tests {
             let mut snapshot = data();
             snapshot.repeats = vec![crate::test_support::rent_repeat()];
             app.set_data(snapshot);
-            app.page = Page::Bills;
-            app.handle_key(key(KeyCode::Tab));
+            app.page = Page::Repeats;
             app.handle_key(ch('e'));
             let command = app.handle_key(ctrl('s')).unwrap();
             let repeat = crate::test_support::rent_repeat();
@@ -2215,7 +2211,7 @@ mod tests {
                 }),
             );
             assert_eq!(
-                (app.bills.repeat_editor, app.status.map(|s| s.text)),
+                (app.repeats.editor, app.status.map(|s| s.text)),
                 (None, Some(txn_core::messages::repeat_updated(&repeat, 3)))
             );
         }
@@ -2265,21 +2261,6 @@ mod tests {
             };
             app.complete(&command, Err("boom".into()));
             assert!(app.import.session.is_some());
-        }
-
-        #[test]
-        fn saved_bill_closes_bill_form() {
-            let mut app = loaded();
-            app.bills.editor = Some(BillEditor::new());
-            let draft = BillDraft {
-                memo: "Netflix".into(),
-                amount: Money::from_cents(1549),
-                category: String::new(),
-                from_account: None,
-                to_account: None,
-            };
-            app.complete(&Command::CreateBill(draft), Ok(completion()));
-            assert_eq!(app.bills.editor, None);
         }
 
         #[test]

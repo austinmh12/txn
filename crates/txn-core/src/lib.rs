@@ -3,15 +3,15 @@
 //! Everything the terminal, desktop and web interfaces share lives here so
 //! they behave identically:
 //!
-//! - [`model`]: transactions, bills, categories and accounts.
+//! - [`model`]: transactions, repeats, categories and accounts.
 //! - [`Money`]: exact cents with two-decimal rounding of user input.
-//! - [`forms`]: entry/bill form state, Save-button rules, bill auto-fill and
-//!   the Entry page's balance check.
+//! - [`forms`]: entry and repeat form state, Save-button rules and the Entry
+//!   page's balance check.
 //! - [`schedule`]: repeats (every N days, weeks, months or years), generated
 //!   12 months ahead.
 //! - [`matching`]: case-insensitive lookup, autocomplete and list filters.
-//! - [`table`]: sorting and (regex) filtering of the transactions, bills and
-//!   repeats tables.
+//! - [`table`]: sorting and (regex) filtering of the transactions and repeats
+//!   tables.
 //! - [`accounts`]: Track/Untrack All and merging renamed accounts.
 //! - [`balances`]: running per-day account balances.
 //! - [`lookahead`]: tracked accounts' balances for today and the next N days.
@@ -71,14 +71,13 @@ pub mod testing;
 pub use balances::{BalanceRow, BalanceSheet};
 pub use dates::{format_date, parse_date};
 pub use forms::{
-    BalanceCheck, BalanceComparison, BillForm, EntryForm, EntrySave, FormError, FormField,
-    RepeatForm,
+    BalanceCheck, BalanceComparison, EntryForm, EntrySave, FormError, FormField, RepeatForm,
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY,
-    Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction,
-    TransactionDraft, TransactionId, User, UserId, ValidationError, names_match, require_name,
+    Account, AccountId, Category, CategoryId, OTHER_CATEGORY, Reconciliation, ReconciliationId,
+    Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId,
+    User, UserId, ValidationError, names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};
@@ -92,6 +91,6 @@ pub use snapshot::{CategoryUsage, Snapshot, total};
 pub use store::{SESSION_IDLE_DAYS, SessionToken, Store, StoreError, UserStore};
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{
-    BillColumn, BillView, RepeatColumn, RepeatView, SortColumn, SortDirection, TextSearch,
-    TransactionFilter, TransactionView, account_cell, launch_row,
+    RepeatColumn, RepeatView, SortColumn, SortDirection, TextSearch, TransactionFilter,
+    TransactionView, account_cell, launch_row,
 };

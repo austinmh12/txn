@@ -3,8 +3,8 @@
 use chrono::NaiveDate;
 use txn_core::schedule::{Interval, Schedule};
 use txn_core::{
-    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat,
-    RepeatId, START_CATEGORY, Snapshot, Transaction, TransactionId,
+    Account, AccountId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat, RepeatId,
+    START_CATEGORY, Snapshot, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -62,17 +62,6 @@ pub fn txn(
     }
 }
 
-pub fn spotify() -> Bill {
-    Bill {
-        id: BillId(7),
-        memo: "Spotify".into(),
-        amount: Money::from_cents(2199),
-        category: category(5, "Subscription"),
-        from: Some(checking()),
-        to: None,
-    }
-}
-
 /// A monthly repeat with no end, from Empower Checking to Nat Grid.
 pub fn rent_repeat() -> Repeat {
     Repeat {
@@ -96,7 +85,6 @@ pub fn data() -> Snapshot {
     Snapshot {
         categories: vec![category(5, "Subscription"), category(1, OTHER_CATEGORY)],
         accounts: vec![card(), checking(), grid()],
-        bills: vec![spotify()],
         transactions: vec![
             txn(
                 1,

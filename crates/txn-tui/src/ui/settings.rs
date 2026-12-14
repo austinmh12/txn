@@ -80,7 +80,6 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             "      {}",
             plural(data.transactions.len(), "transaction")
         )),
-        Line::from(format!("      {}", plural(data.bills.len(), "bill"))),
         Line::from(format!("      {}", plural(data.accounts.len(), "account"))),
         Line::from(format!(
             "      {user_categories} {}",

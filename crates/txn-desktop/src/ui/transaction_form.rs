@@ -14,7 +14,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 use txn_core::schedule::Interval;
-use txn_core::{Bill, EntryForm, EntrySave, RepeatDraft, Snapshot, TransactionDraft, messages};
+use txn_core::{EntryForm, EntrySave, RepeatDraft, Snapshot, TransactionDraft, messages};
 
 use crate::dates::{PICKER_DATE_FORMAT, from_civil, to_civil, today};
 use crate::ui::choice::{Choice, repeat_choices};
@@ -38,7 +38,6 @@ pub enum FormEvent {
 /// button, and optionally a Clear button beside it.
 pub struct TransactionForm {
     form: EntryForm,
-    bills: Vec<Bill>,
     date: Entity<DatePickerState>,
     memo: Entity<InputState>,
     amount: Entity<InputState>,
@@ -124,7 +123,6 @@ impl TransactionForm {
 
         let mut this = Self {
             form: EntryForm::new(date),
-            bills: Vec::new(),
             date: date_picker,
             memo,
             amount,
@@ -204,9 +202,8 @@ impl TransactionForm {
         &self.form
     }
 
-    /// Updates the bills, categories and accounts the form offers.
+    /// Updates the categories and accounts the form offers.
     pub fn set_data(&mut self, data: &Snapshot, cx: &mut Context<Self>) {
-        self.bills.clone_from(&data.bills);
         self.category.set_items(&data.categories, cx);
         self.from.set_items(&data.accounts, cx);
         self.to.set_items(&data.accounts, cx);
@@ -265,16 +262,14 @@ impl TransactionForm {
         &mut self,
         input: &Entity<InputState>,
         event: &InputEvent,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !matches!(event, InputEvent::Change) {
             return;
         }
         let text = input.read(cx).value().to_string();
-        if self.form.set_memo(text, &self.bills).is_some() {
-            self.sync_fields(window, cx);
-        }
+        self.form.memo = text;
         cx.notify();
     }
 
@@ -429,7 +424,7 @@ mod tests {
     use txn_core::Money;
 
     use super::*;
-    use crate::fixtures::{account, category, date, spotify_bill};
+    use crate::fixtures::{account, category, date};
 
     fn data() -> Snapshot {
         Snapshot {
@@ -438,7 +433,6 @@ mod tests {
                 account(1, "Empower Checking", true),
                 account(9, "Spotify", false),
             ],
-            bills: vec![spotify_bill()],
             transactions: Vec::new(),
             repeats: Vec::new(),
             reconciliations: Vec::new(),
@@ -519,38 +513,22 @@ mod tests {
         form.to.input.clone()
     }
 
-    mod typing_a_bill_memo {
+    mod typing_a_memo {
         use super::*;
 
         #[gpui_kit::test]
-        fn fills_the_amount_input(cx: &mut TestAppContext) {
-            let mut h = mount(cx);
-            h.type_into(memo, "spotify");
-            assert_eq!(h.value(amount), "21.99");
-        }
-
-        #[gpui_kit::test]
-        fn fills_the_account_inputs(cx: &mut TestAppContext) {
+        fn fills_nothing_else(cx: &mut TestAppContext) {
             let mut h = mount(cx);
             h.type_into(memo, "spotify");
             assert_eq!(
-                (h.value(from), h.value(to)),
-                ("Empower Checking".to_owned(), "Spotify".to_owned())
+                (
+                    h.value(amount),
+                    h.value(from),
+                    h.value(to),
+                    h.value(category_field)
+                ),
+                (String::new(), String::new(), String::new(), String::new())
             );
-        }
-
-        #[gpui_kit::test]
-        fn fills_the_category_input(cx: &mut TestAppContext) {
-            let mut h = mount(cx);
-            h.type_into(memo, "spotify");
-            assert_eq!(h.value(category_field), "Subscription");
-        }
-
-        #[gpui_kit::test]
-        fn fills_the_form_category(cx: &mut TestAppContext) {
-            let mut h = mount(cx);
-            h.type_into(memo, "spotify");
-            assert_eq!(h.form_state().category, "Subscription");
         }
     }
 
@@ -857,7 +835,7 @@ mod tests {
     mod reset {
         use super::*;
 
-        /// Fills every field, applies a bill, picks another date and turns
+        /// Fills every field, picks another date and turns
         /// weekly repeat on, so a reset has something to undo everywhere.
         fn fill_everything(h: &mut Harness<'_>) {
             h.type_into(memo, "spotify");
@@ -926,15 +904,6 @@ mod tests {
             let shown =
                 picker.read_with(h.cx, |picker, _| picker.date().start().and_then(from_civil));
             assert_eq!(shown, Some(today()));
-        }
-
-        #[gpui_kit::test]
-        fn lets_the_same_bill_fill_the_form_again(cx: &mut TestAppContext) {
-            let mut h = mount(cx);
-            fill_everything(&mut h);
-            reset(&mut h);
-            h.type_into(memo, "spotify");
-            assert_eq!(h.value(amount), "21.99");
         }
 
         #[gpui_kit::test]

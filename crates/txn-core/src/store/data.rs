@@ -1,5 +1,5 @@
-//! [`UserStore`]: one user's categories, accounts, bills, transactions,
-//! repeats and settings.
+//! [`UserStore`]: one user's categories, accounts, transactions, repeats,
+//! reconciliations and settings.
 //!
 //! Every query is limited to the user's own rows, so an id belonging to
 //! someone else behaves exactly like one that doesn't exist. Composite
@@ -12,8 +12,7 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 
 use super::rows::{
-    BillRow, ReconciliationRow, RepeatRow, TransactionRow, bill_select, repeat_select,
-    transaction_select,
+    ReconciliationRow, RepeatRow, TransactionRow, repeat_select, transaction_select,
 };
 use super::{Result, StoreError, duplicate_or};
 use crate::accounts::{AccountMerge, AccountsRenamed};
@@ -21,9 +20,9 @@ use crate::api::{AccountUpdate, DataReset, ReconcileRequest};
 use crate::bulk::BulkEdit;
 use crate::import::ImportBatch;
 use crate::model::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY,
-    Reconciliation, Repeat, RepeatDraft, RepeatId, Transaction, TransactionDraft, TransactionId,
-    UserId, ValidationError, names_match, require_name,
+    Account, AccountId, Category, CategoryId, OTHER_CATEGORY, Reconciliation, Repeat, RepeatDraft,
+    RepeatId, Transaction, TransactionDraft, TransactionId, UserId, ValidationError, names_match,
+    require_name,
 };
 use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
@@ -88,7 +87,7 @@ impl UserStore {
 
     // ---- reset ------------------------------------------------------------
 
-    /// Deletes every transaction, repeat, bill, account and user category of
+    /// Deletes every transaction, repeat, account and user category of
     /// this user in one database transaction. Their built-in "Other" and "Start"
     /// categories are kept; other users are untouched.
     ///
@@ -104,13 +103,12 @@ impl UserStore {
                 .await?
                 .rows_affected())
         };
-        // Children first: transactions reference repeats, and transactions,
-        // repeats and bills reference accounts and categories.
+        // Children first: transactions reference repeats, and transactions
+        // and repeats reference accounts and categories.
         let transactions = delete("DELETE FROM transactions WHERE user_id = $1").await?;
         delete("DELETE FROM repeats WHERE user_id = $1").await?;
         // Deleting the accounts would cascade to these too.
         delete("DELETE FROM reconciliations WHERE user_id = $1").await?;
-        let bills = delete("DELETE FROM bills WHERE user_id = $1").await?;
         let accounts = delete("DELETE FROM accounts WHERE user_id = $1").await?;
         // The protect trigger would reject the built-ins, so skip them.
         let categories =
@@ -118,7 +116,6 @@ impl UserStore {
         tx.commit().await?;
         Ok(DataReset {
             transactions,
-            bills,
             accounts,
             categories,
         })
@@ -199,8 +196,7 @@ impl UserStore {
         .map_err(|e| duplicate_or(e, "category", name))
     }
 
-    /// Deletes a category, moving its transactions, bills and repeats to
-    /// "Other".
+    /// Deletes a category, moving its transactions and repeats to "Other".
     ///
     /// Returns how many transactions were moved.
     ///
@@ -221,17 +217,12 @@ impl UserStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        for sql in [
-            "UPDATE bills SET category_id = $3 WHERE category_id = $1 AND user_id = $2",
-            "UPDATE repeats SET category_id = $3 WHERE category_id = $1 AND user_id = $2",
-        ] {
-            sqlx::query(sql)
-                .bind(id)
-                .bind(self.user)
-                .bind(other.id)
-                .execute(&mut *tx)
-                .await?;
-        }
+        sqlx::query("UPDATE repeats SET category_id = $3 WHERE category_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(self.user)
+            .bind(other.id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM categories WHERE id = $1 AND user_id = $2")
             .bind(id)
             .bind(self.user)
@@ -346,10 +337,9 @@ impl UserStore {
     }
 
     /// Merges account `from` into `into` in one database transaction:
-    /// transactions, repeats and bills move to `into`, transactions and
-    /// repeats between the two are deleted (they would go from `into` to
-    /// itself), a bill between the two loses its `from` side, and `from` is
-    /// deleted.
+    /// transactions and repeats move to `into`, transactions and repeats
+    /// between the two are deleted (they would go from `into` to itself), and
+    /// `from` is deleted.
     ///
     /// # Errors
     ///
@@ -425,7 +415,7 @@ impl UserStore {
         })
     }
 
-    /// Loads categories, accounts, bills, transactions, repeats and
+    /// Loads categories, accounts, transactions, repeats and
     /// reconciliations in one go. It does not top up repeats; call [`UserStore::extend_repeats`]
     /// first.
     ///
@@ -433,10 +423,9 @@ impl UserStore {
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let (categories, accounts, bills, transactions, repeats, reconciliations) = tokio::try_join!(
+        let (categories, accounts, transactions, repeats, reconciliations) = tokio::try_join!(
             self.categories(),
             self.accounts(),
-            self.bills(),
             self.transactions(),
             self.repeats(),
             self.reconciliations()
@@ -444,113 +433,10 @@ impl UserStore {
         Ok(Snapshot {
             categories,
             accounts,
-            bills,
             transactions,
             repeats,
             reconciliations,
         })
-    }
-
-    // ---- bills ------------------------------------------------------------
-
-    /// All bills, alphabetical by memo ignoring case.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Database`] on query failure.
-    pub async fn bills(&self) -> Result<Vec<Bill>> {
-        let rows: Vec<BillRow> = sqlx::query_as(concat!(
-            bill_select!(),
-            " WHERE b.user_id = $1 ORDER BY lower(b.memo), b.id"
-        ))
-        .bind(self.user)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(Bill::from).collect())
-    }
-
-    /// Creates a bill, creating any new account or category names.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Validation`] or [`StoreError::Duplicate`] for a repeated
-    /// memo.
-    pub async fn create_bill(&self, draft: &BillDraft) -> Result<Bill> {
-        self.save_bill(None, draft).await
-    }
-
-    /// Replaces a bill's fields.
-    ///
-    /// # Errors
-    ///
-    /// As [`UserStore::create_bill`], plus [`StoreError::NotFound`] for a missing bill.
-    pub async fn update_bill(&self, id: BillId, draft: &BillDraft) -> Result<Bill> {
-        self.save_bill(Some(id), draft).await
-    }
-
-    /// Deletes a bill.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] if the bill does not exist.
-    pub async fn delete_bill(&self, id: BillId) -> Result<()> {
-        let deleted = sqlx::query("DELETE FROM bills WHERE id = $1 AND user_id = $2")
-            .bind(id)
-            .bind(self.user)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        if deleted == 0 {
-            return Err(StoreError::NotFound {
-                kind: "bill",
-                id: id.0,
-            });
-        }
-        Ok(())
-    }
-
-    async fn save_bill(&self, id: Option<BillId>, draft: &BillDraft) -> Result<Bill> {
-        draft.validate()?;
-        let memo = draft.memo.trim();
-        let mut tx = self.pool.begin().await?;
-        let from = optional_account_id(&mut tx, self.user, draft.from_name()).await?;
-        let to = optional_account_id(&mut tx, self.user, draft.to_name()).await?;
-        let category = category_id(&mut tx, self.user, draft.category_name()).await?;
-        let sql = if id.is_some() {
-            "UPDATE bills SET memo = $2, amount_cents = $3, category_id = $4,
-                    from_account_id = $5, to_account_id = $6
-             WHERE user_id = $1 AND id = $7 RETURNING id"
-        } else {
-            "INSERT INTO bills
-                 (user_id, memo, amount_cents, category_id, from_account_id, to_account_id)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id"
-        };
-        let query = sqlx::query_scalar(sql)
-            .bind(self.user)
-            .bind(memo)
-            .bind(draft.amount.cents())
-            .bind(category)
-            .bind(from)
-            .bind(to);
-        let query = match id {
-            Some(id) => query.bind(id),
-            None => query,
-        };
-        let saved: Option<BillId> = query
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| duplicate_or(e, "bill", memo))?;
-        let saved = saved.ok_or(StoreError::NotFound {
-            kind: "bill",
-            id: id.map_or(0, |i| i.0),
-        })?;
-        tx.commit().await?;
-
-        let row: BillRow = sqlx::query_as(concat!(bill_select!(), " WHERE b.id = $1"))
-            .bind(saved)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(row.into())
     }
 
     // ---- transactions -----------------------------------------------------
@@ -1010,10 +896,9 @@ impl UserStore {
     }
 }
 
-/// Moves account `from`'s transactions, repeats and bills to `into` and
-/// deletes `from`, inside the caller's database transaction. Transactions
-/// and repeats between the two are deleted; a bill between the two loses
-/// its `from` side.
+/// Moves account `from`'s transactions and repeats to `into` and deletes
+/// `from`, inside the caller's database transaction. Transactions and
+/// repeats between the two are deleted.
 /// Returns how many transactions moved and how many were deleted.
 async fn merge_into(
     conn: &mut PgConnection,
@@ -1069,23 +954,6 @@ async fn merge_into(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    sqlx::query(
-        "UPDATE bills SET
-                 from_account_id = CASE
-                     WHEN from_account_id = $1 AND to_account_id = $2 THEN NULL
-                     WHEN from_account_id = $1 THEN $2
-                     ELSE from_account_id END,
-                 to_account_id = CASE
-                     WHEN to_account_id = $1 AND from_account_id = $2 THEN NULL
-                     WHEN to_account_id = $1 THEN $2
-                     ELSE to_account_id END
-             WHERE user_id = $3 AND (from_account_id = $1 OR to_account_id = $1)",
-    )
-    .bind(from)
-    .bind(into)
-    .bind(user)
-    .execute(&mut *conn)
-    .await?;
     // Moved sides keep their cleared marks; `from`'s reconciliations go
     // with it (the foreign key cascades).
     sqlx::query("DELETE FROM accounts WHERE id = $1 AND user_id = $2")
@@ -1346,15 +1214,4 @@ async fn category_id(conn: &mut PgConnection, user: UserId, name: &str) -> Resul
     .fetch_one(conn)
     .await?;
     Ok(id)
-}
-
-async fn optional_account_id(
-    conn: &mut PgConnection,
-    user: UserId,
-    name: Option<&str>,
-) -> Result<Option<AccountId>> {
-    match name {
-        Some(name) => Ok(Some(account_id(conn, user, name).await?)),
-        None => Ok(None),
-    }
 }

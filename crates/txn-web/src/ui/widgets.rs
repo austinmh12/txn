@@ -310,7 +310,7 @@ pub fn save_hint(hint: Option<String>) -> Html {
 /// Props of [`TransactionForm`].
 #[derive(Properties, PartialEq)]
 pub struct TransactionFormProps {
-    /// Shared app context (categories, accounts, bills).
+    /// Shared app context (categories, accounts, repeats).
     pub ctx: Ctx,
     /// Current form state.
     pub state: EntryState,

@@ -1,4 +1,4 @@
-//! State of the Bills page's Repeats table: its Edit dialog, sort headers
+//! State of the Repeats page: its Edit dialog, sort headers
 //! and the delete confirmation.
 
 use chrono::NaiveDate;

@@ -75,7 +75,7 @@ pub async fn read_text(file: &web_sys::File) -> Result<String, String> {
         .ok_or_else(|| "the file is not text".to_owned())
 }
 
-/// Loads categories, accounts, bills and transactions in one request.
+/// Loads categories, accounts, repeats and transactions in one request.
 ///
 /// # Errors
 ///

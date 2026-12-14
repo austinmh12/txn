@@ -1,13 +1,13 @@
 //! Drawing the [`App`] with ratatui. Nothing here changes state.
 
 mod accounts;
-mod bills;
 mod categories;
 mod details;
 mod entry;
 mod form;
 mod import;
 mod lookahead;
+mod repeats;
 mod settings;
 pub mod signin;
 mod summary;
@@ -24,7 +24,6 @@ use txn_core::{Money, Tone, Transaction, account_cell, format_date};
 use crate::app::{App, Page};
 use crate::editor::Field;
 use crate::pages::accounts::AccountsPage;
-use crate::pages::bills::BillsFocus;
 use crate::pages::import::{ClosePrompt, ImportFocus, ImportPage, RowTarget};
 use crate::pages::rename::{RenameDialog, RenameField};
 use crate::pages::settings::SettingsItem;
@@ -60,7 +59,7 @@ pub fn render(app: &App, frame: &mut Frame) {
         Page::Details => details::render(app, frame, body),
         Page::Entry => entry::render(app, frame, body),
         Page::Lookahead => lookahead::render(app, frame, body),
-        Page::Bills => bills::render(app, frame, body),
+        Page::Repeats => repeats::render(app, frame, body),
         Page::Categories => categories::render(app, frame, body),
         Page::Accounts => accounts::render(app, frame, body),
         Page::Transactions => transactions::render(app, frame, body),
@@ -124,13 +123,8 @@ fn hints(app: &App) -> &'static str {
         Page::Details => DETAILS_HINT,
         Page::Entry => entry_hint(app.entry.focus),
         Page::Lookahead => LOOKAHEAD_HINT,
-        Page::Bills if app.bills.editor.is_some() || app.bills.repeat_editor.is_some() => FORM,
-        Page::Bills if app.bills.focus == BillsFocus::Repeats => {
-            "↑↓ select · ←→ column · s sort · e edit · d delete · Tab bills · q quit"
-        }
-        Page::Bills => {
-            "↑↓ select · ←→ column · s sort · n new · e edit · d delete · Tab repeats · q quit"
-        }
+        Page::Repeats if app.repeats.editor.is_some() => FORM,
+        Page::Repeats => "↑↓ select · ←→ column · s sort · e edit · d delete · q quit",
         Page::Categories if app.categories.prompt.is_some() => PROMPT,
         Page::Categories if app.categories.filter.editing => FILTERING,
         Page::Categories => "↑↓ select · / filter · n new · r rename · d delete · q quit",
@@ -643,7 +637,7 @@ mod tests {
         #[test]
         fn footer_shows_the_sync_key_while_confirming() {
             let mut app = loaded();
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             app.handle_key(ch('d'));
             assert!(screen(&draw(&app)).contains("F12 sync"));
         }
@@ -665,9 +659,9 @@ mod tests {
         #[test]
         fn confirmation_dialog_shows_question() {
             let mut app = loaded();
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             app.handle_key(ch('d'));
-            assert!(screen(&draw(&app)).contains("Delete bill \"Spotify\"?"));
+            assert!(screen(&draw(&app)).contains("Delete repeat \"Rent\""));
         }
     }
 
@@ -1679,14 +1673,6 @@ soon,PAYROLL,1500
         }
 
         #[test]
-        fn bill_form_has_no_clear_button() {
-            let mut app = loaded();
-            app.page = Page::Bills;
-            app.handle_key(ch('n'));
-            assert!(!screen(&draw(&app)).contains("Clear"));
-        }
-
-        #[test]
         fn category_hint_mentions_suggestions() {
             let mut app = loaded();
             app.entry.focus = crate::editor::Field::Category;
@@ -1694,31 +1680,15 @@ soon,PAYROLL,1500
         }
     }
 
-    mod bills {
+    mod repeats {
         use super::*;
-
-        #[test]
-        fn lists_bill_with_amount() {
-            let mut app = loaded();
-            app.page = Page::Bills;
-            let screen = screen(&draw(&app));
-            assert!(screen.contains("Spotify") && screen.contains("$21.99"));
-        }
-
-        #[test]
-        fn opens_form_panel_on_new() {
-            let mut app = loaded();
-            app.page = Page::Bills;
-            app.handle_key(ch('n'));
-            assert!(screen(&draw(&app)).contains("New Bill"));
-        }
 
         fn with_repeat() -> App {
             let mut app = loaded();
             let mut snapshot = data();
             snapshot.repeats = vec![crate::test_support::rent_repeat()];
             app.set_data(snapshot);
-            app.page = Page::Bills;
+            app.page = Page::Repeats;
             app
         }
 
@@ -1735,24 +1705,14 @@ soon,PAYROLL,1500
         }
 
         #[test]
-        fn tab_moves_the_focus_to_the_repeats() {
-            let mut app = with_repeat();
-            app.handle_key(key(KeyCode::Tab));
-            let screen = screen(&draw(&app));
-            assert!(screen.contains("e      edit selected repeat"), "{screen}");
-        }
-
-        #[test]
         fn repeats_footer_names_the_keys() {
-            let mut app = with_repeat();
-            app.handle_key(key(KeyCode::Tab));
-            assert!(screen(&draw(&app)).contains("Tab bills"));
+            let app = with_repeat();
+            assert!(screen(&draw(&app)).contains("e edit · d delete"));
         }
 
         #[test]
         fn editing_a_repeat_opens_its_form() {
             let mut app = with_repeat();
-            app.handle_key(key(KeyCode::Tab));
             app.handle_key(ch('e'));
             let screen = screen(&draw(&app));
             assert!(
@@ -1764,7 +1724,6 @@ soon,PAYROLL,1500
         #[test]
         fn deleting_a_repeat_asks_first() {
             let mut app = with_repeat();
-            app.handle_key(key(KeyCode::Tab));
             app.handle_key(ch('d'));
             assert!(screen(&draw(&app)).contains("Delete repeat \"Rent\""));
         }
@@ -1776,14 +1735,6 @@ soon,PAYROLL,1500
             app.page = Page::Transactions;
             app.handle_key(ch('e'));
             assert!(screen(&draw(&app)).contains("Part of the repeat \"Rent\""));
-        }
-
-        #[test]
-        fn new_bill_form_shows_save_hint() {
-            let mut app = loaded();
-            app.page = Page::Bills;
-            app.handle_key(ch('n'));
-            assert!(screen(&draw(&app)).contains("Fill in memo and amount to save"));
         }
     }
 
@@ -1819,10 +1770,7 @@ soon,PAYROLL,1500
         #[test]
         fn page_shows_what_would_be_deleted() {
             let text = screen(&draw(&on_page()));
-            assert!(
-                text.contains("3 transactions") && text.contains("1 bill"),
-                "{text}"
-            );
+            assert!(text.contains("3 transactions"), "{text}");
         }
 
         #[test]
@@ -2061,7 +2009,7 @@ soon,PAYROLL,1500
         fn dialog_warns_what_is_deleted() {
             let text = screen(&draw(&typed("")));
             assert!(
-                text.contains("transactions, bills, categories and accounts"),
+                text.contains("transactions, categories and accounts"),
                 "{text}"
             );
         }

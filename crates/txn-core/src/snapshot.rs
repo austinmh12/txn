@@ -7,20 +7,21 @@ use serde::{Deserialize, Serialize};
 use crate::balances::BalanceSheet;
 use crate::details::{Details, DetailsView};
 use crate::model::{
-    Account, AccountId, Bill, Category, CategoryId, Reconciliation, Repeat, RepeatId, Transaction,
+    Account, AccountId, Category, CategoryId, Reconciliation, Repeat, RepeatId, Transaction,
 };
 use crate::money::Money;
 use crate::summary::{Month, MonthSummary};
 
 /// All stored data, loaded together after every change.
+///
+/// Unknown keys are ignored, so JSON written while bills existed (with a
+/// `bills` key) still reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     /// Categories, alphabetical.
     pub categories: Vec<Category>,
     /// Accounts, alphabetical.
     pub accounts: Vec<Account>,
-    /// Bills, alphabetical by memo.
-    pub bills: Vec<Bill>,
     /// Transactions, newest first.
     pub transactions: Vec<Transaction>,
     /// Repeats, alphabetical by memo.
@@ -36,8 +37,6 @@ pub struct Snapshot {
 pub struct CategoryUsage {
     /// Transactions in the category.
     pub transactions: usize,
-    /// Bills in the category.
-    pub bills: usize,
     /// Repeats in the category.
     #[serde(default)]
     pub repeats: usize,
@@ -58,7 +57,7 @@ impl Snapshot {
             .or_else(|| self.other_category())
     }
 
-    /// How many transactions, bills and repeats use the category.
+    /// How many transactions and repeats use the category.
     #[must_use]
     pub fn category_usage(&self, id: CategoryId) -> CategoryUsage {
         CategoryUsage {
@@ -67,7 +66,6 @@ impl Snapshot {
                 .iter()
                 .filter(|t| t.category.id == id)
                 .count(),
-            bills: self.bills.iter().filter(|b| b.category.id == id).count(),
             repeats: self.repeats.iter().filter(|r| r.category.id == id).count(),
         }
     }
@@ -161,7 +159,6 @@ pub fn total(transactions: &[&Transaction]) -> Money {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::BillId;
     use crate::model::fixtures::{account, category, date, repeat, transaction};
 
     fn snapshot() -> Snapshot {
@@ -179,18 +176,9 @@ mod tests {
             t(2, 24, 400),
             t(1, 24, 500),
         ];
-        let bill = Bill {
-            id: BillId(1),
-            memo: "Grid".into(),
-            amount: Money::from_cents(1),
-            category: utilities.clone(),
-            from: None,
-            to: None,
-        };
         Snapshot {
             categories: vec![category(1, "Other"), utilities],
             accounts: vec![a.clone(), b.clone()],
-            bills: vec![bill],
             transactions,
             repeats: Vec::new(),
             reconciliations: Vec::new(),
@@ -262,12 +250,11 @@ mod tests {
     }
 
     #[test]
-    fn category_usage_counts_transactions_and_bills() {
+    fn category_usage_counts_transactions() {
         assert_eq!(
             snapshot().category_usage(CategoryId(2)),
             CategoryUsage {
                 transactions: 5,
-                bills: 1,
                 repeats: 0
             }
         );
@@ -418,8 +405,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_with_old_bills_key_still_reads() {
+        let json =
+            r#"{"categories":[],"accounts":[],"bills":[{"id":1,"memo":"Grid"}],"transactions":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<Snapshot>(json).unwrap(),
+            Snapshot::default()
+        );
+    }
+
+    #[test]
+    fn category_usage_with_old_bills_key_still_reads() {
+        let json = r#"{"transactions":2,"bills":1,"repeats":3}"#;
+        assert_eq!(
+            serde_json::from_str::<CategoryUsage>(json).unwrap(),
+            CategoryUsage {
+                transactions: 2,
+                repeats: 3
+            }
+        );
+    }
+
+    #[test]
     fn snapshot_without_repeats_reads_as_none() {
-        let json = r#"{"categories":[],"accounts":[],"bills":[],"transactions":[]}"#;
+        let json = r#"{"categories":[],"accounts":[],"transactions":[]}"#;
         assert_eq!(
             serde_json::from_str::<Snapshot>(json)
                 .unwrap()
@@ -431,7 +440,7 @@ mod tests {
 
     #[test]
     fn snapshot_without_reconciliations_reads_as_none() {
-        let json = r#"{"categories":[],"accounts":[],"bills":[],"transactions":[]}"#;
+        let json = r#"{"categories":[],"accounts":[],"transactions":[]}"#;
         assert_eq!(
             serde_json::from_str::<Snapshot>(json)
                 .unwrap()

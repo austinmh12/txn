@@ -95,12 +95,7 @@ impl AccountsPage {
         };
         let checked = rename.plan(&data.accounts).and_then(|body| {
             rename
-                .preview(
-                    &data.accounts,
-                    &data.transactions,
-                    &data.bills,
-                    &data.repeats,
-                )
+                .preview(&data.accounts, &data.transactions, &data.repeats)
                 .map(|preview| (body, preview))
         });
         match checked {
@@ -159,7 +154,6 @@ impl AccountsPage {
                                 into,
                                 MergePreview::new(
                                     &data.transactions,
-                                    &data.bills,
                                     &data.repeats,
                                     old.id,
                                     into.id,

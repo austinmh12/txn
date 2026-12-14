@@ -134,7 +134,7 @@ pub fn appearance_cache(settings: &UserSettings) -> [(&'static str, String); 2] 
 /// Confirmation question before deleting all data.
 pub fn reset_prompt() -> String {
     format!(
-        "Permanently delete all transactions, bills, categories and accounts? \
+        "Permanently delete all transactions, categories and accounts? \
          The built-in \"{OTHER_CATEGORY}\" and \"{START_CATEGORY}\" categories are kept. \
          This cannot be undone."
     )

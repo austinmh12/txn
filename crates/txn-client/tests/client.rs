@@ -11,9 +11,7 @@ use txn_core::bulk::BulkEdit;
 use txn_core::import::ImportBatch;
 use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, server_unreachable};
 use txn_core::testing::{TEST_PASSWORD, TestDb};
-use txn_core::{
-    BillDraft, Credentials, Money, ServerUrl, StartPage, Theme, TransactionDraft, UserSettings,
-};
+use txn_core::{Credentials, Money, ServerUrl, StartPage, Theme, TransactionDraft, UserSettings};
 
 /// A running server over its own test database. Keep it alive for the test.
 struct Server {
@@ -63,16 +61,6 @@ fn txn_draft(memo: &str, category: &str) -> TransactionDraft {
         to_account: "Grocer".to_owned(),
         from_cleared: false,
         to_cleared: false,
-    }
-}
-
-fn bill_draft(memo: &str) -> BillDraft {
-    BillDraft {
-        memo: memo.to_owned(),
-        amount: Money::from_cents(1_099),
-        category: "Subscriptions".to_owned(),
-        from_account: Some("Checking".to_owned()),
-        to_account: None,
     }
 }
 
@@ -171,7 +159,7 @@ mod settings {
         let server = Server::start().await;
         let client = server.sign_in("alice").await;
         let saved = UserSettings {
-            start_page: StartPage::Bills,
+            start_page: StartPage::Repeats,
             sync_minutes: 15,
             theme: Theme::Light,
             ..UserSettings::default()
@@ -419,44 +407,6 @@ mod reconcile {
         assert!(
             matches!(err, ClientError::Server { status: 422, .. }),
             "{err:?}"
-        );
-    }
-}
-
-mod bills {
-    use super::*;
-
-    #[tokio::test]
-    async fn create_update_list_and_delete() {
-        let server = Server::start().await;
-        let client = server.sign_in("alice").await;
-        let bill = client.create_bill(&bill_draft("Spotify")).await.unwrap();
-        let updated = client
-            .update_bill(bill.id, &bill_draft("Spotify Family"))
-            .await
-            .unwrap();
-        let listed = client.bills().await.unwrap();
-        client.delete_bill(bill.id).await.unwrap();
-        assert_eq!(
-            (
-                updated.memo.as_str(),
-                listed.len(),
-                client.bills().await.unwrap().len()
-            ),
-            ("Spotify Family", 1, 0)
-        );
-    }
-
-    #[tokio::test]
-    async fn deleting_a_missing_bill_is_404() {
-        let server = Server::start().await;
-        let client = server.sign_in("alice").await;
-        let bill = client.create_bill(&bill_draft("Spotify")).await.unwrap();
-        client.delete_bill(bill.id).await.unwrap();
-        let error = client.delete_bill(bill.id).await.unwrap_err();
-        assert!(
-            matches!(error, ClientError::Server { status: 404, .. }),
-            "{error:?}"
         );
     }
 }

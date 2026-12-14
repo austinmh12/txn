@@ -75,8 +75,8 @@ pub enum StartPage {
     Entry,
     /// Lookahead.
     Lookahead,
-    /// Bills.
-    Bills,
+    /// Repeats (stored as `"bills"` before bills were removed).
+    Repeats,
     /// Categories.
     Categories,
     /// Accounts.
@@ -96,7 +96,7 @@ impl StartPage {
         Self::Details,
         Self::Entry,
         Self::Lookahead,
-        Self::Bills,
+        Self::Repeats,
         Self::Categories,
         Self::Accounts,
         Self::Transactions,
@@ -112,7 +112,7 @@ impl StartPage {
             Self::Details => "details",
             Self::Entry => "entry",
             Self::Lookahead => "lookahead",
-            Self::Bills => "bills",
+            Self::Repeats => "repeats",
             Self::Categories => "categories",
             Self::Accounts => "accounts",
             Self::Transactions => "transactions",
@@ -122,8 +122,13 @@ impl StartPage {
     }
 
     /// The page stored as `key` (exact, as written by [`StartPage::key`]).
+    /// The old `"bills"` key reads as [`StartPage::Repeats`], which replaced
+    /// the Bills page.
     #[must_use]
     pub fn from_key(key: &str) -> Option<Self> {
+        if key == "bills" {
+            return Some(Self::Repeats);
+        }
         Self::ALL.into_iter().find(|page| page.key() == key)
     }
 
@@ -135,7 +140,7 @@ impl StartPage {
             Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
-            Self::Bills => "Bills",
+            Self::Repeats => "Repeats",
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
@@ -373,6 +378,24 @@ mod tests {
                 StartPage::ALL
                     .into_iter()
                     .all(|page| StartPage::from_key(page.key()) == Some(page))
+            );
+        }
+
+        #[test]
+        fn from_key_reads_old_bills_as_repeats() {
+            assert_eq!(StartPage::from_key("bills"), Some(StartPage::Repeats));
+        }
+
+        #[test]
+        fn repeats_takes_the_old_bills_position() {
+            assert_eq!(StartPage::ALL[4], StartPage::Repeats);
+        }
+
+        #[test]
+        fn repeats_key_and_label() {
+            assert_eq!(
+                (StartPage::Repeats.key(), StartPage::Repeats.label()),
+                ("repeats", "Repeats")
             );
         }
 

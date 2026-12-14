@@ -111,7 +111,7 @@ mod apply_to_matching {
     use crate::state::entry::{EntryAction, EntryState};
     use crate::state::tests::fixtures::{checking, data, grid, txn};
 
-    /// The fixture data plus a second "Nat Grid" bill (id 9).
+    /// The fixture data plus a second "Nat Grid" transaction (id 9).
     fn twin_data() -> Snapshot {
         let mut data = data();
         data.transactions.push(txn(
@@ -125,7 +125,7 @@ mod apply_to_matching {
         data
     }
 
-    /// Editing the 11/24 "Nat Grid" bill (id 2).
+    /// Editing the 11/24 "Nat Grid" transaction (id 2).
     fn editing_grid(data: &Snapshot) -> EntryState {
         let original = data.transactions.iter().find(|t| t.id.0 == 2).unwrap();
         EntryState::editing(original)
@@ -150,7 +150,7 @@ mod apply_to_matching {
     fn request_puts_the_edit_and_the_copied_fields() {
         let data = twin_data();
         let mut state = editing_grid(&data);
-        state.apply(EntryAction::To("National Grid".into()), &data.bills);
+        state.apply(EntryAction::To("National Grid".into()));
         let request = save_with_matching_request(&state, &data).unwrap().unwrap();
         let body: UpdateWithMatching =
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();

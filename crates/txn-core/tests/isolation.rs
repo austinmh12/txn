@@ -12,8 +12,7 @@ use txn_core::colors::{Palette, Rgb};
 use txn_core::import::ImportBatch;
 use txn_core::testing::TestDb;
 use txn_core::{
-    BillDraft, Money, StartPage, StoreError, Theme, Transaction, TransactionDraft, UserSettings,
-    UserStore,
+    Money, StartPage, StoreError, Theme, Transaction, TransactionDraft, UserSettings, UserStore,
 };
 
 fn draft(memo: &str) -> TransactionDraft {
@@ -26,16 +25,6 @@ fn draft(memo: &str) -> TransactionDraft {
         to_account: "Grocer".into(),
         from_cleared: false,
         to_cleared: false,
-    }
-}
-
-fn bill(memo: &str) -> BillDraft {
-    BillDraft {
-        memo: memo.into(),
-        amount: Money::from_cents(1199),
-        category: "Food".into(),
-        from_account: Some("Checking".into()),
-        to_account: None,
     }
 }
 
@@ -88,15 +77,6 @@ mod names {
     }
 
     #[tokio::test]
-    async fn same_bill_memo_can_be_created_by_both() {
-        let db = TestDb::new().await;
-        let (_, alice) = db.user("alice").await;
-        let (_, bob) = db.user("bob").await;
-        alice.create_bill(&bill("Spotify")).await.unwrap();
-        assert!(bob.create_bill(&bill("SPOTIFY")).await.is_ok());
-    }
-
-    #[tokio::test]
     async fn each_user_has_their_own_built_ins() {
         let db = TestDb::new().await;
         let (_, alice) = db.user("alice").await;
@@ -115,16 +95,14 @@ mod reads {
     async fn snapshot_shows_only_own_rows() {
         let db = TestDb::new().await;
         let (alice, _, _, _) = two_users(&db).await;
-        alice.create_bill(&bill("Spotify")).await.unwrap();
         let snapshot = alice.snapshot().await.unwrap();
         assert_eq!(
             (
                 snapshot.transactions.len(),
                 snapshot.accounts.len(),
-                snapshot.categories.len(),
-                snapshot.bills.len()
+                snapshot.categories.len()
             ),
-            (1, 2, 3, 1)
+            (1, 2, 3)
         );
     }
 
@@ -133,14 +111,6 @@ mod reads {
         let db = TestDb::new().await;
         let (alice, alices, _, _) = two_users(&db).await;
         assert_eq!(alice.transactions().await.unwrap(), [alices]);
-    }
-
-    #[tokio::test]
-    async fn bills_of_others_are_hidden() {
-        let db = TestDb::new().await;
-        let (alice, _, bob, _) = two_users(&db).await;
-        bob.create_bill(&bill("Spotify")).await.unwrap();
-        assert_eq!(alice.bills().await.unwrap(), []);
     }
 
     #[tokio::test]
@@ -182,20 +152,6 @@ mod writes {
                 bob.transactions().await.unwrap().len()
             ),
             (true, 1)
-        );
-    }
-
-    #[tokio::test]
-    async fn another_users_bill_is_not_found() {
-        let db = TestDb::new().await;
-        let (alice, _, bob, _) = two_users(&db).await;
-        let bobs = bob.create_bill(&bill("Spotify")).await.unwrap();
-        assert_eq!(
-            (
-                is_not_found(&alice.update_bill(bobs.id, &bill("Netflix")).await),
-                is_not_found(&alice.delete_bill(bobs.id).await)
-            ),
-            (true, true)
         );
     }
 
@@ -513,13 +469,8 @@ mod reset_all {
         let (alice, _, _, _) = two_users(&db).await;
         let reset = alice.reset_all().await.unwrap();
         assert_eq!(
-            (
-                reset.transactions,
-                reset.accounts,
-                reset.categories,
-                reset.bills
-            ),
-            (1, 2, 1, 0)
+            (reset.transactions, reset.accounts, reset.categories),
+            (1, 2, 1)
         );
     }
 }

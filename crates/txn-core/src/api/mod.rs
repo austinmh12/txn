@@ -17,7 +17,6 @@
 //! | `POST /accounts/rename` | [`RenameAccounts`](crate::accounts::RenameAccounts) | [`AccountsRenamed`](crate::accounts::AccountsRenamed) |
 //! | `POST /accounts/{id}/merge` | [`MergeRequest`] | [`AccountMerge`](crate::accounts::AccountMerge) |
 //! | `POST /accounts/{id}/reconcile` | [`ReconcileRequest`] | [`ReconcileResponse`] |
-//! | `GET/POST /bills`, `PUT/DELETE /bills/{id}` | `BillDraft` | `Bill` |
 //! | `GET/POST /transactions`, `PUT/DELETE /transactions/{id}` | `TransactionDraft` | `Transaction` |
 //! | `PUT /transactions/bulk` | [`BulkEdit`](crate::bulk::BulkEdit) | [`BulkEdited`](crate::bulk::BulkEdited) |
 //! | `PUT /transactions/{id}/matching` | [`UpdateWithMatching`](crate::bulk::UpdateWithMatching) | [`UpdatedWithMatching`](crate::bulk::UpdatedWithMatching) |
@@ -194,8 +193,6 @@ pub struct ImportResponse {
 pub struct DataReset {
     /// Transactions removed.
     pub transactions: u64,
-    /// Bills removed.
-    pub bills: u64,
     /// Accounts removed.
     pub accounts: u64,
     /// User categories removed.

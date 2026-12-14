@@ -141,7 +141,7 @@ mod tests {
         #[test]
         fn not_found_is_404() {
             let error = ApiError::from(StoreError::NotFound {
-                kind: "bill",
+                kind: "transaction",
                 id: 1,
             });
             assert_eq!(error.status(), StatusCode::NOT_FOUND);
@@ -150,8 +150,8 @@ mod tests {
         #[test]
         fn duplicate_is_conflict() {
             let error = ApiError::from(StoreError::Duplicate {
-                kind: "bill",
-                name: "Spotify".into(),
+                kind: "category",
+                name: "Gas".into(),
             });
             assert_eq!(error.status(), StatusCode::CONFLICT);
         }

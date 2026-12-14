@@ -7,7 +7,7 @@ fn prompt_warns_it_is_permanent() {
 
 #[test]
 fn prompt_names_what_is_deleted() {
-    assert!(reset_prompt().contains("all transactions, bills, categories and accounts"));
+    assert!(reset_prompt().contains("all transactions, categories and accounts"));
 }
 
 #[test]
@@ -152,11 +152,11 @@ mod edited {
     #[test]
     fn keeps_the_other_settings() {
         let before = UserSettings {
-            start_page: StartPage::Bills,
+            start_page: StartPage::Repeats,
             ..UserSettings::default()
         };
         let next = edited(before, SettingsEdit::Theme(Theme::Light));
-        assert_eq!(next.start_page, StartPage::Bills);
+        assert_eq!(next.start_page, StartPage::Repeats);
     }
 }
 

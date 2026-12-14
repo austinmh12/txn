@@ -11,8 +11,8 @@
 use chrono::NaiveDate;
 use txn_core::testing::TestDb;
 use txn_core::{
-    BillDraft, CategoryId, Money, OTHER_CATEGORY, START_CATEGORY, StoreError, TransactionDraft,
-    UserStore, ValidationError,
+    CategoryId, Money, OTHER_CATEGORY, START_CATEGORY, StoreError, TransactionDraft, UserStore,
+    ValidationError,
 };
 
 /// The data of a new user "alice" in `db`.
@@ -34,16 +34,6 @@ fn draft(category: &str, from: &str, to: &str) -> TransactionDraft {
         to_account: to.into(),
         from_cleared: false,
         to_cleared: false,
-    }
-}
-
-fn bill(category: &str) -> BillDraft {
-    BillDraft {
-        memo: "Spotify".into(),
-        amount: Money::from_cents(2199),
-        category: category.into(),
-        from_account: Some("Empower Checking".into()),
-        to_account: None,
     }
 }
 
@@ -244,16 +234,6 @@ mod categories {
         store.delete_category(id).await.unwrap();
         let txns = store.transactions().await.unwrap();
         assert_eq!(txns[0].category.name, OTHER_CATEGORY);
-    }
-
-    #[tokio::test]
-    async fn delete_moves_bills_to_other() {
-        let db = TestDb::new().await;
-        let (store, id) = store_with_category(&db, "Subscription").await;
-        store.create_bill(&bill("Subscription")).await.unwrap();
-        store.delete_category(id).await.unwrap();
-        let bills = store.bills().await.unwrap();
-        assert_eq!(bills[0].category.name, OTHER_CATEGORY);
     }
 
     #[tokio::test]
@@ -525,110 +505,6 @@ mod transactions {
     }
 }
 
-mod bills {
-    use super::*;
-
-    #[tokio::test]
-    async fn create_returns_saved_bill_with_optional_accounts() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        let saved = store.create_bill(&bill("Subscription")).await.unwrap();
-        assert_eq!(
-            (
-                saved.memo.as_str(),
-                saved.amount,
-                saved.from.map(|a| a.name),
-                saved.to.map(|a| a.name)
-            ),
-            (
-                "Spotify",
-                Money::from_cents(2199),
-                Some("Empower Checking".into()),
-                None
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn create_auto_creates_unknown_category() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        let saved = store.create_bill(&bill("Streaming")).await.unwrap();
-        assert_eq!(saved.category.name, "Streaming");
-    }
-
-    #[tokio::test]
-    async fn update_can_move_to_new_category() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        let saved = store.create_bill(&bill("Streaming")).await.unwrap();
-        let updated = store.update_bill(saved.id, &bill("Music")).await.unwrap();
-        assert_eq!(updated.category.name, "Music");
-    }
-
-    #[tokio::test]
-    async fn create_rejects_duplicate_memo() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        store.create_bill(&bill("Subscription")).await.unwrap();
-        let dup = BillDraft {
-            memo: "SPOTIFY".into(),
-            ..bill("Subscription")
-        };
-        let err = store.create_bill(&dup).await.unwrap_err();
-        assert!(matches!(err, StoreError::Duplicate { .. }), "{err:?}");
-    }
-
-    #[tokio::test]
-    async fn update_can_clear_account() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        let saved = store.create_bill(&bill("Subscription")).await.unwrap();
-        let changed = BillDraft {
-            from_account: None,
-            to_account: Some("Spotify".into()),
-            ..bill("Subscription")
-        };
-        let updated = store.update_bill(saved.id, &changed).await.unwrap();
-        assert_eq!(
-            (updated.from, updated.to.map(|a| a.name)),
-            (None, Some("Spotify".into()))
-        );
-    }
-
-    #[tokio::test]
-    async fn list_is_alphabetical() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        for memo in ["Youtube", "discord", "Car"] {
-            store
-                .create_bill(&BillDraft {
-                    memo: memo.into(),
-                    ..bill("Subscription")
-                })
-                .await
-                .unwrap();
-        }
-        let memos: Vec<_> = store
-            .bills()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|b| b.memo)
-            .collect();
-        assert_eq!(memos, ["Car", "discord", "Youtube"]);
-    }
-
-    #[tokio::test]
-    async fn delete_removes_bill() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        let saved = store.create_bill(&bill("Subscription")).await.unwrap();
-        store.delete_bill(saved.id).await.unwrap();
-        assert_eq!(store.bills().await.unwrap(), [] as [txn_core::Bill; 0]);
-    }
-}
-
 mod snapshot {
     use super::*;
 
@@ -640,16 +516,14 @@ mod snapshot {
             .create_transaction(&draft("Utilities", "Checking", "Grid"))
             .await
             .unwrap();
-        store.create_bill(&bill("Utilities")).await.unwrap();
         let snap = store.snapshot().await.unwrap();
         assert_eq!(
             (
                 snap.categories.len(),
                 snap.accounts.len(),
-                snap.bills.len(),
                 snap.transactions.len()
             ),
-            (3, 3, 1, 1)
+            (3, 2, 1)
         );
     }
 }
@@ -1734,7 +1608,7 @@ mod bulk_rename {
 }
 
 mod account_tools {
-    use txn_core::{Account, AccountId, BillDraft};
+    use txn_core::{Account, AccountId};
 
     use super::*;
 
@@ -1785,23 +1659,11 @@ mod account_tools {
         assert_eq!(store.set_accounts_tracked(&ids, true).await.unwrap(), 0);
     }
 
-    /// "Ally 2" → Grid, Grid → "Ally 2", "Ally" → "Ally 2", plus a bill
-    /// from "Ally 2" to "Ally" and one from "Ally 2" to Grid.
+    /// "Ally 2" → Grid, Grid → "Ally 2" and "Ally" → "Ally 2".
     async fn merging(store: &UserStore) -> (AccountId, AccountId) {
         for (from, to) in [("Ally 2", "Grid"), ("Grid", "Ally 2"), ("Ally", "Ally 2")] {
             store
                 .create_transaction(&draft("", from, to))
-                .await
-                .unwrap();
-        }
-        for (memo, to) in [("Move", "Ally"), ("Grid", "Grid")] {
-            store
-                .create_bill(&BillDraft {
-                    memo: memo.into(),
-                    from_account: Some("Ally 2".into()),
-                    to_account: Some(to.into()),
-                    ..bill("")
-                })
                 .await
                 .unwrap();
         }
@@ -1830,28 +1692,6 @@ mod account_tools {
                 pairs.len()
             ),
             ("Ally", 2, 1, None, 2)
-        );
-    }
-
-    #[tokio::test]
-    async fn merge_points_bills_at_the_remaining_account() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        let (from, into) = merging(&store).await;
-        store.merge_accounts(from, into).await.unwrap();
-        let bills: Vec<(String, Option<String>, Option<String>)> = store
-            .bills()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|b| (b.memo, b.from.map(|a| a.name), b.to.map(|a| a.name)))
-            .collect();
-        assert_eq!(
-            bills,
-            [
-                ("Grid".into(), Some("Ally".into()), Some("Grid".into())),
-                ("Move".into(), None, Some("Ally".into())),
-            ]
         );
     }
 
@@ -2004,12 +1844,11 @@ mod reset_all {
 
     async fn seeded(db: &TestDb) -> UserStore {
         let store = alice(db).await;
-        store.create_category("Bills").await.unwrap();
+        store.create_category("Utilities").await.unwrap();
         store
-            .create_transaction(&draft("Bills", "Empower Checking", "Nat Grid"))
+            .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
             .unwrap();
-        store.create_bill(&bill("Bills")).await.unwrap();
         store
     }
 
@@ -2019,14 +1858,6 @@ mod reset_all {
         let store = seeded(&db).await;
         store.reset_all().await.unwrap();
         assert_eq!(store.transactions().await.unwrap().len(), 0);
-    }
-
-    #[tokio::test]
-    async fn removes_bills() {
-        let db = TestDb::new().await;
-        let store = seeded(&db).await;
-        store.reset_all().await.unwrap();
-        assert_eq!(store.bills().await.unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -2057,7 +1888,6 @@ mod reset_all {
             reset,
             txn_core::api::DataReset {
                 transactions: 1,
-                bills: 1,
                 accounts: 2,
                 categories: 1,
             }
@@ -2077,7 +1907,7 @@ mod reset_all {
         let store = seeded(&db).await;
         store.reset_all().await.unwrap();
         store
-            .create_transaction(&draft("Bills", "Empower Checking", "Nat Grid"))
+            .create_transaction(&draft("Utilities", "Empower Checking", "Nat Grid"))
             .await
             .unwrap();
         assert_eq!(store.transactions().await.unwrap().len(), 1);

@@ -200,7 +200,8 @@ pub mod tests {
 
         #[test]
         fn ignores_comments_and_old_keys() {
-            let text = "# remember_server = \"x\"\nstart_page = \"bills\"\nsync_minutes = \"5\"\n";
+            let text =
+                "# remember_server = \"x\"\nstart_page = \"repeats\"\nsync_minutes = \"5\"\n";
             assert_eq!(Settings::parse(text), Settings::default());
         }
     }

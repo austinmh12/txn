@@ -31,6 +31,10 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
   no undo. Keep a server-side change log per bulk operation, or at least "Undo last bulk change".
 - [ ] **8. Split transactions** (one receipt, several categories). Needs a schema change; most
   useful once budgets exist.
+- [ ] **9. Bulk edits for future transactions.** Bulk edits to transactions could include a option
+  to only update current and future transactions, leaving all past transactions alone. Useful for
+  if a repeating entry value has changed moving forward, such as rent increasing after a lease
+  is renewed.
 
 ## Improve
 
@@ -43,14 +47,12 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
 - [ ] **Delete all data** should ask for the password, like Change password, and offer a backup
   download first (item 6).
 - [ ] **Details** could compare with the previous month and the same month last year.
-- [ ] **Repeat end date.** If item 2 is not done: make a blank Until mean "12 months ahead"
-  instead of December 31, or warn when a repeat ends within 30 days.
 
 ## Remove or clean up
 
 - [ ] **Stray build folder** `crates/txn-core/src/target/` (about 4.3 GB, untracked and
   ignored): a cargo run with a relative `--target-dir` from inside `src`. Safe to delete.
-- [ ] **Bills as a separate concept.** A bill is a memo template that fills in the form. Once
+- [x] **Bills as a separate concept.** A bill is a memo template that fills in the form. Once
   stored repeat rules (item 2) and remembered import answers (item 3) exist, bills could become
   one or the other, removing a page and a table.
 - [ ] **"Sync every N minutes"**, once sync detects changes itself.

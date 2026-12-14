@@ -28,10 +28,9 @@ pub fn EntryPage(props: &PageProps) -> Html {
 
     let on_action = {
         let state = state.clone();
-        let data = ctx.data.clone();
         Callback::from(move |action: EntryAction| {
             let mut next = (*state).clone();
-            next.apply(action, &data.bills);
+            next.apply(action);
             state.set(next);
         })
     };

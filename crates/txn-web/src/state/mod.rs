@@ -3,7 +3,6 @@
 
 pub mod accounts;
 pub mod api;
-pub mod bills;
 pub mod categories;
 pub mod chart;
 pub mod colors;

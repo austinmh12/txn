@@ -91,10 +91,9 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
     };
     let on_action = {
         let editing = editing.clone();
-        let data = ctx.data.clone();
         Callback::from(move |action: EntryAction| {
             if let Some(mut next) = (*editing).clone() {
-                next.apply(action, &data.bills);
+                next.apply(action);
                 editing.set(Some(next));
             }
         })

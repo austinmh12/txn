@@ -321,7 +321,7 @@ pub(crate) mod tests {
 
         #[test]
         fn old_files_with_start_page_and_sync_minutes_still_load() {
-            let text = "theme = \"dark\"\nstart_page = \"bills\"\nsync_minutes = 5\n";
+            let text = "theme = \"dark\"\nstart_page = \"repeats\"\nsync_minutes = 5\n";
             assert_eq!(
                 Settings::parse(text),
                 Settings {

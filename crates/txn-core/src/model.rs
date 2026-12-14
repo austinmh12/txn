@@ -8,7 +8,7 @@ use crate::schedule::{Schedule, ScheduleError};
 
 /// Name of the built-in category that cannot be edited or deleted.
 ///
-/// Transactions and bills whose category is deleted are moved here.
+/// Transactions and repeats whose category is deleted are moved here.
 pub const OTHER_CATEGORY: &str = "Other";
 
 /// Name of the built-in category for starting balances, which cannot be
@@ -42,10 +42,6 @@ id_type!(
     AccountId
 );
 id_type!(
-    /// Database id of a [`Bill`].
-    BillId
-);
-id_type!(
     /// Database id of a [`Transaction`].
     TransactionId
 );
@@ -62,7 +58,7 @@ id_type!(
     ReconciliationId
 );
 
-/// An app account. Every transaction, bill, account and category belongs to
+/// An app account. Every transaction, repeat, account and category belongs to
 /// one user, and users never see each other's data.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "db", derive(sqlx::FromRow))]
@@ -103,7 +99,7 @@ impl Category {
 /// A place money moves from or to: a bank account, card, loan or payee.
 ///
 /// Accounts are created automatically the first time a name is used on a
-/// transaction or bill.
+/// transaction or repeat.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "db", derive(sqlx::FromRow))]
 pub struct Account {
@@ -257,24 +253,6 @@ impl RepeatDraft {
     }
 }
 
-/// A recurring payment template. Typing its memo on the entry page fills in
-/// the rest of the transaction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Bill {
-    /// Database id.
-    pub id: BillId,
-    /// Memo that triggers the bill; unique ignoring case.
-    pub memo: String,
-    /// Default amount.
-    pub amount: Money,
-    /// Default category.
-    pub category: Category,
-    /// Default source account, if any.
-    pub from: Option<Account>,
-    /// Default destination account, if any.
-    pub to: Option<Account>,
-}
-
 /// Data needed to create or replace a [`Transaction`].
 ///
 /// Account and category names that do not exist yet are created on save.
@@ -301,24 +279,6 @@ pub struct TransactionDraft {
     /// stays the same.
     #[serde(default)]
     pub to_cleared: bool,
-}
-
-/// Data needed to create or replace a [`Bill`].
-///
-/// Account and category names that do not exist yet are created on save.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BillDraft {
-    /// Memo that triggers the bill; must not be blank.
-    pub memo: String,
-    /// Must be positive.
-    pub amount: Money,
-    /// Category name; blank means [`OTHER_CATEGORY`].
-    #[serde(default)]
-    pub category: String,
-    /// Optional source account name.
-    pub from_account: Option<String>,
-    /// Optional destination account name.
-    pub to_account: Option<String>,
 }
 
 /// A rule broken by a draft or name before it reaches the database.
@@ -375,11 +335,6 @@ pub fn require_name<'a>(value: &'a str, field: &str) -> Result<&'a str, Validati
     }
 }
 
-/// Normalises an optional account name: blank becomes `None`.
-fn optional_name(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|v| !v.is_empty())
-}
-
 /// Trimmed category name, or [`OTHER_CATEGORY`] when blank.
 fn category_or_other(value: &str) -> &str {
     let trimmed = value.trim();
@@ -414,46 +369,6 @@ impl TransactionDraft {
     #[must_use]
     pub fn category_name(&self) -> &str {
         category_or_other(&self.category)
-    }
-}
-
-impl BillDraft {
-    /// Checks the draft can be saved.
-    ///
-    /// # Errors
-    ///
-    /// - [`ValidationError::Blank`] if the memo is blank.
-    /// - [`ValidationError::NonPositiveAmount`] if `amount <= 0`.
-    /// - [`ValidationError::SameAccount`] if both accounts are set and match.
-    pub fn validate(&self) -> Result<(), ValidationError> {
-        require_name(&self.memo, "memo")?;
-        if !self.amount.is_positive() {
-            return Err(ValidationError::NonPositiveAmount);
-        }
-        if let (Some(from), Some(to)) = (self.from_name(), self.to_name())
-            && names_match(from, to)
-        {
-            return Err(ValidationError::SameAccount);
-        }
-        Ok(())
-    }
-
-    /// Trimmed category name, or [`OTHER_CATEGORY`] when blank.
-    #[must_use]
-    pub fn category_name(&self) -> &str {
-        category_or_other(&self.category)
-    }
-
-    /// Trimmed source account name, or `None` when unset or blank.
-    #[must_use]
-    pub fn from_name(&self) -> Option<&str> {
-        optional_name(self.from_account.as_deref())
-    }
-
-    /// Trimmed destination account name, or `None` when unset or blank.
-    #[must_use]
-    pub fn to_name(&self) -> Option<&str> {
-        optional_name(self.to_account.as_deref())
     }
 }
 
@@ -542,16 +457,6 @@ mod tests {
             to_account: "Nat Grid".into(),
             from_cleared: false,
             to_cleared: false,
-        }
-    }
-
-    fn bill_draft() -> BillDraft {
-        BillDraft {
-            memo: "Spotify".into(),
-            amount: Money::from_cents(2199),
-            category: "Subscription".into(),
-            from_account: Some("Empower Checking".into()),
-            to_account: None,
         }
     }
 
@@ -857,60 +762,6 @@ mod tests {
         #[test]
         fn signed_amount_is_none_for_another_account() {
             assert_eq!(payment().signed_amount_for(AccountId(3)), None);
-        }
-    }
-
-    mod bill_draft_validate {
-        use super::*;
-
-        #[test]
-        fn accepts_bill_with_one_account() {
-            assert_eq!(bill_draft().validate(), Ok(()));
-        }
-
-        #[test]
-        fn rejects_blank_memo() {
-            let draft = BillDraft {
-                memo: "  ".into(),
-                ..bill_draft()
-            };
-            assert_eq!(draft.validate(), Err(ValidationError::Blank("memo".into())));
-        }
-
-        #[test]
-        fn rejects_negative_amount() {
-            let draft = BillDraft {
-                amount: Money::from_cents(-1),
-                ..bill_draft()
-            };
-            assert_eq!(draft.validate(), Err(ValidationError::NonPositiveAmount));
-        }
-
-        #[test]
-        fn rejects_matching_accounts() {
-            let draft = BillDraft {
-                to_account: Some(" EMPOWER CHECKING ".into()),
-                ..bill_draft()
-            };
-            assert_eq!(draft.validate(), Err(ValidationError::SameAccount));
-        }
-
-        #[test]
-        fn blank_category_means_other() {
-            let draft = BillDraft {
-                category: String::new(),
-                ..bill_draft()
-            };
-            assert_eq!(draft.category_name(), OTHER_CATEGORY);
-        }
-
-        #[test]
-        fn treats_blank_account_as_none() {
-            let draft = BillDraft {
-                to_account: Some("   ".into()),
-                ..bill_draft()
-            };
-            assert_eq!(draft.to_name(), None);
         }
     }
 }

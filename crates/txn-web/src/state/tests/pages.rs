@@ -10,7 +10,7 @@ fn navigation_order_matches_shared_layout() {
             "Details",
             "Entry",
             "Lookahead",
-            "Bills",
+            "Repeats",
             "Categories",
             "Accounts",
             "Transactions",
@@ -38,7 +38,7 @@ mod start_page {
                 "details",
                 "entry",
                 "lookahead",
-                "bills",
+                "repeats",
                 "categories",
                 "accounts",
                 "transactions",
@@ -69,11 +69,11 @@ mod start_page {
 
     #[test]
     fn from_key_still_reads_existing_values() {
-        let stored = ["summary", "entry", "bills", "settings"];
+        let stored = ["summary", "entry", "repeats", "settings"];
         let parsed: Vec<Page> = stored.iter().map(|key| Page::from_key(Some(key))).collect();
         assert_eq!(
             parsed,
-            [Page::Summary, Page::Entry, Page::Bills, Page::Settings]
+            [Page::Summary, Page::Entry, Page::Repeats, Page::Settings]
         );
     }
 
@@ -89,7 +89,7 @@ mod start_page {
 
     #[test]
     fn from_key_is_exact() {
-        assert_eq!(Page::from_key(Some("Bills")), Page::Summary);
+        assert_eq!(Page::from_key(Some("Repeats")), Page::Summary);
     }
 }
 

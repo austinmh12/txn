@@ -321,7 +321,7 @@ impl Render for CategoriesPage {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(format!(
-                            "Deleting a category moves its transactions and bills to \"{OTHER_CATEGORY}\"."
+                            "Deleting a category moves its transactions to \"{OTHER_CATEGORY}\"."
                         )),
                 ),
         )

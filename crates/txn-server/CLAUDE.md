@@ -83,7 +83,8 @@ To add an endpoint:
 5. Add a test to `tests/api.rs`, and the matching method to `txn-client`.
 
 Unknown paths and wrong methods return JSON errors through `routes::not_found` and
-`routes::method_not_allowed`.
+`routes::method_not_allowed`. Bills were removed (migration `20261216000000_remove_bills.sql`), so
+`/api/bills` is an unknown path (404).
 
 ## Tests
 

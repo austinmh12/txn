@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use crate::api::DataReset;
 use crate::dates::format_date;
 use crate::model::{
-    Account, Bill, Category, OTHER_CATEGORY, Reconciliation, Repeat, Transaction, TransactionId,
+    Account, Category, OTHER_CATEGORY, Reconciliation, Repeat, Transaction, TransactionId,
 };
 use crate::money::Money;
 use crate::schedule::Schedule;
@@ -246,30 +246,6 @@ pub fn confirm_delete_transaction(txn: &Transaction) -> String {
     )
 }
 
-/// Status after creating a bill.
-#[must_use]
-pub fn bill_created(bill: &Bill) -> String {
-    format!("Saved bill \"{}\"", bill.memo)
-}
-
-/// Status after editing a bill.
-#[must_use]
-pub fn bill_updated(bill: &Bill) -> String {
-    format!("Updated bill \"{}\"", bill.memo)
-}
-
-/// Status after deleting a bill.
-#[must_use]
-pub fn bill_deleted(bill: &Bill) -> String {
-    format!("Deleted bill \"{}\"", bill.memo)
-}
-
-/// Confirmation before deleting a bill.
-#[must_use]
-pub fn confirm_delete_bill(bill: &Bill) -> String {
-    format!("Delete bill \"{}\"?", bill.memo)
-}
-
 /// Status after adding a category.
 #[must_use]
 pub fn category_created(category: &Category) -> String {
@@ -302,7 +278,6 @@ pub fn confirm_delete_category(category: &Category, usage: CategoryUsage) -> Str
     let question = format!("Delete category \"{}\"?", category.name);
     let parts: Vec<String> = [
         (usage.transactions, "transaction"),
-        (usage.bills, "bill"),
         (usage.repeats, "repeat"),
     ]
     .into_iter()
@@ -336,7 +311,7 @@ pub fn account_tracking_changed(account: &Account) -> String {
 }
 
 /// Status after deleting all data (Settings → Delete all data): `"Deleted
-/// all data: 12 transactions, 1 bill, 3 accounts and 2 categories"`.
+/// all data: 12 transactions, 3 accounts and 2 categories"`.
 #[must_use]
 pub fn data_reset(reset: &DataReset) -> String {
     let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
@@ -346,9 +321,8 @@ pub fn data_reset(reset: &DataReset) -> String {
         n => format!("{n} categories"),
     };
     format!(
-        "Deleted all data: {}, {}, {} and {categories}",
+        "Deleted all data: {}, {} and {categories}",
         plural(count(reset.transactions), "transaction"),
-        plural(count(reset.bills), "bill"),
         plural(count(reset.accounts), "account"),
     )
 }
@@ -780,12 +754,12 @@ mod tests {
 
     #[test]
     fn plural_many() {
-        assert_eq!(plural(3, "bill"), "3 bills");
+        assert_eq!(plural(3, "repeat"), "3 repeats");
     }
 
     #[test]
     fn plural_zero() {
-        assert_eq!(plural(0, "bill"), "0 bills");
+        assert_eq!(plural(0, "repeat"), "0 repeats");
     }
 
     #[test]
@@ -839,13 +813,12 @@ mod tests {
     #[test]
     fn confirm_delete_category_lists_what_moves() {
         let usage = CategoryUsage {
-            transactions: 1,
-            bills: 2,
+            transactions: 2,
             repeats: 0,
         };
         assert_eq!(
             confirm_delete_category(&category(2, "Gas"), usage),
-            "Delete category \"Gas\"? 1 transaction and 2 bills will move to \"Other\"."
+            "Delete category \"Gas\"? 2 transactions will move to \"Other\"."
         );
     }
 
@@ -886,13 +859,12 @@ mod tests {
     fn data_reset_counts_everything_removed() {
         let reset = DataReset {
             transactions: 12,
-            bills: 1,
             accounts: 3,
             categories: 2,
         };
         assert_eq!(
             data_reset(&reset),
-            "Deleted all data: 12 transactions, 1 bill, 3 accounts and 2 categories"
+            "Deleted all data: 12 transactions, 3 accounts and 2 categories"
         );
     }
 
@@ -904,7 +876,7 @@ mod tests {
         };
         assert_eq!(
             data_reset(&reset),
-            "Deleted all data: 0 transactions, 0 bills, 0 accounts and 1 category"
+            "Deleted all data: 0 transactions, 0 accounts and 1 category"
         );
     }
 
@@ -1041,12 +1013,11 @@ mod tests {
         fn confirm_delete_category_lists_repeats() {
             let usage = CategoryUsage {
                 transactions: 3,
-                bills: 1,
                 repeats: 2,
             };
             assert_eq!(
                 confirm_delete_category(&category(2, "Rent"), usage),
-                "Delete category \"Rent\"? 3 transactions, 1 bill and 2 repeats will move to \"Other\"."
+                "Delete category \"Rent\"? 3 transactions and 2 repeats will move to \"Other\"."
             );
         }
     }

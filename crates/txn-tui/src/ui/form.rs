@@ -1,4 +1,4 @@
-//! Rendering of the transaction and bill forms.
+//! Rendering of the transaction and repeat forms.
 
 use chrono::NaiveDate;
 use ratatui::Frame;

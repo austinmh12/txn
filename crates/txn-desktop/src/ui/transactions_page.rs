@@ -789,7 +789,7 @@ mod tests {
         ));
     }
 
-    /// Edits transaction 3 (a second "Nat Grid" bill) with its To account
+    /// Edits transaction 3 (a second "Nat Grid" payment) with its To account
     /// changed to "National Grid", with "apply to matching" set to `ticked`.
     fn save_grid_edit(page: &Entity<TransactionsPage>, cx: &mut VisualTestContext, ticked: bool) {
         page.update_in(cx, |page, window, cx| {

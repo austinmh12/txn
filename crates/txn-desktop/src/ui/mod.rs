@@ -3,7 +3,6 @@
 
 pub mod accounts_page;
 pub mod app;
-pub mod bills_page;
 pub mod categories_page;
 pub mod choice;
 pub mod countdown;
@@ -16,6 +15,7 @@ pub mod name_input;
 pub mod palette;
 pub mod reconcile_dialog;
 pub mod repeat_editor;
+pub mod repeats_page;
 pub mod settings_page;
 pub mod shell;
 pub mod sign_in;
@@ -31,7 +31,7 @@ use gpui_kit::SharedString;
 
 use crate::command::Command;
 
-/// A unique element id for a per-row control, e.g. `edit-bill-7`.
+/// A unique element id for a per-row control, e.g. `edit-repeat-7`.
 pub fn row_id(prefix: &str, id: impl Display) -> SharedString {
     SharedString::from(format!("{prefix}-{id}"))
 }

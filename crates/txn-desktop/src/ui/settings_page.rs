@@ -624,7 +624,7 @@ impl SettingsPage {
                 // min_w_0 lets the text wrap instead of pushing the button
                 // out of the panel; the button keeps its full width.
                 .child(div().flex_1().min_w_0().text_sm().child(format!(
-                    "Permanently delete every transaction, bill, category and \
+                    "Permanently delete every transaction, category and \
                              account. The built-in \"{OTHER_CATEGORY}\" and \
                              \"{START_CATEGORY}\" categories are kept."
                 )))
@@ -731,10 +731,9 @@ fn confirm_reset(data: &Snapshot) -> String {
         format!("{categories} categories")
     };
     format!(
-        "Permanently delete all data? This removes {}, {}, {} and {categories}, and cannot be \
+        "Permanently delete all data? This removes {}, {} and {categories}, and cannot be \
          undone. The built-in \"{OTHER_CATEGORY}\" and \"{START_CATEGORY}\" categories are kept.",
         plural(data.transactions.len(), "transaction"),
-        plural(data.bills.len(), "bill"),
         plural(data.accounts.len(), "account"),
     )
 }
@@ -748,7 +747,7 @@ mod tests {
     use txn_core::StartPage;
 
     use super::*;
-    use crate::fixtures::{account, category, date, spotify_bill, txn};
+    use crate::fixtures::{account, category, date, txn};
     use crate::ui::palette::active_palette;
 
     fn mount(
@@ -932,10 +931,10 @@ mod tests {
         let (page, _, cx) = mount(cx, UserSettings::default());
         let seen = changes(&page, cx);
         page.update_in(cx, |page, window, cx| {
-            page.set_start_page(Page::Bills, window, cx);
+            page.set_start_page(Page::Repeats, window, cx);
         });
         cx.run_until_parked();
-        assert_eq!(notices(&seen), ["Start page set to Bills"]);
+        assert_eq!(notices(&seen), ["Start page set to Repeats"]);
     }
 
     #[gpui_kit::test]
@@ -1459,7 +1458,6 @@ mod tests {
                     category(3, "Gas"),
                 ],
                 accounts: vec![checking.clone(), shop.clone()],
-                bills: vec![spotify_bill()],
                 transactions: vec![
                     txn(1, date(2026, 1, 1), 100, &checking, &shop),
                     txn(2, date(2026, 1, 2), 200, &checking, &shop),
@@ -1469,7 +1467,7 @@ mod tests {
             };
             assert_eq!(
                 confirm_reset(&data),
-                "Permanently delete all data? This removes 2 transactions, 1 bill, 2 accounts \
+                "Permanently delete all data? This removes 2 transactions, 2 accounts \
                  and 1 category, and cannot be undone. The built-in \"Other\" and \"Start\" \
                  categories are kept."
             );

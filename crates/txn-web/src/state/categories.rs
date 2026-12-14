@@ -58,7 +58,7 @@ impl CategoryEditor {
 }
 
 /// Confirmation question before deleting `category`, saying how many
-/// transactions and bills in `data` will move to "Other".
+/// transactions and repeats in `data` will move to "Other".
 pub fn delete_prompt(data: &Snapshot, category: &Category) -> String {
     messages::confirm_delete_category(category, data.category_usage(category.id))
 }

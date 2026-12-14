@@ -11,10 +11,7 @@ use super::{
 use crate::accounts::{RenameAccounts, TrackAll};
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
-use crate::model::{
-    AccountId, BillDraft, BillId, CategoryId, RepeatDraft, RepeatId, TransactionDraft,
-    TransactionId,
-};
+use crate::model::{AccountId, CategoryId, RepeatDraft, RepeatId, TransactionDraft, TransactionId};
 use crate::settings::UserSettings;
 use crate::signin::Credentials;
 
@@ -41,7 +38,7 @@ pub enum Method {
 pub struct ApiRequest {
     /// HTTP method.
     pub method: Method,
-    /// Absolute path, e.g. `/api/bills/7`.
+    /// Absolute path, e.g. `/api/transactions/7`.
     pub path: String,
     /// Serialized JSON body, if any.
     pub body: Option<String>,
@@ -152,14 +149,15 @@ impl ApiRequest {
         Self::with_json(Method::Put, "/password", change)
     }
 
-    /// `DELETE /api/data`: every transaction, bill, account and user
+    /// `DELETE /api/data`: every transaction, repeat, account and user
     /// category, answered with [`DataReset`](super::DataReset).
     #[must_use]
     pub fn delete_all_data() -> Self {
         Self::new(Method::Delete, "/data")
     }
 
-    /// `GET /api/snapshot`: every category, account, bill and transaction.
+    /// `GET /api/snapshot`: every category, account, transaction, repeat and
+    /// reconciliation.
     #[must_use]
     pub fn snapshot() -> Self {
         Self::new(Method::Get, "/snapshot")
@@ -175,12 +173,6 @@ impl ApiRequest {
     #[must_use]
     pub fn accounts() -> Self {
         Self::new(Method::Get, "/accounts")
-    }
-
-    /// `GET /api/bills`: every bill.
-    #[must_use]
-    pub fn bills() -> Self {
-        Self::new(Method::Get, "/bills")
     }
 
     /// `GET /api/transactions`: every transaction.
@@ -267,30 +259,6 @@ impl ApiRequest {
     /// [`ApiError::Encode`] if the body cannot be serialized.
     pub fn reconcile(id: AccountId, body: &ReconcileRequest) -> Result<Self, ApiError> {
         Self::with_json(Method::Post, &format!("/accounts/{id}/reconcile"), body)
-    }
-
-    /// `POST /api/bills`
-    ///
-    /// # Errors
-    ///
-    /// [`ApiError::Encode`] if the body cannot be serialized.
-    pub fn create_bill(draft: &BillDraft) -> Result<Self, ApiError> {
-        Self::with_json(Method::Post, "/bills", draft)
-    }
-
-    /// `PUT /api/bills/{id}`
-    ///
-    /// # Errors
-    ///
-    /// [`ApiError::Encode`] if the body cannot be serialized.
-    pub fn update_bill(id: BillId, draft: &BillDraft) -> Result<Self, ApiError> {
-        Self::with_json(Method::Put, &format!("/bills/{id}"), draft)
-    }
-
-    /// `DELETE /api/bills/{id}`
-    #[must_use]
-    pub fn delete_bill(id: BillId) -> Self {
-        Self::new(Method::Delete, &format!("/bills/{id}"))
     }
 
     /// `POST /api/transactions`

@@ -1,17 +1,15 @@
-//! Editable form state for the Entry and Bills pages.
+//! Editable form state for the Entry page, the repeat editor and the edit
+//! dialogs.
 //!
-//! Every UI keeps its text inputs in these structs so validation, rounding and
-//! bill auto-fill behave identically in the terminal, desktop and web apps.
+//! Every UI keeps its text inputs in these structs so validation and rounding
+//! behave identically in the terminal, desktop and web apps.
 
 use chrono::NaiveDate;
 
 use crate::balances::balance_on;
 use crate::dates::{format_date, parse_date};
 use crate::matching::find_by_name;
-use crate::model::{
-    Account, Bill, BillDraft, BillId, Repeat, RepeatDraft, Transaction, TransactionDraft,
-    ValidationError,
-};
+use crate::model::{Account, Repeat, RepeatDraft, Transaction, TransactionDraft, ValidationError};
 use crate::money::{Money, ParseMoneyError};
 use crate::schedule::{Interval, Schedule, ScheduleError, horizon};
 
@@ -29,11 +27,9 @@ pub enum FormError {
     Schedule(#[from] ScheduleError),
 }
 
-/// A field of the entry or bill form, used to report what is still missing.
+/// A field of the entry form, used to report what is still missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FormField {
-    /// Bill memo.
-    Memo,
     /// Amount; missing when blank, not a number, or not positive.
     Amount,
     /// Source account.
@@ -47,7 +43,6 @@ impl FormField {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Memo => "memo",
             Self::Amount => "amount",
             Self::From => "from account",
             Self::To => "to account",
@@ -92,7 +87,7 @@ fn is_blank(text: &str) -> bool {
 pub struct EntryForm {
     /// Selected date.
     pub date: NaiveDate,
-    /// Free-form memo. Change it with [`EntryForm::set_memo`] to trigger bill auto-fill.
+    /// Free-form memo.
     pub memo: String,
     /// Raw amount text as typed.
     pub amount: String,
@@ -115,7 +110,6 @@ pub struct EntryForm {
     pub from_cleared: bool,
     /// Cleared on the To account, as [`EntryForm::from_cleared`].
     pub to_cleared: bool,
-    applied_bill: Option<BillId>,
 }
 
 /// What saving the entry form creates.
@@ -144,7 +138,6 @@ impl EntryForm {
             repeat_until: String::new(),
             from_cleared: false,
             to_cleared: false,
-            applied_bill: None,
         }
     }
 
@@ -197,41 +190,6 @@ impl EntryForm {
     #[must_use]
     pub fn save_hint(&self) -> Option<String> {
         save_hint(&self.missing_fields())
-    }
-
-    /// Replaces the memo. If it now matches a bill's memo (ignoring case) the
-    /// bill's values are filled in via [`EntryForm::apply_bill`].
-    ///
-    /// A bill is applied once per match, so the user can override its values
-    /// without them being overwritten on the next keystroke.
-    ///
-    /// Returns the bill that was applied, if any.
-    pub fn set_memo<'a>(&mut self, memo: impl Into<String>, bills: &'a [Bill]) -> Option<&'a Bill> {
-        self.memo = memo.into();
-        let Some(bill) = find_by_name(bills, &self.memo) else {
-            self.applied_bill = None;
-            return None;
-        };
-        if self.applied_bill == Some(bill.id) {
-            return None;
-        }
-        self.apply_bill(bill);
-        Some(bill)
-    }
-
-    /// Copies a bill's memo, amount and category, plus whichever accounts the
-    /// bill defines. Accounts the bill leaves unset keep their current text.
-    pub fn apply_bill(&mut self, bill: &Bill) {
-        self.memo.clone_from(&bill.memo);
-        self.amount = bill.amount.to_input_string();
-        self.category.clone_from(&bill.category.name);
-        if let Some(from) = &bill.from {
-            self.from_account.clone_from(&from.name);
-        }
-        if let Some(to) = &bill.to {
-            self.to_account.clone_from(&to.name);
-        }
-        self.applied_bill = Some(bill.id);
     }
 
     /// Rewrites the amount text rounded to two decimals, e.g. after the input
@@ -347,7 +305,7 @@ fn schedule_note(rule: &Schedule, start: NaiveDate, today: NaiveDate) -> Result<
     ))
 }
 
-/// Text input state of the repeat editor (Bills page → Repeats → Edit).
+/// Text input state of the repeat editor (Repeats page → Edit).
 /// Saving replaces the repeat's upcoming transactions; past ones and ones
 /// edited on their own stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,94 +501,6 @@ impl BalanceCheck {
     }
 }
 
-/// Text input state of the create/edit bill form.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BillForm {
-    /// Memo that triggers the bill.
-    pub memo: String,
-    /// Raw amount text as typed.
-    pub amount: String,
-    /// Category name as typed; blank saves as "Other", and an unknown name
-    /// creates the category on save.
-    pub category: String,
-    /// Optional source account name.
-    pub from_account: String,
-    /// Optional destination account name.
-    pub to_account: String,
-}
-
-impl BillForm {
-    /// A form pre-filled from an existing bill, for editing.
-    #[must_use]
-    pub fn from_bill(bill: &Bill) -> Self {
-        let name = |account: Option<&Account>| account.map(|a| a.name.clone()).unwrap_or_default();
-        Self {
-            memo: bill.memo.clone(),
-            amount: bill.amount.to_input_string(),
-            category: bill.category.name.clone(),
-            from_account: name(bill.from.as_ref()),
-            to_account: name(bill.to.as_ref()),
-        }
-    }
-
-    /// Whether the Save button should be enabled: memo filled in and the
-    /// amount is a positive number.
-    #[must_use]
-    pub fn can_save(&self) -> bool {
-        self.missing_fields().is_empty()
-    }
-
-    /// Rewrites the amount text rounded to two decimals. Unparseable text is
-    /// left unchanged.
-    pub fn round_amount(&mut self) {
-        round_amount_text(&mut self.amount);
-    }
-
-    /// Required fields that still block saving. Empty exactly when
-    /// [`BillForm::can_save`] is `true`.
-    #[must_use]
-    pub fn missing_fields(&self) -> Vec<FormField> {
-        let amount_ok = Money::parse(&self.amount).is_ok_and(Money::is_positive);
-        [
-            (is_blank(&self.memo), FormField::Memo),
-            (!amount_ok, FormField::Amount),
-        ]
-        .into_iter()
-        .filter_map(|(missing, field)| missing.then_some(field))
-        .collect()
-    }
-
-    /// Hint shown next to a disabled Save button.
-    #[must_use]
-    pub fn save_hint(&self) -> Option<String> {
-        save_hint(&self.missing_fields())
-    }
-
-    /// Builds a validated draft; blank account names become `None` and a
-    /// blank category saves as "Other".
-    ///
-    /// # Errors
-    ///
-    /// [`FormError::Amount`] if the amount does not parse, or
-    /// [`FormError::Validation`] if the draft breaks a rule.
-    pub fn to_draft(&self) -> Result<BillDraft, FormError> {
-        let optional = |name: &str| {
-            Some(name.trim())
-                .filter(|n| !n.is_empty())
-                .map(str::to_owned)
-        };
-        let draft = BillDraft {
-            memo: self.memo.trim().to_owned(),
-            amount: Money::parse(&self.amount)?,
-            category: self.category.trim().to_owned(),
-            from_account: optional(&self.from_account),
-            to_account: optional(&self.to_account),
-        };
-        draft.validate()?;
-        Ok(draft)
-    }
-}
-
 fn round_amount_text(text: &mut String) {
     if let Ok(amount) = Money::parse(text) {
         *text = amount.to_input_string();
@@ -640,29 +510,7 @@ fn round_amount_text(text: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::fixtures::{account, category, date, transaction};
-
-    fn spotify() -> Bill {
-        Bill {
-            id: BillId(7),
-            memo: "Spotify".into(),
-            amount: Money::from_cents(2199),
-            category: category(5, "Subscription"),
-            from: Some(account(1, "Empower Checking")),
-            to: Some(account(9, "Spotify")),
-        }
-    }
-
-    fn savings() -> Bill {
-        Bill {
-            id: BillId(8),
-            memo: "Savings".into(),
-            amount: Money::from_cents(17_977),
-            category: category(6, "Paycheck"),
-            from: None,
-            to: Some(account(2, "Ally Savings")),
-        }
-    }
+    use crate::model::fixtures::{account, date, transaction};
 
     fn filled_entry() -> EntryForm {
         EntryForm {
@@ -757,99 +605,6 @@ mod tests {
         }
     }
 
-    mod entry_set_memo {
-        use super::*;
-
-        #[test]
-        fn applies_matching_bill_ignoring_case() {
-            let bills = [spotify(), savings()];
-            let mut form = EntryForm::new(date(2026, 11, 27));
-            form.set_memo("spotify", &bills);
-            assert_eq!(form.amount, "21.99");
-        }
-
-        #[test]
-        fn returns_applied_bill() {
-            let bills = [spotify()];
-            let mut form = EntryForm::new(date(2026, 11, 27));
-            let applied = form.set_memo("Spotify", &bills).map(|b| b.id);
-            assert_eq!(applied, Some(BillId(7)));
-        }
-
-        #[test]
-        fn leaves_fields_alone_when_no_bill_matches() {
-            let bills = [spotify()];
-            let mut form = filled_entry();
-            form.set_memo("Spot", &bills);
-            assert_eq!(form.amount, "200.82");
-        }
-
-        #[test]
-        fn does_not_reapply_same_bill_over_user_edits() {
-            let bills = [spotify()];
-            let mut form = EntryForm::new(date(2026, 11, 27));
-            form.set_memo("Spotify", &bills);
-            form.amount = "25.00".into();
-            form.set_memo("Spotify ", &bills);
-            assert_eq!(form.amount, "25.00");
-        }
-
-        #[test]
-        fn reapplies_bill_after_memo_stops_matching() {
-            let bills = [spotify()];
-            let mut form = EntryForm::new(date(2026, 11, 27));
-            form.set_memo("Spotify", &bills);
-            form.amount = "25.00".into();
-            form.set_memo("Spotif", &bills);
-            form.set_memo("Spotify", &bills);
-            assert_eq!(form.amount, "21.99");
-        }
-    }
-
-    mod entry_apply_bill {
-        use super::*;
-
-        fn applied(bill: &Bill) -> EntryForm {
-            let mut form = EntryForm {
-                from_account: "Typed From".into(),
-                to_account: "Typed To".into(),
-                ..EntryForm::new(date(2026, 11, 26))
-            };
-            form.apply_bill(bill);
-            form
-        }
-
-        #[test]
-        fn copies_canonical_memo() {
-            assert_eq!(applied(&spotify()).memo, "Spotify");
-        }
-
-        #[test]
-        fn copies_category() {
-            assert_eq!(applied(&spotify()).category, "Subscription");
-        }
-
-        #[test]
-        fn copies_from_account() {
-            assert_eq!(applied(&spotify()).from_account, "Empower Checking");
-        }
-
-        #[test]
-        fn copies_to_account() {
-            assert_eq!(applied(&savings()).to_account, "Ally Savings");
-        }
-
-        #[test]
-        fn keeps_typed_account_the_bill_leaves_unset() {
-            assert_eq!(applied(&savings()).from_account, "Typed From");
-        }
-
-        #[test]
-        fn keeps_date() {
-            assert_eq!(applied(&spotify()).date, date(2026, 11, 26));
-        }
-    }
-
     mod entry_round_amount {
         use super::*;
 
@@ -894,15 +649,6 @@ mod tests {
             form.category = "Utilities".into();
             form.clear();
             assert_eq!(form, EntryForm::new(date(2026, 11, 24)));
-        }
-
-        #[test]
-        fn allows_same_bill_to_apply_again() {
-            let bills = [spotify()];
-            let mut form = EntryForm::new(date(2026, 11, 27));
-            form.set_memo("Spotify", &bills);
-            form.clear();
-            assert!(form.set_memo("Spotify", &bills).is_some());
         }
     }
 
@@ -1369,111 +1115,6 @@ mod tests {
         }
     }
 
-    fn filled_bill() -> BillForm {
-        BillForm {
-            memo: "Spotify".into(),
-            amount: "21.99".into(),
-            category: "Subscription".into(),
-            from_account: "Empower Checking".into(),
-            to_account: String::new(),
-        }
-    }
-
-    mod bill_can_save {
-        use super::*;
-
-        #[test]
-        fn true_with_memo_and_amount_only() {
-            let form = BillForm {
-                from_account: String::new(),
-                ..filled_bill()
-            };
-            assert!(form.can_save());
-        }
-
-        #[test]
-        fn false_when_memo_blank() {
-            let form = BillForm {
-                memo: " ".into(),
-                ..filled_bill()
-            };
-            assert!(!form.can_save());
-        }
-
-        #[test]
-        fn false_when_amount_invalid() {
-            let form = BillForm {
-                amount: "-".into(),
-                ..filled_bill()
-            };
-            assert!(!form.can_save());
-        }
-    }
-
-    mod bill_round_amount {
-        use super::*;
-
-        #[test]
-        fn rounds_to_two_decimals() {
-            let mut form = BillForm {
-                amount: "26.9876".into(),
-                ..filled_bill()
-            };
-            form.round_amount();
-            assert_eq!(form.amount, "26.99");
-        }
-    }
-
-    mod bill_from_bill {
-        use super::*;
-
-        #[test]
-        fn leaves_unset_account_blank() {
-            assert_eq!(BillForm::from_bill(&savings()).from_account, "");
-        }
-
-        #[test]
-        fn copies_every_field() {
-            let form = BillForm::from_bill(&spotify());
-            assert_eq!(
-                form,
-                BillForm {
-                    to_account: "Spotify".into(),
-                    ..filled_bill()
-                }
-            );
-        }
-    }
-
-    mod bill_to_draft {
-        use super::*;
-
-        #[test]
-        fn blank_account_becomes_none() {
-            let draft = filled_bill().to_draft().unwrap();
-            assert_eq!(draft.to_account, None);
-        }
-
-        #[test]
-        fn builds_trimmed_draft() {
-            let form = BillForm {
-                memo: "  Spotify ".into(),
-                category: String::new(),
-                ..filled_bill()
-            };
-            assert_eq!(
-                form.to_draft(),
-                Ok(BillDraft {
-                    memo: "Spotify".into(),
-                    amount: Money::from_cents(2199),
-                    category: String::new(),
-                    from_account: Some("Empower Checking".into()),
-                    to_account: None,
-                })
-            );
-        }
-    }
-
     mod entry_missing_fields {
         use super::*;
 
@@ -1542,40 +1183,5 @@ mod tests {
                 Some("Fill in amount, from account and to account to save")
             );
         }
-    }
-
-    mod bill_missing_fields {
-        use super::*;
-
-        #[test]
-        fn lists_memo_and_amount() {
-            assert_eq!(
-                BillForm::default().missing_fields(),
-                [FormField::Memo, FormField::Amount]
-            );
-        }
-
-        #[test]
-        fn empty_when_saveable() {
-            assert_eq!(filled_bill().missing_fields(), []);
-        }
-
-        #[test]
-        fn hint_names_memo() {
-            let form = BillForm {
-                memo: String::new(),
-                ..filled_bill()
-            };
-            assert_eq!(form.save_hint().as_deref(), Some("Fill in memo to save"));
-        }
-    }
-
-    #[test]
-    fn find_by_name_is_used_for_bill_lookup() {
-        let bills = [spotify(), savings()];
-        assert_eq!(
-            find_by_name(&bills, "SAVINGS").map(|b| b.id),
-            Some(BillId(8))
-        );
     }
 }

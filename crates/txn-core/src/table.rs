@@ -1,11 +1,11 @@
-//! Sorting and filtering for the transactions, bills and repeats tables.
+//! Sorting and filtering for the transactions and repeats tables.
 
 use std::cmp::Ordering;
 
 use chrono::NaiveDate;
 use regex::{Regex, RegexBuilder};
 
-use crate::model::{Account, AccountId, Bill, CategoryId, Repeat, Transaction};
+use crate::model::{AccountId, CategoryId, Repeat, Transaction};
 
 /// A sortable column of the transactions table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,106 +252,7 @@ fn compare_text(a: &str, b: &str) -> Ordering {
     a.to_lowercase().cmp(&b.to_lowercase())
 }
 
-/// A sortable column of the bills table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BillColumn {
-    /// Memo that triggers the bill.
-    Memo,
-    /// Amount.
-    Amount,
-    /// Category name.
-    Category,
-    /// Source account name; bills without one sort first.
-    From,
-    /// Destination account name; bills without one sort first.
-    To,
-}
-
-impl BillColumn {
-    /// Every column in display order.
-    pub const ALL: [Self; 5] = [
-        Self::Memo,
-        Self::Amount,
-        Self::Category,
-        Self::From,
-        Self::To,
-    ];
-
-    /// Column header text.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Memo => "Memo",
-            Self::Amount => "Amount",
-            Self::Category => "Category",
-            Self::From => "From",
-            Self::To => "To",
-        }
-    }
-}
-
-/// Sort state of the bills table; defaults to memo ascending.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BillView {
-    /// Column the rows are ordered by.
-    pub sort: BillColumn,
-    /// Order direction.
-    pub direction: SortDirection,
-}
-
-impl Default for BillView {
-    fn default() -> Self {
-        Self {
-            sort: BillColumn::Memo,
-            direction: SortDirection::Ascending,
-        }
-    }
-}
-
-impl BillView {
-    /// Handles a click on a column header: the current column flips
-    /// direction, a new column starts ascending.
-    pub fn toggle_sort(&mut self, column: BillColumn) {
-        if self.sort == column {
-            self.direction = self.direction.flipped();
-        } else {
-            self.sort = column;
-            self.direction = SortDirection::Ascending;
-        }
-    }
-
-    /// The bills in display order; ties are broken by memo, then id.
-    #[must_use]
-    pub fn apply<'a>(&self, bills: &'a [Bill]) -> Vec<&'a Bill> {
-        let mut rows: Vec<&Bill> = bills.iter().collect();
-        rows.sort_by(|a, b| {
-            let primary = self.compare(a, b);
-            let primary = match self.direction {
-                SortDirection::Ascending => primary,
-                SortDirection::Descending => primary.reverse(),
-            };
-            primary
-                .then_with(|| compare_text(&a.memo, &b.memo))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        rows
-    }
-
-    fn compare(self, a: &Bill, b: &Bill) -> Ordering {
-        fn name(account: Option<&Account>) -> &str {
-            account.map_or("", |a| a.name.as_str())
-        }
-        match self.sort {
-            BillColumn::Memo => compare_text(&a.memo, &b.memo),
-            BillColumn::Amount => a.amount.cmp(&b.amount),
-            BillColumn::Category => compare_text(&a.category.name, &b.category.name),
-            BillColumn::From => compare_text(name(a.from.as_ref()), name(b.from.as_ref())),
-            BillColumn::To => compare_text(name(a.to.as_ref()), name(b.to.as_ref())),
-        }
-    }
-}
-
-/// A sortable column of the repeats table (Bills page).
+/// A sortable column of the repeats table (Repeats page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RepeatColumn {
     /// Memo.
@@ -427,7 +328,7 @@ impl RepeatColumn {
 /// The repeats table's Until cell for a repeat with no end.
 pub const NO_END: &str = "No end";
 
-/// Sort state of the repeats table; defaults to memo ascending, like bills.
+/// Sort state of the repeats table; defaults to memo ascending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepeatView {
     /// Column the rows are ordered by.
@@ -918,65 +819,6 @@ mod tests {
                 ..Default::default()
             };
             assert!(filter.matches(&txns[3]));
-        }
-    }
-
-    mod bills {
-        use super::*;
-        use crate::model::BillId;
-        use crate::money::Money;
-
-        fn bill(id: i64, memo: &str, cents: i64, to: Option<&str>) -> Bill {
-            Bill {
-                id: BillId(id),
-                memo: memo.into(),
-                amount: Money::from_cents(cents),
-                category: category(1, "Other"),
-                from: None,
-                to: to.map(|name| account(id + 10, name)),
-            }
-        }
-
-        fn bills() -> Vec<Bill> {
-            vec![
-                bill(1, "spotify", 2_199, Some("Spotify")),
-                bill(2, "Nat Grid", 20_000, None),
-                bill(3, "Amazon", 1_499, Some("Amazon")),
-            ]
-        }
-
-        fn sorted(view: BillView) -> Vec<i64> {
-            let bills = bills();
-            view.apply(&bills).iter().map(|b| b.id.0).collect()
-        }
-
-        #[test]
-        fn default_is_memo_ascending_ignoring_case() {
-            assert_eq!(sorted(BillView::default()), [3, 2, 1]);
-        }
-
-        #[test]
-        fn toggling_memo_flips_to_descending() {
-            let mut view = BillView::default();
-            view.toggle_sort(BillColumn::Memo);
-            assert_eq!(sorted(view), [1, 2, 3]);
-        }
-
-        #[test]
-        fn new_column_starts_ascending() {
-            let mut view = BillView::default();
-            view.toggle_sort(BillColumn::Memo);
-            view.toggle_sort(BillColumn::Amount);
-            assert_eq!(sorted(view), [3, 1, 2]);
-        }
-
-        #[test]
-        fn bills_without_an_account_sort_first() {
-            let view = BillView {
-                sort: BillColumn::To,
-                direction: SortDirection::Ascending,
-            };
-            assert_eq!(sorted(view), [2, 3, 1]);
         }
     }
 

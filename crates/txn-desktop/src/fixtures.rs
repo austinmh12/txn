@@ -3,8 +3,8 @@
 use chrono::NaiveDate;
 use txn_core::schedule::{Interval, Schedule};
 use txn_core::{
-    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat,
-    RepeatId, START_CATEGORY, Transaction, TransactionId,
+    Account, AccountId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat, RepeatId,
+    START_CATEGORY, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -40,17 +40,6 @@ pub fn txn(id: i64, date: NaiveDate, cents: i64, from: &Account, to: &Account) -
         repeat_edited: false,
         from_cleared: false,
         to_cleared: false,
-    }
-}
-
-pub fn spotify_bill() -> Bill {
-    Bill {
-        id: BillId(7),
-        memo: "Spotify".into(),
-        amount: Money::from_cents(2199),
-        category: category(5, "Subscription"),
-        from: Some(account(1, "Empower Checking", true)),
-        to: Some(account(9, "Spotify", false)),
     }
 }
 

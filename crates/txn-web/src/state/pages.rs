@@ -16,8 +16,8 @@ pub enum Page {
     Entry,
     /// Tracked accounts' end-of-day balances for today and the days ahead.
     Lookahead,
-    /// Recurring bill templates.
-    Bills,
+    /// Repeating transactions.
+    Repeats,
     /// Category management.
     Categories,
     /// Per-day account balance grid.
@@ -37,7 +37,7 @@ impl Page {
         Self::Details,
         Self::Entry,
         Self::Lookahead,
-        Self::Bills,
+        Self::Repeats,
         Self::Categories,
         Self::Accounts,
         Self::Transactions,
@@ -52,7 +52,7 @@ impl Page {
             Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
-            Self::Bills => "Bills",
+            Self::Repeats => "Repeats",
             Self::Categories => "Categories",
             Self::Accounts => "Accounts",
             Self::Transactions => "Transactions",
@@ -70,7 +70,7 @@ impl Page {
             Self::Details => "details",
             Self::Entry => "entry",
             Self::Lookahead => "lookahead",
-            Self::Bills => "bills",
+            Self::Repeats => "repeats",
             Self::Categories => "categories",
             Self::Accounts => "accounts",
             Self::Transactions => "transactions",
@@ -96,7 +96,7 @@ impl From<StartPage> for Page {
             StartPage::Details => Self::Details,
             StartPage::Entry => Self::Entry,
             StartPage::Lookahead => Self::Lookahead,
-            StartPage::Bills => Self::Bills,
+            StartPage::Repeats => Self::Repeats,
             StartPage::Categories => Self::Categories,
             StartPage::Accounts => Self::Accounts,
             StartPage::Transactions => Self::Transactions,
@@ -113,7 +113,7 @@ impl From<Page> for StartPage {
             Page::Details => Self::Details,
             Page::Entry => Self::Entry,
             Page::Lookahead => Self::Lookahead,
-            Page::Bills => Self::Bills,
+            Page::Repeats => Self::Repeats,
             Page::Categories => Self::Categories,
             Page::Accounts => Self::Accounts,
             Page::Transactions => Self::Transactions,

@@ -22,7 +22,7 @@ fn credentials() -> Credentials {
 
 fn settings() -> UserSettings {
     UserSettings {
-        start_page: StartPage::Bills,
+        start_page: StartPage::Repeats,
         ..UserSettings::default()
     }
 }

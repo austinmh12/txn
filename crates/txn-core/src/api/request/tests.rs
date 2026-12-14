@@ -22,16 +22,6 @@ fn txn_draft() -> TransactionDraft {
     }
 }
 
-fn bill_draft() -> BillDraft {
-    BillDraft {
-        memo: "Spotify".into(),
-        amount: Money::from_cents(2199),
-        category: "Subscription".into(),
-        from_account: Some("Empower Checking".into()),
-        to_account: None,
-    }
-}
-
 fn route(request: &ApiRequest) -> (Method, &str) {
     (request.method, request.path.as_str())
 }
@@ -61,11 +51,6 @@ mod reads {
             route(&ApiRequest::accounts()),
             (Method::Get, "/api/accounts")
         );
-    }
-
-    #[test]
-    fn bills_gets_bills() {
-        assert_eq!(route(&ApiRequest::bills()), (Method::Get, "/api/bills"));
     }
 
     #[test]
@@ -168,42 +153,6 @@ mod accounts {
     }
 }
 
-mod bills {
-    use super::*;
-
-    #[test]
-    fn create_posts_draft() {
-        let request = ApiRequest::create_bill(&bill_draft()).unwrap();
-        assert_eq!(
-            (route(&request), body_json(request.body.as_deref())),
-            (
-                (Method::Post, "/api/bills"),
-                json!({
-                    "memo": "Spotify",
-                    "amount": 2199,
-                    "category": "Subscription",
-                    "from_account": "Empower Checking",
-                    "to_account": null,
-                })
-            )
-        );
-    }
-
-    #[test]
-    fn update_puts_to_bill_path() {
-        let request = ApiRequest::update_bill(BillId(9), &bill_draft()).unwrap();
-        assert_eq!(route(&request), (Method::Put, "/api/bills/9"));
-    }
-
-    #[test]
-    fn delete_targets_bill_path() {
-        assert_eq!(
-            route(&ApiRequest::delete_bill(BillId(9))),
-            (Method::Delete, "/api/bills/9")
-        );
-    }
-}
-
 mod transactions {
     use super::*;
 
@@ -248,13 +197,13 @@ mod from_response {
 
     #[test]
     fn uses_error_field_of_json_body() {
-        let error = ApiError::from_response(409, r#"{"error":"bill \"Spotify\" already exists"}"#);
-        assert_eq!(error.to_string(), "bill \"Spotify\" already exists");
+        let error = ApiError::from_response(409, r#"{"error":"account \"Ally\" already exists"}"#);
+        assert_eq!(error.to_string(), "account \"Ally\" already exists");
     }
 
     #[test]
     fn keeps_status() {
-        let error = ApiError::from_response(404, r#"{"error":"bill 9 not found"}"#);
+        let error = ApiError::from_response(404, r#"{"error":"transaction 9 not found"}"#);
         assert!(matches!(error, ApiError::Server { status: 404, .. }));
     }
 
@@ -450,7 +399,7 @@ mod settings {
     #[test]
     fn save_settings_puts_the_settings() {
         let request = ApiRequest::save_settings(&UserSettings {
-            start_page: StartPage::Bills,
+            start_page: StartPage::Repeats,
             sync_minutes: 5,
             theme: Theme::Dark,
             ..UserSettings::default()
@@ -461,7 +410,7 @@ mod settings {
             (
                 (Method::Put, "/api/settings"),
                 json!({
-                    "start_page": "bills",
+                    "start_page": "repeats",
                     "sync_minutes": 5,
                     "pie_slices": 5,
                     "theme": "dark",

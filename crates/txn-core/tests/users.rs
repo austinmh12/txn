@@ -301,7 +301,7 @@ mod change_password {
 }
 
 mod delete_user {
-    use txn_core::{BillDraft, Money, TransactionDraft};
+    use txn_core::{Money, TransactionDraft};
 
     use super::*;
 
@@ -322,15 +322,6 @@ mod delete_user {
         })
         .await
         .unwrap();
-        data.create_bill(&BillDraft {
-            memo: "Spotify".into(),
-            amount: Money::from_cents(1199),
-            category: String::new(),
-            from_account: Some("Checking".into()),
-            to_account: None,
-        })
-        .await
-        .unwrap();
         data.save_settings(&txn_core::UserSettings::default())
             .await
             .unwrap();
@@ -345,7 +336,6 @@ mod delete_user {
             "user_settings",
             "categories",
             "accounts",
-            "bills",
             "transactions",
         ] {
             let count: i64 =
@@ -527,6 +517,16 @@ mod migrations {
     async fn migrated_database_is_up_to_date() {
         let db = TestDb::new().await;
         assert!(db.store().check_migrations().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn bills_table_is_dropped() {
+        let db = TestDb::new().await;
+        let bills: Option<String> = sqlx::query_scalar("SELECT to_regclass('bills')::text")
+            .fetch_one(db.store().pool())
+            .await
+            .unwrap();
+        assert_eq!(bills, None);
     }
 
     #[tokio::test]

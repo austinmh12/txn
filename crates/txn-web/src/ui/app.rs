@@ -28,12 +28,12 @@ use yew::prelude::*;
 
 use super::Ctx;
 use super::accounts::AccountsPage;
-use super::bills::BillsPage;
 use super::categories::CategoriesPage;
 use super::details::DetailsPage;
 use super::entry::EntryPage;
 use super::import::{ImportPage, load_draft};
 use super::lookahead::LookaheadPage;
+use super::repeats::RepeatsPage;
 use super::settings::{
     SettingsPage, apply_palette, apply_theme, cache_appearance, forget_legacy_storage, prefers_dark,
 };
@@ -336,7 +336,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         Page::Details => html! { <DetailsPage ctx={ctx} pie_slices={settings.pie_slices} /> },
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
         Page::Lookahead => html! { <LookaheadPage ctx={ctx} /> },
-        Page::Bills => html! { <BillsPage ctx={ctx} /> },
+        Page::Repeats => html! { <RepeatsPage ctx={ctx} /> },
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },
         Page::Transactions => {

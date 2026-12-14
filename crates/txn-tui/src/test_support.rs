@@ -4,8 +4,8 @@ use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use txn_core::schedule::{Interval, Schedule};
 use txn_core::{
-    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat,
-    RepeatId, START_CATEGORY, Snapshot, Transaction, TransactionId,
+    Account, AccountId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat, RepeatId,
+    START_CATEGORY, Snapshot, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -91,17 +91,6 @@ pub fn accounts() -> Vec<Account> {
     ]
 }
 
-pub fn spotify() -> Bill {
-    Bill {
-        id: BillId(7),
-        memo: "Spotify".into(),
-        amount: Money::from_cents(2199),
-        category: category(3, "Subscription"),
-        from: Some(account(1, "Empower Checking", true)),
-        to: Some(account(9, "Spotify", false)),
-    }
-}
-
 /// A monthly repeat "Rent" of $500 from Empower Checking to Nat Grid, from
 /// 12/1/2026 with no end.
 pub fn rent_repeat() -> Repeat {
@@ -122,7 +111,7 @@ pub fn rent_repeat() -> Repeat {
     }
 }
 
-/// A small data set: one bill and three transactions (one yesterday, one
+/// A small data set: one repeat and three transactions (one yesterday, one
 /// today, one next week).
 pub fn data() -> Snapshot {
     let checking = account(1, "Empower Checking", true);
@@ -131,7 +120,7 @@ pub fn data() -> Snapshot {
     Snapshot {
         categories: categories(),
         accounts: accounts(),
-        bills: vec![spotify()],
+        repeats: vec![rent_repeat()],
         transactions: vec![
             transaction(3, date(2026, 12, 1), "Rent", 50_000, &checking, &grid),
             transaction(2, today(), "Nat Grid", 20_082, &checking, &grid),
@@ -144,7 +133,6 @@ pub fn data() -> Snapshot {
                 &checking,
             ),
         ],
-        repeats: Vec::new(),
         reconciliations: Vec::new(),
     }
 }

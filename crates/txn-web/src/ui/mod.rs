@@ -3,7 +3,6 @@
 
 pub mod accounts;
 pub mod app;
-pub mod bills;
 pub mod categories;
 pub mod details;
 pub mod entry;
