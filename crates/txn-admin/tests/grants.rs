@@ -151,6 +151,8 @@ async fn app_role_can_use_every_store_operation() {
             category: "Groceries".into(),
             from_account: "Checking".into(),
             to_account: "Store".into(),
+            from_cleared: false,
+            to_cleared: false,
         })
         .await
         .unwrap();

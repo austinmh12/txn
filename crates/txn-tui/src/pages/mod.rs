@@ -8,6 +8,7 @@ pub mod export;
 pub mod import;
 pub mod lookahead;
 pub mod month_picker;
+pub mod reconcile;
 pub mod rename;
 pub mod settings;
 pub mod summary;

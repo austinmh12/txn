@@ -109,6 +109,12 @@ pub struct EntryForm {
     pub repeat_every: String,
     /// Last repeat date as typed; blank means no end.
     pub repeat_until: String,
+    /// Cleared on the From account (edit dialog checkbox
+    /// [`messages::cleared_on`](crate::messages::cleared_on)). Carried from
+    /// the transaction being edited so saving keeps it.
+    pub from_cleared: bool,
+    /// Cleared on the To account, as [`EntryForm::from_cleared`].
+    pub to_cleared: bool,
     applied_bill: Option<BillId>,
 }
 
@@ -136,6 +142,8 @@ impl EntryForm {
             repeat: None,
             repeat_every: "1".to_owned(),
             repeat_until: String::new(),
+            from_cleared: false,
+            to_cleared: false,
             applied_bill: None,
         }
     }
@@ -150,6 +158,8 @@ impl EntryForm {
             category: txn.category.name.clone(),
             from_account: txn.from.name.clone(),
             to_account: txn.to.name.clone(),
+            from_cleared: txn.from_cleared,
+            to_cleared: txn.to_cleared,
             ..Self::new(txn.date)
         }
     }
@@ -249,6 +259,8 @@ impl EntryForm {
             category: self.category.trim().to_owned(),
             from_account: self.from_account.trim().to_owned(),
             to_account: self.to_account.trim().to_owned(),
+            from_cleared: self.from_cleared,
+            to_cleared: self.to_cleared,
         };
         draft.validate()?;
         Ok(draft)
@@ -446,6 +458,9 @@ impl RepeatForm {
             category: self.category.trim().to_owned(),
             from_account: self.from_account.trim().to_owned(),
             to_account: self.to_account.trim().to_owned(),
+            // Generated occurrences always start uncleared.
+            from_cleared: false,
+            to_cleared: false,
         };
         transaction.validate()?;
         let rule = self.schedule()?;
@@ -1296,8 +1311,25 @@ mod tests {
                     category: "Utilities".into(),
                     from_account: "Empower Checking".into(),
                     to_account: "Nat Grid".into(),
+                    from_cleared: false,
+                    to_cleared: false,
                 })
             );
+        }
+
+        #[test]
+        fn edit_keeps_the_cleared_marks() {
+            let mut txn = transaction(
+                9,
+                date(2026, 11, 24),
+                "Nat Grid",
+                20_082,
+                &account(1, "Empower Checking"),
+                &account(4, "Nat Grid"),
+            );
+            txn.from_cleared = true;
+            let draft = EntryForm::from_transaction(&txn).to_draft().unwrap();
+            assert_eq!((draft.from_cleared, draft.to_cleared), (true, false));
         }
 
         #[test]

@@ -38,6 +38,8 @@ pub fn txn(id: i64, date: NaiveDate, cents: i64, from: &Account, to: &Account) -
         to: to.clone(),
         repeat: None,
         repeat_edited: false,
+        from_cleared: false,
+        to_cleared: false,
     }
 }
 

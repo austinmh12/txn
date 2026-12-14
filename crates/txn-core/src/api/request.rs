@@ -5,7 +5,9 @@
 
 use serde::Serialize;
 
-use super::{AccountUpdate, ErrorResponse, MergeRequest, NameRequest, PasswordChange};
+use super::{
+    AccountUpdate, ErrorResponse, MergeRequest, NameRequest, PasswordChange, ReconcileRequest,
+};
 use crate::accounts::{RenameAccounts, TrackAll};
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
@@ -254,6 +256,17 @@ impl ApiRequest {
             &format!("/accounts/{id}/merge"),
             &MergeRequest { into },
         )
+    }
+
+    /// `POST /api/accounts/{id}/reconcile`: clear the listed transactions on
+    /// account `id` and save the reconciliation, answered with
+    /// [`ReconcileResponse`](super::ReconcileResponse).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn reconcile(id: AccountId, body: &ReconcileRequest) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, &format!("/accounts/{id}/reconcile"), body)
     }
 
     /// `POST /api/bills`

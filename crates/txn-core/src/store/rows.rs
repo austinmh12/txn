@@ -3,8 +3,8 @@
 use chrono::NaiveDate;
 
 use crate::model::{
-    Account, AccountId, Bill, BillId, Category, CategoryId, Repeat, RepeatId, Transaction,
-    TransactionId,
+    Account, AccountId, Bill, BillId, Category, CategoryId, Reconciliation, ReconciliationId,
+    Repeat, RepeatId, Transaction, TransactionId,
 };
 use crate::money::Money;
 use crate::schedule::{Interval, Schedule};
@@ -14,6 +14,7 @@ macro_rules! transaction_select {
     () => {
         "
     SELECT t.id, t.date, t.memo, t.amount_cents, t.repeat_id, t.repeat_edited,
+           t.from_cleared, t.to_cleared,
            c.id AS category_id, c.name AS category_name, c.is_protected AS category_protected,
            f.id AS from_id, f.name AS from_name, f.tracked AS from_tracked,
            o.id AS to_id, o.name AS to_name, o.tracked AS to_tracked
@@ -70,6 +71,8 @@ pub(super) struct TransactionRow {
     amount_cents: i64,
     repeat_id: Option<i64>,
     repeat_edited: bool,
+    from_cleared: bool,
+    to_cleared: bool,
     category_id: i64,
     category_name: String,
     category_protected: bool,
@@ -105,6 +108,8 @@ impl From<TransactionRow> for Transaction {
             },
             repeat: row.repeat_id.map(RepeatId),
             repeat_edited: row.repeat_edited,
+            from_cleared: row.from_cleared,
+            to_cleared: row.to_cleared,
         }
     }
 }
@@ -204,6 +209,25 @@ impl From<RepeatRow> for Repeat {
                 until: row.until,
             },
             generated_through: row.generated_through,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct ReconciliationRow {
+    id: i64,
+    account_id: i64,
+    statement_date: NaiveDate,
+    balance_cents: i64,
+}
+
+impl From<ReconciliationRow> for Reconciliation {
+    fn from(row: ReconciliationRow) -> Self {
+        Self {
+            id: ReconciliationId(row.id),
+            account: AccountId(row.account_id),
+            statement_date: row.statement_date,
+            balance: Money::from_cents(row.balance_cents),
         }
     }
 }

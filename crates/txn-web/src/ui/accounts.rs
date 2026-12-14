@@ -5,6 +5,7 @@ use txn_core::api::TrackedResponse;
 use txn_core::{Account, BalanceSheet, format_date, messages};
 use yew::prelude::*;
 
+use super::reconcile::ReconcileModal;
 use super::widgets::{Modal, money_cell, rename_modal};
 use super::{PageProps, confirm, input_checked, input_value, on_input};
 use crate::state::accounts::{AccountsState, PatternAction, RenamePlan, toggle_tracked_request};
@@ -16,6 +17,15 @@ use crate::state::status::Status;
 pub fn AccountsPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
     let state = use_state(AccountsState::default);
+    let reconciling = use_state(|| false);
+    let open_reconcile = {
+        let reconciling = reconciling.clone();
+        Callback::from(move |_: MouseEvent| reconciling.set(true))
+    };
+    let close_reconcile = {
+        let reconciling = reconciling.clone();
+        Callback::from(move |()| reconciling.set(false))
+    };
 
     let change = |apply: fn(&mut AccountsState)| {
         let state = state.clone();
@@ -235,6 +245,7 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                     <button onclick={on_pattern.reform(|_: MouseEvent| PatternAction::Toggle)}>
                         { "Rename…" }
                     </button>
+                    <button onclick={open_reconcile}>{ messages::RECONCILE_BUTTON }</button>
                     if let Some(change) = &track_all {
                         <button onclick={on_track_all}>
                             { format!("{} ({})", change.label(), change.ids.len()) }
@@ -242,6 +253,9 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                     }
                 </div>
                 { for pattern_panel }
+                if *reconciling {
+                    <ReconcileModal ctx={ctx.clone()} on_close={close_reconcile} />
+                }
                 <div class="table-scroll"><table class="sheet">
                     <tr><th>{ "Tracked" }</th><th>{ "Name" }</th><th></th></tr>
                     { for shown.iter().copied().map(account_row) }

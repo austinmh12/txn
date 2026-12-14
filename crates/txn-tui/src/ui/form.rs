@@ -27,7 +27,8 @@ const CLEAR_BUTTON: &str = "[ Ctrl+L Clear ]";
 pub const SAVE_HINT_ROWS: usize = 2;
 
 /// Draws `editor` in a bordered panel; `today` dates the repeat note.
-/// `active` panels show focus and cursor.
+/// `active` panels show focus and cursor. Checkbox fields (the edit
+/// dialog's "Cleared on …") draw as `[x] label`.
 pub fn render_form(
     frame: &mut Frame,
     area: Rect,
@@ -54,6 +55,10 @@ pub fn render_form(
                 buttons.push_span(Span::styled(CLEAR_BUTTON, Style::new().fg(Color::Gray)));
             }
             lines.push(buttons);
+            continue;
+        }
+        if let Some((label, ticked)) = editor.checkbox(field) {
+            lines.push(checkbox_line(&label, ticked, focused));
             continue;
         }
         let value = editor.value(field);
@@ -119,16 +124,7 @@ pub fn render_form(
     frame.render_widget(Paragraph::new(lines), inner);
 
     if let Some(hint) = hint {
-        let below = Rect::new(
-            inner.x.saturating_add(BUTTON_INDENT),
-            inner.y.saturating_add(used),
-            inner.width.saturating_sub(BUTTON_INDENT),
-            u16::try_from(SAVE_HINT_ROWS).unwrap_or(u16::MAX),
-        )
-        .intersection(inner);
-        let hint = Paragraph::new(Span::styled(hint, Style::new().fg(Color::DarkGray)))
-            .wrap(Wrap { trim: true });
-        frame.render_widget(hint, below);
+        render_save_hint(frame, inner, used, hint);
     }
 
     if let Some((x, y)) = cursor
@@ -140,6 +136,34 @@ pub fn render_form(
             frame.set_cursor_position((inner.x + x, inner.y + y));
         }
     }
+}
+
+/// The grey, wrapped reason Save is disabled, `used` rows down `inner`.
+fn render_save_hint(frame: &mut Frame, inner: Rect, used: u16, hint: String) {
+    let below = Rect::new(
+        inner.x.saturating_add(BUTTON_INDENT),
+        inner.y.saturating_add(used),
+        inner.width.saturating_sub(BUTTON_INDENT),
+        u16::try_from(SAVE_HINT_ROWS).unwrap_or(u16::MAX),
+    )
+    .intersection(inner);
+    let hint = Paragraph::new(Span::styled(hint, Style::new().fg(Color::DarkGray)))
+        .wrap(Wrap { trim: true });
+    frame.render_widget(hint, below);
+}
+
+/// A checkbox row: `[x] label`, highlighted when focused.
+fn checkbox_line(label: &str, ticked: bool, focused: bool) -> Line<'static> {
+    let (marker, style) = if focused {
+        (
+            "▸ ",
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("  ", Style::new().fg(Color::Gray))
+    };
+    let mark = if ticked { "[x]" } else { "[ ]" };
+    Line::from(Span::styled(format!("{marker}{mark} {label}"), style))
 }
 
 /// The Save button: green when enabled, grey when the form is incomplete

@@ -19,10 +19,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap};
 use txn_core::chart::SERIES_COLORS_DARK;
-use txn_core::{Money, Tone, Transaction, format_date};
+use txn_core::{Money, Tone, Transaction, account_cell, format_date};
 
 use crate::app::{App, Page};
 use crate::editor::Field;
+use crate::pages::accounts::AccountsPage;
 use crate::pages::bills::BillsFocus;
 use crate::pages::import::{ClosePrompt, ImportFocus, ImportPage, RowTarget};
 use crate::pages::rename::{RenameDialog, RenameField};
@@ -121,24 +122,7 @@ fn hints(app: &App) -> &'static str {
         Page::Summary => SUMMARY_HINT,
         Page::Details if app.details.picker.prompt.is_some() => month_picker::PROMPT_HINT,
         Page::Details => DETAILS_HINT,
-        Page::Entry => match app.entry.focus {
-            Field::Date => {
-                "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save · Ctrl+L clear"
-            }
-            Field::Category | Field::From | Field::To | Field::CheckAccount => {
-                "Tab/Shift-Tab field · ↑↓ suggestion · Enter accept · Ctrl+S save · Ctrl+L clear"
-            }
-            Field::Repeat => {
-                "←→/Space Never · Day · Week · Month · Year · Tab next · Ctrl+S save · Ctrl+L clear"
-            }
-            Field::Until => {
-                "Last date M/D/YYYY, blank = no end · Tab next · Ctrl+S save · Ctrl+L clear"
-            }
-            Field::Save => "Tab/Shift-Tab field · Enter save · Ctrl+L clear · q quit",
-            Field::Memo | Field::Amount | Field::Every | Field::CheckAmount => {
-                "Tab/Shift-Tab field · Enter next · Ctrl+S save · Ctrl+L clear"
-            }
-        },
+        Page::Entry => entry_hint(app.entry.focus),
         Page::Lookahead => LOOKAHEAD_HINT,
         Page::Bills if app.bills.editor.is_some() || app.bills.repeat_editor.is_some() => FORM,
         Page::Bills if app.bills.focus == BillsFocus::Repeats => {
@@ -152,14 +136,24 @@ fn hints(app: &App) -> &'static str {
         Page::Categories => "↑↓ select · / filter · n new · r rename · d delete · q quit",
         Page::Accounts if app.accounts.prompt.is_some() => PROMPT,
         Page::Accounts if app.accounts.filter.editing => FILTERING,
+        Page::Accounts if app.accounts.reconcile.is_some() => reconcile_hint(&app.accounts),
         Page::Accounts if app.accounts.rename.is_some() => {
             "Tab switch field · Enter next/rename · Esc cancel"
         }
         Page::Accounts => {
-            "↑↓ day · ←→ account · / filter · t track · T track all · r rename · R rename by pattern · u untracked · q quit"
+            "↑↓ day · ←→ account · / filter · c reconcile · t track · T track all · r rename · R rename by pattern · u untracked · q quit"
         }
         Page::Transactions if app.transactions.rename.is_some() => {
             "Tab switch field · Enter next/confirm · Esc cancel"
+        }
+        Page::Transactions
+            if app
+                .transactions
+                .editor
+                .as_ref()
+                .is_some_and(|e| matches!(e.focus, Field::ClearedFrom | Field::ClearedTo)) =>
+        {
+            "Space tick/untick · Tab/Shift-Tab field · Enter next · Ctrl+S save · Esc cancel"
         }
         Page::Transactions
             if app.transactions.editor.is_some()
@@ -197,6 +191,46 @@ fn hints(app: &App) -> &'static str {
             SettingsItem::SignOut => "↑↓ select · Enter/s sign out · d delete all data · q quit",
         },
         Page::Import => import_hint(&app.import),
+    }
+}
+
+/// Footer hint of the Entry page for the focused field.
+fn entry_hint(focus: Field) -> &'static str {
+    match focus {
+        Field::Date => {
+            "Tab/Shift-Tab field · +/- or ↑↓ step day · type M/D/YYYY · Ctrl+S save · Ctrl+L clear"
+        }
+        Field::Category | Field::From | Field::To | Field::CheckAccount => {
+            "Tab/Shift-Tab field · ↑↓ suggestion · Enter accept · Ctrl+S save · Ctrl+L clear"
+        }
+        Field::Repeat => {
+            "←→/Space Never · Day · Week · Month · Year · Tab next · Ctrl+S save · Ctrl+L clear"
+        }
+        Field::Until => {
+            "Last date M/D/YYYY, blank = no end · Tab next · Ctrl+S save · Ctrl+L clear"
+        }
+        Field::Save => "Tab/Shift-Tab field · Enter save · Ctrl+L clear · q quit",
+        Field::Memo
+        | Field::Amount
+        | Field::Every
+        | Field::CheckAmount
+        | Field::ClearedFrom
+        | Field::ClearedTo => "Tab/Shift-Tab field · Enter next · Ctrl+S save · Ctrl+L clear",
+    }
+}
+
+/// Footer hint of the Accounts page's Reconcile dialog.
+fn reconcile_hint(page: &AccountsPage) -> &'static str {
+    match page.reconcile.as_ref().and_then(|d| d.list.as_ref()) {
+        None => {
+            "Tab/Shift-Tab input · ↑↓ suggestion · Enter accept/next/continue · Ctrl+S continue · Esc cancel"
+        }
+        Some(list) if list.on_finish => {
+            "Enter/Space finish · Tab/↑ back to the list · Ctrl+S finish · Esc back"
+        }
+        Some(_) => {
+            "↑↓ PgUp/PgDn move · Space tick · a tick all · A untick all · Enter/Tab to Finish · Ctrl+S finish · Esc back"
+        }
     }
 }
 
@@ -327,8 +361,8 @@ pub fn transaction_table<'a>(
             Cell::from(txn.memo.as_str()),
             Cell::from(Line::from(txn.amount.to_string()).right_aligned()),
             Cell::from(txn.category.name.as_str()),
-            Cell::from(txn.from.name.as_str()),
-            Cell::from(txn.to.name.as_str()),
+            Cell::from(account_cell(&txn.from.name, txn.from_cleared)),
+            Cell::from(account_cell(&txn.to.name, txn.to_cleared)),
         ])
     });
     Table::new(
@@ -2155,6 +2189,135 @@ soon,PAYROLL,1500
             let mut app = loaded();
             app.page = Page::Accounts;
             assert_eq!(fg_at(&draw(&app), "-$1,000.00"), Some(Color::Red));
+        }
+    }
+
+    mod reconcile {
+        use super::*;
+
+        fn on_page() -> App {
+            let mut app = loaded();
+            app.page = Page::Accounts;
+            app
+        }
+
+        fn type_text(app: &mut App, text: &str) {
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+        }
+
+        /// The dialog on its list for Empower Checking (balance $799.18).
+        fn listing() -> App {
+            let mut app = on_page();
+            app.handle_key(ch('c'));
+            type_text(&mut app, "empower checking");
+            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(key(KeyCode::Tab));
+            type_text(&mut app, "799.18");
+            app.handle_key(key(KeyCode::Enter));
+            app
+        }
+
+        #[test]
+        fn top_line_names_the_key() {
+            assert!(screen(&draw(&on_page())).contains("c: Reconcile…"));
+        }
+
+        #[test]
+        fn step_one_shows_inputs_and_the_sign_hint() {
+            let mut app = on_page();
+            app.handle_key(ch('c'));
+            let screen = screen(&draw(&app));
+            assert!(
+                screen.contains("Statement balance") && screen.contains("a credit card you owe"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn step_one_shows_the_last_reconciled_line_once_an_account_is_typed() {
+            let mut app = on_page();
+            app.handle_key(ch('c'));
+            type_text(&mut app, "empower checking");
+            assert!(screen(&draw(&app)).contains("Not reconciled yet"));
+        }
+
+        #[test]
+        fn step_one_lists_tracked_suggestions_only() {
+            let mut app = on_page();
+            app.handle_key(ch('c'));
+            type_text(&mut app, "a");
+            let screen = screen(&draw(&app));
+            assert!(screen.contains("› Ally Savings") && !screen.contains("› Nat Grid"));
+        }
+
+        #[test]
+        fn step_two_lists_rows_with_ticks_and_the_footer() {
+            let mut app = listing();
+            app.handle_key(ch(' '));
+            let screen = screen(&draw(&app));
+            assert!(
+                screen.contains("[x]")
+                    && screen.contains("Paycheck")
+                    && screen
+                        .contains("Statement $799.18 · Cleared $1,000.00 · Difference -$200.82"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn finish_hint_shows_until_balanced() {
+            assert!(screen(&draw(&listing())).contains(txn_core::messages::RECONCILE_FINISH_HINT));
+        }
+
+        #[test]
+        fn finish_hint_goes_away_when_balanced() {
+            let mut app = listing();
+            app.handle_key(ch('a'));
+            assert!(!screen(&draw(&app)).contains(txn_core::messages::RECONCILE_FINISH_HINT));
+        }
+
+        #[test]
+        fn footer_names_the_dialog_keys() {
+            assert!(screen(&draw(&listing())).contains("a tick all"));
+        }
+    }
+
+    mod cleared_marks {
+        use super::*;
+
+        fn with_marks() -> App {
+            let mut snapshot = data();
+            for txn in &mut snapshot.transactions {
+                txn.from_cleared = true;
+            }
+            let mut app = App::new(today());
+            app.set_data(snapshot);
+            app.page = Page::Transactions;
+            app
+        }
+
+        #[test]
+        fn table_marks_a_cleared_side() {
+            assert!(screen(&draw(&with_marks())).contains("Empower Checking ✓"));
+        }
+
+        #[test]
+        fn table_leaves_an_uncleared_side_plain() {
+            assert!(!screen(&draw(&with_marks())).contains("Nat Grid ✓"));
+        }
+
+        #[test]
+        fn edit_form_shows_the_checkboxes() {
+            let mut app = with_marks();
+            app.handle_key(ch('e'));
+            let screen = screen(&draw(&app));
+            assert!(
+                screen.contains("[x] Cleared on Empower Checking")
+                    && screen.contains("[ ] Cleared on Nat Grid"),
+                "{screen}"
+            );
         }
     }
 

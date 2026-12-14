@@ -110,7 +110,8 @@ impl TransactionsPage {
         let date_from =
             cx.new(|cx| DatePickerState::new(window, cx).date_format(PICKER_DATE_FORMAT));
         let date_to = cx.new(|cx| DatePickerState::new(window, cx).date_format(PICKER_DATE_FORMAT));
-        let edit_form = cx.new(|cx| TransactionForm::new(crate::dates::today(), window, cx));
+        let edit_form =
+            cx.new(|cx| TransactionForm::new(crate::dates::today(), window, cx).editing());
 
         let mut subscriptions =
             Self::rename_subscriptions(&rename_pattern, &rename_description, window, cx);

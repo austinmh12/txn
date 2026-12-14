@@ -11,6 +11,7 @@
 pub mod error;
 mod routes;
 pub mod session;
+pub mod throttle;
 
 use std::path::Path;
 
@@ -57,6 +58,7 @@ pub fn router_with(state: AppState) -> Router {
         .route("/accounts/{id}", patch(routes::update_account))
         .route("/accounts/rename", post(routes::rename_accounts))
         .route("/accounts/{id}/merge", post(routes::merge_account))
+        .route("/accounts/{id}/reconcile", post(routes::reconcile_account))
         .route("/bills", get(routes::list_bills).post(routes::create_bill))
         .route(
             "/bills/{id}",

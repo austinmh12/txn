@@ -23,6 +23,18 @@ one `Store`/`UserStore` method and returns the result as JSON.
 - `PUT /api/password` (`PasswordChange`) calls `Store::change_password` (401 `BAD_LOGIN`
   for a wrong current password, 422 for a too-short one), then `delete_other_sessions` so
   only the current session stays signed in.
+- Wrong passwords are limited (`throttle.rs`): 5 consecutive failures for a username
+  (trimmed, lowercased; unknown names count too) or 20 for a client IP lock that key for 1
+  minute, doubling per further failure up to 15 minutes. While either key is locked,
+  `POST /api/session` and `PUT /api/password` answer 429 `ApiError::TooManySignIns` (text
+  `messages::too_many_sign_ins`, `Retry-After` in whole seconds) before the password is
+  checked. A refusal doesn't extend the lock; a success clears the username's and IP's counts;
+  a wrong current password in `PUT /api/password` counts for that user. State is in memory
+  (`AppState::limits`, resets on restart); entries are dropped after 24 h and capped at 10,000.
+- Client IP: `ConnectInfo<SocketAddr>` (`main.rs` serves with connect info); with
+  `TXN_TRUST_PROXY` the last `X-Forwarded-For` address, falling back to the peer. Without
+  connect info (router tests with `oneshot`) only the username is counted; tests add the IP
+  with `Request::builder().extension(ConnectInfo(addr))`.
 - Sessions live in the database, so a restart signs no one out. Never log passwords or
   tokens (`Credentials`, `PasswordChange` and `SessionResponse` hide them in `Debug`).
 
@@ -32,9 +44,10 @@ one `Store`/`UserStore` method and returns the result as JSON.
 |---|---|
 | `src/main.rs` | Reads env, `Store::connect`, `check_migrations` (exits with `messages::schema_out_of_date()` if behind), builds the router, serves with graceful shutdown |
 | `src/lib.rs` | `router(store)` / `router_with(AppState)`: every route nested under `/api`; `with_web_app` (serves `crates/txn-web/dist` with an `index.html` fallback); `with_cors` (allows credentials so the cookie is sent); `parse_origins`, `parse_flag` |
-| `src/session.rs` | `AppState` (`Store` + `with_secure_cookies`), the `Session` extractor, `session_token`/`bearer_token`/`cookie_token`, `Set-Cookie` values |
-| `src/routes.rs` | `sign_in`/`sign_out`, `settings`/`save_settings`, `change_password`, then one handler per data route, each taking `Session { store, .. }`. "Today" for repeats is the server's local date (`chrono::Local`): `snapshot` first runs `extend_repeats(today)` (a failure is logged and the snapshot still loads); `create_repeat` (201), `update_repeat`, `delete_repeat` answer `RepeatSaved` / `RepeatDeleted` |
-| `src/error.rs` | `ApiError`: maps `StoreError` to a status (Validation/Password 422, NotFound/UserNotFound 404, Duplicate 409, ProtectedCategory 403, BadLogin 401, SchemaOutOfDate 503, Crypto/Migration/Database 500 with the message hidden), `NotSignedIn` (401) and bad requests, with a `txn_core::api::ErrorResponse` body |
+| `src/throttle.rs` | `SignInLimits` (injectable `Instant`, no sleeping in tests), `Key`, `client_ip`, `retry_after_secs` |
+| `src/session.rs` | `AppState` (`Store`, `with_secure_cookies`, `with_trust_proxy`, `limits()`), the `Session` extractor, `session_token`/`bearer_token`/`cookie_token`, `Set-Cookie` values |
+| `src/routes.rs` | `sign_in`/`sign_out`, `settings`/`save_settings`, `change_password`, then one handler per data route, each taking `Session { store, .. }`. "Today" for repeats is the server's local date (`chrono::Local`): `snapshot` first runs `extend_repeats(today)` (a failure is logged and the snapshot still loads); `create_repeat` (201), `update_repeat`, `delete_repeat` answer `RepeatSaved` / `RepeatDeleted`; `reconcile_account` (`POST /accounts/{id}/reconcile`, last in the file) answers `ReconcileResponse` (404 for another user's account, 422 with the message for a mismatch or a transaction not on the account) |
+| `src/error.rs` | `ApiError`: maps `StoreError` to a status (Validation/Password 422, NotFound/UserNotFound 404, Duplicate 409, ProtectedCategory 403, BadLogin 401, SchemaOutOfDate 503, Crypto/Migration/Database 500 with the message hidden), `NotSignedIn` (401), `TooManySignIns` (429 + `Retry-After`) and bad requests, with a `txn_core::api::ErrorResponse` body |
 | `tests/api.rs` | Integration tests for sessions, auth, isolation, settings, password and every data route |
 
 ## Environment
@@ -49,6 +62,8 @@ Read from the process environment only (no `.env` file):
 - `TXN_CORS_ORIGINS`: comma-separated list (credentials allowed). You don't need it with
   `trunk serve`, which proxies `/api`.
 - `TXN_SECURE_COOKIES`: `true`/`1`/`yes`/`on` marks the cookie `Secure` (behind HTTPS).
+- `TXN_TRUST_PROXY`: `true`/`1`/`yes`/`on` reads the client IP from the last
+  `X-Forwarded-For` entry (behind a proxy that appends it). Default false.
 - `RUST_LOG`: default `info` (tracing).
 
 ## Routes

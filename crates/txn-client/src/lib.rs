@@ -287,6 +287,24 @@ impl Client {
         self.call(ApiRequest::rename_accounts(&body)?).await
     }
 
+    /// Marks the listed transactions cleared on `account` and saves the
+    /// reconciliation. Returns it and how many transactions were cleared.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 for a missing account, or 422 when
+    /// a transaction isn't on the account or the cleared balance doesn't
+    /// match (nothing changes then), or see [`ClientError`].
+    pub async fn reconcile(
+        &self,
+        account: AccountId,
+        request: &txn_core::api::ReconcileRequest,
+    ) -> Result<(txn_core::Reconciliation, usize)> {
+        let response: txn_core::api::ReconcileResponse =
+            self.call(ApiRequest::reconcile(account, request)?).await?;
+        Ok((response.reconciliation, response.cleared))
+    }
+
     // ---- bills --------------------------------------------------------------
 
     /// Every bill.

@@ -7,9 +7,10 @@
 //! [`ClientError::Unauthorized`] instead sends the user back to the sign-in
 //! screen.
 
+use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, DataReset, PasswordChange};
+use txn_core::api::{AccountUpdate, DataReset, PasswordChange, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::{
@@ -97,6 +98,14 @@ pub enum Command {
     SetAccountsTracked(TrackAll),
     /// Rename the accounts matching a pattern, merging them into one.
     RenameAccounts(RenameAccounts),
+    /// Mark the ticked transactions cleared on an account and record the
+    /// statement they match.
+    Reconcile {
+        /// The reconciled account, for the status message.
+        account: Account,
+        /// The statement and the ticked transactions.
+        request: ReconcileRequest,
+    },
     /// Save the transactions of a CSV import; `duplicates` rows were left
     /// out because they already exist.
     ImportTransactions {
@@ -214,6 +223,15 @@ pub enum Outcome {
         /// What the merge did.
         merge: AccountMerge,
     },
+    /// An account was reconciled: `cleared` transactions were marked.
+    Reconciled {
+        /// Name of the account.
+        account: String,
+        /// The statement's date.
+        date: NaiveDate,
+        /// Transactions marked cleared.
+        cleared: usize,
+    },
     /// A CSV import saved `imported` transactions and left out `duplicates`.
     Imported {
         /// Transactions saved.
@@ -269,6 +287,11 @@ impl Outcome {
             ),
             Self::AccountsMerged { old_name, merge } => accounts::merged(old_name, merge),
             Self::AccountsRenamed(result) => accounts::accounts_renamed(result),
+            Self::Reconciled {
+                account,
+                date,
+                cleared,
+            } => messages::reconciled(account, *date, *cleared),
             Self::Imported {
                 imported,
                 duplicates,
@@ -335,6 +358,9 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         Command::CreateRepeat(_) | Command::UpdateRepeat(..) | Command::DeleteRepeat(_) => {
             execute_repeat(client, command).await?
         }
+        Command::Reconcile { .. } | Command::RenameAccounts(_) | Command::SetAccountsTracked(_) => {
+            execute_bulk_accounts(client, command).await?
+        }
         Command::RenameDescriptions { rename, bulk } => Outcome::DescriptionsRenamed {
             changed: client.bulk_edit(bulk).await?,
             description: rename.description.trim().to_owned(),
@@ -395,15 +421,6 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
             old_name: from.name.clone(),
             merge: client.merge_accounts(from.id, into.id).await?,
         },
-        Command::RenameAccounts(body) => {
-            Outcome::AccountsRenamed(client.rename_accounts(&body.ids, &body.name).await?)
-        }
-        Command::SetAccountsTracked(change) => Outcome::AccountsTracked {
-            changed: client
-                .set_accounts_tracked(&change.ids, change.tracked)
-                .await?,
-            tracked: change.tracked,
-        },
         Command::ImportTransactions { batch, duplicates } => Outcome::Imported {
             imported: client.import_transactions(batch).await?,
             duplicates: *duplicates,
@@ -430,6 +447,28 @@ async fn execute_repeat(client: &Client, command: &Command) -> Result<Outcome, C
         Command::DeleteRepeat(repeat) => Outcome::RepeatDeleted {
             removed: client.delete_repeat(repeat.id).await?,
             repeat: repeat.clone(),
+        },
+        _ => Outcome::Reloaded,
+    })
+}
+
+/// Runs the account commands that touch many rows (reconcile, rename by
+/// pattern, track all); any other command is a no-op reload.
+async fn execute_bulk_accounts(client: &Client, command: &Command) -> Result<Outcome, ClientError> {
+    Ok(match command {
+        Command::RenameAccounts(body) => {
+            Outcome::AccountsRenamed(client.rename_accounts(&body.ids, &body.name).await?)
+        }
+        Command::SetAccountsTracked(change) => Outcome::AccountsTracked {
+            changed: client
+                .set_accounts_tracked(&change.ids, change.tracked)
+                .await?,
+            tracked: change.tracked,
+        },
+        Command::Reconcile { account, request } => Outcome::Reconciled {
+            account: account.name.clone(),
+            date: request.statement_date,
+            cleared: client.reconcile(account.id, request).await?.1,
         },
         _ => Outcome::Reloaded,
     })
@@ -505,6 +544,19 @@ mod tests {
         assert_eq!(
             outcome.message(),
             Some(messages::repeat_deleted(&repeat, 12))
+        );
+    }
+
+    #[test]
+    fn reconciled_names_the_account_date_and_count() {
+        let outcome = Outcome::Reconciled {
+            account: "Checking".into(),
+            date: crate::test_support::date(2026, 11, 30),
+            cleared: 23,
+        };
+        assert_eq!(
+            outcome.message(),
+            Some("Reconciled Checking to 11/30/2026: 23 transactions cleared".into())
         );
     }
 

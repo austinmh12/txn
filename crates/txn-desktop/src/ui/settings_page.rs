@@ -1465,6 +1465,7 @@ mod tests {
                     txn(2, date(2026, 1, 2), 200, &checking, &shop),
                 ],
                 repeats: Vec::new(),
+                reconciliations: Vec::new(),
             };
             assert_eq!(
                 confirm_reset(&data),

@@ -6,7 +6,8 @@
 
 use txn_core::lookahead::Lookahead;
 use txn_core::{
-    BalanceRow, BalanceSheet, Money, SortColumn, Tone, Transaction, TransactionView, format_date,
+    BalanceRow, BalanceSheet, Money, SortColumn, Tone, Transaction, TransactionView, account_cell,
+    format_date,
 };
 
 /// Horizontal alignment of a column's cells.
@@ -102,8 +103,8 @@ fn transaction_cell(txn: &Transaction, column: SortColumn) -> GridCell {
         SortColumn::Memo => txn.memo.clone(),
         SortColumn::Amount => txn.amount.to_string(),
         SortColumn::Category => txn.category.name.clone(),
-        SortColumn::From => txn.from.name.clone(),
-        SortColumn::To => txn.to.name.clone(),
+        SortColumn::From => account_cell(&txn.from.name, txn.from_cleared),
+        SortColumn::To => account_cell(&txn.to.name, txn.to_cleared),
     })
 }
 
@@ -285,6 +286,18 @@ mod tests {
                     "Nat Grid"
                 ]
             );
+        }
+
+        #[test]
+        fn marks_each_cleared_side_with_a_check() {
+            let mut cleared = sample();
+            cleared[0].from_cleared = true;
+            let grid = transaction_grid(&TransactionView::default(), &cleared);
+            let marked: Vec<&str> = [4, 5]
+                .iter()
+                .map(|&i| grid.rows[1].cells[i].text.as_str())
+                .collect();
+            assert_eq!(marked, ["Checking ✓", "Nat Grid"]);
         }
 
         #[test]

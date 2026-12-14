@@ -18,10 +18,10 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
   an import only fill other rows of the same file. Remembering description → account/category
   for each user would remove most of the manual work in a monthly CSV import. The matching in
   `bulk.rs` and `matching` already does the hard part.
-- [ ] **4. Reconciling against statements.** Check Balance is a one-off comparison. Add a
+- [x] **4. Reconciling against statements.** Check Balance is a one-off comparison. Add a
   "cleared" flag on transactions and a reconcile step ("statement ends 12/31 at $X; tick the
   transactions that cleared") to catch missing or duplicate imports.
-- [ ] **5. Limit sign-in attempts.** `sign_in` in `crates/txn-server/src/routes.rs` only logs a
+- [x] **5. Limit sign-in attempts.** `sign_in` in `crates/txn-server/src/routes.rs` only logs a
   refused sign-in. Limit attempts per username and per IP address (e.g. a short lockout after N
   failures) before the server is reachable from outside.
 - [ ] **6. Full backup and restore.** Export writes transactions only, leaving out bills,

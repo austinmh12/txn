@@ -6,12 +6,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
-use txn_core::format_date;
+use txn_core::{format_date, messages};
 
 use crate::app::App;
-use crate::ui::{RenameKind, SELECTED, money_cell, panel, render_prompt, render_rename};
+use crate::fields::name_suggestions;
+use crate::pages::reconcile::{ReconcileDialog, ReconcileField, ReconcileList};
+use crate::ui::{RenameKind, SELECTED, money_cell, panel, popup, render_prompt, render_rename};
 
 /// Width of the date column.
 pub(super) const DATE_WIDTH: u16 = 10;
@@ -102,6 +104,212 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         });
         render_rename(frame, area, RenameKind::Accounts, dialog, preview);
     }
+    if let Some(dialog) = &page.reconcile {
+        render_reconcile(app, frame, area, dialog);
+    }
+}
+
+/// Columns taken by the focus marker and a label in the Reconcile dialog's
+/// first step.
+const RECONCILE_LABEL: usize = 20;
+
+/// The Reconcile dialog (step 1 inputs, or step 2's list with the live
+/// footer and Finish).
+fn render_reconcile(app: &App, frame: &mut Frame, area: Rect, dialog: &ReconcileDialog) {
+    match &dialog.list {
+        None => render_reconcile_form(app, frame, area, dialog),
+        Some(list) => render_reconcile_list(frame, area, list),
+    }
+}
+
+fn render_reconcile_form(app: &App, frame: &mut Frame, area: Rect, dialog: &ReconcileDialog) {
+    let popup_area = popup(area, 80, 14);
+    frame.render_widget(Clear, popup_area);
+    let block = panel(messages::RECONCILE_TITLE, true);
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let grey = Style::new().fg(Color::DarkGray);
+    let tracked: Vec<_> = app
+        .data
+        .accounts
+        .iter()
+        .filter(|a| a.tracked)
+        .cloned()
+        .collect();
+    let mut lines: Vec<Line> = Vec::new();
+    let mut cursor = None;
+    let inputs = [
+        (
+            ReconcileField::Account,
+            messages::RECONCILE_ACCOUNT_LABEL,
+            dialog.form.account.as_str(),
+        ),
+        (
+            ReconcileField::Date,
+            messages::STATEMENT_DATE_LABEL,
+            dialog.date_input.text(),
+        ),
+        (
+            ReconcileField::Balance,
+            messages::STATEMENT_BALANCE_LABEL,
+            dialog.form.statement_balance.as_str(),
+        ),
+    ];
+    for (field, label, value) in inputs {
+        let focused = dialog.focus == field;
+        if focused {
+            cursor = Some((RECONCILE_LABEL + Span::raw(value).width(), lines.len()));
+        }
+        let (marker, style) = if focused {
+            (
+                "▸ ",
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            ("  ", Style::new().fg(Color::Gray))
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{marker}{label:<18}"), style),
+            Span::raw(value),
+        ]));
+        if focused && field == ReconcileField::Account {
+            lines.extend(
+                name_suggestions(&tracked, value)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let style = if i == dialog.highlighted {
+                            Style::new().add_modifier(Modifier::REVERSED)
+                        } else {
+                            Style::new().fg(Color::Cyan)
+                        };
+                        Line::from(vec![
+                            Span::raw(" ".repeat(RECONCILE_LABEL)),
+                            Span::styled(format!("› {name}"), style),
+                        ])
+                    }),
+            );
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  {}", messages::RECONCILE_SIGN_HINT),
+        grey,
+    )));
+    if let Some(last) = dialog.form.last_reconciled(&app.data) {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(format!("  {last}"), grey)));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if let Some((x, y)) = cursor {
+        let (x, y) = (
+            u16::try_from(x).unwrap_or(u16::MAX),
+            u16::try_from(y).unwrap_or(u16::MAX),
+        );
+        if x < inner.width && y < inner.height {
+            frame.set_cursor_position((inner.x + x, inner.y + y));
+        }
+    }
+}
+
+fn render_reconcile_list(frame: &mut Frame, area: Rect, list: &ReconcileList) {
+    let reconcile = &list.reconcile;
+    let popup_area = popup(area, 100, area.height);
+    frame.render_widget(Clear, popup_area);
+    let title = format!(
+        "{} {} to {}",
+        messages::RECONCILE_TITLE,
+        reconcile.account().name,
+        format_date(reconcile.statement_date())
+    );
+    let block = panel(&title, true);
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+    let [table_area, footer_area, buttons_area, hint_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    if let Some(note) = reconcile.empty_note() {
+        frame.render_widget(Paragraph::new(note), table_area);
+    } else {
+        let rows = reconcile.rows().iter().map(|row| {
+            let mark = if reconcile.is_ticked(row.id) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            Row::new([
+                Cell::from(mark),
+                Cell::from(format_date(row.date)),
+                Cell::from(row.memo.as_str()),
+                Cell::from(row.other_account.as_str()),
+                money_cell(row.amount),
+            ])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(3),
+                Constraint::Length(DATE_WIDTH),
+                Constraint::Fill(2),
+                Constraint::Fill(1),
+                Constraint::Length(MONEY_WIDTH),
+            ],
+        )
+        .header(
+            Row::new(["", "Date", "Description", "Other account", ""])
+                .style(Style::new().add_modifier(Modifier::BOLD)),
+        )
+        .row_highlight_style(SELECTED);
+        let mut state =
+            TableState::default().with_selected((!list.on_finish).then_some(list.selected));
+        frame.render_stateful_widget(table, table_area, &mut state);
+    }
+
+    let footer_style = if reconcile.can_finish() {
+        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(reconcile.footer(), footer_style)),
+        footer_area,
+    );
+
+    let grey = Style::new().fg(Color::DarkGray);
+    let finish_style = if reconcile.can_finish() {
+        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
+    } else {
+        grey
+    };
+    let finish_style = if list.on_finish {
+        finish_style.add_modifier(Modifier::REVERSED)
+    } else {
+        finish_style
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                format!("[ a {} ]", messages::TICK_ALL),
+                Style::new().fg(Color::Gray),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("[ A {} ]", messages::UNTICK_ALL),
+                Style::new().fg(Color::Gray),
+            ),
+            Span::raw("  "),
+            Span::styled(format!("[ {} ]", messages::RECONCILE_FINISH), finish_style),
+        ])),
+        buttons_area,
+    );
+    if let Some(hint) = reconcile.finish_hint() {
+        frame.render_widget(Paragraph::new(Span::styled(hint, grey)), hint_area);
+    }
 }
 
 /// The untracked toggle, name filter, Track all hint and selected account.
@@ -137,6 +345,7 @@ fn render_top_line(app: &App, frame: &mut Frame, top_area: Rect) {
             change.ids.len()
         )));
     }
+    top.push(Span::raw(format!("   c: {}", messages::RECONCILE_BUTTON)));
     if let Some(account) = page.selected_account() {
         let state = if account.tracked {
             "tracked"

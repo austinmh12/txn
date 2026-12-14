@@ -57,6 +57,10 @@ id_type!(
     /// Database id of a [`Repeat`].
     RepeatId
 );
+id_type!(
+    /// Database id of a [`Reconciliation`].
+    ReconciliationId
+);
 
 /// An app account. Every transaction, bill, account and category belongs to
 /// one user, and users never see each other's data.
@@ -137,6 +141,55 @@ pub struct Transaction {
     /// deleting the repeat leaves edited occurrences alone.
     #[serde(default)]
     pub repeat_edited: bool,
+    /// Whether the From account's statement has confirmed this transaction.
+    #[serde(default)]
+    pub from_cleared: bool,
+    /// Whether the To account's statement has confirmed this transaction.
+    #[serde(default)]
+    pub to_cleared: bool,
+}
+
+impl Transaction {
+    /// The cleared mark of the side that is `account`: `None` when the
+    /// account is on neither side.
+    #[must_use]
+    pub fn cleared_on(&self, account: AccountId) -> Option<bool> {
+        if self.from.id == account {
+            Some(self.from_cleared)
+        } else if self.to.id == account {
+            Some(self.to_cleared)
+        } else {
+            None
+        }
+    }
+
+    /// The amount as it moves `account`'s balance: positive into it,
+    /// negative out of it. `None` when the account is on neither side.
+    #[must_use]
+    pub fn signed_amount_for(&self, account: AccountId) -> Option<Money> {
+        if self.to.id == account {
+            Some(self.amount)
+        } else if self.from.id == account {
+            Some(-self.amount)
+        } else {
+            None
+        }
+    }
+}
+
+/// A finished reconciliation: `account` matched its statement's `balance`
+/// as of `statement_date`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reconciliation {
+    /// Database id.
+    pub id: ReconciliationId,
+    /// The account reconciled.
+    pub account: AccountId,
+    /// Closing date of the statement.
+    pub statement_date: NaiveDate,
+    /// Closing balance, signed as the app shows balances (a credit card you
+    /// owe on is negative).
+    pub balance: Money,
 }
 
 /// A repeating transaction kept as a rule. Its occurrences are ordinary
@@ -240,6 +293,14 @@ pub struct TransactionDraft {
     pub from_account: String,
     /// Destination account name; must not be blank or equal to `from_account`.
     pub to_account: String,
+    /// Cleared on the From account. Saving keeps it only while the From
+    /// account stays the same.
+    #[serde(default)]
+    pub from_cleared: bool,
+    /// Cleared on the To account. Saving keeps it only while the To account
+    /// stays the same.
+    #[serde(default)]
+    pub to_cleared: bool,
 }
 
 /// Data needed to create or replace a [`Bill`].
@@ -275,6 +336,18 @@ pub enum ValidationError {
     /// The repeat options can't be used.
     #[error(transparent)]
     Repeat(#[from] ScheduleError),
+    /// A transaction to clear isn't on the account being reconciled (or
+    /// isn't the user's).
+    #[error("{}", crate::messages::not_on_account(*.0))]
+    NotOnAccount(TransactionId),
+    /// The cleared balance after reconciling doesn't match the statement.
+    #[error("{}", crate::messages::reconcile_mismatch(*.statement, *.cleared))]
+    Unbalanced {
+        /// The statement's balance.
+        statement: Money,
+        /// The account's cleared balance as of the statement date.
+        cleared: Money,
+    },
 }
 
 /// Returns `true` when two names refer to the same entity: equal after
@@ -428,6 +501,8 @@ pub(crate) mod fixtures {
             to: to.clone(),
             repeat: None,
             repeat_edited: false,
+            from_cleared: false,
+            to_cleared: false,
         }
     }
 
@@ -465,6 +540,8 @@ mod tests {
             category: "Utilities".into(),
             from_account: "Empower Checking".into(),
             to_account: "Nat Grid".into(),
+            from_cleared: false,
+            to_cleared: false,
         }
     }
 
@@ -709,6 +786,78 @@ mod tests {
             "to":{"id":2,"name":"B","tracked":true}}"#;
         let txn: Transaction = serde_json::from_str(json).unwrap();
         assert_eq!((txn.repeat, txn.repeat_edited), (None, false));
+    }
+
+    #[test]
+    fn transaction_without_cleared_fields_reads_as_uncleared() {
+        let json = r#"{"id":1,"date":"2026-11-24","memo":"","amount":100,
+            "category":{"id":1,"name":"Other","is_protected":true},
+            "from":{"id":1,"name":"A","tracked":true},
+            "to":{"id":2,"name":"B","tracked":true}}"#;
+        let txn: Transaction = serde_json::from_str(json).unwrap();
+        assert_eq!((txn.from_cleared, txn.to_cleared), (false, false));
+    }
+
+    #[test]
+    fn draft_without_cleared_fields_reads_as_uncleared() {
+        let json = r#"{"date":"2026-11-24","memo":"","amount":100,
+            "from_account":"A","to_account":"B"}"#;
+        let draft: TransactionDraft = serde_json::from_str(json).unwrap();
+        assert_eq!((draft.from_cleared, draft.to_cleared), (false, false));
+    }
+
+    mod cleared_on {
+        use super::super::fixtures::{account, transaction};
+        use super::*;
+
+        fn payment() -> Transaction {
+            let mut txn = transaction(
+                1,
+                date(2026, 11, 24),
+                "Payment",
+                5_000,
+                &account(1, "Checking"),
+                &account(2, "Card"),
+            );
+            txn.to_cleared = true;
+            txn
+        }
+
+        #[test]
+        fn gives_the_from_side_mark() {
+            assert_eq!(payment().cleared_on(AccountId(1)), Some(false));
+        }
+
+        #[test]
+        fn gives_the_to_side_mark() {
+            assert_eq!(payment().cleared_on(AccountId(2)), Some(true));
+        }
+
+        #[test]
+        fn is_none_for_another_account() {
+            assert_eq!(payment().cleared_on(AccountId(3)), None);
+        }
+
+        #[test]
+        fn signed_amount_is_negative_out_of_the_from_account() {
+            assert_eq!(
+                payment().signed_amount_for(AccountId(1)),
+                Some(Money::from_cents(-5_000))
+            );
+        }
+
+        #[test]
+        fn signed_amount_is_positive_into_the_to_account() {
+            assert_eq!(
+                payment().signed_amount_for(AccountId(2)),
+                Some(Money::from_cents(5_000))
+            );
+        }
+
+        #[test]
+        fn signed_amount_is_none_for_another_account() {
+            assert_eq!(payment().signed_amount_for(AccountId(3)), None);
+        }
     }
 
     mod bill_draft_validate {

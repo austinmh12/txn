@@ -39,6 +39,10 @@ pub enum Field {
     Every,
     /// Last repeat date; blank means no end.
     Until,
+    /// Checkbox: the transaction is cleared on its From account (edit only).
+    ClearedFrom,
+    /// Checkbox: the transaction is cleared on its To account (edit only).
+    ClearedTo,
     /// The Save button.
     Save,
     /// Account of the Entry page's balance check.
@@ -62,23 +66,30 @@ impl Field {
             Self::Until => "Until",
             Self::Save => "Save",
             Self::CheckAccount => "Account",
+            Self::ClearedFrom => "Cleared from",
+            Self::ClearedTo => "Cleared to",
         }
     }
 
     /// Whether the field is free text with a cursor.
     pub const fn is_text(self) -> bool {
-        !matches!(self, Self::Repeat | Self::Save)
+        !matches!(
+            self,
+            Self::Repeat | Self::Save | Self::ClearedFrom | Self::ClearedTo
+        )
     }
 }
 
 /// Fields of the transaction edit form, in Tab order.
-pub const ENTRY_FIELDS: [Field; 7] = [
+pub const ENTRY_FIELDS: [Field; 9] = [
     Field::Date,
     Field::Memo,
     Field::Amount,
     Field::Category,
     Field::From,
     Field::To,
+    Field::ClearedFrom,
+    Field::ClearedTo,
     Field::Save,
 ];
 
@@ -157,6 +168,10 @@ pub trait FormEditor {
     }
     /// Grey text shown in place of a blank `field`.
     fn placeholder(&self, _field: Field) -> Option<String> {
+        None
+    }
+    /// For a checkbox `field`: its label and whether it is ticked.
+    fn checkbox(&self, _field: Field) -> Option<(String, bool)> {
         None
     }
     /// Grey text shown after `field`'s value, e.g. the repeat unit.
@@ -393,12 +408,27 @@ impl FormEditor for EntryEditor {
             Field::Save => "Save",
             Field::CheckAccount => &self.check.account,
             Field::CheckAmount => &self.check.amount,
+            Field::ClearedFrom | Field::ClearedTo => "",
         }
     }
 
     fn placeholder(&self, field: Field) -> Option<String> {
         match field {
             Field::Until => Some(messages::REPEAT_UNTIL_HINT.to_owned()),
+            _ => None,
+        }
+    }
+
+    fn checkbox(&self, field: Field) -> Option<(String, bool)> {
+        match field {
+            Field::ClearedFrom => Some((
+                messages::cleared_on(&self.form.from_account),
+                self.form.from_cleared,
+            )),
+            Field::ClearedTo => Some((
+                messages::cleared_on(&self.form.to_account),
+                self.form.to_cleared,
+            )),
             _ => None,
         }
     }
@@ -500,6 +530,18 @@ impl FormEditor for EntryEditor {
                 key,
             ),
             Field::CheckAmount => edit_text(&mut self.check.amount, key),
+            Field::ClearedFrom | Field::ClearedTo => {
+                if key.code != KeyCode::Char(' ') {
+                    return false;
+                }
+                let mark = if self.focus == Field::ClearedFrom {
+                    &mut self.form.from_cleared
+                } else {
+                    &mut self.form.to_cleared
+                };
+                *mark = !*mark;
+                true
+            }
             Field::Save => false,
         }
     }
@@ -592,7 +634,9 @@ impl FormEditor for BillEditor {
             | Field::Every
             | Field::Until
             | Field::CheckAccount
-            | Field::CheckAmount => "",
+            | Field::CheckAmount
+            | Field::ClearedFrom
+            | Field::ClearedTo => "",
         }
     }
 
@@ -636,7 +680,9 @@ impl FormEditor for BillEditor {
             | Field::Every
             | Field::Until
             | Field::CheckAccount
-            | Field::CheckAmount => false,
+            | Field::CheckAmount
+            | Field::ClearedFrom
+            | Field::ClearedTo => false,
         }
     }
 
@@ -721,7 +767,11 @@ impl FormEditor for RepeatEditor {
             Field::Every => &self.form.every,
             Field::Until => &self.form.until,
             Field::Save => "Save",
-            Field::Date | Field::CheckAccount | Field::CheckAmount => "",
+            Field::Date
+            | Field::CheckAccount
+            | Field::CheckAmount
+            | Field::ClearedFrom
+            | Field::ClearedTo => "",
         }
     }
 
@@ -794,7 +844,12 @@ impl FormEditor for RepeatEditor {
             },
             Field::Every => edit_text(&mut self.form.every, key),
             Field::Until => edit_text(&mut self.form.until, key),
-            Field::Date | Field::Save | Field::CheckAccount | Field::CheckAmount => false,
+            Field::Date
+            | Field::Save
+            | Field::CheckAccount
+            | Field::CheckAmount
+            | Field::ClearedFrom
+            | Field::ClearedTo => false,
         }
     }
 
@@ -878,7 +933,7 @@ mod tests {
         }
 
         #[test]
-        fn edit_dialog_has_no_repeat_or_check_fields() {
+        fn edit_dialog_has_no_repeat_or_check_fields_and_ends_in_the_edit_fields() {
             let editor = EntryEditor::edit(&data().transactions[1]);
             assert_eq!(editor.focus_order(), ENTRY_FIELDS);
         }
@@ -1091,6 +1146,8 @@ mod tests {
                     category: String::new(),
                     from_account: "Empower Checking".into(),
                     to_account: "Stop & Shop".into(),
+                    from_cleared: false,
+                    to_cleared: false,
                 }))
             );
         }
@@ -1124,6 +1181,97 @@ mod tests {
                 editor.handle_key(&ctrl('s'), &data()),
                 Reaction::Error("from and to must be different accounts".into())
             );
+        }
+    }
+
+    mod cleared_checkboxes {
+        use super::*;
+
+        /// The edit dialog for a transaction cleared on its From side only.
+        fn editing() -> EntryEditor {
+            let mut txn = data().transactions[1].clone();
+            txn.from_cleared = true;
+            EntryEditor::edit(&txn)
+        }
+
+        #[test]
+        fn edit_dialog_shows_both_boxes_before_save() {
+            let order = editing().focus_order();
+            assert_eq!(
+                order[order.len() - 3..],
+                [Field::ClearedFrom, Field::ClearedTo, Field::Save]
+            );
+        }
+
+        #[test]
+        fn new_entries_have_no_boxes() {
+            assert!(
+                !EntryEditor::new(today())
+                    .focus_order()
+                    .contains(&Field::ClearedFrom)
+            );
+        }
+
+        #[test]
+        fn boxes_are_labelled_with_the_accounts_and_start_as_the_transaction_is() {
+            let editor = editing();
+            assert_eq!(
+                (
+                    editor.checkbox(Field::ClearedFrom),
+                    editor.checkbox(Field::ClearedTo)
+                ),
+                (
+                    Some(("Cleared on Empower Checking".into(), true)),
+                    Some(("Cleared on Nat Grid".into(), false))
+                )
+            );
+        }
+
+        #[test]
+        fn space_toggles_the_focused_box() {
+            let mut editor = editing();
+            editor.focus = Field::ClearedTo;
+            press(&mut editor, KeyCode::Char(' '));
+            assert!(editor.form.to_cleared && editor.form.from_cleared);
+        }
+
+        #[test]
+        fn space_twice_restores_it() {
+            let mut editor = editing();
+            editor.focus = Field::ClearedFrom;
+            press(&mut editor, KeyCode::Char(' '));
+            press(&mut editor, KeyCode::Char(' '));
+            assert!(editor.form.from_cleared);
+        }
+
+        #[test]
+        fn typing_letters_does_not_toggle() {
+            let mut editor = editing();
+            editor.focus = Field::ClearedFrom;
+            assert_eq!(press(&mut editor, KeyCode::Char('x')), Reaction::Ignored);
+        }
+
+        #[test]
+        fn enter_moves_on_without_toggling() {
+            let mut editor = editing();
+            editor.focus = Field::ClearedFrom;
+            press(&mut editor, KeyCode::Enter);
+            assert_eq!(
+                (editor.focus, editor.form.from_cleared),
+                (Field::ClearedTo, true)
+            );
+        }
+
+        #[test]
+        fn saving_sends_the_marks() {
+            let mut editor = editing();
+            editor.focus = Field::ClearedTo;
+            press(&mut editor, KeyCode::Char(' '));
+            assert!(matches!(
+                editor.handle_key(&ctrl('s'), &data()),
+                Reaction::Run(Command::UpdateTransaction(_, draft))
+                    if draft.from_cleared && draft.to_cleared
+            ));
         }
     }
 

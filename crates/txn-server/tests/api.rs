@@ -1439,6 +1439,7 @@ mod snapshot {
                 "bills": get(&app, "/api/bills").await,
                 "transactions": get(&app, "/api/transactions").await,
                 "repeats": [],
+                "reconciliations": [],
             })
         );
     }
@@ -1931,5 +1932,401 @@ mod reset_data {
             ),
             (0, 0, 2)
         );
+    }
+}
+
+mod reconcile {
+    use super::*;
+
+    /// Saves the "Nat Grid" transaction ($200.82 out of Empower Checking)
+    /// and returns its id and the Checking account's id.
+    async fn seeded(app: &Router) -> (i64, i64) {
+        let txn = create_transaction(app, "Utilities").await;
+        (
+            txn["id"].as_i64().unwrap(),
+            txn["from"]["id"].as_i64().unwrap(),
+        )
+    }
+
+    fn body(balance: i64, ids: &[i64]) -> Value {
+        json!({ "statement_date": "2026-11-30", "balance": balance, "transactions": ids })
+    }
+
+    #[tokio::test]
+    async fn clears_and_saves_the_reconciliation() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (txn, checking) = seeded(&app).await;
+        let uri = format!("/api/accounts/{checking}/reconcile");
+        let (status, response) = send(&app, Method::POST, &uri, Some(body(-20_082, &[txn]))).await;
+        assert_eq!(
+            (
+                status,
+                response["cleared"].clone(),
+                response["reconciliation"]["balance"].clone(),
+                response["reconciliation"]["account"].clone()
+            ),
+            (StatusCode::OK, json!(1), json!(-20_082), json!(checking)),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_shows_the_mark_and_reconciliation() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (txn, checking) = seeded(&app).await;
+        let uri = format!("/api/accounts/{checking}/reconcile");
+        send(&app, Method::POST, &uri, Some(body(-20_082, &[txn]))).await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(
+            (
+                snapshot["transactions"][0]["from_cleared"].clone(),
+                snapshot["transactions"][0]["to_cleared"].clone(),
+                snapshot["reconciliations"].as_array().unwrap().len()
+            ),
+            (json!(true), json!(false), 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_is_422_with_the_message() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (txn, checking) = seeded(&app).await;
+        let uri = format!("/api/accounts/{checking}/reconcile");
+        let (status, response) = send(&app, Method::POST, &uri, Some(body(0, &[txn]))).await;
+        assert_eq!(
+            (status, response["error"].clone()),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!(
+                    "The cleared balance -$200.82 doesn't match the statement balance $0.00 \
+                     (difference $200.82)"
+                )
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transaction_not_on_the_account_is_422() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (txn, checking) = seeded(&app).await;
+        let uri = format!("/api/accounts/{checking}/reconcile");
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(body(-20_082, &[txn, txn + 1000])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn another_users_account_is_404() {
+        let db = TestDb::new().await;
+        let alice = app(&db).await;
+        let (txn, checking) = seeded(&alice).await;
+        db.user("bob").await;
+        let bob = with_token(
+            router(db.store()),
+            &sign_in(&router(db.store()), "bob").await,
+        );
+        let uri = format!("/api/accounts/{checking}/reconcile");
+        let (status, _) = send(&bob, Method::POST, &uri, Some(body(-20_082, &[txn]))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+mod limits {
+    use super::*;
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    use txn_core::messages::{BAD_LOGIN, too_many_sign_ins};
+
+    /// Signs in as `username` with `password`, from peer `ip` and with an
+    /// optional `X-Forwarded-For` header.
+    async fn attempt(
+        app: &Router,
+        username: &str,
+        password: &str,
+        ip: &str,
+        forwarded: Option<&str>,
+    ) -> axum::response::Response {
+        let addr: SocketAddr = format!("{ip}:4000").parse().unwrap();
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/api/session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(addr));
+        if let Some(forwarded) = forwarded {
+            builder = builder.header("x-forwarded-for", forwarded);
+        }
+        let body = Body::from(credentials(username, password).to_string());
+        app.clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn wrong(app: &Router, username: &str, ip: &str) -> StatusCode {
+        attempt(app, username, "wrong-password", ip, None)
+            .await
+            .status()
+    }
+
+    async fn right(app: &Router, username: &str, ip: &str) -> StatusCode {
+        attempt(app, username, TEST_PASSWORD, ip, None)
+            .await
+            .status()
+    }
+
+    #[tokio::test]
+    async fn five_wrong_passwords_lock_the_username_with_retry_after() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        for _ in 0..5 {
+            assert_eq!(
+                wrong(&app, "alice", "192.0.2.1").await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let response = attempt(&app, "alice", TEST_PASSWORD, "192.0.2.1", None).await;
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+        let (status, body) = json_body(response).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": too_many_sign_ins(60) })
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn four_wrong_passwords_do_not_lock() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        for _ in 0..4 {
+            wrong(&app, "alice", "192.0.2.1").await;
+        }
+        assert_eq!(right(&app, "alice", "192.0.2.1").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_lock_is_the_same_for_every_address_and_case() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        for _ in 0..5 {
+            wrong(&app, "alice", "192.0.2.1").await;
+        }
+        assert_eq!(
+            right(&app, "ALICE", "192.0.2.77").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn another_user_from_another_address_still_signs_in() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        db.user("bob").await;
+        let app = router(db.store());
+        for _ in 0..5 {
+            wrong(&app, "alice", "192.0.2.1").await;
+        }
+        assert_eq!(right(&app, "bob", "192.0.2.2").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn unknown_usernames_lock_the_same_way() {
+        let db = TestDb::new().await;
+        let app = router(db.store());
+        for _ in 0..5 {
+            wrong(&app, "nobody", "192.0.2.1").await;
+        }
+        let (status, body) =
+            json_body(attempt(&app, "nobody", TEST_PASSWORD, "192.0.2.1", None).await).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({ "error": too_many_sign_ins(60) })
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_does_not_change_the_wrong_password_answer() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        for _ in 0..5 {
+            wrong(&app, "alice", "192.0.2.1").await;
+        }
+        assert_eq!(
+            wrong(&app, "alice", "192.0.2.1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_sign_in_clears_the_failures() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        for _ in 0..4 {
+            wrong(&app, "alice", "192.0.2.1").await;
+        }
+        right(&app, "alice", "192.0.2.1").await;
+        for _ in 0..4 {
+            wrong(&app, "alice", "192.0.2.1").await;
+        }
+        assert_eq!(right(&app, "alice", "192.0.2.1").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn twenty_failures_from_one_address_lock_it_for_every_username() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        for n in 0..20 {
+            wrong(&app, &format!("nobody{n}"), "192.0.2.1").await;
+        }
+        assert_eq!(
+            right(&app, "alice", "192.0.2.1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(right(&app, "alice", "192.0.2.2").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn forwarded_for_is_ignored_without_trust_proxy() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        for n in 0..20 {
+            let forwarded = format!("203.0.113.{n}");
+            attempt(
+                &app,
+                &format!("nobody{n}"),
+                "x",
+                "192.0.2.1",
+                Some(&forwarded),
+            )
+            .await;
+        }
+        let response = attempt(
+            &app,
+            "alice",
+            TEST_PASSWORD,
+            "192.0.2.1",
+            Some("203.0.113.200"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn forwarded_for_names_the_client_with_trust_proxy() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router_with(AppState::new(db.store()).with_trust_proxy(true));
+        for n in 0..20 {
+            let forwarded = "6.6.6.6, 203.0.113.9";
+            attempt(
+                &app,
+                &format!("nobody{n}"),
+                "x",
+                "192.0.2.1",
+                Some(forwarded),
+            )
+            .await;
+        }
+        let blocked = attempt(
+            &app,
+            "alice",
+            TEST_PASSWORD,
+            "192.0.2.1",
+            Some("1.1.1.1, 203.0.113.9"),
+        )
+        .await;
+        let other = attempt(
+            &app,
+            "alice",
+            TEST_PASSWORD,
+            "192.0.2.1",
+            Some("1.1.1.1, 203.0.113.10"),
+        )
+        .await;
+        assert_eq!(
+            (blocked.status(), other.status()),
+            (StatusCode::TOO_MANY_REQUESTS, StatusCode::OK)
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_current_passwords_lock_change_password() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        for _ in 0..5 {
+            let response = respond_bearer(
+                &app,
+                Method::PUT,
+                "/api/password",
+                Some(json!({ "current": "nope", "new": "brand-new-pw" })),
+                &token,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = respond_bearer(
+            &app,
+            Method::PUT,
+            "/api/password",
+            Some(json!({ "current": TEST_PASSWORD, "new": "brand-new-pw" })),
+            &token,
+        )
+        .await;
+        assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn wrong_current_passwords_also_lock_sign_in_for_that_user() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        for _ in 0..5 {
+            respond_bearer(
+                &app,
+                Method::PUT,
+                "/api/password",
+                Some(json!({ "current": "nope", "new": "brand-new-pw" })),
+                &token,
+            )
+            .await;
+        }
+        assert_eq!(
+            right(&app, "alice", "192.0.2.1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn below_the_limit_a_wrong_password_still_says_bad_login() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let (_, body) =
+            json_body(attempt(&app, "alice", "wrong-password", "192.0.2.1", None).await).await;
+        assert_eq!(body, json!({ "error": BAD_LOGIN }));
     }
 }

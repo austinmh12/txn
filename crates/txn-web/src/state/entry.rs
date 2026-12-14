@@ -34,6 +34,10 @@ pub enum EntryAction {
     Every(String),
     /// New repeat end `<input type="date">` value; blank for the end of the year.
     Until(String),
+    /// The "Cleared on <From>" checkbox.
+    FromCleared(bool),
+    /// The "Cleared on <To>" checkbox.
+    ToCleared(bool),
 }
 
 /// What saving a new entry sends.
@@ -121,6 +125,8 @@ impl EntryState {
             EntryAction::Repeat(value) => form.repeat = Interval::from_label(&value),
             EntryAction::Every(text) => form.repeat_every = text,
             EntryAction::Until(value) => form.repeat_until = value,
+            EntryAction::FromCleared(cleared) => form.from_cleared = cleared,
+            EntryAction::ToCleared(cleared) => form.to_cleared = cleared,
         }
     }
 

@@ -57,6 +57,8 @@ pub fn txn(
         to: to.clone(),
         repeat: None,
         repeat_edited: false,
+        from_cleared: false,
+        to_cleared: false,
     }
 }
 
@@ -124,6 +126,7 @@ pub fn data() -> Snapshot {
             ),
         ],
         repeats: Vec::new(),
+        reconciliations: Vec::new(),
     }
 }
 

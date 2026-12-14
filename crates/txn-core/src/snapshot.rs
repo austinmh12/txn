@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::balances::BalanceSheet;
 use crate::details::{Details, DetailsView};
-use crate::model::{Account, Bill, Category, CategoryId, Repeat, RepeatId, Transaction};
+use crate::model::{
+    Account, AccountId, Bill, Category, CategoryId, Reconciliation, Repeat, RepeatId, Transaction,
+};
 use crate::money::Money;
 use crate::summary::{Month, MonthSummary};
 
@@ -24,6 +26,9 @@ pub struct Snapshot {
     /// Repeats, alphabetical by memo.
     #[serde(default)]
     pub repeats: Vec<Repeat>,
+    /// Finished reconciliations, newest statement first.
+    #[serde(default)]
+    pub reconciliations: Vec<Reconciliation>,
 }
 
 /// How many rows refer to a category, shown when confirming its deletion.
@@ -88,6 +93,16 @@ impl Snapshot {
             .iter()
             .filter(|t| t.repeat == Some(id) && t.date > today && !t.repeat_edited)
             .count()
+    }
+
+    /// The account's latest reconciliation (newest statement date, then
+    /// newest saved), if any.
+    #[must_use]
+    pub fn last_reconciliation(&self, account: AccountId) -> Option<&Reconciliation> {
+        self.reconciliations
+            .iter()
+            .filter(|r| r.account == account)
+            .max_by_key(|r| (r.statement_date, r.id))
     }
 
     /// Transactions dated `date`, newest entry first (Entry page "Today's Transactions").
@@ -178,6 +193,7 @@ mod tests {
             bills: vec![bill],
             transactions,
             repeats: Vec::new(),
+            reconciliations: Vec::new(),
         }
     }
 
@@ -345,6 +361,62 @@ mod tests {
         assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
     }
 
+    mod last_reconciliation {
+        use super::*;
+        use crate::model::{AccountId, Reconciliation, ReconciliationId};
+
+        fn reconciliation(id: i64, account: i64, day: u32) -> Reconciliation {
+            Reconciliation {
+                id: ReconciliationId(id),
+                account: AccountId(account),
+                statement_date: date(2026, 10, day),
+                balance: Money::from_cents(100),
+            }
+        }
+
+        fn reconciled() -> Snapshot {
+            let mut snap = snapshot();
+            snap.reconciliations = vec![
+                reconciliation(3, 2, 31),
+                reconciliation(2, 1, 31),
+                reconciliation(1, 1, 1),
+            ];
+            snap
+        }
+
+        #[test]
+        fn is_the_newest_statement_of_the_account() {
+            assert_eq!(
+                reconciled()
+                    .last_reconciliation(AccountId(1))
+                    .map(|r| r.id.0),
+                Some(2)
+            );
+        }
+
+        #[test]
+        fn ignores_the_list_order() {
+            let mut snap = reconciled();
+            snap.reconciliations.reverse();
+            assert_eq!(
+                snap.last_reconciliation(AccountId(1)).map(|r| r.id.0),
+                Some(2)
+            );
+        }
+
+        #[test]
+        fn is_none_for_a_never_reconciled_account() {
+            assert_eq!(reconciled().last_reconciliation(AccountId(9)), None);
+        }
+
+        #[test]
+        fn round_trips_through_json() {
+            let snap = reconciled();
+            let json = serde_json::to_string(&snap).unwrap();
+            assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
+        }
+    }
+
     #[test]
     fn snapshot_without_repeats_reads_as_none() {
         let json = r#"{"categories":[],"accounts":[],"bills":[],"transactions":[]}"#;
@@ -352,6 +424,18 @@ mod tests {
             serde_json::from_str::<Snapshot>(json)
                 .unwrap()
                 .repeats
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn snapshot_without_reconciliations_reads_as_none() {
+        let json = r#"{"categories":[],"accounts":[],"bills":[],"transactions":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<Snapshot>(json)
+                .unwrap()
+                .reconciliations
                 .len(),
             0
         );

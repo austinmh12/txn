@@ -14,6 +14,7 @@ pub mod lookahead_page;
 pub mod month_picker;
 pub mod name_input;
 pub mod palette;
+pub mod reconcile_dialog;
 pub mod repeat_editor;
 pub mod settings_page;
 pub mod shell;

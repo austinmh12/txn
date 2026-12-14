@@ -841,6 +841,11 @@ pub struct ImportBatch {
     /// taken from descriptions).
     #[serde(default)]
     pub untracked_accounts: Vec<String>,
+    /// The default account, if any: a bank file lists posted transactions
+    /// only, so every side on this account (ignoring case) is saved
+    /// cleared.
+    #[serde(default)]
+    pub cleared_account: Option<String>,
 }
 
 /// An [`ImportBatch`] plus what was left out of it.
@@ -1452,7 +1457,11 @@ impl ImportSession {
         if unanswered > 0 {
             return Err(ImportError::Unanswered(unanswered));
         }
-        let mut batch = ImportBatch::default();
+        let mut batch = ImportBatch {
+            cleared_account: (!self.default_account.is_empty())
+                .then(|| self.default_account.clone()),
+            ..ImportBatch::default()
+        };
         let mut errors = Vec::new();
         let mut duplicates = 0;
         let mut memo_accounts: Vec<String> = Vec::new();
@@ -1476,6 +1485,9 @@ impl ImportSession {
                 category: self.category(index).name().to_owned(),
                 from_account: from.name().unwrap_or_default().to_owned(),
                 to_account: to.name().unwrap_or_default().to_owned(),
+                // The store marks the default account's side cleared.
+                from_cleared: false,
+                to_cleared: false,
             };
             if let Err(error) = draft.validate() {
                 errors.push(RowError {
@@ -2344,6 +2356,25 @@ mod tests {
                 (second.from_account.as_str(), second.to_account.as_str()),
                 ("PAYROLL", "Checking")
             );
+        }
+
+        #[test]
+        fn default_account_is_the_cleared_account() {
+            let plan = answered().plan(&[]).unwrap();
+            assert_eq!(plan.batch.cleared_account.as_deref(), Some("Checking"));
+        }
+
+        #[test]
+        fn no_default_account_clears_nothing() {
+            let s =
+                session("Date,Description,Amount,From,To\n11/3/2026,Rent,500,Checking,Landlord\n");
+            assert_eq!(s.plan(&[]).unwrap().batch.cleared_account, None);
+        }
+
+        #[test]
+        fn batch_without_cleared_account_reads_as_none() {
+            let batch: ImportBatch = serde_json::from_str(r#"{"transactions":[]}"#).unwrap();
+            assert_eq!(batch.cleared_account, None);
         }
 
         #[test]

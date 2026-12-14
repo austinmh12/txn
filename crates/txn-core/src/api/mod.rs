@@ -16,6 +16,7 @@
 //! | `PATCH /accounts` | [`TrackAll`](crate::accounts::TrackAll) | [`TrackedResponse`] |
 //! | `POST /accounts/rename` | [`RenameAccounts`](crate::accounts::RenameAccounts) | [`AccountsRenamed`](crate::accounts::AccountsRenamed) |
 //! | `POST /accounts/{id}/merge` | [`MergeRequest`] | [`AccountMerge`](crate::accounts::AccountMerge) |
+//! | `POST /accounts/{id}/reconcile` | [`ReconcileRequest`] | [`ReconcileResponse`] |
 //! | `GET/POST /bills`, `PUT/DELETE /bills/{id}` | `BillDraft` | `Bill` |
 //! | `GET/POST /transactions`, `PUT/DELETE /transactions/{id}` | `TransactionDraft` | `Transaction` |
 //! | `PUT /transactions/bulk` | [`BulkEdit`](crate::bulk::BulkEdit) | [`BulkEdited`](crate::bulk::BulkEdited) |
@@ -32,7 +33,15 @@
 //! transactions after today that weren't edited on their own; past ones stay.
 //! `DELETE /repeats/{id}` deletes those same upcoming transactions and the
 //! repeat; past and edited ones stay as ordinary transactions. Another
-//! user's repeat id answers 404.//!
+//! user's repeat id answers 404.
+//!
+//! `POST /accounts/{id}/reconcile` marks the listed transactions cleared on
+//! that account's side, then checks the account's cleared balance as of the
+//! statement date equals the statement balance and saves the
+//! reconciliation, all in one database transaction. Another user's account
+//! answers 404; a transaction that isn't the user's or isn't on the account,
+//! or a balance that doesn't match, answers 422 and changes nothing.
+//!
 //! Every route except `POST /session` needs a session: the token from
 //! [`SessionResponse`] sent as `Authorization: Bearer <token>` (terminal and
 //! desktop) or the [`SESSION_COOKIE`] (web). A missing, unknown or expired
@@ -50,7 +59,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AccountId, Repeat};
+use chrono::NaiveDate;
+
+use crate::model::{AccountId, Reconciliation, Repeat, TransactionId};
+use crate::money::Money;
 
 /// Name of the `HttpOnly` cookie that carries the web session token.
 pub const SESSION_COOKIE: &str = "txn_session";
@@ -145,6 +157,27 @@ pub struct RepeatSaved {
 pub struct RepeatDeleted {
     /// Upcoming transactions deleted with it.
     pub removed: usize,
+}
+
+/// Body of `POST /accounts/{id}/reconcile`: the transactions to mark
+/// cleared on the account and the statement they should match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileRequest {
+    /// Closing date of the statement.
+    pub statement_date: NaiveDate,
+    /// Closing balance, signed as the app shows balances.
+    pub balance: Money,
+    /// Transactions to mark cleared on the account's side.
+    pub transactions: Vec<TransactionId>,
+}
+
+/// Response to reconciling an account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileResponse {
+    /// The saved reconciliation.
+    pub reconciliation: Reconciliation,
+    /// Transactions marked cleared.
+    pub cleared: usize,
 }
 
 /// Response to importing transactions.

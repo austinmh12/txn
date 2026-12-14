@@ -19,6 +19,8 @@ the server and the web app.
   Wrapper responses are unwrapped (`delete_category` returns the moved count, and so on).
   Repeats: `create_repeat(&RepeatDraft) -> (Repeat, usize)`, `update_repeat(id, &RepeatDraft)
   -> (Repeat, usize)`, `delete_repeat(id) -> usize` (upcoming transactions removed).
+  Reconcile: `reconcile(account_id, &ReconcileRequest) -> (Reconciliation, usize)` (cleared
+  count; 404 for a missing account, 422 for a mismatch).
 - Timeouts: 10 s to connect, 120 s per request.
 
 ## Errors (`src/error.rs`)
@@ -29,7 +31,8 @@ the server and the web app.
   `NOT_SIGNED_IN`, and the UI returns to sign-in (`is_unauthorized()`).
 - `BadLogin`: a 401 whose message is `BAD_LOGIN` (sign-in, or a wrong current password in
   `change_password`; the session is still fine).
-- `Server { status, message }`: any other error status; shows the server's message.
+- `Server { status, message }`: any other error status; shows the server's message (a 429
+  from the sign-in limits reads `too_many_sign_ins`, shown as is).
 - `Unreachable { server, reason }`: the request never got a response. Shows
   `server_unreachable(server)`; `reason` is for logs.
 - `Encode`, `Decode`: a body couldn't be written or read.

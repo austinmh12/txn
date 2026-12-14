@@ -4,11 +4,12 @@ use axum::Json;
 use axum::extract::FromRequest;
 use axum::extract::FromRequestParts;
 use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use txn_core::StoreError;
 use txn_core::api::ErrorResponse;
-use txn_core::messages::NOT_SIGNED_IN;
+use txn_core::messages::{NOT_SIGNED_IN, too_many_sign_ins};
 
 /// Message sent instead of internal details for server-side failures.
 pub const INTERNAL_ERROR_MESSAGE: &str = "internal server error";
@@ -22,6 +23,13 @@ pub enum ApiError {
     /// The request has no signed-in session.
     #[error("{NOT_SIGNED_IN}")]
     NotSignedIn,
+    /// Too many wrong passwords; sign-in is paused. Answered with 429 and a
+    /// `Retry-After` header.
+    #[error("{}", too_many_sign_ins(*retry_after_secs))]
+    TooManySignIns {
+        /// Whole seconds until the lock ends.
+        retry_after_secs: u64,
+    },
     /// The request itself was unusable (bad JSON, bad path, unknown route).
     #[error("{message}")]
     Request {
@@ -50,6 +58,7 @@ impl ApiError {
             Self::Store(
                 StoreError::Crypto(_) | StoreError::Migration(_) | StoreError::Database(_),
             ) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::TooManySignIns { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Request { status, .. } => *status,
         }
     }
@@ -85,7 +94,13 @@ impl IntoResponse for ApiError {
         } else {
             self.to_string()
         };
-        (status, Json(ErrorResponse { error })).into_response()
+        let mut response = (status, Json(ErrorResponse { error })).into_response();
+        if let Self::TooManySignIns { retry_after_secs } = self {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs));
+        }
+        response
     }
 }
 
@@ -153,6 +168,14 @@ mod tests {
         }
 
         #[test]
+        fn too_many_sign_ins_is_429() {
+            let error = ApiError::TooManySignIns {
+                retry_after_secs: 60,
+            };
+            assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+
+        #[test]
         fn bad_login_is_unauthorized() {
             let error = ApiError::from(StoreError::BadLogin);
             assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
@@ -209,6 +232,26 @@ mod tests {
                 body_of(ApiError::NotSignedIn).await.1,
                 format!(r#"{{"error":"{NOT_SIGNED_IN}"}}"#)
             );
+        }
+
+        #[tokio::test]
+        async fn too_many_sign_ins_body_says_when_to_retry() {
+            let error = ApiError::TooManySignIns {
+                retry_after_secs: 120,
+            };
+            assert_eq!(
+                body_of(error).await.1,
+                r#"{"error":"Too many sign-in attempts. Try again in 2 minutes."}"#
+            );
+        }
+
+        #[test]
+        fn too_many_sign_ins_sets_retry_after() {
+            let response = ApiError::TooManySignIns {
+                retry_after_secs: 90,
+            }
+            .into_response();
+            assert_eq!(response.headers()[RETRY_AFTER], "90");
         }
 
         #[tokio::test]

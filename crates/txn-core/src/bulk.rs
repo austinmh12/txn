@@ -489,6 +489,8 @@ mod tests {
             category: txn.category.name.clone(),
             from_account: txn.from.name.clone(),
             to_account: txn.to.name.clone(),
+            from_cleared: txn.from_cleared,
+            to_cleared: txn.to_cleared,
         }
     }
 

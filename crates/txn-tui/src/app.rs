@@ -281,6 +281,7 @@ impl App {
         }
         self.balances = self.data.balances_on(self.today);
         self.accounts.rebuild(&self.data, self.today);
+        self.accounts.refresh_reconcile(&self.data);
         self.summary.clamp(&self.data);
         self.bills
             .clamp(self.data.bills.len(), self.data.repeats.len());
@@ -439,6 +440,7 @@ impl App {
             }
             Command::RenameAccount(..) | Command::MergeAccounts(..) => self.accounts.prompt = None,
             Command::RenameAccounts(_) => self.accounts.rename = None,
+            Command::Reconcile { .. } => self.accounts.reconcile = None,
             Command::ImportTransactions { .. } => {
                 if let Err(message) = self.import.imported() {
                     self.status = Some(Status::error(message));

@@ -3,9 +3,10 @@
 //! Status lines are worded by [`txn_core::messages`] from the saved entity, so
 //! every interface reports changes identically.
 
+use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, DataReset};
+use txn_core::api::{AccountUpdate, DataReset, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::messages;
@@ -101,6 +102,13 @@ pub enum Command {
         batch: ImportBatch,
         /// Rows left out because they already exist, for the status message.
         duplicates: usize,
+    },
+    /// Mark the ticked transactions cleared and save the reconciliation.
+    Reconcile {
+        /// The account being reconciled (its name is used for the status message).
+        account: Account,
+        /// Statement date, balance and the ticked transactions.
+        request: ReconcileRequest,
     },
     /// Delete every transaction, bill, account and user category, keeping
     /// the built-in "Other" and "Start" categories.
@@ -205,6 +213,15 @@ pub enum Outcome {
         /// Rows left out as duplicates.
         duplicates: usize,
     },
+    /// An account was reconciled to a statement.
+    Reconciled {
+        /// Name of the reconciled account.
+        account: String,
+        /// The statement date.
+        statement_date: NaiveDate,
+        /// Transactions cleared.
+        cleared: usize,
+    },
     /// All data was deleted; how many rows of each kind went.
     DataReset(DataReset),
 }
@@ -251,9 +268,28 @@ impl Outcome {
                 imported,
                 duplicates,
             } => messages::import_finished(*imported, *duplicates),
+            Self::Reconciled {
+                account,
+                statement_date,
+                cleared,
+            } => messages::reconciled(account, *statement_date, *cleared),
             Self::DataReset(reset) => messages::data_reset(reset),
         }
     }
+}
+
+/// Saves a reconciliation and describes it.
+async fn reconcile(
+    store: &Client,
+    account: Account,
+    request: &ReconcileRequest,
+) -> Result<Outcome, ClientError> {
+    let (reconciliation, cleared) = store.reconcile(account.id, request).await?;
+    Ok(Outcome::Reconciled {
+        account: account.name,
+        statement_date: reconciliation.statement_date,
+        cleared,
+    })
 }
 
 impl Command {
@@ -353,6 +389,7 @@ impl Command {
                 imported: store.import_transactions(&batch).await?,
                 duplicates,
             },
+            Self::Reconcile { account, request } => reconcile(store, account, &request).await?,
             Self::ResetAll => Outcome::DataReset(store.reset_all().await?),
         })
     }
@@ -504,6 +541,19 @@ mod tests {
             assert_eq!(
                 outcome.message(),
                 "Changed the description of 3 transactions to \"Amazon\""
+            );
+        }
+
+        #[test]
+        fn reconciled_names_account_date_and_count() {
+            let outcome = Outcome::Reconciled {
+                account: "Checking".into(),
+                statement_date: date(2026, 11, 30),
+                cleared: 23,
+            };
+            assert_eq!(
+                outcome.message(),
+                "Reconciled Checking to 11/30/2026: 23 transactions cleared"
             );
         }
 

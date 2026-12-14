@@ -20,30 +20,31 @@ crypto crates out of the other modules. Check with
 
 | Module | Purpose |
 |---|---|
-| `model` | `Category`, `Account`, `Bill`, `Transaction` (with `repeat: Option<RepeatId>` and `repeat_edited`), `Repeat` (`start`, `rule: Schedule`, `generated_through`, `next_date(today)`), `User` (`id`, `username`), their `*Id` newtypes (incl. `UserId`, `RepeatId`), `TransactionDraft`/`BillDraft`/`RepeatDraft { transaction, rule }` (names, not ids), `ValidationError` (incl. `Repeat(ScheduleError)`), `OTHER_CATEGORY`/`START_CATEGORY`, `names_match` |
+| `model` | `Category`, `Account`, `Bill`, `Transaction` (with `repeat: Option<RepeatId>`, `repeat_edited`, per-side `from_cleared`/`to_cleared`, `cleared_on(account) -> Option<bool>`, `signed_amount_for(account)`), `Reconciliation { id, account, statement_date, balance }` (+ `ReconciliationId`), `Repeat` (`start`, `rule: Schedule`, `generated_through`, `next_date(today)`), `User` (`id`, `username`), their `*Id` newtypes (incl. `UserId`, `RepeatId`), `TransactionDraft` (with `from_cleared`/`to_cleared`, serde default)/`BillDraft`/`RepeatDraft { transaction, rule }` (names, not ids), `ValidationError` (incl. `Repeat(ScheduleError)`, `NotOnAccount(TransactionId)`, `Unbalanced { statement, cleared }`), `OTHER_CATEGORY`/`START_CATEGORY`, `names_match` |
 | `money` | `Money` (exact cents, `i64`), parsing of user input with 2-decimal rounding, `Tone` (up/down/flat colouring) |
-| `forms` | `EntryForm`/`BillForm`/`RepeatForm`: editable text state behind the Entry, Bills, repeat editor and edit dialogs; Save rules (`EntrySave::{One, Repeat(RepeatDraft)}`, `FormError`), `EntryForm::repeat_note(today)`, `RepeatForm::{from_repeat, to_draft, note(today)}`, bill auto-fill on memo, `BalanceCheck` |
+| `forms` | `EntryForm`/`BillForm`/`RepeatForm`: editable text state behind the Entry, Bills, repeat editor and edit dialogs (`EntryForm::from_cleared`/`to_cleared` carry an edited transaction's marks into the draft); Save rules (`EntrySave::{One, Repeat(RepeatDraft)}`, `FormError`), `EntryForm::repeat_note(today)`, `RepeatForm::{from_repeat, to_draft, note(today)}`, bill auto-fill on memo, `BalanceCheck` |
 | `schedule` | Repeats: `Schedule { every, interval, until }` (`until: None` = no end), `Interval` (serde lowercase), `dates_in(start, after, through)` (at most `MAX_OCCURRENCES` = 1,000 at once), `horizon(today)` = today + `HORIZON_MONTHS` (12), `every_text()` ("every 2 weeks") |
 | `matching` | Case-insensitive `find_by_name`, autocomplete (`complete`, `completions`, `suggest`), list filters |
-| `table` | Sorting and regex/text filtering for the transactions, bills and repeats tables (`TransactionView`, `BillView`, `RepeatView` + `RepeatColumn` with `cell(repeat, today)` and `NO_END`, `TextSearch`); `launch_row(rows, today)`: row index the Transactions table scrolls to at launch |
+| `table` | Sorting and regex/text filtering for the transactions, bills and repeats tables (`TransactionView`, `BillView`, `RepeatView` + `RepeatColumn` with `cell(repeat, today)` and `NO_END`, `TextSearch`); `account_cell(name, cleared)` (`"Checking ✓"`, `CLEARED_MARK`) for the From/To cells (the filter still matches plain names); `launch_row(rows, today)`: row index the Transactions table scrolls to at launch |
 | `accounts` | Track/Untrack all (`TrackAll`), merging an account into another (`AccountMerge`, `MergePreview` also counts repeats that move or are deleted), regex bulk rename (`RenameAccounts`) |
 | `balances` | Per-day running balances (`BalanceSheet`) for the Accounts page |
 | `lookahead` | Lookahead page: `Lookahead::build(accounts, txns, today, days)`, tracked accounts × days from today through today + days; `parse_days`, `DEFAULT_DAYS` (14), `MAX_DAYS` (365) |
 | `summary` | `Month`, start and end balances per tracked account (`MonthSummary`), month picker helpers |
 | `chart` | Summary chart: which accounts are plotted (max `MAX_SERIES` = 8), stable colour slots, y axis and labels |
 | `details` | Details page: money moved per category, or per tracked account (`DetailsView::{Category, Account}`), split into Income, Debit and Transfers for a month, year to date, all time and Jan–Dec. Account view: income under the account it arrived in, debit and transfers under the account the money left (heading "Transfers out", `Details::heading`); untracked-to-untracked rows have no account line. Rows are `Line { name, totals }`. `RowScope::{Active, All}` + `Details::rows(section, scope, categories, accounts)` pick which rows the tables list; `Section::pie(limit)` gives a three-ring `Pie` of the top `limit` lines (ranked by month, YTD, all time; the rest combined into one `rest` slice named `REST_NAME`, coloured `REST_COLOR_LIGHT/DARK`; `Period` Month/YearToDate/AllTime, `Ring`, `Slice`, `legend()` with a trailing rest entry, `slice_at(x, y)` hit test). Pie size setting helpers: `MIN/MAX/DEFAULT_PIE_SLICES` (1/8/5), `parse_pie_slices`, `clamp_pie_slices`, `PieSlicesError`; `format_share` |
-| `snapshot` | `Snapshot`: everything a UI loads at once (incl. `repeats`, by memo), plus Entry-page views (today, upcoming, totals), `CategoryUsage` (counts repeats too), `repeat(id)`, `repeat_of(txn)`, `repeat_upcoming(id, today)` (what deleting a repeat removes) |
+| `reconcile` | Reconcile dialog state: `ReconcileForm { account, statement_date, statement_balance }` (`new(today)`, `find_account`, `last_reconciled` line, `start(snapshot) -> Result<Reconcile, ReconcileFormError>`); `Reconcile::start(snapshot, account_id, date, balance) -> Option<Reconcile>` lists the account's uncleared sides dated ≤ the statement date, oldest first (`rows()` → `ReconcileRow { id, date, memo, other_account, amount }` signed for the account), `cleared_so_far`, `toggle`/`tick_all`/`untick_all`/`is_ticked`, `cleared_balance`, `difference`, `can_finish` (difference 0), `footer`, `finish_hint`, `empty_note`, `finished(count)`, `to_request()`, `refresh(snapshot)` (keeps ticks of rows still listed) |
+| `snapshot` | `Snapshot`: everything a UI loads at once (incl. `repeats`, by memo, and `reconciliations`, newest statement first; `last_reconciliation(account)`), plus Entry-page views (today, upcoming, totals), `CategoryUsage` (counts repeats too), `repeat(id)`, `repeat_of(txn)`, `repeat_upcoming(id, today)` (what deleting a repeat removes) |
 | `signin` | Sign-in page: `SignInForm` (server, username, password, remember; `credentials()` → `Credentials { username, password }` = `POST /api/session` body; `server_url()` → `ServerUrl`; `to_remember()`), `ServerUrl` (normalised `http(s)://host[:port]`; no scheme → `http` for localhost/127.0.0.1/[::1], else `https`), `SignInError` (`MissingServer`, `InvalidServer`, `MissingUsername`, `MissingPassword`, `.field()`), `SignInFocus` tab order (web skips Server), `Remembered { server, username }` (reads the old `host` key too), `validate_new_password` → `PasswordError` (`TooShort` under `MIN_PASSWORD_LENGTH` = 8 chars, `Mismatch`). Debug never shows passwords |
 | `settings` | `UserSettings { start_page, sync_minutes, pie_slices, theme, colors }`: per-user settings stored on the server, shared by every app. Lenient serde: a missing, unknown or unreadable field falls back to its default; `sync_minutes` and `pie_slices` (default 5, 1–8; message `messages::pie_slices_set`) are clamped (`clamped()`). `StartPage` (`ALL`, `key`, `from_key`, `label`, serde as the key) and `Theme` (System/Light/Dark, lowercase) |
-| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording. Repeats: `repeat_note`, `REPEAT_UNTIL_HINT`, `repeat_created`, `repeat_updated`, `repeat_deleted`, `confirm_delete_repeat`, `part_of_repeat`, `describe_repeat`. Sign-in ones: `signed_in(username)`, `SIGNING_IN`, `SIGNED_OUT`, `NOT_SIGNED_IN`, `BAD_LOGIN`, `PASSWORD_CHANGED`, `SETTINGS_SAVED`, `server_unreachable(server)`, `schema_out_of_date()` |
+| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording. Reconcile (one block): `RECONCILE_TITLE`, `RECONCILE_BUTTON`, labels, `RECONCILE_SIGN_HINT`, `TICK_ALL`/`UNTICK_ALL`/`RECONCILE_FINISH`, `RECONCILE_FINISH_HINT`, `NEVER_RECONCILED`, `reconcile_footer`, `reconciled(account, date, count)`, `last_reconciled`, `cleared_on(account)`, `reconcile_mismatch`, `not_on_account`, `nothing_to_reconcile`, form errors. Repeats: `repeat_note`, `REPEAT_UNTIL_HINT`, `repeat_created`, `repeat_updated`, `repeat_deleted`, `confirm_delete_repeat`, `part_of_repeat`, `describe_repeat`. Sign-in ones: `signed_in(username)`, `SIGNING_IN`, `SIGNED_OUT`, `NOT_SIGNED_IN`, `BAD_LOGIN`, `PASSWORD_CHANGED`, `SETTINGS_SAVED`, `server_unreachable(server)`, `schema_out_of_date()` |
 | `sync` | Sync action + auto-sync interval: `SYNCED` and `interval_set(n)` messages, `parse_minutes` (1–60), `minutes_or_default` (60), `clamp_minutes`, `interval` → `Duration` |
 | `dates` | `parse_date` / `format_date` for user-typed dates |
 | `colors` | User colour `Palette` (accent, good, neutral, bad) as `#rrggbb`; each UI maps it to its own types |
 | `import` | CSV import pipeline (the largest module, see below) |
 | `export` | Import page's Export transactions: `ExportForm` (From/Until text, blank = no limit) → `DateRange` → `Export { csv, count, file_name }` in the import's columns, oldest first; `ExportError` (`BadDate`, `Reversed`, `Empty`) |
 | `bulk` | Matching transactions by description (`description_key`: trimmed, lowercase; "PayPal" also needs the same amount, `MATCH_AMOUNT_TOO`), `BulkEdit`, `UpdateWithMatching`, regex description renames |
-| `api` | JSON request and response bodies shared by `txn-server` and its clients (`SessionResponse { token, username }`, `PasswordChange { current, new }` (Debug hides both), `SESSION_COOKIE`, …). The module docs list every route |
-| `api::request` | Pure request builders, one per route: `ApiRequest { method, path, body }` (`ApiRequest::sign_in(&Credentials)`, `sign_out()`, `settings()`, `save_settings`, `change_password`, `snapshot()`, list reads `categories()`/`accounts()`/`bills()`/`transactions()`, `create_repeat`/`update_repeat`/`delete_repeat`, …), `Method`, `ApiError` (`from_response`, `is_unauthorized`). Used by the web app and `txn-client`; tests in `api/request/tests.rs` |
+| `api` | JSON request and response bodies shared by `txn-server` and its clients (`SessionResponse { token, username }`, `ReconcileRequest { statement_date, balance, transactions }`, `ReconcileResponse { reconciliation, cleared }`, `PasswordChange { current, new }` (Debug hides both), `SESSION_COOKIE`, …). The module docs list every route |
+| `api::request` | Pure request builders, one per route: `ApiRequest { method, path, body }` (`ApiRequest::sign_in(&Credentials)`, `sign_out()`, `settings()`, `save_settings`, `change_password`, `snapshot()`, list reads `categories()`/`accounts()`/`bills()`/`transactions()`, `create_repeat`/`update_repeat`/`delete_repeat`, `reconcile(account_id, &ReconcileRequest)`, …), `Method`, `ApiError` (`from_response`, `is_unauthorized`). Used by the web app and `txn-client`; tests in `api/request/tests.rs` |
 | `store` | `Store` (feature `db`) |
 | `testing` | `TestDb` (feature `testing`) |
 
@@ -67,7 +68,9 @@ crypto crates out of the other modules. Check with
    Start never counts, Other is blank). `history_filled_count()` + `messages::filled_from_history`
    give the status; `messages::FROM_HISTORY` is the preview label.
 5. `ImportSession::plan` gives an `ImportBatch`, dropping rows that duplicate an existing
-   transaction. It refuses while bad rows or missing accounts remain.
+   transaction (cleared marks aren't compared). It refuses while bad rows or missing
+   accounts remain. `ImportBatch::cleared_account` is the default account (if any); the
+   store saves every side on it cleared.
 
 `ImportDraft` is the JSON form of an unfinished import. Each UI stores it (desktop and tui
 on disk, web in browser storage). `ImportSession::to_csv` writes a "Save copy".
@@ -96,6 +99,16 @@ Only `txn-server`, `txn-admin` and tests use the store; the apps go through the 
   (categories, accounts, bills, transactions, `snapshot`, `import_transactions`,
   `bulk_edit`, `update_transaction_with_matching`, `merge_accounts`,
   `rename_accounts`, `reset_all`, plus `settings()` / `save_settings` (upsert)).
+- Reconcile: `reconciliations()` (newest statement first) and `reconcile(account, &ReconcileRequest)
+  -> (Reconciliation, usize)` in one DB transaction: marks the account's side of each listed
+  transaction cleared (another user's account → `NotFound`; an id that isn't the user's or
+  isn't on the account → `Validation(NotOnAccount)`), recomputes the cleared balance as of the
+  statement date and refuses with `Validation(Unbalanced)` unless it equals the balance (nothing
+  changes then), then inserts the reconciliation. Cleared marks: `create`/`update_transaction`
+  save the draft's marks, but a side whose account changes is uncleared (in SQL, so a
+  case-only rename keeps it); bulk edits apply the same rule and description renames don't
+  touch marks; repeat occurrences start uncleared; merges keep moved sides' marks and the
+  removed account's reconciliations go with it (FK cascade); `reset_all` deletes them.
 - Repeats (all take `today`, so tests fix the date; each runs in one DB transaction):
   `repeats()`, `create_repeat(draft, today) -> (Repeat, usize)` (occurrences from the start
   through `min(until, horizon(today))`), `extend_repeats(today) -> usize` (tops up after
@@ -124,7 +137,8 @@ Only `txn-server`, `txn-admin` and tests use the store; the apps go through the 
 
 ## Schema (`migrations/`)
 
-The baseline `20261211000000_baseline.sql`, then `20261214000000_repeats.sql`. They mention
+The baseline `20261211000000_baseline.sql`, then `20261214000000_repeats.sql`, then
+`20261215000000_reconcile.sql`. They mention
 no roles or grants (the Docker init script grants the app role access through default
 privileges).
 
@@ -145,6 +159,9 @@ privileges).
   every > 0, unit ('day'|'week'|'month'|'year'), until?, generated_through)`. Transactions
   gain `repeat_id` (FK `(user_id, repeat_id)` → `repeats`, `ON DELETE SET NULL (repeat_id)`,
   needs Postgres 15+) and `repeat_edited`.
+- Reconcile: transactions gain `from_cleared` and `to_cleared` (default false);
+  `reconciliations(id, user_id, account_id, statement_date, balance_cents, created_at)`, FK
+  `(user_id, account_id)` → `accounts` `ON DELETE CASCADE`.
 - Composite foreign keys (`(user_id, category_id)` → `categories (user_id, id)` and the
   same for accounts) stop a row from pointing at another user's rows.
 

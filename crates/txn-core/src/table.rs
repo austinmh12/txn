@@ -507,6 +507,23 @@ impl RepeatView {
     }
 }
 
+/// Mark after an account name in the Transactions table when that side of
+/// the transaction is cleared.
+pub const CLEARED_MARK: &str = "✓";
+
+/// Text of a From or To cell in the Transactions table: the account name,
+/// plus ` ✓` when that side is cleared (`Checking ✓`). Use
+/// [`Transaction::from_cleared`] / [`Transaction::to_cleared`] for
+/// `cleared`. Filtering still matches the plain name.
+#[must_use]
+pub fn account_cell(name: &str, cleared: bool) -> String {
+    if cleared {
+        format!("{name} {CLEARED_MARK}")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Index in `rows` (display order, as from `TransactionView::apply`) of the row the
 /// Transactions table scrolls to when first shown after the app starts: the first row
 /// dated `today`; if no row has that date, the first row with the latest date before
@@ -526,6 +543,38 @@ mod tests {
     use super::*;
     use crate::model::TransactionId;
     use crate::model::fixtures::{account, category, date, transaction};
+
+    mod account_cell {
+        use super::*;
+
+        #[test]
+        fn cleared_side_gets_the_mark() {
+            assert_eq!(account_cell("Checking", true), "Checking ✓");
+        }
+
+        #[test]
+        fn uncleared_side_is_just_the_name() {
+            assert_eq!(account_cell("Checking", false), "Checking");
+        }
+
+        #[test]
+        fn filter_still_matches_a_cleared_account_by_name() {
+            let mut txn = transaction(
+                1,
+                date(2026, 11, 1),
+                "x",
+                100,
+                &account(1, "Checking"),
+                &account(2, "Shop"),
+            );
+            txn.from_cleared = true;
+            let filter = TransactionFilter {
+                text: "^checking$".into(),
+                ..TransactionFilter::default()
+            };
+            assert!(filter.matches(&txn));
+        }
+    }
 
     mod launch_row {
         use super::*;

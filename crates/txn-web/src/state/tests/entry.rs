@@ -362,3 +362,14 @@ mod balance_check {
         );
     }
 }
+
+#[test]
+fn cleared_actions_set_the_marks() {
+    let mut state = EntryState::new(today());
+    state.apply(EntryAction::FromCleared(true), &[]);
+    state.apply(EntryAction::ToCleared(true), &[]);
+    assert_eq!(
+        (state.form.from_cleared, state.form.to_cleared),
+        (true, true)
+    );
+}

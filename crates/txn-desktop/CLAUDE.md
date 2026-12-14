@@ -93,7 +93,8 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-bill-7`) |
 | `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' Sync and pie-count boxes work the same; grid from `grid::lookahead_grid`), transactions (see below), bills (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, Delete all data) |
 | `ui/repeat_editor.rs` | `RepeatEditor`: the Edit Repeat dialog's content, mirroring `txn_core::RepeatForm` (Description, Amount, Category, From, To, read-only start date, Every + unit `Select`, Until with the `REPEAT_UNTIL_HINT`, `form.note(today)`); emits `RepeatEvent::Submit(RepeatDraft)` or `Invalid` |
-| `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs |
+| `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs. `.editing()` (edit dialog only) adds the "Cleared on <From>" / "Cleared on <To>" checkboxes bound to `EntryForm::from_cleared`/`to_cleared` (`messages::cleared_on`; a side shows once its account is filled in) |
+| `ui/reconcile_dialog.rs` | `ReconcileDialog`: the Reconcile dialog's content, mirroring `txn_core::reconcile`. Step 1 is a `ReconcileForm` (account `AccountInput` over tracked accounts, statement date and balance text inputs, last-reconciled line, `RECONCILE_SIGN_HINT`, `ReconcileFormError` text, Continue); step 2 is a `Reconcile` (scrollable rows with a `Checkbox` each, Tick all / Untick all, live `footer()`, Finish enabled only at `can_finish()` with `finish_hint()` beside it, Back, Cancel). Emits `ReconcileEvent::Finish(Command::Reconcile{..})` or `Cancel`; `set_data` calls `Reconcile::refresh` so a sync keeps the ticks |
 | `ui/table.rs` | `DataTable` delegate that draws a `Grid` (sheet styling, sortable headers, Edit/Delete) |
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark; `series_color`/`swatch` map a `txn_core::chart` colour slot to the light or dark series palette (Summary chart, Details pies) |
 | `ui/palette.rs` | User `Palette` as gpui colours, stored in a gpui `Global`. Pure functions plus thin `App` helpers |
@@ -139,6 +140,17 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
   from `Outcome::RepeatUpdated/RepeatDeleted` (`messages::repeat_updated/deleted`).
 - The Transactions edit dialog shows `messages::part_of_repeat` above the form when the
   transaction has a `repeat` (`TransactionsPage::repeat_note`).
+
+### Accounts page (`ui/accounts_page.rs`)
+
+- The tools row has Rename… and **Reconcile…** (`messages::RECONCILE_BUTTON`). It opens a
+  dialog around the page's long-lived `ReconcileDialog` entity (reset to step 1 by `open`).
+  `ReconcileEvent::Finish` becomes `PageEvent::Run(Command::Reconcile { account, request })`
+  (`Client::reconcile`; status from `Outcome::Reconciled` = `messages::reconciled`); the dialog
+  closes in `command_succeeded` and on `Cancel`. A failed reconcile (e.g. a 422 mismatch)
+  leaves it open and shows the error in the status bar. `set_data` forwards each sync to it.
+- The Transactions table's From/To cells use `txn_core::account_cell(name, cleared)`
+  (`grid.rs` `transaction_cell`).
 
 ### Transactions page (`ui/transactions_page.rs`)
 

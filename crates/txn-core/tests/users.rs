@@ -317,6 +317,8 @@ mod delete_user {
             category: "Housing".into(),
             from_account: "Checking".into(),
             to_account: "Landlord".into(),
+            from_cleared: false,
+            to_cleared: false,
         })
         .await
         .unwrap();

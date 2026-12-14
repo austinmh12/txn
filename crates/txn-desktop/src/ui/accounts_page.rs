@@ -16,12 +16,13 @@ use gpui_kit::{
     ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use txn_core::accounts::{AccountRename, MergePreview, TrackAll, confirm_merge, merge_target};
-use txn_core::messages::capitalise;
+use txn_core::messages::{self, capitalise};
 use txn_core::{Account, AccountId, BalanceSheet, Snapshot, filter_by_name};
 
 use crate::command::Command;
 use crate::dates::today;
 use crate::grid::{Align, balance_grid};
+use crate::ui::reconcile_dialog::{ReconcileDialog, ReconcileEvent};
 use crate::ui::style::{empty_note, field, header_cell, panel, sheet_row, text_cell};
 use crate::ui::table::GridDelegate;
 use crate::ui::{PageEvent, row_id};
@@ -41,6 +42,10 @@ pub struct AccountsPage {
     rename_name: Entity<InputState>,
     /// Whether the rename-by-pattern dialog is open.
     renaming_by_pattern: bool,
+    /// The Reconcile dialog's content, kept across opens.
+    reconcile: Entity<ReconcileDialog>,
+    /// Whether the Reconcile dialog is open.
+    reconciling: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -60,7 +65,18 @@ impl AccountsPage {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter accounts"));
         let rename_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon.*"));
         let rename_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon"));
+        let reconcile = cx.new(|cx| ReconcileDialog::new(window, cx));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &reconcile,
+                window,
+                |this, _, event: &ReconcileEvent, window, cx| match event {
+                    ReconcileEvent::Finish(command) => {
+                        cx.emit(PageEvent::Run(command.clone()));
+                    }
+                    ReconcileEvent::Cancel => this.close_reconcile(window, cx),
+                },
+            ),
             cx.subscribe_in(
                 &rename_pattern,
                 window,
@@ -109,12 +125,16 @@ impl AccountsPage {
             rename_pattern,
             rename_name,
             renaming_by_pattern: false,
+            reconcile,
+            reconciling: false,
             _subscriptions: subscriptions,
         }
     }
 
     /// Shows freshly loaded data.
     pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile
+            .update(cx, |dialog, cx| dialog.set_data(Rc::clone(&data), cx));
         self.data = data;
         self.refresh_grid(cx);
     }
@@ -134,6 +154,9 @@ impl AccountsPage {
         if renamed.is_some() && self.renaming == renamed {
             self.renaming = None;
             cx.notify();
+        }
+        if matches!(command, Command::Reconcile { .. }) {
+            self.close_reconcile(window, cx);
         }
         if matches!(command, Command::RenameAccounts(_)) && self.renaming_by_pattern {
             self.renaming_by_pattern = false;
@@ -158,6 +181,33 @@ impl AccountsPage {
             .iter()
             .map(|c| c.name.clone())
             .collect()
+    }
+
+    /// Opens the Reconcile dialog at step 1.
+    pub fn open_reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconciling = true;
+        self.reconcile
+            .update(cx, |dialog, cx| dialog.open(window, cx));
+        let content = self.reconcile.clone();
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let page = page.clone();
+            dialog
+                .title(messages::RECONCILE_TITLE)
+                .w(px(620.))
+                .child(content.clone())
+                .on_close(move |_, _, cx| {
+                    let _ = page.update(cx, |page, _| page.reconciling = false);
+                })
+        });
+    }
+
+    /// Closes the Reconcile dialog if it is open.
+    fn close_reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reconciling {
+            self.reconciling = false;
+            window.close_dialog(cx);
+        }
     }
 
     /// Opens the dialog renaming every account whose name matches a pattern.
@@ -424,6 +474,15 @@ impl AccountsPage {
                         this.open_pattern_rename(window, cx);
                     })),
             )
+            .child(
+                Button::new("reconcile")
+                    .label(messages::RECONCILE_BUTTON)
+                    .small()
+                    .tooltip("Check an account against a statement")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_reconcile(window, cx);
+                    })),
+            )
             .children(track_all.map(|change| {
                 Button::new("track-all")
                     .label(format!("{} ({})", change.label(), change.ids.len()))
@@ -563,6 +622,51 @@ mod tests {
         page.update_in(cx, |page, _, cx| page.set_show_untracked(true, cx));
         let columns = page.read_with(cx, super::AccountsPage::grid_columns);
         assert_eq!(columns, ["Date", "Checking", "Nat Grid", "Total"]);
+    }
+
+    #[gpui_kit::test]
+    fn finishing_the_reconcile_dialog_runs_its_command(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        let command = Command::Reconcile {
+            account: account(1, "Checking", true),
+            request: txn_core::api::ReconcileRequest {
+                statement_date: date(2026, 11, 30),
+                balance: txn_core::Money::from_cents(100),
+                transactions: vec![txn_core::TransactionId(1)],
+            },
+        };
+        let dialog = page.read_with(cx, |page, _| page.reconcile.clone());
+        dialog.update(cx, |_, cx| cx.emit(ReconcileEvent::Finish(command.clone())));
+        cx.run_until_parked();
+        assert_eq!(events.borrow().as_slice(), [PageEvent::Run(command)]);
+    }
+
+    #[gpui_kit::test]
+    fn opening_reconcile_marks_it_open_and_success_closes_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Dialogs need the window's Root, so open the window like the app does.
+        let (window, page) = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| AccountsPage::new(window, cx))
+            })
+            .unwrap()
+        });
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        page.update_in(cx, AccountsPage::open_reconcile);
+        let opened = page.read_with(cx, |page, _| page.reconciling);
+        let command = Command::Reconcile {
+            account: account(1, "Checking", true),
+            request: txn_core::api::ReconcileRequest {
+                statement_date: date(2026, 11, 30),
+                balance: txn_core::Money::ZERO,
+                transactions: Vec::new(),
+            },
+        };
+        page.update_in(cx, |page, window, cx| {
+            page.command_succeeded(&command, window, cx);
+        });
+        let still_open = page.read_with(cx, |page, _| page.reconciling);
+        assert_eq!((opened, still_open), (true, false));
     }
 
     #[gpui_kit::test]

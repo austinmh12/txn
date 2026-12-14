@@ -1448,3 +1448,15 @@ main.sign-in {
     padding: 10px 12px;
   }
 }
+
+/* ---- Reconcile dialog (ui/reconcile.rs) ------------------------------ */
+
+.reconcile-list {
+  max-height: 50vh;
+  overflow: auto;
+}
+
+.reconcile-footer {
+  font-variant-numeric: tabular-nums;
+  font-weight: bold;
+}

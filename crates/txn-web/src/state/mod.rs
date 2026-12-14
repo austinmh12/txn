@@ -17,6 +17,7 @@ pub mod lookahead;
 pub mod month;
 pub mod pages;
 pub mod pie;
+pub mod reconcile;
 pub mod rename;
 pub mod repeats;
 pub mod settings;

@@ -12,18 +12,20 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 
 use super::rows::{
-    BillRow, RepeatRow, TransactionRow, bill_select, repeat_select, transaction_select,
+    BillRow, ReconciliationRow, RepeatRow, TransactionRow, bill_select, repeat_select,
+    transaction_select,
 };
 use super::{Result, StoreError, duplicate_or};
 use crate::accounts::{AccountMerge, AccountsRenamed};
-use crate::api::{AccountUpdate, DataReset};
+use crate::api::{AccountUpdate, DataReset, ReconcileRequest};
 use crate::bulk::BulkEdit;
 use crate::import::ImportBatch;
 use crate::model::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY, Repeat,
-    RepeatDraft, RepeatId, Transaction, TransactionDraft, TransactionId, UserId, ValidationError,
-    require_name,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY,
+    Reconciliation, Repeat, RepeatDraft, RepeatId, Transaction, TransactionDraft, TransactionId,
+    UserId, ValidationError, names_match, require_name,
 };
+use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
 use crate::settings::UserSettings;
 use crate::snapshot::Snapshot;
@@ -106,6 +108,8 @@ impl UserStore {
         // repeats and bills reference accounts and categories.
         let transactions = delete("DELETE FROM transactions WHERE user_id = $1").await?;
         delete("DELETE FROM repeats WHERE user_id = $1").await?;
+        // Deleting the accounts would cascade to these too.
+        delete("DELETE FROM reconciliations WHERE user_id = $1").await?;
         let bills = delete("DELETE FROM bills WHERE user_id = $1").await?;
         let accounts = delete("DELETE FROM accounts WHERE user_id = $1").await?;
         // The protect trigger would reject the built-ins, so skip them.
@@ -421,20 +425,21 @@ impl UserStore {
         })
     }
 
-    /// Loads categories, accounts, bills, transactions and repeats in one
-    /// go. It does not top up repeats; call [`UserStore::extend_repeats`]
+    /// Loads categories, accounts, bills, transactions, repeats and
+    /// reconciliations in one go. It does not top up repeats; call [`UserStore::extend_repeats`]
     /// first.
     ///
     /// # Errors
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let (categories, accounts, bills, transactions, repeats) = tokio::try_join!(
+        let (categories, accounts, bills, transactions, repeats, reconciliations) = tokio::try_join!(
             self.categories(),
             self.accounts(),
             self.bills(),
             self.transactions(),
-            self.repeats()
+            self.repeats(),
+            self.reconciliations()
         )?;
         Ok(Snapshot {
             categories,
@@ -442,6 +447,7 @@ impl UserStore {
             bills,
             transactions,
             repeats,
+            reconciliations,
         })
     }
 
@@ -575,7 +581,9 @@ impl UserStore {
     }
 
     /// Replaces a transaction's fields. An occurrence of a repeat is marked
-    /// edited, so editing or deleting the repeat leaves it alone.
+    /// edited, so editing or deleting the repeat leaves it alone. The
+    /// draft's cleared marks are saved, except that a side whose account
+    /// changes becomes uncleared.
     ///
     /// # Errors
     ///
@@ -613,7 +621,8 @@ impl UserStore {
     /// Saves every transaction of an import in one database transaction:
     /// either all are saved or none. New names in
     /// [`ImportBatch::untracked_accounts`] are created untracked; other new
-    /// account and category names are created as usual.
+    /// account and category names are created as usual. Every side on
+    /// [`ImportBatch::cleared_account`] (ignoring case) is saved cleared.
     ///
     /// # Errors
     ///
@@ -634,8 +643,19 @@ impl UserStore {
             .execute(&mut *tx)
             .await?;
         }
+        let cleared = batch
+            .cleared_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let on_cleared = |name: &str| cleared.is_some_and(|c| names_match(c, name));
         for draft in &batch.transactions {
-            write_transaction(&mut tx, self.user, None, draft).await?;
+            let draft = TransactionDraft {
+                from_cleared: draft.from_cleared || on_cleared(&draft.from_account),
+                to_cleared: draft.to_cleared || on_cleared(&draft.to_account),
+                ..draft.clone()
+            };
+            write_transaction(&mut tx, self.user, None, &draft).await?;
         }
         tx.commit().await?;
         Ok(batch.transactions.len())
@@ -643,7 +663,8 @@ impl UserStore {
 
     /// Copies `bulk`'s set fields onto the transactions it lists, all in one
     /// database transaction. Returns how many changed. Ids of other users'
-    /// transactions are ignored.
+    /// transactions are ignored. A side whose account changes becomes
+    /// uncleared; other cleared marks stay.
     ///
     /// # Errors
     ///
@@ -678,6 +699,100 @@ impl UserStore {
         let matching = write_bulk_edit(&mut tx, self.user, bulk).await?;
         tx.commit().await?;
         Ok((self.transaction(saved).await?, matching))
+    }
+
+    // ---- reconcile --------------------------------------------------------
+
+    /// Every reconciliation, newest statement first.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn reconciliations(&self) -> Result<Vec<Reconciliation>> {
+        let rows: Vec<ReconciliationRow> = sqlx::query_as(
+            "SELECT id, account_id, statement_date, balance_cents FROM reconciliations
+             WHERE user_id = $1 ORDER BY statement_date DESC, id DESC",
+        )
+        .bind(self.user)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Reconciliation::from).collect())
+    }
+
+    /// Reconciles `account` against a statement in one database
+    /// transaction: marks `account`'s side of each listed transaction
+    /// cleared, checks the account's cleared balance as of the statement
+    /// date equals `request.balance`, and saves the reconciliation. Returns
+    /// it and how many transactions were listed.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for a missing account (or another user's);
+    /// [`StoreError::Validation`] with [`ValidationError::NotOnAccount`] for
+    /// a transaction that isn't the user's or doesn't involve the account,
+    /// or [`ValidationError::Unbalanced`] when the cleared balance doesn't
+    /// match. Nothing changes then.
+    pub async fn reconcile(
+        &self,
+        account: AccountId,
+        request: &ReconcileRequest,
+    ) -> Result<(Reconciliation, usize)> {
+        self.account(account).await?;
+        let mut ids: Vec<i64> = request.transactions.iter().map(|id| id.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut tx = self.pool.begin().await?;
+        let marked: Vec<i64> = sqlx::query_scalar(
+            "UPDATE transactions SET
+                 from_cleared = from_cleared OR from_account_id = $3,
+                 to_cleared = to_cleared OR to_account_id = $3
+             WHERE id = ANY($1) AND user_id = $2
+               AND (from_account_id = $3 OR to_account_id = $3)
+             RETURNING id",
+        )
+        .bind(&ids)
+        .bind(self.user)
+        .bind(account)
+        .fetch_all(&mut *tx)
+        .await?;
+        if let Some(&missing) = ids.iter().find(|id| !marked.contains(id)) {
+            return Err(ValidationError::NotOnAccount(TransactionId(missing)).into());
+        }
+        let cleared: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(CASE
+                     WHEN to_account_id = $2 AND to_cleared THEN amount_cents
+                     WHEN from_account_id = $2 AND from_cleared THEN -amount_cents
+                     ELSE 0 END), 0)::BIGINT
+             FROM transactions
+             WHERE user_id = $1 AND date <= $3
+               AND (from_account_id = $2 OR to_account_id = $2)",
+        )
+        .bind(self.user)
+        .bind(account)
+        .bind(request.statement_date)
+        .fetch_one(&mut *tx)
+        .await?;
+        let cleared = Money::from_cents(cleared);
+        if cleared != request.balance {
+            return Err(ValidationError::Unbalanced {
+                statement: request.balance,
+                cleared,
+            }
+            .into());
+        }
+        let row: ReconciliationRow = sqlx::query_as(
+            "INSERT INTO reconciliations (user_id, account_id, statement_date, balance_cents)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id, account_id, statement_date, balance_cents",
+        )
+        .bind(self.user)
+        .bind(account)
+        .bind(request.statement_date)
+        .bind(request.balance.cents())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((row.into(), ids.len()))
     }
 
     // ---- repeats ----------------------------------------------------------
@@ -971,6 +1086,8 @@ async fn merge_into(
     .bind(user)
     .execute(&mut *conn)
     .await?;
+    // Moved sides keep their cleared marks; `from`'s reconciliations go
+    // with it (the foreign key cascades).
     sqlx::query("DELETE FROM accounts WHERE id = $1 AND user_id = $2")
         .bind(from)
         .bind(user)
@@ -1020,7 +1137,9 @@ async fn write_bulk_edit(conn: &mut PgConnection, user: UserId, bulk: &BulkEdit)
              memo = COALESCE($2, memo),
              category_id = COALESCE($3, category_id),
              from_account_id = COALESCE($4, from_account_id),
-             to_account_id = COALESCE($5, to_account_id)
+             to_account_id = COALESCE($5, to_account_id),
+             from_cleared = from_cleared AND COALESCE($4, from_account_id) = from_account_id,
+             to_cleared = to_cleared AND COALESCE($5, to_account_id) = to_account_id
          WHERE id = ANY($1) AND user_id = $6",
     )
     .bind(&ids)
@@ -1036,7 +1155,9 @@ async fn write_bulk_edit(conn: &mut PgConnection, user: UserId, bulk: &BulkEdit)
 }
 
 /// Inserts (`id` is `None`) or replaces a transaction inside the caller's
-/// database transaction, creating new account and category names.
+/// database transaction, creating new account and category names. The
+/// draft's cleared marks are saved, but replacing a side's account clears
+/// that side's mark.
 async fn write_transaction(
     conn: &mut PgConnection,
     user: UserId,
@@ -1047,14 +1168,19 @@ async fn write_transaction(
     let to = account_id(&mut *conn, user, draft.to_account.trim()).await?;
     let category = category_id(&mut *conn, user, draft.category_name()).await?;
     let sql = if id.is_some() {
+        // SET expressions see the old row, so `from_account_id = $6` asks
+        // whether the From account stays the same.
         "UPDATE transactions SET date = $2, memo = $3, amount_cents = $4, category_id = $5,
                 from_account_id = $6, to_account_id = $7,
+                from_cleared = ($8 AND from_account_id = $6),
+                to_cleared = ($9 AND to_account_id = $7),
                 repeat_edited = (repeat_id IS NOT NULL)
-         WHERE user_id = $1 AND id = $8 RETURNING id"
+         WHERE user_id = $1 AND id = $10 RETURNING id"
     } else {
         "INSERT INTO transactions
-             (user_id, date, memo, amount_cents, category_id, from_account_id, to_account_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id"
+             (user_id, date, memo, amount_cents, category_id, from_account_id, to_account_id,
+              from_cleared, to_cleared)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id"
     };
     let query = sqlx::query_scalar(sql)
         .bind(user)
@@ -1063,7 +1189,9 @@ async fn write_transaction(
         .bind(draft.amount.cents())
         .bind(category)
         .bind(from)
-        .bind(to);
+        .bind(to)
+        .bind(draft.from_cleared)
+        .bind(draft.to_cleared);
     let query = match id {
         Some(id) => query.bind(id),
         None => query,

@@ -24,6 +24,8 @@ fn draft(memo: &str) -> TransactionDraft {
         category: "Food".into(),
         from_account: "Checking".into(),
         to_account: "Grocer".into(),
+        from_cleared: false,
+        to_cleared: false,
     }
 }
 
@@ -280,6 +282,7 @@ mod writes {
                     ..draft("Coffee")
                 }],
                 untracked_accounts: vec!["Cafe".into()],
+                cleared_account: None,
             })
             .await
             .unwrap();
@@ -406,6 +409,75 @@ mod repeats {
         let (alice, _, bob, _) = two_repeats(&db).await;
         alice.reset_all().await.unwrap();
         assert_eq!(bob.repeats().await.unwrap().len(), 1);
+    }
+}
+
+mod reconcile {
+    use txn_core::api::ReconcileRequest;
+
+    use super::*;
+
+    /// Balances Alice's or Bob's Checking with their one -$50.00 transaction.
+    fn request(txn: &Transaction) -> ReconcileRequest {
+        ReconcileRequest {
+            statement_date: txn.date,
+            balance: Money::from_cents(-5000),
+            transactions: vec![txn.id],
+        }
+    }
+
+    #[tokio::test]
+    async fn another_users_account_is_not_found() {
+        let db = TestDb::new().await;
+        let (alice, _, _, bobs) = two_users(&db).await;
+        let result = alice.reconcile(bobs.from.id, &request(&bobs)).await;
+        assert!(is_not_found(&result), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn another_users_transaction_is_refused() {
+        let db = TestDb::new().await;
+        let (alice, alices, _, bobs) = two_users(&db).await;
+        let result = alice
+            .reconcile(
+                alices.from.id,
+                &ReconcileRequest {
+                    transactions: vec![alices.id, bobs.id],
+                    ..request(&alices)
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Validation(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_users_transaction_stays_uncleared() {
+        let db = TestDb::new().await;
+        let (alice, alices, bob, bobs) = two_users(&db).await;
+        let _ = alice
+            .reconcile(
+                alices.from.id,
+                &ReconcileRequest {
+                    transactions: vec![bobs.id],
+                    ..request(&alices)
+                },
+            )
+            .await;
+        assert!(!bob.transactions().await.unwrap()[0].from_cleared);
+    }
+
+    #[tokio::test]
+    async fn reconciliations_are_only_own() {
+        let db = TestDb::new().await;
+        let (alice, alices, bob, _) = two_users(&db).await;
+        alice
+            .reconcile(alices.from.id, &request(&alices))
+            .await
+            .unwrap();
+        assert_eq!(bob.snapshot().await.unwrap().reconciliations.len(), 0);
     }
 }
 

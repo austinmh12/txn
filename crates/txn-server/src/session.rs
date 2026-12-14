@@ -13,6 +13,7 @@
 //! [`UserStore`] scoped to the signed-in user.
 
 use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::extract::FromRequestParts;
 use axum::http::header::{AUTHORIZATION, COOKIE};
@@ -22,12 +23,16 @@ use txn_core::api::SESSION_COOKIE;
 use txn_core::{Store, User, UserStore};
 
 use crate::error::ApiError;
+use crate::throttle::SignInLimits;
 
-/// Router state: the database and how session cookies are written.
+/// Router state: the database, how session cookies are written and the
+/// sign-in limits.
 #[derive(Debug, Clone)]
 pub struct AppState {
     store: Store,
     secure_cookies: bool,
+    trust_proxy: bool,
+    limits: Arc<Mutex<SignInLimits>>,
 }
 
 impl AppState {
@@ -37,6 +42,8 @@ impl AppState {
         Self {
             store,
             secure_cookies: false,
+            trust_proxy: false,
+            limits: Arc::default(),
         }
     }
 
@@ -46,6 +53,27 @@ impl AppState {
     pub fn with_secure_cookies(mut self, secure: bool) -> Self {
         self.secure_cookies = secure;
         self
+    }
+
+    /// Reads the client address from the last `X-Forwarded-For` entry
+    /// instead of the connection's peer (`TXN_TRUST_PROXY=true`). Only set it
+    /// behind a reverse proxy that appends the address it saw.
+    #[must_use]
+    pub fn with_trust_proxy(mut self, trust: bool) -> Self {
+        self.trust_proxy = trust;
+        self
+    }
+
+    /// Whether `X-Forwarded-For` is trusted for the client address.
+    #[must_use]
+    pub fn trust_proxy(&self) -> bool {
+        self.trust_proxy
+    }
+
+    /// The wrong-password counts and locks, shared by every clone of the
+    /// state. Never hold the guard across an `.await`.
+    pub fn limits(&self) -> MutexGuard<'_, SignInLimits> {
+        self.limits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The database.

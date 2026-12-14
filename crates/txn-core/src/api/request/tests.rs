@@ -17,6 +17,8 @@ fn txn_draft() -> TransactionDraft {
         category: "Utilities".into(),
         from_account: "Empower Checking".into(),
         to_account: "Nat Grid".into(),
+        from_cleared: false,
+        to_cleared: true,
     }
 }
 
@@ -219,6 +221,8 @@ mod transactions {
                     "category": "Utilities",
                     "from_account": "Empower Checking",
                     "to_account": "Nat Grid",
+                    "from_cleared": false,
+                    "to_cleared": true,
                 })
             )
         );
@@ -315,6 +319,38 @@ mod new_routes {
         assert_eq!(
             (request.method, request.path.as_str()),
             (Method::Put, "/api/transactions/bulk")
+        );
+    }
+}
+
+mod reconcile {
+    use super::*;
+    use crate::api::ReconcileRequest;
+
+    fn body() -> ReconcileRequest {
+        ReconcileRequest {
+            statement_date: date(2026, 11, 30),
+            balance: Money::from_cents(-123_456),
+            transactions: vec![TransactionId(4), TransactionId(7)],
+        }
+    }
+
+    #[test]
+    fn posts_to_the_account_path() {
+        let request = ApiRequest::reconcile(AccountId(3), &body()).unwrap();
+        assert_eq!(route(&request), (Method::Post, "/api/accounts/3/reconcile"));
+    }
+
+    #[test]
+    fn sends_the_statement_and_transactions() {
+        let request = ApiRequest::reconcile(AccountId(3), &body()).unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref()),
+            json!({
+                "statement_date": "2026-11-30",
+                "balance": -123_456,
+                "transactions": [4, 7],
+            })
         );
     }
 }

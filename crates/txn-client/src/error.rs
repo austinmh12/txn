@@ -71,6 +71,7 @@ impl From<ApiError> for ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use txn_core::messages::too_many_sign_ins;
 
     #[test]
     fn bad_login_401_is_bad_login() {
@@ -98,6 +99,22 @@ mod tests {
             ClientError::Server {
                 status: 409,
                 message: "taken".into()
+            }
+        );
+    }
+
+    #[test]
+    fn too_many_sign_ins_429_keeps_the_servers_message() {
+        let message = too_many_sign_ins(120);
+        let error = ClientError::from(ApiError::from_response(
+            429,
+            &format!(r#"{{"error":"{message}"}}"#),
+        ));
+        assert_eq!(
+            error,
+            ClientError::Server {
+                status: 429,
+                message
             }
         );
     }

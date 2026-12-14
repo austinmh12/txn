@@ -4,6 +4,7 @@
 
 use chrono::NaiveDate;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
@@ -46,6 +47,7 @@ pub struct TransactionForm {
     to: AccountInput,
     repeatable: bool,
     clearable: bool,
+    editing: bool,
     repeat: Entity<RepeatSelect>,
     every: Entity<InputState>,
     until: Entity<InputState>,
@@ -131,6 +133,7 @@ impl TransactionForm {
             to,
             repeatable: false,
             clearable: false,
+            editing: false,
             repeat,
             every,
             until,
@@ -153,6 +156,41 @@ impl TransactionForm {
     pub fn clearable(mut self) -> Self {
         self.clearable = true;
         self
+    }
+
+    /// Offers the "Cleared on <From>" / "Cleared on <To>" checkboxes (the
+    /// Transactions edit dialog only; a new transaction starts uncleared).
+    #[must_use]
+    pub fn editing(mut self) -> Self {
+        self.editing = true;
+        self
+    }
+
+    /// Sets the cleared mark of the From side (`to == false`) or To side.
+    pub fn set_cleared(&mut self, to: bool, cleared: bool, cx: &mut Context<Self>) {
+        if to {
+            self.form.to_cleared = cleared;
+        } else {
+            self.form.from_cleared = cleared;
+        }
+        cx.notify();
+    }
+
+    /// The cleared checkboxes, one per side whose account is filled in.
+    fn render_cleared(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let side = |to: bool, account: &str, cleared: bool, cx: &mut Context<Self>| {
+            (!account.trim().is_empty()).then(|| {
+                Checkbox::new(if to { "cleared-to" } else { "cleared-from" })
+                    .checked(cleared)
+                    .label(messages::cleared_on(account))
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        this.set_cleared(to, *checked, cx);
+                    }))
+            })
+        };
+        let from = side(false, &self.form.from_account, self.form.from_cleared, cx);
+        let to = side(true, &self.form.to_account, self.form.to_cleared, cx);
+        v_flex().gap_1().children(from).children(to)
     }
 
     /// Whether the Clear button is shown.
@@ -361,6 +399,7 @@ impl Render for TransactionForm {
             .child(field("From", self.from.element()))
             .child(field("To", self.to.element()))
             .children(self.repeatable.then(|| self.render_repeat(cx)))
+            .children(self.editing.then(|| self.render_cleared(cx)))
             .child(
                 h_flex()
                     .gap_2()
@@ -402,6 +441,7 @@ mod tests {
             bills: vec![spotify_bill()],
             transactions: Vec::new(),
             repeats: Vec::new(),
+            reconciliations: Vec::new(),
         }
     }
 
@@ -669,6 +709,8 @@ mod tests {
                     category: String::new(),
                     from_account: "Cash".into(),
                     to_account: "Store".into(),
+                    from_cleared: false,
+                    to_cleared: false,
                 })]
             );
         }
@@ -901,6 +943,51 @@ mod tests {
             fill_everything(&mut h);
             reset(&mut h);
             assert!(h.events.borrow().is_empty());
+        }
+    }
+
+    mod cleared_marks {
+        use super::*;
+
+        #[gpui_kit::test]
+        fn editing_is_off_by_default(cx: &mut TestAppContext) {
+            let h = mount(cx);
+            assert!(!h.form.read_with(h.cx, |form, _| form.editing));
+        }
+
+        #[gpui_kit::test]
+        fn ticking_the_to_side_goes_into_the_draft(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            h.type_into(amount, "7.5");
+            h.type_into(from, "Cash");
+            h.type_into(to, "Store");
+            h.form
+                .update(h.cx, |form, cx| form.set_cleared(true, true, cx));
+            h.form
+                .update_in(h.cx, super::super::TransactionForm::submit);
+            h.cx.run_until_parked();
+            assert!(matches!(
+                h.events.borrow().as_slice(),
+                [FormEvent::Submit(draft)] if draft.to_cleared && !draft.from_cleared
+            ));
+        }
+
+        #[gpui_kit::test]
+        fn loading_a_cleared_transaction_keeps_its_marks(cx: &mut TestAppContext) {
+            let mut h = mount(cx);
+            let mut txn = crate::fixtures::txn(
+                1,
+                date(2026, 11, 24),
+                500,
+                &account(1, "Empower Checking", true),
+                &account(9, "Spotify", false),
+            );
+            txn.from_cleared = true;
+            h.form.update_in(h.cx, |form, window, cx| {
+                form.load(EntryForm::from_transaction(&txn), window, cx);
+            });
+            let form = h.form_state();
+            assert_eq!((form.from_cleared, form.to_cleared), (true, false));
         }
     }
 

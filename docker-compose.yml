@@ -39,6 +39,7 @@ services:
     environment:
       DATABASE_URL: postgres://txn_app:${TXN_APP_PASSWORD}@db:5432/transactions
       TXN_SECURE_COOKIES: ${TXN_SECURE_COOKIES:-false}
+      TXN_TRUST_PROXY: ${TXN_TRUST_PROXY:-false}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "3000:3000"

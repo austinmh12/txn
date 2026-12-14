@@ -1,8 +1,10 @@
 //! Handlers for the `/api` routes.
 
+use std::time::Instant;
+
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
@@ -13,11 +15,12 @@ use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatchi
 use txn_core::import::ImportBatch;
 use txn_core::{
     Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, RepeatDraft,
-    RepeatId, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
+    RepeatId, Snapshot, StoreError, Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath};
 use crate::session::{self, AppState, Session};
+use crate::throttle::{self, Key};
 
 type ApiResult<T> = Result<T, ApiError>;
 type Created<T> = (StatusCode, Json<T>);
@@ -31,10 +34,13 @@ type Created<T> = (StatusCode, Json<T>);
 pub async fn sign_in(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     ApiJson(credentials): ApiJson<Credentials>,
 ) -> ApiResult<Response> {
     let store = state.store();
     store.delete_expired_sessions().await?;
+    let keys = limit_keys(&state, &headers, &extensions, &credentials.username);
+    refuse_if_locked(&state, &keys)?;
     let user = match store
         .authenticate(&credentials.username, &credentials.password)
         .await
@@ -42,9 +48,13 @@ pub async fn sign_in(
         Ok(user) => user,
         Err(error) => {
             tracing::warn!(username = %credentials.username, "sign-in refused");
+            if matches!(error, StoreError::BadLogin) {
+                record_failure(&state, &keys);
+            }
             return Err(error.into());
         }
     };
+    state.limits().succeeded(&keys);
     let token = store.create_session(user.id).await?.into_string();
     let cookie = session::set_cookie(&token, state.secure_cookies()).map_err(internal)?;
     if let Some(old) = session::session_token(&headers) {
@@ -69,6 +79,42 @@ pub async fn sign_out(State(state): State<AppState>, headers: HeaderMap) -> ApiR
         [(header::SET_COOKIE, session::clear_cookie())],
     )
         .into_response())
+}
+
+/// What a wrong password is counted against: the username and, when known,
+/// the client address.
+fn limit_keys(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    username: &str,
+) -> Vec<Key> {
+    let mut keys = vec![Key::username(username)];
+    keys.extend(throttle::client_ip(headers, extensions, state.trust_proxy()).map(Key::Ip));
+    keys
+}
+
+/// Answers 429 while any of `keys` is locked.
+fn refuse_if_locked(state: &AppState, keys: &[Key]) -> ApiResult<()> {
+    let checked = state.limits().check(keys, Instant::now());
+    checked.map_err(|wait| ApiError::TooManySignIns {
+        retry_after_secs: throttle::retry_after_secs(wait),
+    })
+}
+
+/// Counts a wrong password and logs any key it locks.
+fn record_failure(state: &AppState, keys: &[Key]) {
+    let locked = state.limits().failed(keys, Instant::now());
+    for lock in locked {
+        match lock.key {
+            Key::Username(username) => {
+                tracing::warn!(%username, seconds = lock.duration.as_secs(), "username locked");
+            }
+            Key::Ip(ip) => {
+                tracing::warn!(%ip, seconds = lock.duration.as_secs(), "address locked");
+            }
+        }
+    }
 }
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
@@ -96,13 +142,26 @@ pub async fn save_settings(
 /// one making the change stays signed in.
 pub async fn change_password(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
     Session { user, token, .. }: Session,
     ApiJson(change): ApiJson<PasswordChange>,
 ) -> ApiResult<StatusCode> {
     let store = state.store();
-    store
+    let keys = limit_keys(&state, &headers, &extensions, &user.username);
+    refuse_if_locked(&state, &keys)?;
+    match store
         .change_password(user.id, &change.current, &change.new)
-        .await?;
+        .await
+    {
+        Ok(()) => state.limits().succeeded(&keys),
+        Err(error) => {
+            if matches!(error, StoreError::BadLogin) {
+                record_failure(&state, &keys);
+            }
+            return Err(error.into());
+        }
+    }
     store.delete_other_sessions(user.id, &token).await?;
     tracing::info!(username = %user.username, "password changed");
     Ok(StatusCode::NO_CONTENT)
@@ -337,4 +396,21 @@ pub async fn rename_accounts(
     ApiJson(body): ApiJson<RenameAccounts>,
 ) -> ApiResult<Json<AccountsRenamed>> {
     Ok(Json(store.rename_accounts(&body.ids, &body.name).await?))
+}
+
+// ---- accounts: reconcile ----------------------------------------------------
+
+/// Clears the listed transactions on account `id` and saves the
+/// reconciliation. Another user's account is 404; a transaction that isn't
+/// on the account, or a cleared balance that doesn't match, is 422.
+pub async fn reconcile_account(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<AccountId>,
+    ApiJson(body): ApiJson<txn_core::api::ReconcileRequest>,
+) -> ApiResult<Json<txn_core::api::ReconcileResponse>> {
+    let (reconciliation, cleared) = store.reconcile(id, &body).await?;
+    Ok(Json(txn_core::api::ReconcileResponse {
+        reconciliation,
+        cleared,
+    }))
 }

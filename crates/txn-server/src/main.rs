@@ -14,9 +14,14 @@
 //!   cross-origin (not needed with `trunk serve`, which proxies `/api`).
 //! - `TXN_SECURE_COOKIES`: `true` marks the session cookie `Secure` (set it
 //!   behind HTTPS).
+//! - `TXN_TRUST_PROXY`: `true` takes the client address (for the sign-in
+//!   limits) from the last `X-Forwarded-For` entry instead of the connection's
+//!   peer. Set it only behind a reverse proxy that appends that header;
+//!   otherwise anyone could pick their own address. Default `false`.
 //! - `RUST_LOG`: log filter, default `info`.
 
 use std::env;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -50,7 +55,12 @@ async fn main() -> anyhow::Result<ExitCode> {
     }
 
     let secure = env::var("TXN_SECURE_COOKIES").is_ok_and(|value| txn_server::parse_flag(&value));
-    let mut app = txn_server::router_with(AppState::new(store).with_secure_cookies(secure));
+    let trust_proxy = env::var("TXN_TRUST_PROXY").is_ok_and(|value| txn_server::parse_flag(&value));
+    let mut app = txn_server::router_with(
+        AppState::new(store)
+            .with_secure_cookies(secure)
+            .with_trust_proxy(trust_proxy),
+    );
     let dist =
         env::var("TXN_WEB_DIST").map_or_else(|_| PathBuf::from(DEFAULT_WEB_DIST), PathBuf::from);
     if dist.join("index.html").is_file() {
@@ -68,13 +78,17 @@ async fn main() -> anyhow::Result<ExitCode> {
         .with_context(|| format!("could not bind {addr}"))?;
     tracing::info!(
         secure_cookies = secure,
+        trust_proxy,
         "listening on http://{}",
         listener.local_addr()?
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("server error")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("server error")?;
     Ok(ExitCode::SUCCESS)
 }
 

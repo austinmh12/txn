@@ -7,6 +7,7 @@ use txn_core::messages::capitalise;
 use txn_core::{Account, BalanceSheet, Snapshot, filter_by_name};
 
 use crate::command::Command;
+use crate::pages::reconcile::ReconcileDialog;
 use crate::pages::rename::{RenameDialog, RenameKey};
 use crate::pages::{ListFilter, move_selection};
 use crate::prompt::{NamePrompt, PromptKey};
@@ -31,6 +32,8 @@ pub struct AccountsPage {
     pub filter: ListFilter,
     /// Open rename-by-pattern dialog (`R`).
     pub rename: Option<RenameDialog>,
+    /// Open Reconcile dialog (`c`).
+    pub reconcile: Option<ReconcileDialog>,
 }
 
 impl Default for AccountsPage {
@@ -46,6 +49,7 @@ impl Default for AccountsPage {
             },
             filter: ListFilter::default(),
             rename: None,
+            reconcile: None,
         }
     }
 }
@@ -57,6 +61,13 @@ impl AccountsPage {
         self.sheet = BalanceSheet::build(&accounts, &data.transactions, today, self.show_untracked);
         self.column = self.column.min(self.sheet.accounts.len().saturating_sub(1));
         self.row = self.row.min(self.sheet.rows.len().saturating_sub(1));
+    }
+
+    /// Keeps an open Reconcile dialog in step with synced `data`.
+    pub fn refresh_reconcile(&mut self, data: &Snapshot) {
+        if let Some(dialog) = &mut self.reconcile {
+            dialog.refresh(data);
+        }
     }
 
     /// Every account the filter lets through, tracked or not.
@@ -110,8 +121,17 @@ impl AccountsPage {
     /// untracked columns, `t` toggles whether the highlighted account is
     /// tracked, `T` tracks (or untracks) every filtered account, `r` renames
     /// the highlighted account; renaming to another account's name asks to
-    /// merge into it.
+    /// merge into it, `c` opens the Reconcile dialog.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
+        if let Some(dialog) = &mut self.reconcile {
+            return match dialog.handle_key(key, data) {
+                Reaction::Cancel => {
+                    self.reconcile = None;
+                    Reaction::Handled
+                }
+                other => other,
+            };
+        }
         if let Some(dialog) = &mut self.rename {
             return match dialog.handle_key(key) {
                 RenameKey::Handled => Reaction::Handled,
@@ -178,6 +198,7 @@ impl AccountsPage {
                 }
             }
             KeyCode::Char('R') => self.rename = Some(RenameDialog::default()),
+            KeyCode::Char('c') => self.reconcile = Some(ReconcileDialog::new(today)),
             KeyCode::Char('T') => {
                 if let Some(change) = self.track_all(data) {
                     return Reaction::Run(Command::SetAccountsTracked(change));
@@ -467,6 +488,50 @@ mod tests {
                 "\"Nat Grid\" is already an account. Merge \"Ally Savings\" into it? \
                  1 transaction will move to \"Nat Grid\" and \"Ally Savings\" will be deleted."
             );
+        }
+    }
+
+    mod reconcile {
+        use super::*;
+
+        #[test]
+        fn c_opens_the_dialog() {
+            let mut page = page();
+            press(&mut page, &ch('c'));
+            assert!(page.reconcile.is_some());
+        }
+
+        #[test]
+        fn esc_closes_it_without_a_command() {
+            let mut page = page();
+            press(&mut page, &ch('c'));
+            let reaction = press(&mut page, &key(KeyCode::Esc));
+            assert_eq!((reaction, page.reconcile), (Reaction::Handled, None));
+        }
+
+        #[test]
+        fn page_keys_do_not_leak_into_the_dialog() {
+            let mut page = page();
+            press(&mut page, &ch('c'));
+            press(&mut page, &ch('u'));
+            assert!(!page.show_untracked);
+        }
+
+        #[test]
+        fn a_sync_keeps_the_open_dialog_and_its_ticks() {
+            let mut page = page();
+            press(&mut page, &ch('c'));
+            for c in "empower checking".chars() {
+                press(&mut page, &ch(c));
+            }
+            press(&mut page, &key(KeyCode::Tab));
+            press(&mut page, &key(KeyCode::Tab));
+            press(&mut page, &ch('1'));
+            press(&mut page, &key(KeyCode::Enter));
+            press(&mut page, &ch(' '));
+            let before = page.reconcile.clone();
+            page.refresh_reconcile(&data());
+            assert_eq!(page.reconcile, before);
         }
     }
 

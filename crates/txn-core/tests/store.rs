@@ -32,6 +32,8 @@ fn draft(category: &str, from: &str, to: &str) -> TransactionDraft {
         category: category.into(),
         from_account: from.into(),
         to_account: to.into(),
+        from_cleared: false,
+        to_cleared: false,
     }
 }
 
@@ -823,6 +825,7 @@ mod import {
                 draft("", "Employer", "Checking"),
             ],
             untracked_accounts: vec!["Starbucks".into()],
+            cleared_account: None,
         }
     }
 
@@ -942,6 +945,8 @@ mod bulk_edit {
             category: "Utilities".into(),
             from_account: txn.from.name.clone(),
             to_account: "National Grid".into(),
+            from_cleared: false,
+            to_cleared: false,
         }
     }
 
@@ -2076,5 +2081,644 @@ mod reset_all {
             .await
             .unwrap();
         assert_eq!(store.transactions().await.unwrap().len(), 1);
+    }
+}
+
+mod reconcile {
+    use txn_core::api::ReconcileRequest;
+    use txn_core::bulk::BulkEdit;
+    use txn_core::import::ImportBatch;
+    use txn_core::schedule::{Interval, Schedule};
+    use txn_core::{AccountId, RepeatDraft, Transaction, TransactionId, names_match};
+
+    use super::*;
+
+    /// Saves `cents` from `from` to `to` on Nov `day`.
+    async fn save(store: &UserStore, day: u32, cents: i64, from: &str, to: &str) -> Transaction {
+        store
+            .create_transaction(&TransactionDraft {
+                date: date(day),
+                amount: Money::from_cents(cents),
+                ..draft("Other", from, to)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn by_id(store: &UserStore, id: TransactionId) -> Transaction {
+        store
+            .transactions()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+    }
+
+    async fn account_id(store: &UserStore, name: &str) -> AccountId {
+        store
+            .accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| names_match(&a.name, name))
+            .unwrap()
+            .id
+    }
+
+    fn request(day: u32, cents: i64, ids: &[TransactionId]) -> ReconcileRequest {
+        ReconcileRequest {
+            statement_date: date(day),
+            balance: Money::from_cents(cents),
+            transactions: ids.to_vec(),
+        }
+    }
+
+    fn marks(txn: &Transaction) -> (bool, bool) {
+        (txn.from_cleared, txn.to_cleared)
+    }
+
+    /// Pay of 1,000.00 into Checking on Nov 1, then a 200.00 Checking -> Card
+    /// payment on Nov 10.
+    async fn seeded(store: &UserStore) -> (Transaction, Transaction) {
+        let pay = save(store, 1, 100_000, "Employer", "Checking").await;
+        let payment = save(store, 10, 20_000, "Checking", "Card").await;
+        (pay, payment)
+    }
+
+    #[tokio::test]
+    async fn marks_only_the_reconciled_accounts_side() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, payment) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        store
+            .reconcile(checking, &request(30, 80_000, &[pay.id, payment.id]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                marks(&by_id(&store, pay.id).await),
+                marks(&by_id(&store, payment.id).await)
+            ),
+            ((false, true), (true, false))
+        );
+    }
+
+    #[tokio::test]
+    async fn returns_the_reconciliation_and_count() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, payment) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        let (saved, cleared) = store
+            .reconcile(checking, &request(30, 80_000, &[pay.id, payment.id]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (saved.account, saved.statement_date, saved.balance, cleared),
+            (checking, date(30), Money::from_cents(80_000), 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn counts_already_cleared_sides() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, payment) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        store
+            .reconcile(checking, &request(5, 100_000, &[pay.id]))
+            .await
+            .unwrap();
+        let (_, cleared) = store
+            .reconcile(checking, &request(30, 80_000, &[payment.id]))
+            .await
+            .unwrap();
+        assert_eq!(cleared, 1);
+    }
+
+    #[tokio::test]
+    async fn the_card_side_is_cleared_separately() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (_, payment) = seeded(&store).await;
+        let card = account_id(&store, "Card").await;
+        store
+            .reconcile(card, &request(30, 20_000, &[payment.id]))
+            .await
+            .unwrap();
+        assert_eq!(marks(&by_id(&store, payment.id).await), (false, true));
+    }
+
+    #[tokio::test]
+    async fn only_counts_transactions_up_to_the_statement_date() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, payment) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        // The Nov 10 payment is cleared but after a Nov 5 statement.
+        let result = store
+            .reconcile(checking, &request(5, 100_000, &[pay.id, payment.id]))
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_is_refused_with_the_difference() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, _) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        let err = store
+            .reconcile(checking, &request(30, 80_000, &[pay.id]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The cleared balance $1,000.00 doesn't match the statement balance $800.00 \
+             (difference -$200.00)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_changes_nothing() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, _) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        store
+            .reconcile(checking, &request(30, 80_000, &[pay.id]))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (
+                marks(&by_id(&store, pay.id).await),
+                store.reconciliations().await.unwrap().len()
+            ),
+            ((false, false), 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transaction_not_on_the_account_is_refused() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, _) = seeded(&store).await;
+        let card = account_id(&store, "Card").await;
+        let err = store
+            .reconcile(card, &request(30, 0, &[pay.id]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::Validation(ValidationError::NotOnAccount(id)) if id == pay.id
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_transaction_is_refused_and_nothing_changes() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, _) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        let err = store
+            .reconcile(
+                checking,
+                &request(5, 100_000, &[pay.id, TransactionId(999_999)]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (
+                matches!(err, StoreError::Validation(_)),
+                marks(&by_id(&store, pay.id).await)
+            ),
+            (true, (false, false))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_account_is_not_found() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let err = store
+            .reconcile(AccountId(999_999), &request(30, 0, &[]))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn nothing_listed_still_saves_when_balanced() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        let (_, cleared) = store
+            .reconcile(checking, &request(30, 0, &[]))
+            .await
+            .unwrap();
+        assert_eq!(cleared, 0);
+    }
+
+    #[tokio::test]
+    async fn snapshot_lists_reconciliations_newest_first() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, payment) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        store
+            .reconcile(checking, &request(5, 100_000, &[pay.id]))
+            .await
+            .unwrap();
+        store
+            .reconcile(checking, &request(30, 80_000, &[payment.id]))
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        let dates: Vec<NaiveDate> = snapshot
+            .reconciliations
+            .iter()
+            .map(|r| r.statement_date)
+            .collect();
+        assert_eq!(dates, [date(30), date(5)]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_loads_the_marks() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (pay, _) = seeded(&store).await;
+        let checking = account_id(&store, "Checking").await;
+        store
+            .reconcile(checking, &request(5, 100_000, &[pay.id]))
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        let loaded = snapshot
+            .transactions
+            .iter()
+            .find(|t| t.id == pay.id)
+            .unwrap();
+        assert_eq!(loaded.cleared_on(checking), Some(true));
+    }
+
+    mod editing {
+        use super::*;
+
+        /// The payment, cleared on both sides.
+        async fn cleared_payment(store: &UserStore) -> Transaction {
+            let (pay, payment) = seeded(store).await;
+            let checking = account_id(store, "Checking").await;
+            let card = account_id(store, "Card").await;
+            store
+                .reconcile(checking, &request(30, 80_000, &[pay.id, payment.id]))
+                .await
+                .unwrap();
+            store
+                .reconcile(card, &request(30, 20_000, &[payment.id]))
+                .await
+                .unwrap();
+            by_id(store, payment.id).await
+        }
+
+        fn edit_of(txn: &Transaction) -> TransactionDraft {
+            TransactionDraft {
+                date: txn.date,
+                memo: txn.memo.clone(),
+                amount: txn.amount,
+                category: txn.category.name.clone(),
+                from_account: txn.from.name.clone(),
+                to_account: txn.to.name.clone(),
+                from_cleared: txn.from_cleared,
+                to_cleared: txn.to_cleared,
+            }
+        }
+
+        #[tokio::test]
+        async fn editing_the_amount_and_date_keeps_the_marks() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            let saved = store
+                .update_transaction(
+                    payment.id,
+                    &TransactionDraft {
+                        date: date(11),
+                        amount: Money::from_cents(20_001),
+                        ..edit_of(&payment)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(marks(&saved), (true, true));
+        }
+
+        #[tokio::test]
+        async fn changing_an_account_clears_only_that_side() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            let saved = store
+                .update_transaction(
+                    payment.id,
+                    &TransactionDraft {
+                        to_account: "Other Card".into(),
+                        ..edit_of(&payment)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(marks(&saved), (true, false));
+        }
+
+        #[tokio::test]
+        async fn changing_only_the_case_of_a_name_keeps_the_mark() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            let saved = store
+                .update_transaction(
+                    payment.id,
+                    &TransactionDraft {
+                        from_account: "CHECKING".into(),
+                        ..edit_of(&payment)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(marks(&saved), (true, true));
+        }
+
+        #[tokio::test]
+        async fn the_draft_can_untick_a_side() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            let saved = store
+                .update_transaction(
+                    payment.id,
+                    &TransactionDraft {
+                        from_cleared: false,
+                        ..edit_of(&payment)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(marks(&saved), (false, true));
+        }
+
+        #[tokio::test]
+        async fn a_new_transaction_saves_the_drafts_marks() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let saved = store
+                .create_transaction(&TransactionDraft {
+                    to_cleared: true,
+                    ..draft("Other", "Checking", "Shop")
+                })
+                .await
+                .unwrap();
+            assert_eq!(marks(&saved), (false, true));
+        }
+
+        #[tokio::test]
+        async fn bulk_edit_clears_the_side_whose_account_changes() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            store
+                .bulk_edit(&BulkEdit {
+                    ids: vec![payment.id],
+                    to_account: Some("Other Card".into()),
+                    ..BulkEdit::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(marks(&by_id(&store, payment.id).await), (true, false));
+        }
+
+        #[tokio::test]
+        async fn bulk_edit_of_the_description_keeps_the_marks() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            store
+                .bulk_edit(&BulkEdit {
+                    ids: vec![payment.id],
+                    memo: Some("Card payment".into()),
+                    category: Some("Transfers".into()),
+                    ..BulkEdit::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(marks(&by_id(&store, payment.id).await), (true, true));
+        }
+
+        #[tokio::test]
+        async fn bulk_edit_to_the_same_account_keeps_the_mark() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            store
+                .bulk_edit(&BulkEdit {
+                    ids: vec![payment.id],
+                    from_account: Some("checking".into()),
+                    ..BulkEdit::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(marks(&by_id(&store, payment.id).await), (true, true));
+        }
+
+        #[tokio::test]
+        async fn matching_update_applies_the_rule_to_both() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let payment = cleared_payment(&store).await;
+            let (saved, _) = store
+                .update_transaction_with_matching(
+                    payment.id,
+                    &TransactionDraft {
+                        from_account: "Savings".into(),
+                        ..edit_of(&payment)
+                    },
+                    &BulkEdit::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(marks(&saved), (false, true));
+        }
+    }
+
+    mod import {
+        use super::*;
+
+        fn batch(cleared: Option<&str>) -> ImportBatch {
+            ImportBatch {
+                transactions: vec![
+                    draft("Coffee", "Checking", "Starbucks"),
+                    draft("", "Employer", "CHECKING"),
+                    draft("", "Savings", "Card"),
+                ],
+                untracked_accounts: Vec::new(),
+                cleared_account: cleared.map(str::to_owned),
+            }
+        }
+
+        async fn imported_marks(store: &UserStore) -> Vec<(String, bool, bool)> {
+            let mut rows: Vec<(String, bool, bool)> = store
+                .transactions()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| (t.from.name, t.from_cleared, t.to_cleared))
+                .collect();
+            rows.sort();
+            rows
+        }
+
+        #[tokio::test]
+        async fn marks_the_default_accounts_side_ignoring_case() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            store
+                .import_transactions(&batch(Some("checking")))
+                .await
+                .unwrap();
+            assert_eq!(
+                imported_marks(&store).await,
+                [
+                    ("Checking".to_owned(), true, false),
+                    ("Employer".to_owned(), false, true),
+                    ("Savings".to_owned(), false, false),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn without_a_default_account_nothing_is_cleared() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            store.import_transactions(&batch(None)).await.unwrap();
+            assert!(
+                imported_marks(&store)
+                    .await
+                    .iter()
+                    .all(|(_, from, to)| !from && !to)
+            );
+        }
+    }
+
+    mod accounts {
+        use super::*;
+
+        /// Checking reconciled on Nov 30 with the pay and payment cleared,
+        /// plus "Checking 2" reconciled with its own transaction.
+        async fn two_checking(store: &UserStore) -> (AccountId, AccountId, Transaction) {
+            let (pay, payment) = seeded(store).await;
+            let checking = account_id(store, "Checking").await;
+            store
+                .reconcile(checking, &request(30, 80_000, &[pay.id, payment.id]))
+                .await
+                .unwrap();
+            let other = save(store, 2, 5_000, "Employer", "Checking 2").await;
+            let second = account_id(store, "Checking 2").await;
+            store
+                .reconcile(second, &request(30, 5_000, &[other.id]))
+                .await
+                .unwrap();
+            (checking, second, other)
+        }
+
+        #[tokio::test]
+        async fn merge_keeps_marks_of_moved_sides() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let (checking, second, other) = two_checking(&store).await;
+            store.merge_accounts(second, checking).await.unwrap();
+            assert_eq!(
+                by_id(&store, other.id).await.cleared_on(checking),
+                Some(true)
+            );
+        }
+
+        #[tokio::test]
+        async fn merge_drops_the_removed_accounts_reconciliations() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let (checking, second, _) = two_checking(&store).await;
+            store.merge_accounts(second, checking).await.unwrap();
+            let accounts: Vec<AccountId> = store
+                .reconciliations()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.account)
+                .collect();
+            assert_eq!(accounts, [checking]);
+        }
+
+        #[tokio::test]
+        async fn rename_into_one_keeps_the_target_reconciliations() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            let (checking, second, _) = two_checking(&store).await;
+            let renamed = store
+                .rename_accounts(&[checking, second], "Bank")
+                .await
+                .unwrap();
+            let accounts: Vec<AccountId> = store
+                .reconciliations()
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.account)
+                .collect();
+            assert_eq!(accounts, [renamed.account.id]);
+        }
+
+        #[tokio::test]
+        async fn reset_all_removes_reconciliations() {
+            let db = TestDb::new().await;
+            let store = alice(&db).await;
+            two_checking(&store).await;
+            store.reset_all().await.unwrap();
+            assert_eq!(store.reconciliations().await.unwrap().len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeats_generate_uncleared_transactions() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let draft = RepeatDraft {
+            transaction: TransactionDraft {
+                from_cleared: true,
+                to_cleared: true,
+                ..draft("Housing", "Checking", "Landlord")
+            },
+            rule: Schedule {
+                every: 1,
+                interval: Interval::Month,
+                until: Some(NaiveDate::from_ymd_opt(2027, 2, 24).unwrap()),
+            },
+        };
+        store
+            .create_repeat(&draft, NaiveDate::from_ymd_opt(2026, 12, 14).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .transactions()
+                .await
+                .unwrap()
+                .iter()
+                .all(|t| !t.from_cleared && !t.to_cleared)
+        );
     }
 }

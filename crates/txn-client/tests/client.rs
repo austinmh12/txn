@@ -61,6 +61,8 @@ fn txn_draft(memo: &str, category: &str) -> TransactionDraft {
         category: category.to_owned(),
         from_account: "Checking".to_owned(),
         to_account: "Grocer".to_owned(),
+        from_cleared: false,
+        to_cleared: false,
     }
 }
 
@@ -365,6 +367,62 @@ mod accounts {
     }
 }
 
+mod reconcile {
+    use txn_core::api::ReconcileRequest;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn clears_and_saves() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let txn = client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let (saved, cleared) = client
+            .reconcile(
+                txn.from.id,
+                &ReconcileRequest {
+                    statement_date: date(30),
+                    balance: Money::from_cents(-2_500),
+                    transactions: vec![txn.id],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (saved.account, saved.balance, cleared),
+            (txn.from.id, Money::from_cents(-2_500), 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_is_a_server_error() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let txn = client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let err = client
+            .reconcile(
+                txn.from.id,
+                &ReconcileRequest {
+                    statement_date: date(30),
+                    balance: Money::ZERO,
+                    transactions: vec![txn.id],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Server { status: 422, .. }),
+            "{err:?}"
+        );
+    }
+}
+
 mod bills {
     use super::*;
 
@@ -444,6 +502,7 @@ mod transactions {
             .import_transactions(&ImportBatch {
                 transactions: vec![txn_draft("Imported", "Food")],
                 untracked_accounts: Vec::new(),
+                cleared_account: None,
             })
             .await
             .unwrap();

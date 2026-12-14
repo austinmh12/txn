@@ -75,6 +75,13 @@ Run everything from the repo root.
    Once the proxy is in place, you can bind the server port to loopback only
    (`"127.0.0.1:3000:3000"`) so nothing reaches it unencrypted.
 
+   Also set `TXN_TRUST_PROXY=true` in `.env`. The sign-in limits count wrong passwords per
+   username and per client address, and behind a proxy every connection comes from the proxy,
+   so without this all users share one address. With it, the server takes the address from the
+   **last** `X-Forwarded-For` entry, which your proxy must append (Caddy, nginx
+   `proxy_add_x_forwarded_for` and Traefik do). Leave it `false` when clients reach the server
+   directly, or anyone could choose their own address by sending that header.
+
 ## Backups
 
 Data lives in the `db-data` named volume. Dump it with `pg_dump` inside the container:
@@ -206,6 +213,6 @@ Until step 3 runs, a new server refuses to start and says to run `txn-admin migr
   it from `docker-compose.yml` if you always use `docker compose run`.
 - The server's settings come from its environment: `DATABASE_URL` (set by compose to the
   `txn_app` role), `TXN_SERVER_ADDR` (`0.0.0.0:3000` in the image), `TXN_WEB_DIST`,
-  `TXN_SECURE_COOKIES`, `TXN_CORS_ORIGINS` and `RUST_LOG`.
+  `TXN_SECURE_COOKIES`, `TXN_TRUST_PROXY`, `TXN_CORS_ORIGINS` and `RUST_LOG`.
 - The init script only runs when the `db-data` volume is empty. `docker compose down -v`
   deletes the volume and **all data**.

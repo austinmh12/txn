@@ -45,7 +45,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   (`rest`) is coloured `format::slice_color` = `var(--pie-rest)` (grey, set in both dark
   blocks of `style.css`), shown by `ui/details.rs` `PieFigure` on pointer move or tap.
   It measures the svg through a `NodeRef`: yew delegates events to the app root, so
-  `event.current_target()` is not the svg. A touch `pointerleave` doesn't hide it), plus `month`, `rename`, `repeats` (`RepeatEditor` over core's `RepeatForm` for the Bills page's Edit Repeat dialog: `RepeatAction`, `save_request` = `update_repeat`, `note(today)`; `repeat_header`; `delete_prompt` = `confirm_delete_repeat` with `Snapshot::repeat_upcoming`), `chart`, `colors`, `theme`, `pages`, `status`,
+  `event.current_target()` is not the svg. A touch `pointerleave` doesn't hide it), plus `month`, `rename`, `repeats` (`RepeatEditor` over core's `RepeatForm` for the Bills page's Edit Repeat dialog: `RepeatAction`, `save_request` = `update_repeat`, `note(today)`; `repeat_header`; `delete_prompt` = `confirm_delete_repeat` with `Snapshot::repeat_upcoming`), `reconcile` (`ReconcileDialog { form, error, step: Step::{Setup, Ticking(Reconcile)} }` over core's `ReconcileForm`/`Reconcile`: `ReconcileAction`, `apply(action, &snapshot)`, `refresh` after a sync, `finish_request` (`ApiRequest::reconcile`, only when `can_finish`), `finished(count)`; the form is kept on Back), `chart`, `colors`, `theme`, `pages`, `status`,
   `format`, `error`).
 - **`src/state/api.rs`**: re-exports `ApiRequest`, `ApiError` and `Method` from
   `txn_core::api::request` (shared with `txn-client`; the builders and their tests live
@@ -85,6 +85,14 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     `repeat_updated`) and Delete (browser confirm, status `repeat_deleted` with the server's
     `removed`). The Transactions edit dialog shows `state::transactions::repeat_note`
     (`messages::part_of_repeat`) for an occurrence of a repeat.
+  - `ui/reconcile.rs`: `ReconcileModal`, opened by the Accounts page's "Reconcile…" button
+    (mounted while open, so each open starts fresh). Step 1 uses `tracked_account_input`; step 2
+    is a `.reconcile-list` (scrolls, max 50vh) of checkbox rows with Tick all / Untick all, the
+    live footer, Finish (disabled until the difference is 0, with `finish_hint`) and Back. An
+    effect keyed on `ctx.data` calls `refresh`. Finish sends `ReconcileResponse` → `finished(count)`.
+    Transactions From/To cells use `account_cell` (trailing ✓ when cleared); the edit dialog
+    (`TransactionForm` with `editing`) has "Cleared on <From>/<To>" checkboxes
+    (`EntryAction::FromCleared/ToCleared`).
   - Import history: `ImportState::apply_with_history(action, &ctx.data.transactions)` calls
     `ImportSession::set_history` whenever an action builds a session (load rows, header,
     skip or column changes) and returns the `filled_from_history` status;

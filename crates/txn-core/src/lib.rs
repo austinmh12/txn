@@ -18,6 +18,8 @@
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
 //! - [`details`]: income and debit per category by month, year and all time (Details page).
+//! - [`reconcile`]: the Reconcile dialog: ticking an account's uncleared
+//!   transactions until they match a statement.
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`signin`]: the sign-in form, server address and password rules.
@@ -53,6 +55,7 @@ pub mod matching;
 pub mod messages;
 pub mod model;
 pub mod money;
+pub mod reconcile;
 pub mod schedule;
 pub mod settings;
 pub mod signin;
@@ -73,11 +76,12 @@ pub use forms::{
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY, Repeat,
-    RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId, User,
-    UserId, ValidationError, names_match, require_name,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY,
+    Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction,
+    TransactionDraft, TransactionId, User, UserId, ValidationError, names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
+pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};
 pub use settings::{StartPage, Theme, UserSettings};
 pub use signin::{
     Credentials, PasswordError, Remembered, ServerUrl, SignInError, SignInField, SignInFocus,
@@ -89,5 +93,5 @@ pub use store::{SESSION_IDLE_DAYS, SessionToken, Store, StoreError, UserStore};
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{
     BillColumn, BillView, RepeatColumn, RepeatView, SortColumn, SortDirection, TextSearch,
-    TransactionFilter, TransactionView, launch_row,
+    TransactionFilter, TransactionView, account_cell, launch_row,
 };

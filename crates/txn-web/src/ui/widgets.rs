@@ -3,7 +3,8 @@
 use chrono::NaiveDate;
 use txn_core::schedule::Interval;
 use txn_core::{
-    Category, CategoryId, Money, Named, Transaction, completions, format_date, messages,
+    Category, CategoryId, Money, Named, Transaction, account_cell, completions, format_date,
+    messages,
 };
 use web_sys::HtmlElement;
 use web_sys::wasm_bindgen::JsCast;
@@ -136,8 +137,8 @@ pub fn transaction_cells(txn: &Transaction) -> Html {
             <td>{ txn.memo.clone() }</td>
             { amount_cell(txn.amount) }
             <td>{ txn.category.name.clone() }</td>
-            <td>{ txn.from.name.clone() }</td>
-            <td>{ txn.to.name.clone() }</td>
+            <td>{ account_cell(&txn.from.name, txn.from_cleared) }</td>
+            <td>{ account_cell(&txn.to.name, txn.to_cleared) }</td>
         </>
     }
 }
@@ -274,6 +275,23 @@ pub fn account_input(ctx: &Ctx, list_id: &str, value: &str, onchange: Callback<S
     name_input(&ctx.data.accounts, list_id, value, onchange)
 }
 
+/// An account input suggesting only tracked accounts (the Reconcile dialog).
+pub fn tracked_account_input(
+    ctx: &Ctx,
+    list_id: &str,
+    value: &str,
+    onchange: Callback<String>,
+) -> Html {
+    let tracked: Vec<_> = ctx
+        .data
+        .accounts
+        .iter()
+        .filter(|a| a.tracked)
+        .cloned()
+        .collect();
+    name_input(&tracked, list_id, value, onchange)
+}
+
 /// A free-text category input suggesting existing category names; blank
 /// saves as "Other".
 pub fn category_input(ctx: &Ctx, list_id: &str, value: &str, onchange: Callback<String>) -> Html {
@@ -371,6 +389,33 @@ fn repeat_rows(state: &EntryState, send: &Callback<EntryAction>, today: NaiveDat
     }
 }
 
+/// The "Cleared on <account>" checkbox rows of the edit dialog; a side
+/// without an account name has none.
+fn cleared_rows(state: &EntryState, send: &Callback<EntryAction>) -> Html {
+    let form = &state.form;
+    let row = |name: &str, cleared: bool, make: fn(bool) -> EntryAction| {
+        let name = name.trim();
+        (!name.is_empty()).then(|| {
+            let onchange = send.reform(move |event: Event| make(super::input_checked(&event)));
+            html! {
+                <tr>
+                    <th></th>
+                    <td><label class="apply-matching">
+                        <input type="checkbox" checked={cleared} {onchange} />
+                        <span>{ messages::cleared_on(name) }</span>
+                    </label></td>
+                </tr>
+            }
+        })
+    };
+    html! {
+        <>
+            { for row(&form.from_account, form.from_cleared, EntryAction::FromCleared) }
+            { for row(&form.to_account, form.to_cleared, EntryAction::ToCleared) }
+        </>
+    }
+}
+
 /// The New/Edit Transaction form used on the Entry and Transactions pages.
 #[component]
 pub fn TransactionForm(props: &TransactionFormProps) -> Html {
@@ -429,6 +474,9 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
                     <td>{ account_input(&props.ctx, &format!("{}-to", props.id_prefix),
                         &form.to_account, send.reform(EntryAction::To)) }</td>
                 </tr>
+                if props.state.editing.is_some() {
+                    { cleared_rows(&props.state, send) }
+                }
                 if props.repeatable {
                     { repeat_rows(&props.state, send, props.ctx.today) }
                 }
