@@ -3,7 +3,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use txn_core::bulk::{BulkEdited, DescriptionRename, UpdatedWithMatching, descriptions_renamed};
+use txn_core::bulk::{
+    BulkEdited, BulkScope, DescriptionRename, UpdatedWithMatching, descriptions_renamed,
+};
 use txn_core::{SortColumn, Transaction, TransactionView, messages};
 use web_sys::{Element, ScrollIntoViewOptions, ScrollLogicalPosition};
 use yew::prelude::*;
@@ -29,6 +31,15 @@ pub struct TransactionsProps {
     pub scrolled: Rc<Cell<bool>>,
 }
 
+/// The bulk scope the "Only this and later ones" checkbox selects.
+fn scope_of(later_only: bool) -> BulkScope {
+    if later_only {
+        BulkScope::ThisAndLater
+    } else {
+        BulkScope::All
+    }
+}
+
 /// The Transactions page.
 #[component]
 pub fn TransactionsPage(props: &TransactionsProps) -> Html {
@@ -37,6 +48,7 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
     let view = use_state(TransactionView::default);
     let editing = use_state(|| None::<EntryState>);
     let apply_matching = use_state(|| false);
+    let later_only = use_state(|| false);
     let renaming = use_state(|| None::<DescriptionRename>);
     let on_rename_action = {
         let renaming = renaming.clone();
@@ -73,7 +85,10 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
                     let renaming = renaming.clone();
                     ctx.submit(request, move |edited: BulkEdited| {
                         renaming.set(None);
-                        descriptions_renamed(edited.changed, &rename.description)
+                        messages::with_undo_hint(&descriptions_renamed(
+                            edited.changed,
+                            &rename.description,
+                        ))
                     });
                 }
                 Err(message) => ctx.notify.emit(Status::error(&message)),
@@ -101,19 +116,26 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
     let on_save = {
         let editing = editing.clone();
         let apply_matching = apply_matching.clone();
+        let later_only = later_only.clone();
         let ctx = ctx.clone();
         Callback::from(move |()| {
             let Some(state) = (*editing).clone() else {
                 return;
             };
             let editing = editing.clone();
+            let scope = scope_of(*later_only);
             let with_matching = (*apply_matching)
-                .then(|| save_with_matching_request(&state, &ctx.data))
+                .then(|| save_with_matching_request(&state, &ctx.data, scope))
                 .flatten();
             if let Some(request) = with_matching {
                 ctx.submit(request, move |saved: UpdatedWithMatching| {
                     editing.set(None);
-                    messages::transactions_updated(&saved.transaction, saved.matching)
+                    let text = messages::transactions_updated(&saved.transaction, saved.matching);
+                    if saved.matching > 0 {
+                        messages::with_undo_hint(&text)
+                    } else {
+                        text
+                    }
                 });
                 return;
             }
@@ -127,6 +149,10 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
         let apply_matching = apply_matching.clone();
         Callback::from(move |event: Event| apply_matching.set(input_checked(&event)))
     };
+    let on_later_only = {
+        let later_only = later_only.clone();
+        Callback::from(move |event: Event| later_only.set(input_checked(&event)))
+    };
     let on_cancel = {
         let editing = editing.clone();
         Callback::from(move |()| editing.set(None))
@@ -134,9 +160,11 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
     let edit = |txn: &Transaction| {
         let editing = editing.clone();
         let apply_matching = apply_matching.clone();
+        let later_only = later_only.clone();
         let state = EntryState::editing(txn);
         Callback::from(move |_: MouseEvent| {
             apply_matching.set(false);
+            later_only.set(false);
             editing.set(Some(state.clone()));
         })
     };
@@ -250,7 +278,7 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
                 if let Some(note) = repeat_note(state, &ctx.data) {
                     <p class="repeat-note">{ note }</p>
                 }
-                if let Some(label) = apply_label(state, &ctx.data) {
+                if let Some(label) = apply_label(state, &ctx.data, scope_of(*later_only)) {
                     <label class="apply-matching">
                         <input type="checkbox" checked={*apply_matching}
                             onchange={on_apply_matching} />
@@ -258,6 +286,11 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
                             { label }
                             <small>{ "Copies changes to description, category, From and To." }</small>
                         </span>
+                    </label>
+                    <label class="apply-matching apply-later">
+                        <input type="checkbox" checked={*later_only} disabled={!*apply_matching}
+                            onchange={on_later_only} />
+                        <span>{ messages::ONLY_THIS_AND_LATER }</span>
                     </label>
                 }
                 </TransactionForm>

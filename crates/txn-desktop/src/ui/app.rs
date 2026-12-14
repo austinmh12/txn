@@ -27,7 +27,8 @@ use gpui_kit::{
 };
 use txn_client::ClientError;
 use txn_core::api::PasswordChange;
-use txn_core::messages::{NOT_SIGNED_IN, PASSWORD_CHANGED, SIGNED_OUT};
+use txn_core::messages::{NOT_SIGNED_IN, PASSWORD_CHANGED, SIGNED_OUT, undone};
+use txn_core::undo::UndoPoint;
 use txn_core::{Backup, Snapshot, StartPage, UserSettings};
 
 use crate::backend::Backend;
@@ -50,7 +51,7 @@ use crate::ui::lookahead_page::LookaheadPage;
 use crate::ui::repeats_page::RepeatsPage;
 use crate::ui::settings_page::{
     BackUpRequested, ChangePasswordRequested, ProtectedRequested, SettingsChanged, SettingsPage,
-    SignOutRequested, SyncIntervalChanged,
+    SignOutRequested, SyncIntervalChanged, UndoListRequested, UndoRequested,
 };
 use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
@@ -242,7 +243,7 @@ impl TxnApp {
         let transactions = cx.new(|cx| TransactionsPage::new(window, cx));
         let import = cx.new(|cx| ImportPage::with_drafts(DraftStore::new(draft_path), window, cx));
         let restored = import.update(cx, |page, cx| page.restore_draft(window, cx));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             subscribe_page(&summary, window, cx),
             subscribe_page(&entry, window, cx),
             subscribe_page(&lookahead, window, cx),
@@ -295,6 +296,7 @@ impl TxnApp {
                 },
             ),
         ];
+        subscriptions.extend(Self::subscribe_undo(&settings, window, cx));
         let mut this = Self {
             backend,
             page: start_page,
@@ -538,6 +540,77 @@ impl TxnApp {
             self.reload(Reason::Command, window, cx);
         }
         cx.notify();
+    }
+
+    /// Listens for the Settings page's Undo… requests.
+    fn subscribe_undo(
+        settings: &Entity<SettingsPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        [
+            cx.subscribe_in(
+                settings,
+                window,
+                |this, _, _: &UndoListRequested, window, cx| {
+                    this.show_undo_list(window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                settings,
+                window,
+                |this, _, event: &UndoRequested, window, cx| {
+                    this.undo(event.0.clone(), window, cx);
+                },
+            ),
+        ]
+    }
+
+    /// Fetches the restore points and opens the Undo dialog on the Settings
+    /// page (fresh every time).
+    fn show_undo_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend.undo_points();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(points) => this
+                    .settings
+                    .update(cx, |page, cx| page.show_undo(points, window, cx)),
+                Err(Failure::SessionEnded) => this.session_ended(cx),
+                Err(Failure::Message(message)) => {
+                    this.status = Status::Error(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Undoes `point` (and the changes since). The dialog closes on success
+    /// and shows the reason otherwise; settings are not touched by an undo.
+    fn undo(&mut self, point: UndoPoint, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend.undo(point.id);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| {
+                let finished = match result {
+                    Ok(_) => {
+                        this.status = Status::Success(undone(&point));
+                        Ok(())
+                    }
+                    Err(Failure::SessionEnded) => return this.session_ended(cx),
+                    Err(Failure::Message(message)) => Err(message),
+                };
+                let succeeded = finished.is_ok();
+                this.settings
+                    .update(cx, |page, cx| page.undo_finished(finished, window, cx));
+                if succeeded {
+                    this.reload(Reason::Command, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Applies the settings a restore brought back everywhere they show.

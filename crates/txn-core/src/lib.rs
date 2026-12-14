@@ -31,6 +31,7 @@
 //! - [`bulk`]: matching transactions by description, copying one edit to all
 //!   of them, and regex description renames.
 //! - [`backup`]: the backup file (Settings → Back up… / Restore…).
+//! - [`undo`]: restore points taken before bulk changes (Settings → Undo…).
 //! - [`api`]: JSON bodies and request builders shared by the API server and
 //!   its clients.
 //! - `store` (feature `db`): Postgres persistence via sqlx.
@@ -69,6 +70,7 @@ pub mod sync;
 pub mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod undo;
 
 pub use backup::{Backup, BackupCounts, BackupError};
 pub use balances::{BalanceRow, BalanceSheet};
@@ -80,7 +82,7 @@ pub use matching::{Named, complete, completions, filter_by_name, find_by_name, s
 pub use model::{
     Account, AccountId, Category, CategoryId, OTHER_CATEGORY, Reconciliation, ReconciliationId,
     Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId,
-    User, UserId, ValidationError, names_match, require_name,
+    UndoId, User, UserId, ValidationError, names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};

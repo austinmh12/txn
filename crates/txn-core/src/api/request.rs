@@ -15,6 +15,7 @@ use crate::import::ImportBatch;
 use crate::model::{AccountId, CategoryId, RepeatDraft, RepeatId, TransactionDraft, TransactionId};
 use crate::settings::UserSettings;
 use crate::signin::Credentials;
+use crate::undo::UndoId;
 
 /// Path prefix of every API route.
 pub const API_BASE: &str = "/api";
@@ -180,6 +181,21 @@ impl ApiRequest {
         Self::with_json(Method::Post, "/restore", &RestoreBody { password, backup })
     }
 
+    /// `GET /api/undo`: the user's restore points, newest first, answered
+    /// with `Vec<`[`UndoPoint`](crate::undo::UndoPoint)`>`.
+    #[must_use]
+    pub fn undo_points() -> Self {
+        Self::new(Method::Get, "/undo")
+    }
+
+    /// `POST /api/undo/{id}`: puts the user's data back as it was before
+    /// restore point `id` (undoing every change since too, keeping their
+    /// settings), answered with [`UndoSummary`](crate::undo::UndoSummary).
+    #[must_use]
+    pub fn undo(id: UndoId) -> Self {
+        Self::new(Method::Post, &format!("/undo/{id}"))
+    }
+
     /// `GET /api/snapshot`: every category, account, transaction, repeat and
     /// reconciliation.
     #[must_use]
@@ -342,7 +358,8 @@ impl ApiRequest {
         Self::with_json(Method::Put, &format!("/transactions/{id}"), draft)
     }
 
-    /// `PUT /api/transactions/{id}/matching`
+    /// `PUT /api/transactions/{id}/matching`: saves the edited transaction
+    /// and copies `body.bulk` to its matches in `body.scope`.
     ///
     /// # Errors
     ///

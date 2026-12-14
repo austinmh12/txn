@@ -38,8 +38,9 @@ use txn_core::api::{
     RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse, TrackedResponse,
 };
 use txn_core::backup::Backup;
-use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
+use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
+use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
     Account, AccountId, Category, CategoryId, Credentials, Repeat, RepeatDraft, RepeatId,
     ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
@@ -437,8 +438,9 @@ impl Client {
         Ok(response.changed)
     }
 
-    /// Updates a transaction and copies `bulk` onto its matches, in one
-    /// step. Returns the saved transaction and how many matches changed.
+    /// Updates a transaction and copies `bulk` onto its matches in `scope`,
+    /// in one step. Returns the saved transaction and how many matches
+    /// changed.
     ///
     /// # Errors
     ///
@@ -448,15 +450,39 @@ impl Client {
         id: TransactionId,
         draft: &TransactionDraft,
         bulk: &BulkEdit,
+        scope: BulkScope,
     ) -> Result<(Transaction, u64)> {
         let body = UpdateWithMatching {
             draft: draft.clone(),
             bulk: bulk.clone(),
+            scope,
         };
         let response: UpdatedWithMatching = self
             .call(ApiRequest::update_transaction_with_matching(id, &body)?)
             .await?;
         Ok((response.transaction, response.matching))
+    }
+
+    // ---- undo ---------------------------------------------------------------
+
+    /// The user's restore points, newest first.
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`].
+    pub async fn undo_points(&self) -> Result<Vec<UndoPoint>> {
+        self.call(ApiRequest::undo_points()).await
+    }
+
+    /// Puts the user's data back as it was before restore point `id`
+    /// (undoing every change since too; settings stay).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 for a missing point, or see
+    /// [`ClientError`].
+    pub async fn undo(&self, id: UndoId) -> Result<UndoSummary> {
+        self.call(ApiRequest::undo(id)).await
     }
 
     // ---- plumbing -----------------------------------------------------------

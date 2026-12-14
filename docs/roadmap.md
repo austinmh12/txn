@@ -27,11 +27,11 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
 - [x] **6. Full backup and restore.** Export writes transactions only, leaving out bills,
   tracked flags, empty categories and settings. Delete all data can't be undone, so add a full
   per-user JSON backup and restore.
-- [ ] **7. Undo for bulk changes.** Account merges, rename by pattern, bulk edit and deletes have
+- [x] **7. Undo for bulk changes.** Account merges, rename by pattern, bulk edit and deletes have
   no undo. Keep a server-side change log per bulk operation, or at least "Undo last bulk change".
 - [ ] **8. Split transactions** (one receipt, several categories). Needs a schema change; most
   useful once budgets exist.
-- [ ] **9. Bulk edits for future transactions.** Bulk edits to transactions could include a option
+- [x] **9. Bulk edits for future transactions.** Bulk edits to transactions could include a option
   to only update current and future transactions, leaving all past transactions alone. Useful for
   if a repeating entry value has changed moving forward, such as rent increasing after a lease
   is renewed.

@@ -846,6 +846,23 @@ pub struct ImportBatch {
     /// cleared.
     #[serde(default)]
     pub cleared_account: Option<String>,
+    /// The imported file's name (a path is fine; only its last part is
+    /// shown), for the undo label `Imported 120 transactions from
+    /// "bank.csv"`. Optional: older apps don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+}
+
+impl ImportBatch {
+    /// The batch with the imported file's name set (see
+    /// [`ImportBatch::file_name`]).
+    #[must_use]
+    pub fn with_file_name(self, file_name: &str) -> Self {
+        Self {
+            file_name: Some(file_name.to_owned()),
+            ..self
+        }
+    }
 }
 
 /// An [`ImportBatch`] plus what was left out of it.

@@ -24,6 +24,9 @@ the server and the web app.
   -> (Repeat, usize)`, `delete_repeat(id) -> usize` (upcoming transactions removed).
   Reconcile: `reconcile(account_id, &ReconcileRequest) -> (Reconciliation, usize)` (cleared
   count; 404 for a missing account, 422 for a mismatch).
+  Bulk edit: `update_transaction_with_matching(id, &draft, &bulk, BulkScope)`.
+  Undo: `undo_points() -> Vec<UndoPoint>` (newest first), `undo(UndoId) -> UndoSummary` (404 for
+  a missing point).
 - Timeouts: 10 s to connect, 120 s per request.
 
 ## Errors (`src/error.rs`)

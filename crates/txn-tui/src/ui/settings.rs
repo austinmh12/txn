@@ -2,10 +2,11 @@
 //! what is stored, the delete-all dialog and signing out.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
+use std::cell::Cell;
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::messages::{self, plural, signed_in};
 use txn_core::signin::MIN_PASSWORD_LENGTH;
@@ -14,6 +15,7 @@ use txn_core::sync::{MAX_MINUTES, MIN_MINUTES};
 use crate::app::{App, Page};
 use crate::pages::backup::{Password, PathPrompt};
 use crate::pages::settings::{PasswordDialog, PasswordField, SettingsItem};
+use crate::pages::undo::UndoDialog;
 use crate::ui::{SELECTED, panel, popup};
 
 /// Inner width of the delete-all dialog: the longest warning line fits.
@@ -67,26 +69,9 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         ),
         Line::from(Span::styled("    press p (or Enter) to start", dim)),
         Line::default(),
-        item_line(
-            selected == SettingsItem::BackUp,
-            messages::BACK_UP_BUTTON.to_owned(),
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-        Line::from(Span::styled(
-            "    press b (or Enter) to save all your data and settings to a file",
-            dim,
-        )),
-        Line::default(),
-        item_line(
-            selected == SettingsItem::Restore,
-            messages::RESTORE_BUTTON.to_owned(),
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-        Line::from(Span::styled(
-            "    press r (or Enter) to replace everything with a backup file",
-            dim,
-        )),
-        Line::default(),
+    ];
+    lines.extend(data_item_lines(selected));
+    lines.extend([
         item_line(
             selected == SettingsItem::DeleteAll,
             "Delete all data".to_owned(),
@@ -113,7 +98,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             "Sign out".to_owned(),
             Style::new().add_modifier(Modifier::BOLD),
         ),
-    ];
+    ]);
     if let Some(session) = &app.session {
         lines.push(Line::from(Span::styled(
             format!("    {} on {}", signed_in(&session.username), session.server),
@@ -125,9 +110,86 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         dim,
     )));
     let block = panel("Settings", !app.settings.dialog_open());
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let visible = usize::from(block.inner(area).height);
+    let total = lines.len();
+    let offset = keep_in_view(&app.settings.scroll, focus_rows(&lines), total, visible);
+    frame.render_widget(Paragraph::new(lines).block(block).scroll((offset, 0)), area);
+    if total > visible {
+        let mut state = ScrollbarState::new(total - visible).position(usize::from(offset));
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(Some("▲"))
+            .end_symbol(Some("▼"));
+        let track = area.inner(Margin::new(0, 1));
+        frame.render_stateful_widget(bar, track, &mut state);
+    }
 
     render_dialogs(app, frame, area);
+}
+
+/// The rows of the selected item: its title and the note under it.
+fn focus_rows(lines: &[Line<'_>]) -> std::ops::Range<usize> {
+    let start = lines
+        .iter()
+        .position(|line| line.spans.first().is_some_and(|s| s.content == "▸ "))
+        .unwrap_or(0);
+    start..(start + 2).min(lines.len())
+}
+
+/// Moves the stored scroll offset the least that shows `focus` in a window
+/// of `visible` rows over `total`, and returns it.
+fn keep_in_view(
+    scroll: &Cell<u16>,
+    focus: std::ops::Range<usize>,
+    total: usize,
+    visible: usize,
+) -> u16 {
+    let max = total.saturating_sub(visible);
+    let mut offset = usize::from(scroll.get()).min(max);
+    if focus.start < offset {
+        offset = focus.start;
+    } else if focus.end > offset + visible {
+        offset = focus.end - visible;
+    }
+    let offset = u16::try_from(offset.min(max)).unwrap_or(u16::MAX);
+    scroll.set(offset);
+    offset
+}
+
+/// The Back up…, Restore… and Undo… items, each followed by a blank line.
+fn data_item_lines(selected: SettingsItem) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    vec![
+        item_line(
+            selected == SettingsItem::BackUp,
+            messages::BACK_UP_BUTTON.to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            "    press b (or Enter) to save all your data and settings to a file",
+            dim,
+        )),
+        Line::default(),
+        item_line(
+            selected == SettingsItem::Restore,
+            messages::RESTORE_BUTTON.to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            "    press r (or Enter) to replace everything with a backup file",
+            dim,
+        )),
+        Line::default(),
+        item_line(
+            selected == SettingsItem::Undo,
+            messages::UNDO_BUTTON.to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            "    press u (or Enter) to reverse a recent bulk change",
+            dim,
+        )),
+        Line::default(),
+    ]
 }
 
 /// The Change password dialog: three masked boxes, the cursor in the
@@ -320,6 +382,9 @@ fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
             "Enter restore · Esc cancel",
         );
     }
+    if let Some(dialog) = &settings.undo {
+        render_undo_dialog(frame, area, dialog);
+    }
     if let Some(prompt) = &settings.restore_path {
         render_path_prompt(
             frame,
@@ -338,4 +403,42 @@ fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
             "Enter or Ctrl+S save · Esc cancel",
         );
     }
+}
+
+/// The Undo… dialog: the restore points with the selected one marked, or
+/// the confirmation for it, or "Nothing to undo".
+fn render_undo_dialog(frame: &mut Frame, area: Rect, dialog: &UndoDialog) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let (mut lines, hint) = if let Some(text) = dialog.confirm_text() {
+        (vec![Line::from(text)], "y undo · n or Esc back to the list")
+    } else if dialog.points.is_empty() {
+        (vec![Line::from(messages::NO_UNDO)], "Esc close")
+    } else {
+        let rows = dialog
+            .points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| {
+                item_line(
+                    index == dialog.selected,
+                    dialog.row_text(point),
+                    Style::new(),
+                )
+            })
+            .collect();
+        (rows, "↑↓ choose · Enter undo… · Esc close")
+    };
+    let content_rows = lines.len().max(if dialog.confirming { 3 } else { 1 });
+    // The rows (a confirmation may wrap), a blank, the hint and the borders.
+    let height = u16::try_from(content_rows + 4).unwrap_or(u16::MAX);
+    let rect = popup(area, DIALOG_WIDTH + 2, height);
+    frame.render_widget(Clear, rect);
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(hint, dim)));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(panel(messages::UNDO, true)),
+        rect,
+    );
 }

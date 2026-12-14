@@ -5,7 +5,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Row, TableState, Wrap};
-use txn_core::{SortColumn, total};
+use txn_core::{SortColumn, messages, total};
 
 use crate::app::App;
 use crate::fields::SUGGESTION_LIMIT;
@@ -51,7 +51,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             Layout::vertical([Constraint::Fill(1), Constraint::Length(extra)]).areas(dialog);
         render_form(frame, form_area, editor, &app.data, app.today, true);
         if let Some(label) = label {
-            render_apply_to_matching(page.apply_to_matching, &label, frame, bulk_area);
+            render_apply_to_matching(page, &label, frame, bulk_area);
         }
     }
     if let Some(dialog) = &page.rename {
@@ -67,24 +67,41 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 /// Rows under the edit dialog for the "apply to matching" option.
-const BULK_ROWS: u16 = 5;
+const BULK_ROWS: u16 = 6;
 
 /// Rows the "part of a repeat" note takes in the edit dialog.
 const NOTE_ROWS: u16 = 2;
 
-/// `[x] Also apply to N other transactions…` with what it copies.
-fn render_apply_to_matching(ticked: bool, label: &str, frame: &mut Frame, area: Rect) {
-    let check = if ticked { "[x]" } else { "[ ]" };
+/// `[x] Also apply to N other transactions…` with what it copies, and the
+/// "Only this and later ones" box under it (dimmed until the first is ticked).
+fn render_apply_to_matching(page: &TransactionsPage, label: &str, frame: &mut Frame, area: Rect) {
+    let ticked = page.apply_to_matching;
+    let check = |on: bool| if on { "[x]" } else { "[ ]" };
     let style = if ticked {
         Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else {
         Style::new()
     };
+    let later_style = if !ticked {
+        Style::new().fg(Color::DarkGray)
+    } else if page.only_this_and_later {
+        style
+    } else {
+        Style::new()
+    };
     let lines = vec![
-        Line::from(Span::styled(format!("{check} {label}"), style)),
+        Line::from(Span::styled(format!("{} {label}", check(ticked)), style)),
         Line::from(Span::styled(
             "    Ctrl+B · copies description, category and account changes",
             Style::new().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "    {} {}  (Ctrl+L)",
+                check(page.only_this_and_later),
+                messages::ONLY_THIS_AND_LATER
+            ),
+            later_style,
         )),
     ];
     frame.render_widget(

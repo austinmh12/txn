@@ -1141,6 +1141,12 @@ impl ImportPage {
         let Some(session) = self.session() else {
             return;
         };
+        let file_name = self
+            .flow
+            .as_ref()
+            .map(ImportFlow::file_name)
+            .unwrap_or_default()
+            .to_owned();
         let bad = session.bad_rows().len();
         if bad > 0 {
             cx.emit(PageEvent::Error(format!(
@@ -1153,7 +1159,7 @@ impl ImportPage {
             Ok(plan) => {
                 self.problems.clear();
                 cx.emit(PageEvent::Run(Command::ImportTransactions {
-                    batch: plan.batch,
+                    batch: plan.batch.with_file_name(&file_name),
                     duplicates: plan.duplicates,
                 }));
             }
@@ -2191,6 +2197,25 @@ mod tests {
                 _ => None,
             });
             assert_eq!(saved, Some(2));
+        }
+
+        #[gpui_kit::test]
+        fn import_names_the_file_in_the_batch(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            load(&page, cx, BANK);
+            page.update_in(cx, |page, _, cx| {
+                page.set_default_account("Checking", cx);
+                page.skip_all(cx);
+                page.import(cx);
+            });
+            cx.run_until_parked();
+            let name = events.borrow().iter().find_map(|event| match event {
+                PageEvent::Run(Command::ImportTransactions { batch, .. }) => {
+                    batch.file_name.clone()
+                }
+                _ => None,
+            });
+            assert_eq!(name.as_deref(), Some("bank.csv"));
         }
 
         #[gpui_kit::test]

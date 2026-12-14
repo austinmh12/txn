@@ -35,7 +35,7 @@ fn repeat_form(
             let on_close = on_close.clone();
             ctx.submit(editor.save_request(), move |saved: RepeatSaved| {
                 on_close.emit(());
-                messages::repeat_updated(&saved.repeat, saved.created)
+                messages::with_undo_hint(&messages::repeat_updated(&saved.repeat, saved.created))
             });
         })
     };
@@ -151,7 +151,9 @@ pub fn RepeatsPage(props: &PageProps) -> Html {
             let repeat = repeat.clone();
             ctx.submit(
                 Ok(ApiRequest::delete_repeat(repeat.id)),
-                move |done: RepeatDeleted| messages::repeat_deleted(&repeat, done.removed),
+                move |done: RepeatDeleted| {
+                    messages::with_undo_hint(&messages::repeat_deleted(&repeat, done.removed))
+                },
             );
         })
     };

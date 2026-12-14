@@ -708,7 +708,11 @@ impl ImportState {
         match session.plan(&data.transactions) {
             Ok(plan) => {
                 self.problems.clear();
-                let request = ApiRequest::import_transactions(&plan.batch).map_err(UiError::from);
+                let batch = match &self.file_name {
+                    Some(name) => plan.batch.with_file_name(name),
+                    None => plan.batch,
+                };
+                let request = ApiRequest::import_transactions(&batch).map_err(UiError::from);
                 Ok((request, plan.duplicates))
             }
             Err(error) => {

@@ -104,7 +104,7 @@ mod header_label {
 
 mod apply_to_matching {
     use txn_core::Snapshot;
-    use txn_core::bulk::{BulkEdit, UpdateWithMatching};
+    use txn_core::bulk::{BulkEdit, BulkScope, UpdateWithMatching};
 
     use super::*;
     use crate::state::api::Method;
@@ -135,7 +135,7 @@ mod apply_to_matching {
     fn label_counts_matching_transactions() {
         let data = twin_data();
         assert_eq!(
-            apply_label(&editing_grid(&data), &data),
+            apply_label(&editing_grid(&data), &data, BulkScope::All),
             Some("Also apply to 1 other transaction with this description".into())
         );
     }
@@ -143,7 +143,33 @@ mod apply_to_matching {
     #[test]
     fn no_label_without_matches() {
         let data = data();
-        assert_eq!(apply_label(&editing_grid(&data), &data), None);
+        assert_eq!(
+            apply_label(&editing_grid(&data), &data, BulkScope::All),
+            None
+        );
+    }
+
+    #[test]
+    fn label_counts_only_later_matches_under_this_and_later() {
+        // The twin is dated before the edited transaction.
+        let data = twin_data();
+        let label = apply_label(&editing_grid(&data), &data, BulkScope::ThisAndLater).unwrap();
+        assert!(
+            label.starts_with("Also apply to 0 other transactions"),
+            "{label}"
+        );
+    }
+
+    #[test]
+    fn label_follows_the_edited_date_under_this_and_later() {
+        let data = twin_data();
+        let mut state = editing_grid(&data);
+        state.apply(EntryAction::Date("2026-10-01".into()));
+        let label = apply_label(&state, &data, BulkScope::ThisAndLater).unwrap();
+        assert!(
+            label.starts_with("Also apply to 1 other transaction "),
+            "{label}"
+        );
     }
 
     #[test]
@@ -151,11 +177,13 @@ mod apply_to_matching {
         let data = twin_data();
         let mut state = editing_grid(&data);
         state.apply(EntryAction::To("National Grid".into()));
-        let request = save_with_matching_request(&state, &data).unwrap().unwrap();
+        let request = save_with_matching_request(&state, &data, BulkScope::All)
+            .unwrap()
+            .unwrap();
         let body: UpdateWithMatching =
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(
-            (request.method, request.path.as_str(), body.bulk),
+            (request.method, request.path.as_str(), body.bulk, body.scope),
             (
                 Method::Put,
                 "/api/transactions/2/matching",
@@ -163,7 +191,29 @@ mod apply_to_matching {
                     ids: vec![txn_core::TransactionId(9)],
                     to_account: Some("National Grid".into()),
                     ..BulkEdit::default()
-                }
+                },
+                BulkScope::All
+            )
+        );
+    }
+
+    #[test]
+    fn request_sends_the_scope_and_the_changed_amount() {
+        let data = twin_data();
+        let mut state = editing_grid(&data);
+        state.apply(EntryAction::Date("2026-10-01".into()));
+        state.apply(EntryAction::Amount("123.45".into()));
+        let request = save_with_matching_request(&state, &data, BulkScope::ThisAndLater)
+            .unwrap()
+            .unwrap();
+        let body: UpdateWithMatching =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (body.scope, body.bulk.amount, body.bulk.ids),
+            (
+                BulkScope::ThisAndLater,
+                Some(txn_core::Money::from_cents(12_345)),
+                vec![txn_core::TransactionId(9)]
             )
         );
     }
@@ -172,7 +222,7 @@ mod apply_to_matching {
     fn no_request_when_nothing_copyable_changed() {
         let data = twin_data();
         let state = editing_grid(&data);
-        assert!(save_with_matching_request(&state, &data).is_none());
+        assert!(save_with_matching_request(&state, &data, BulkScope::All).is_none());
     }
 }
 

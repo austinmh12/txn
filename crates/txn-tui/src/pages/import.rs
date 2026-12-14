@@ -1106,9 +1106,9 @@ impl ImportPage {
     }
 
     fn import(&mut self, data: &Snapshot) -> Reaction {
-        if self.file.is_none() {
+        let Some(file) = &self.file else {
             return Reaction::Error("Choose a CSV file first".to_owned());
-        }
+        };
         let Some(session) = &self.session else {
             return Reaction::Error("Load the rows first".to_owned());
         };
@@ -1116,7 +1116,7 @@ impl ImportPage {
             Ok(plan) => {
                 self.problems.clear();
                 Reaction::Run(Command::ImportTransactions {
-                    batch: plan.batch,
+                    batch: plan.batch.with_file_name(&file.name),
                     duplicates: plan.duplicates,
                 })
             }
@@ -2534,6 +2534,19 @@ mod tests {
                 panic!("no import command");
             };
             assert_eq!((batch.transactions.len(), duplicates), (2, 0));
+        }
+
+        #[test]
+        fn the_batch_carries_the_file_name_for_the_undo_label() {
+            let mut page = with_default();
+            press(&mut page, ctrl('a'));
+            let name = page.file.as_ref().map(|f| f.name.clone());
+            let Reaction::Run(Command::ImportTransactions { batch, .. }) =
+                press(&mut page, ctrl('s'))
+            else {
+                panic!("no import command");
+            };
+            assert_eq!(batch.file_name, name);
         }
 
         #[test]

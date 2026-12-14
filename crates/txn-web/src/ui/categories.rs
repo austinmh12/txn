@@ -94,7 +94,7 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
             ctx.submit(
                 Ok(ApiRequest::delete_category(category.id)),
                 move |deleted: DeleteCategoryResponse| {
-                    messages::category_deleted(&category, deleted.moved)
+                    messages::with_undo_hint(&messages::category_deleted(&category, deleted.moved))
                 },
             );
         })

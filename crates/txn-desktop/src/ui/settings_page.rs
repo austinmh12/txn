@@ -39,8 +39,11 @@ use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::parse_pie_slices;
 use txn_core::messages::RESTORE;
 use txn_core::messages::pie_slices_set;
-use txn_core::messages::{BACK_UP_BUTTON, RESTORE_BUTTON, confirm_delete_all_data};
+use txn_core::messages::{
+    BACK_UP_BUTTON, RESTORE_BUTTON, UNDO, UNDO_BUTTON, confirm_delete_all_data,
+};
 use txn_core::sync::{interval_set, parse_minutes};
+use txn_core::undo::UndoPoint;
 use txn_core::{
     Backup, OTHER_CATEGORY, START_CATEGORY, Snapshot, Theme, UserSettings, validate_new_password,
 };
@@ -52,6 +55,7 @@ use crate::ui::choice::{Choice, page_choices};
 use crate::ui::palette::{apply_accent, from_hsla, set_active_palette, to_hsla};
 use crate::ui::password_dialog::{PasswordDialog, PasswordEvent, PasswordPrompt};
 use crate::ui::style::panel;
+use crate::ui::undo_dialog::{UndoDialog, UndoEvent};
 use crate::ui::{PageEvent, row_id};
 
 /// Width of each settings panel.
@@ -61,6 +65,12 @@ const PANEL_WIDTH: f32 = 560.;
 struct OpenPrompt {
     dialog: Entity<PasswordDialog>,
     action: ProtectedAction,
+    _subscription: Subscription,
+}
+
+/// The open undo dialog.
+struct OpenUndo {
+    dialog: Entity<UndoDialog>,
     _subscription: Subscription,
 }
 
@@ -95,6 +105,8 @@ pub struct SettingsPage {
     /// "Back up first" was pressed: reopen Delete all data once the backup
     /// attempt is over.
     return_to_delete: bool,
+    /// The undo dialog, while one is open.
+    undo: Option<OpenUndo>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -152,6 +164,20 @@ pub struct ProtectedRequested {
 }
 
 impl EventEmitter<ProtectedRequested> for SettingsPage {}
+
+/// Undo… was pressed: the app fetches the restore points and answers with
+/// [`SettingsPage::show_undo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndoListRequested;
+
+impl EventEmitter<UndoListRequested> for SettingsPage {}
+
+/// The user confirmed undoing this restore point; the app answers with
+/// [`SettingsPage::undo_finished`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoRequested(pub UndoPoint);
+
+impl EventEmitter<UndoRequested> for SettingsPage {}
 
 impl SettingsPage {
     /// Creates the page and applies the user's theme and colours to the app.
@@ -252,6 +278,7 @@ impl SettingsPage {
             changing_password: false,
             prompt: None,
             return_to_delete: false,
+            undo: None,
             _subscriptions: subscriptions,
         }
     }
@@ -504,6 +531,72 @@ impl SettingsPage {
             window,
             cx,
         );
+    }
+
+    /// Asks the app for the restore points; the list opens when they arrive.
+    pub fn request_undo_list(cx: &mut Context<Self>) {
+        cx.emit(UndoListRequested);
+    }
+
+    /// Opens the undo dialog listing `points` (newest first).
+    pub fn show_undo(
+        &mut self,
+        points: Vec<UndoPoint>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_undo(window, cx);
+        let dialog = cx.new(|_| UndoDialog::new(points));
+        let subscription = cx.subscribe(&dialog, |_, _, event: &UndoEvent, cx| match event {
+            UndoEvent::Confirm(point) => cx.emit(UndoRequested(point.clone())),
+        });
+        self.undo = Some(OpenUndo {
+            dialog: dialog.clone(),
+            _subscription: subscription,
+        });
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog_box, _, _| {
+            let page = page.clone();
+            dialog_box
+                .title(UNDO)
+                .w(px(480.))
+                .child(dialog.clone())
+                .on_close(move |_, _, cx| {
+                    let _ = page.update(cx, |page, _| page.undo = None);
+                })
+        });
+    }
+
+    /// Closes the undo dialog, if open.
+    fn close_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.undo.take().is_some() {
+            window.close_dialog(cx);
+        }
+    }
+
+    /// The app finished the undo the dialog asked for: on success the dialog
+    /// closes; otherwise it stays open showing `message`.
+    pub fn undo_finished(
+        &mut self,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => self.close_undo(window, cx),
+            Err(message) => {
+                if let Some(open) = &self.undo {
+                    open.dialog
+                        .update(cx, |dialog, cx| dialog.rejected(message, cx));
+                }
+            }
+        }
+    }
+
+    /// The open undo dialog.
+    #[cfg(test)]
+    pub fn undo_dialog(&self) -> Option<Entity<UndoDialog>> {
+        self.undo.as_ref().map(|open| open.dialog.clone())
     }
 
     /// Asks for confirmation and the password before deleting all data.
@@ -832,8 +925,9 @@ impl SettingsPage {
         panel("Your data", cx).w(px(PANEL_WIDTH)).child(
             v_flex()
                 .child(row(
-                    "Save everything (settings too) to a file, or replace everything \
-                         with a backup file. Restoring asks for your password."
+                    "Save everything (settings too) to a file, replace everything \
+                         with a backup file (asks for your password), or undo a recent \
+                         bulk change."
                         .to_owned(),
                     vec![
                         Button::new("back-up")
@@ -844,6 +938,9 @@ impl SettingsPage {
                             .on_click(cx.listener(|_, _, window, cx| {
                                 Self::choose_restore_file(window, cx);
                             })),
+                        Button::new("undo")
+                            .label(UNDO_BUTTON)
+                            .on_click(cx.listener(|_, _, _, cx| Self::request_undo_list(cx))),
                     ],
                 ))
                 .child(row(
@@ -1812,6 +1909,97 @@ mod tests {
             open_reset(&page, cx);
             page.update_in(cx, |page, window, cx| {
                 page.protected_finished(Ok(()), window, cx);
+            });
+            assert!(!has_dialog(cx));
+        }
+
+        fn undo_point() -> UndoPoint {
+            use chrono::TimeZone as _;
+            UndoPoint {
+                id: txn_core::undo::UndoId(4),
+                kind: txn_core::undo::UndoKind::MergeAccounts,
+                label: "Merged \"A\" into \"B\"".into(),
+                created_at: chrono::Utc.with_ymd_and_hms(2026, 12, 12, 9, 0, 0).unwrap(),
+                changes_since: 0,
+            }
+        }
+
+        fn undo_requests(
+            page: &Entity<SettingsPage>,
+            cx: &mut VisualTestContext,
+        ) -> Rc<RefCell<Vec<UndoRequested>>> {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(page, move |_, event: &UndoRequested, _| {
+                    sink.borrow_mut().push(event.clone());
+                })
+                .detach();
+            });
+            seen
+        }
+
+        #[gpui_kit::test]
+        fn undo_asks_the_app_for_the_list(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = Rc::new(RefCell::new(0));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&page, move |_, _: &UndoListRequested, _| {
+                    *sink.borrow_mut() += 1;
+                })
+                .detach();
+            });
+            page.update_in(cx, |_, _, cx| SettingsPage::request_undo_list(cx));
+            cx.run_until_parked();
+            assert_eq!(*seen.borrow(), 1);
+        }
+
+        #[gpui_kit::test]
+        fn showing_the_list_opens_the_undo_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.show_undo(vec![undo_point()], window, cx);
+            });
+            assert!(has_dialog(cx));
+        }
+
+        #[gpui_kit::test]
+        fn confirming_an_undo_asks_the_app(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = undo_requests(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.show_undo(vec![undo_point()], window, cx);
+            });
+            let dialog = page.read_with(cx, |page, _| page.undo_dialog().unwrap());
+            dialog.update(cx, |dialog, cx| {
+                dialog.choose(undo_point().id, cx);
+                dialog.confirm(cx);
+            });
+            assert_eq!(seen.borrow().as_slice(), [UndoRequested(undo_point())]);
+        }
+
+        #[gpui_kit::test]
+        fn a_failed_undo_keeps_the_dialog_with_the_message(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.show_undo(vec![undo_point()], window, cx);
+                page.undo_finished(Err("Not found".into()), window, cx);
+            });
+            let dialog = page.read_with(cx, |page, _| page.undo_dialog().unwrap());
+            let error = dialog.read_with(cx, |dialog, _| dialog.error().map(str::to_owned));
+            assert_eq!(
+                (has_dialog(cx), error.as_deref()),
+                (true, Some("Not found"))
+            );
+        }
+
+        #[gpui_kit::test]
+        fn a_finished_undo_closes_the_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.show_undo(vec![undo_point()], window, cx);
+                page.undo_finished(Ok(()), window, cx);
             });
             assert!(!has_dialog(cx));
         }

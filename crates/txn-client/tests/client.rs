@@ -453,6 +453,7 @@ mod transactions {
                 transactions: vec![txn_draft("Imported", "Food")],
                 untracked_accounts: Vec::new(),
                 cleared_account: None,
+                file_name: None,
             })
             .await
             .unwrap();
@@ -481,6 +482,7 @@ mod transactions {
                     memo: Some("Corner Store".to_owned()),
                     ..BulkEdit::default()
                 },
+                txn_core::bulk::BulkScope::All,
             )
             .await
             .unwrap();
@@ -639,5 +641,83 @@ mod data {
     async fn the_test_database_is_used() {
         let server = Server::start().await;
         assert!(server.db.name().starts_with("txn_test_"));
+    }
+}
+
+mod undo {
+    use txn_core::bulk::BulkScope;
+    use txn_core::undo::{UndoId, UndoKind};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn lists_and_undoes_a_bulk_change() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let gas = client.create_category("Gas").await.unwrap();
+        client.delete_category(gas.id).await.unwrap();
+        let points = client.undo_points().await.unwrap();
+        assert_eq!(points[0].kind, UndoKind::DeleteCategory);
+        let summary = client.undo(points[0].id).await.unwrap();
+        assert_eq!(summary.point.label, "Deleted category \"Gas\"");
+        assert_eq!(client.undo_points().await.unwrap(), []);
+        assert!(
+            client
+                .categories()
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.name == "Gas")
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_point_is_a_404() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        assert!(matches!(
+            client.undo(UndoId(999)).await,
+            Err(ClientError::Server { status: 404, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn this_and_later_copies_the_amount() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let first = client
+            .create_transaction(&txn_draft("Rent", "Housing"))
+            .await
+            .unwrap();
+        let later = client
+            .create_transaction(&TransactionDraft {
+                date: date(30),
+                ..txn_draft("Rent", "Housing")
+            })
+            .await
+            .unwrap();
+        let mut edited = txn_draft("Rent", "Housing");
+        edited.amount = Money::from_cents(3_000);
+        let (_, matching) = client
+            .update_transaction_with_matching(
+                first.id,
+                &edited,
+                &BulkEdit {
+                    ids: vec![later.id],
+                    amount: Some(Money::from_cents(3_000)),
+                    ..BulkEdit::default()
+                },
+                BulkScope::ThisAndLater,
+            )
+            .await
+            .unwrap();
+        let amounts: Vec<i64> = client
+            .transactions()
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.amount.cents())
+            .collect();
+        assert_eq!((matching, amounts), (1, vec![3_000, 3_000]));
     }
 }

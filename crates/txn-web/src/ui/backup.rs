@@ -4,9 +4,13 @@
 //! asks for the password in a dialog, as Delete all data does (which also
 //! offers "Back up first"). The flow is in [`crate::state::backup`].
 
+use chrono::Local;
 use txn_core::Backup;
 use txn_core::api::{DataReset, RestoreSummary};
-use txn_core::messages::{BACK_UP_BUTTON, PASSWORD_LABEL, RESTORE_BUTTON, data_reset};
+use txn_core::messages::{
+    BACK_UP_BUTTON, PASSWORD_LABEL, RESTORE_BUTTON, UNDO, UNDO_BUTTON, data_reset,
+};
+use txn_core::undo::{UndoPoint, UndoSummary};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
@@ -20,6 +24,7 @@ use crate::state::backup::{
     BACKUP_MIME, DialogKind, PasswordDialog, backup_file, read_backup, restored_status,
 };
 use crate::state::status::Status;
+use crate::state::undo::{UndoDialog, list_request as undo_list_request, undone_status};
 
 /// Props of [`DataSection`].
 #[derive(Properties, Clone, PartialEq)]
@@ -51,6 +56,9 @@ fn back_up(ctx: &Ctx) {
 #[component]
 pub fn DataSection(props: &DataSectionProps) -> Html {
     let dialog = use_state(|| None::<PasswordDialog>);
+    let undo = use_state(|| None::<UndoDialog>);
+    // Bumped when the undo dialog opens or closes so a late list is dropped.
+    let generation = use_mut_ref(|| 0_u32);
     let ctx = &props.ctx;
 
     let on_back_up = {
@@ -155,6 +163,160 @@ pub fn DataSection(props: &DataSectionProps) -> Html {
         })
     };
 
+    let on_open_undo = {
+        let (undo, generation, ctx) = (undo.clone(), generation.clone(), ctx.clone());
+        Callback::from(move |_: MouseEvent| {
+            *generation.borrow_mut() += 1;
+            let ticket = *generation.borrow();
+            undo.set(Some(UndoDialog::loading()));
+            let (undo, generation, ctx) = (undo.clone(), generation.clone(), ctx.clone());
+            spawn_local(async move {
+                let result = http::fetch_json::<Vec<UndoPoint>>(&undo_list_request()).await;
+                if *generation.borrow() != ticket {
+                    return;
+                }
+                match result {
+                    Ok(points) => {
+                        let mut loaded = UndoDialog::loading();
+                        loaded.loaded(points);
+                        undo.set(Some(loaded));
+                    }
+                    Err(error) => {
+                        undo.set(None);
+                        ctx.failed(&error);
+                    }
+                }
+            });
+        })
+    };
+    let on_undo_close = {
+        let (undo, generation) = (undo.clone(), generation);
+        Callback::from(move |()| {
+            if undo.as_ref().is_some_and(|open| !open.busy) {
+                *generation.borrow_mut() += 1;
+                undo.set(None);
+            }
+        })
+    };
+    let on_undo_back = {
+        let undo = undo.clone();
+        Callback::from(move |_: MouseEvent| {
+            if let Some(open) = &*undo {
+                let mut next = open.clone();
+                next.back();
+                undo.set(Some(next));
+            }
+        })
+    };
+    let on_undo_confirm = {
+        let (undo, ctx) = (undo.clone(), ctx.clone());
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let Some(mut next) = (*undo).clone() else {
+                return;
+            };
+            let request = next.begin();
+            undo.set(Some(next.clone()));
+            let Some(request) = request else {
+                return;
+            };
+            let (undo, ctx) = (undo.clone(), ctx.clone());
+            spawn_local(async move {
+                match http::fetch_json::<UndoSummary>(&request).await {
+                    Ok(summary) => {
+                        undo.set(None);
+                        ctx.notify.emit(undone_status(&summary));
+                        ctx.reload.emit(());
+                    }
+                    Err(error) => {
+                        if next.failed(&error) {
+                            undo.set(None);
+                            ctx.session_lost.emit(());
+                        } else {
+                            undo.set(Some(next));
+                        }
+                    }
+                }
+            });
+        })
+    };
+    let undo_modal = undo.as_ref().map(|open| {
+        let now = Local::now().fixed_offset();
+        let body = if let Some(question) = open.confirm_text(now) {
+            html! {
+                <form onsubmit={on_undo_confirm.clone()}>
+                    <p>{ question }</p>
+                    if let Some(error) = &open.error {
+                        <p class="note error" role="alert">{ error.clone() }</p>
+                    }
+                    <fieldset disabled={open.busy}>
+                        <div class="buttons">
+                            <button type="submit" class="primary" aria-busy={open.busy.to_string()}>
+                                { UNDO }
+                            </button>
+                            <button type="button" onclick={on_undo_back.clone()}>{ "Cancel" }</button>
+                        </div>
+                    </fieldset>
+                </form>
+            }
+        } else {
+            let rows = open.rows(now).into_iter().map(|row| {
+                let id = row.id;
+                let on_choose = {
+                    let undo = undo.clone();
+                    Callback::from(move |_: MouseEvent| {
+                        if let Some(open) = &*undo {
+                            let mut next = open.clone();
+                            next.choose(id);
+                            undo.set(Some(next));
+                        }
+                    })
+                };
+                html! {
+                    <li class="undo-row">
+                        <span class="undo-what">
+                            <strong>{ row.label }</strong>
+                            <small>
+                                { row.time }
+                                if let Some(since) = row.since {
+                                    { format!(" · {since}") }
+                                }
+                            </small>
+                        </span>
+                        <button type="button" onclick={on_choose}>{ UNDO }</button>
+                    </li>
+                }
+            });
+            html! {
+                <>
+                    if open.is_loading() {
+                        <p class="note">{ "Loading…" }</p>
+                    }
+                    if let Some(note) = open.empty_note() {
+                        <p class="note">{ note }</p>
+                    }
+                    if let Some(error) = &open.error {
+                        <p class="note error" role="alert">{ error.clone() }</p>
+                    }
+                    <ul class="undo-list">{ for rows }</ul>
+                    <div class="buttons">
+                        <button type="button" onclick={on_undo_close.reform(|_: MouseEvent| ())}>
+                            { "Close" }
+                        </button>
+                    </div>
+                </>
+            }
+        };
+        html! {
+            <Modal label={UNDO} on_close={on_undo_close.clone()}>
+                <div class="panel">
+                    <h2>{ UNDO }</h2>
+                    { body }
+                </div>
+            </Modal>
+        }
+    });
+
     let modal = dialog.as_ref().map(|open| {
         let label = open.confirm_label();
         html! {
@@ -208,7 +370,11 @@ pub fn DataSection(props: &DataSectionProps) -> Html {
                         { RESTORE_BUTTON }
                         <input type="file" accept=".json,application/json" onchange={on_file} />
                     </label>
+                    <button onclick={on_open_undo}>{ UNDO_BUTTON }</button>
                 </div>
+                <p class="note">
+                    { "Undo reverses a recent bulk change, such as a merge, a rename or an import." }
+                </p>
             </section>
             <section class="panel danger-zone">
                 <h2>{ "Delete all data" }</h2>
@@ -219,6 +385,7 @@ pub fn DataSection(props: &DataSectionProps) -> Html {
                 <button class="danger solid" onclick={on_delete}>{ "Delete all data" }</button>
             </section>
             { for modal }
+            { for undo_modal }
         </>
     }
 }

@@ -19,13 +19,15 @@
 //! | `POST /accounts/{id}/reconcile` | [`ReconcileRequest`] | [`ReconcileResponse`] |
 //! | `GET/POST /transactions`, `PUT/DELETE /transactions/{id}` | `TransactionDraft` | `Transaction` |
 //! | `PUT /transactions/bulk` | [`BulkEdit`](crate::bulk::BulkEdit) | [`BulkEdited`](crate::bulk::BulkEdited) |
-//! | `PUT /transactions/{id}/matching` | [`UpdateWithMatching`](crate::bulk::UpdateWithMatching) | [`UpdatedWithMatching`](crate::bulk::UpdatedWithMatching) |
+//! | `PUT /transactions/{id}/matching` | [`UpdateWithMatching`](crate::bulk::UpdateWithMatching) (with a [`BulkScope`](crate::bulk::BulkScope), default `all`) | [`UpdatedWithMatching`](crate::bulk::UpdatedWithMatching) |
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
 //! | `POST /repeats`, `PUT /repeats/{id}` | `RepeatDraft` | [`RepeatSaved`] (201 for `POST`) |
 //! | `DELETE /repeats/{id}` | | [`RepeatDeleted`] |
 //! | `POST /data/reset` | [`ResetRequest`] | [`DataReset`] |
 //! | `GET /backup` | | [`Backup`](crate::backup::Backup) |
 //! | `POST /restore` | [`RestoreRequest`] (up to 64 MB) | [`RestoreSummary`] |
+//! | `GET /undo` | | `Vec<`[`UndoPoint`](crate::undo::UndoPoint)`>`, newest first |
+//! | `POST /undo/{id}` | | [`UndoSummary`](crate::undo::UndoSummary) |
 //!
 //! `GET /snapshot` first tops up every repeat's transactions to 12 months
 //! after the server's today ([`horizon`](crate::schedule::horizon)).
@@ -52,6 +54,25 @@
 //! database transaction deletes everything `POST /data/reset` deletes,
 //! replaces the settings and loads the backup: on any failure nothing
 //! changes.
+//!
+//! Undo ([`undo`](crate::undo)): the bulk changes (`POST /accounts/{id}/merge`,
+//! `POST /accounts/rename`, `PUT /transactions/bulk` and
+//! `PUT /transactions/{id}/matching` when they list any transactions,
+//! `DELETE /categories/{id}`, `PUT` and `DELETE /repeats/{id}`, and a
+//! non-empty `POST /transactions/import`, whose [`ImportBatch`](crate::import::ImportBatch)
+//! may carry a `file_name` for the label) each save a restore point in the
+//! same database transaction as the change; a failed change saves none.
+//! `POST /undo/{id}` puts the data back as it was before that change, in
+//! one database transaction, undoing every change made since too but
+//! keeping the settings; it deletes that point and every newer one (another
+//! user's point answers 404). It needs no password: the app asks for a
+//! confirmation ([`confirm_undo`](crate::messages::confirm_undo)). The
+//! newest 10 points are kept; `POST /restore` and `POST /data/reset` delete
+//! them all.
+//!
+//! `PUT /transactions/{id}/matching` with scope `this_and_later` copies only
+//! to listed transactions dated on or after the edited one's date as saved,
+//! amount included; with `all` (or no scope) it never copies the amount.
 //!
 //! Every route except `POST /session` needs a session: the token from
 //! [`SessionResponse`] sent as `Authorization: Bearer <token>` (terminal and

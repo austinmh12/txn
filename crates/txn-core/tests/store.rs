@@ -700,6 +700,7 @@ mod import {
             ],
             untracked_accounts: vec!["Starbucks".into()],
             cleared_account: None,
+            file_name: None,
         }
     }
 
@@ -853,6 +854,7 @@ mod bulk_edit {
                 txns[0].id,
                 &edit_of(&txns[0]),
                 &bulk(&[txns[1].id, txns[2].id]),
+                txn_core::bulk::BulkScope::All,
             )
             .await
             .unwrap();
@@ -865,7 +867,12 @@ mod bulk_edit {
         let store = alice(&db).await;
         let txns = saved(&store).await;
         store
-            .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &bulk(&[txns[2].id]))
+            .update_transaction_with_matching(
+                txns[0].id,
+                &edit_of(&txns[0]),
+                &bulk(&[txns[2].id]),
+                txn_core::bulk::BulkScope::All,
+            )
             .await
             .unwrap();
         let card_bill = by_id(&store, txns[2].id).await;
@@ -886,7 +893,12 @@ mod bulk_edit {
         let store = alice(&db).await;
         let txns = saved(&store).await;
         store
-            .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &bulk(&[txns[1].id]))
+            .update_transaction_with_matching(
+                txns[0].id,
+                &edit_of(&txns[0]),
+                &bulk(&[txns[1].id]),
+                txn_core::bulk::BulkScope::All,
+            )
             .await
             .unwrap();
         assert_eq!(by_id(&store, txns[3].id).await.to.name, "NGRID36");
@@ -905,7 +917,12 @@ mod bulk_edit {
             ..BulkEdit::default()
         };
         store
-            .update_transaction_with_matching(txns[0].id, &draft, &edit)
+            .update_transaction_with_matching(
+                txns[0].id,
+                &draft,
+                &edit,
+                txn_core::bulk::BulkScope::All,
+            )
             .await
             .unwrap();
         assert_eq!(by_id(&store, txns[1].id).await.memo, "National Grid");
@@ -924,7 +941,12 @@ mod bulk_edit {
             ..BulkEdit::default()
         };
         let result = store
-            .update_transaction_with_matching(txns[0].id, &edit_of(&txns[0]), &edit)
+            .update_transaction_with_matching(
+                txns[0].id,
+                &edit_of(&txns[0]),
+                &edit,
+                txn_core::bulk::BulkScope::All,
+            )
             .await;
         assert_eq!(
             (
@@ -941,7 +963,12 @@ mod bulk_edit {
         let store = alice(&db).await;
         let txns = saved(&store).await;
         let err = store
-            .update_transaction_with_matching(TransactionId(999), &edit_of(&txns[0]), &bulk(&[]))
+            .update_transaction_with_matching(
+                TransactionId(999),
+                &edit_of(&txns[0]),
+                &bulk(&[]),
+                txn_core::bulk::BulkScope::All,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
@@ -2378,6 +2405,7 @@ mod reconcile {
                         ..edit_of(&payment)
                     },
                     &BulkEdit::default(),
+                    txn_core::bulk::BulkScope::All,
                 )
                 .await
                 .unwrap();
@@ -2397,6 +2425,7 @@ mod reconcile {
                 ],
                 untracked_accounts: Vec::new(),
                 cleared_account: cleared.map(str::to_owned),
+                file_name: None,
             }
         }
 

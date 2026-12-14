@@ -23,8 +23,9 @@ use crate::backup::{
     Backup, BackupAccount, BackupCategory, BackupReconciliation, BackupRepeat, BackupTransaction,
     category_or_other,
 };
-use crate::bulk::BulkEdit;
+use crate::bulk::{BulkEdit, BulkScope};
 use crate::import::ImportBatch;
+use crate::messages;
 use crate::model::{
     Account, AccountId, Category, CategoryId, OTHER_CATEGORY, Reconciliation, Repeat, RepeatDraft,
     RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId, UserId,
@@ -34,6 +35,7 @@ use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
 use crate::settings::UserSettings;
 use crate::snapshot::Snapshot;
+use crate::undo::{UNDO_POINTS_KEPT, UndoId, UndoKind, UndoPoint, UndoSummary};
 
 /// The data of one user. Cheap to clone; made by
 /// [`Store::for_user`](super::Store::for_user).
@@ -80,14 +82,17 @@ impl UserStore {
 
     /// Deletes every transaction, repeat, account and user category of
     /// this user in one database transaction. Their built-in "Other" and "Start"
-    /// categories are kept; other users are untouched.
+    /// categories are kept; other users are untouched. Their undo points go
+    /// too (they no longer apply).
     ///
     /// # Errors
     ///
     /// [`StoreError::Database`] on query failure; nothing is deleted then.
     pub async fn reset_all(&self) -> Result<DataReset> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let reset = delete_all(&mut tx, self.user).await?;
+        delete_undo_points(&mut tx, self.user).await?;
+        bump_version(&mut tx, self.user).await?;
         tx.commit().await?;
         Ok(reset)
     }
@@ -109,93 +114,19 @@ impl UserStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let settings = read_settings(&mut *tx, self.user).await?;
-        let categories: Vec<Category> = sqlx::query_as(
-            "SELECT id, name, is_protected FROM categories WHERE user_id = $1
-             ORDER BY lower(name), id",
-        )
-        .bind(self.user)
-        .fetch_all(&mut *tx)
-        .await?;
-        let accounts: Vec<Account> = sqlx::query_as(
-            "SELECT id, name, tracked FROM accounts WHERE user_id = $1 ORDER BY lower(name), id",
-        )
-        .bind(self.user)
-        .fetch_all(&mut *tx)
-        .await?;
-        let repeats: Vec<RepeatRow> = sqlx::query_as(concat!(
-            repeat_select!(),
-            " WHERE r.user_id = $1 ORDER BY r.id"
-        ))
-        .bind(self.user)
-        .fetch_all(&mut *tx)
-        .await?;
-        let transactions: Vec<TransactionRow> = sqlx::query_as(concat!(
-            transaction_select!(),
-            " WHERE t.user_id = $1 ORDER BY t.date, t.id"
-        ))
-        .bind(self.user)
-        .fetch_all(&mut *tx)
-        .await?;
-        let reconciliations: Vec<(String, NaiveDate, i64, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT a.name, r.statement_date, r.balance_cents, r.created_at
-             FROM reconciliations r JOIN accounts a ON a.id = r.account_id
-             WHERE r.user_id = $1 ORDER BY r.statement_date, r.id",
-        )
-        .bind(self.user)
-        .fetch_all(&mut *tx)
-        .await?;
+        let backup = read_backup(&mut tx, self.user).await?;
         tx.commit().await?;
-
-        let repeats: Vec<Repeat> = repeats.into_iter().map(Repeat::from).collect();
-        let file_id = |id: RepeatId| {
-            repeats
-                .iter()
-                .position(|r| r.id == id)
-                .and_then(|i| u64::try_from(i + 1).ok())
-        };
-        let mut backup = Backup::new(Utc::now().trunc_subsecs(0), settings);
-        backup.categories = categories
-            .into_iter()
-            .map(|c| BackupCategory { name: c.name })
-            .collect();
-        backup.accounts = accounts
-            .into_iter()
-            .map(|a| BackupAccount {
-                name: a.name,
-                tracked: a.tracked,
-            })
-            .collect();
-        backup.transactions = transactions
-            .into_iter()
-            .map(|row| {
-                let txn = Transaction::from(row);
-                let repeat = txn.repeat.and_then(file_id);
-                backup_transaction(txn, repeat)
-            })
-            .collect();
-        backup.repeats = repeats.into_iter().zip(1..).map(backup_repeat).collect();
-        backup.reconciliations = reconciliations
-            .into_iter()
-            .map(
-                |(account, statement_date, balance, created_at)| BackupReconciliation {
-                    account,
-                    statement_date,
-                    balance: Money::from_cents(balance),
-                    created_at,
-                },
-            )
-            .collect();
         Ok(backup)
     }
 
     /// Replaces all this user's data and settings with `backup`, in one
     /// database transaction: deletes everything [`reset_all`](Self::reset_all)
-    /// deletes, saves the settings, then the categories (names matching the
-    /// built-in "Other" and "Start", ignoring case, are the user's own
-    /// built-ins), accounts, repeats, transactions and reconciliations.
-    /// Repeats are not topped up here (`generated_through` is restored; the
-    /// next snapshot load tops them up). Other users are untouched.
+    /// deletes (undo points included), saves the settings, then the
+    /// categories (names matching the built-in "Other" and "Start", ignoring
+    /// case, are the user's own built-ins), accounts, repeats, transactions
+    /// and reconciliations. Repeats are not topped up here
+    /// (`generated_through` is restored; the next snapshot load tops them
+    /// up). Other users are untouched.
     ///
     /// # Errors
     ///
@@ -204,19 +135,105 @@ impl UserStore {
     /// then.
     pub async fn restore(&self, backup: &Backup) -> Result<RestoreSummary> {
         backup.validate().map_err(ValidationError::from)?;
-        let mut tx = self.pool.begin().await?;
-        let deleted = delete_all(&mut tx, self.user).await?;
+        let mut tx = self.begin_write().await?;
+        let deleted = restore_data(&mut tx, self.user, backup).await?;
         write_settings(&mut *tx, self.user, &backup.settings).await?;
-        let categories = restore_categories(&mut tx, self.user, backup).await?;
-        let accounts = restore_accounts(&mut tx, self.user, backup).await?;
-        let repeats = restore_repeats(&mut tx, self.user, backup, &categories, &accounts).await?;
-        restore_transactions(&mut tx, self.user, backup, &categories, &accounts, &repeats).await?;
-        restore_reconciliations(&mut tx, self.user, backup, &accounts).await?;
+        delete_undo_points(&mut tx, self.user).await?;
+        bump_version(&mut tx, self.user).await?;
         tx.commit().await?;
         Ok(RestoreSummary {
             deleted,
             restored: backup.counts(),
         })
+    }
+
+    // ---- undo -------------------------------------------------------------
+
+    /// How many changes have been made to this user's data: every write
+    /// method except settings and [`extend_repeats`](Self::extend_repeats)
+    /// adds one.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn data_version(&self) -> Result<u64> {
+        let version: i64 = sqlx::query_scalar("SELECT data_version FROM users WHERE id = $1")
+            .bind(self.user)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(u64::try_from(version).unwrap_or_default())
+    }
+
+    /// The user's restore points, newest first (at most
+    /// [`UNDO_POINTS_KEPT`]).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn undo_points(&self) -> Result<Vec<UndoPoint>> {
+        let rows: Vec<UndoRow> = sqlx::query_as(
+            "SELECT p.id, p.kind, p.label, p.created_at, u.data_version - p.data_version
+             FROM undo_points p JOIN users u ON u.id = p.user_id
+             WHERE p.user_id = $1 ORDER BY p.id DESC",
+        )
+        .bind(self.user)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(undo_point).collect())
+    }
+
+    /// Undoes restore point `id` in one database transaction: puts the
+    /// user's data back as it was before that change (undoing every change
+    /// made since too), keeping their current settings, then deletes that
+    /// point and every newer one. Older points stay.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for a missing point (or another user's), or
+    /// [`StoreError::Database`]; nothing changes then.
+    pub async fn undo(&self, id: UndoId) -> Result<UndoSummary> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<UndoBackupRow> = sqlx::query_as(
+            "SELECT p.kind, p.label, p.created_at, u.data_version - p.data_version, p.backup
+             FROM undo_points p JOIN users u ON u.id = p.user_id
+             WHERE p.id = $1 AND p.user_id = $2",
+        )
+        .bind(id)
+        .bind(self.user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((kind, label, created_at, since, Json(backup))) = row else {
+            return Err(StoreError::NotFound {
+                kind: "undo point",
+                id: id.0,
+            });
+        };
+        backup.validate().map_err(ValidationError::from)?;
+        restore_data(&mut tx, self.user, &backup).await?;
+        sqlx::query("DELETE FROM undo_points WHERE user_id = $1 AND id >= $2")
+            .bind(self.user)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(UndoSummary {
+            point: undo_point((id, kind, label, created_at, since)),
+            restored: backup.counts(),
+        })
+    }
+
+    /// Starts a write: a database transaction holding the lock on the
+    /// user's row. Every write takes it first, so one user's writes run one
+    /// at a time (no deadlock between the version bump and row locks), and
+    /// a restore point read inside it sees no half-finished change.
+    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+            .bind(self.user)
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
     }
 
     // ---- categories -------------------------------------------------------
@@ -262,15 +279,19 @@ impl UserStore {
     /// if the name exists (ignoring case).
     pub async fn create_category(&self, name: &str) -> Result<Category> {
         let name = require_name(name, "name")?;
-        sqlx::query_as(
+        let mut tx = self.begin_write().await?;
+        let category = sqlx::query_as(
             "INSERT INTO categories (user_id, name) VALUES ($1, $2)
              RETURNING id, name, is_protected",
         )
         .bind(self.user)
         .bind(name)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| duplicate_or(e, "category", name))
+        .map_err(|e| duplicate_or(e, "category", name))?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(category)
     }
 
     /// Renames a category.
@@ -282,19 +303,24 @@ impl UserStore {
     pub async fn rename_category(&self, id: CategoryId, name: &str) -> Result<Category> {
         let name = require_name(name, "name")?;
         self.ensure_editable_category(id).await?;
-        sqlx::query_as(
+        let mut tx = self.begin_write().await?;
+        let category = sqlx::query_as(
             "UPDATE categories SET name = $3 WHERE id = $1 AND user_id = $2
              RETURNING id, name, is_protected",
         )
         .bind(id)
         .bind(self.user)
         .bind(name)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| duplicate_or(e, "category", name))
+        .map_err(|e| duplicate_or(e, "category", name))?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(category)
     }
 
-    /// Deletes a category, moving its transactions and repeats to "Other".
+    /// Deletes a category, moving its transactions and repeats to "Other",
+    /// in one database transaction that also takes a restore point.
     ///
     /// Returns how many transactions were moved.
     ///
@@ -305,7 +331,14 @@ impl UserStore {
     pub async fn delete_category(&self, id: CategoryId) -> Result<u64> {
         self.ensure_editable_category(id).await?;
         let other = self.other_category().await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        let before = read_backup(&mut tx, self.user).await?;
+        let name: String =
+            sqlx::query_scalar("SELECT name FROM categories WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(self.user)
+                .fetch_one(&mut *tx)
+                .await?;
         let moved = sqlx::query(
             "UPDATE transactions SET category_id = $3 WHERE category_id = $1 AND user_id = $2",
         )
@@ -326,6 +359,15 @@ impl UserStore {
             .bind(self.user)
             .execute(&mut *tx)
             .await?;
+        let label = messages::undo_label_delete_category(&name);
+        record_undo(
+            &mut tx,
+            self.user,
+            UndoKind::DeleteCategory,
+            &label,
+            &before,
+        )
+        .await?;
         tx.commit().await?;
         Ok(moved)
     }
@@ -396,6 +438,7 @@ impl UserStore {
             .map(|name| require_name(name, "name"))
             .transpose()?;
         // A single UPDATE keeps rename + tracked atomic; NULL leaves a column as is.
+        let mut tx = self.begin_write().await?;
         let account: Option<Account> = sqlx::query_as(
             "UPDATE accounts SET name = COALESCE($3, name), tracked = COALESCE($4, tracked)
              WHERE id = $1 AND user_id = $2 RETURNING id, name, tracked",
@@ -404,13 +447,16 @@ impl UserStore {
         .bind(self.user)
         .bind(name)
         .bind(update.tracked)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| duplicate_or(e, "account", name.unwrap_or_default()))?;
-        account.ok_or(StoreError::NotFound {
+        let account = account.ok_or(StoreError::NotFound {
             kind: "account",
             id: id.0,
-        })
+        })?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(account)
     }
 
     /// Marks every account in `ids` tracked or untracked. Returns how many
@@ -421,6 +467,7 @@ impl UserStore {
     /// [`StoreError::Database`] on query failure.
     pub async fn set_accounts_tracked(&self, ids: &[AccountId], tracked: bool) -> Result<u64> {
         let ids: Vec<i64> = ids.iter().map(|id| id.0).collect();
+        let mut tx = self.begin_write().await?;
         let changed = sqlx::query(
             "UPDATE accounts SET tracked = $3
              WHERE id = ANY($1) AND user_id = $2 AND tracked <> $3",
@@ -428,16 +475,18 @@ impl UserStore {
         .bind(&ids)
         .bind(self.user)
         .bind(tracked)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
         Ok(changed)
     }
 
     /// Merges account `from` into `into` in one database transaction:
     /// transactions and repeats move to `into`, transactions and repeats
     /// between the two are deleted (they would go from `into` to itself), and
-    /// `from` is deleted.
+    /// `from` is deleted. Takes a restore point.
     ///
     /// # Errors
     ///
@@ -448,10 +497,13 @@ impl UserStore {
         if from == into {
             return Err(ValidationError::SameAccount.into());
         }
-        self.account(from).await?;
+        let old = self.account(from).await?;
         let account = self.account(into).await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        let before = read_backup(&mut tx, self.user).await?;
         let (moved, deleted) = merge_into(&mut tx, self.user, from, into).await?;
+        let label = messages::undo_label_merge(&old.name, &account.name);
+        record_undo(&mut tx, self.user, UndoKind::MergeAccounts, &label, &before).await?;
         tx.commit().await?;
         Ok(AccountMerge {
             account,
@@ -463,7 +515,8 @@ impl UserStore {
     /// Renames the accounts in `ids` to `name` in one database transaction.
     /// They become one account: the account already called `name` (ignoring
     /// case) if there is one, otherwise the first in `ids`; the others are
-    /// merged into it as by [`UserStore::merge_accounts`].
+    /// merged into it as by [`UserStore::merge_accounts`]. Takes a restore
+    /// point.
     ///
     /// # Errors
     ///
@@ -478,7 +531,8 @@ impl UserStore {
         for &id in ids {
             self.account(id).await?;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        let before = read_backup(&mut tx, self.user).await?;
         let existing: Option<AccountId> = sqlx::query_scalar(
             "SELECT id FROM accounts WHERE user_id = $1 AND lower(name) = lower($2)",
         )
@@ -504,6 +558,15 @@ impl UserStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| duplicate_or(e, "account", name))?;
+        let label = messages::undo_label_rename_accounts(ids.len(), name);
+        record_undo(
+            &mut tx,
+            self.user,
+            UndoKind::RenameAccounts,
+            &label,
+            &before,
+        )
+        .await?;
         tx.commit().await?;
         Ok(AccountsRenamed {
             account,
@@ -587,10 +650,11 @@ impl UserStore {
     ///
     /// [`StoreError::NotFound`] if the transaction does not exist.
     pub async fn delete_transaction(&self, id: TransactionId) -> Result<()> {
+        let mut tx = self.begin_write().await?;
         let deleted = sqlx::query("DELETE FROM transactions WHERE id = $1 AND user_id = $2")
             .bind(id)
             .bind(self.user)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if deleted == 0 {
@@ -599,6 +663,8 @@ impl UserStore {
                 id: id.0,
             });
         }
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -607,6 +673,8 @@ impl UserStore {
     /// [`ImportBatch::untracked_accounts`] are created untracked; other new
     /// account and category names are created as usual. Every side on
     /// [`ImportBatch::cleared_account`] (ignoring case) is saved cleared.
+    /// A non-empty import takes a restore point, labelled with
+    /// [`ImportBatch::file_name`] when given.
     ///
     /// # Errors
     ///
@@ -616,7 +684,12 @@ impl UserStore {
         for draft in &batch.transactions {
             draft.validate()?;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        let before = if batch.transactions.is_empty() {
+            None
+        } else {
+            Some(read_backup(&mut tx, self.user).await?)
+        };
         for name in &batch.untracked_accounts {
             sqlx::query(
                 "INSERT INTO accounts (user_id, name, tracked) VALUES ($1, $2, FALSE)
@@ -641,6 +714,18 @@ impl UserStore {
             };
             write_transaction(&mut tx, self.user, None, &draft).await?;
         }
+        match before {
+            Some(before) => {
+                let label = messages::undo_label_import(
+                    batch.transactions.len(),
+                    batch.file_name.as_deref(),
+                );
+                record_undo(&mut tx, self.user, UndoKind::Import, &label, &before).await?;
+            }
+            None => {
+                bump_version(&mut tx, self.user).await?;
+            }
+        }
         tx.commit().await?;
         Ok(batch.transactions.len())
     }
@@ -648,22 +733,45 @@ impl UserStore {
     /// Copies `bulk`'s set fields onto the transactions it lists, all in one
     /// database transaction. Returns how many changed. Ids of other users'
     /// transactions are ignored. A side whose account changes becomes
-    /// uncleared; other cleared marks stay.
+    /// uncleared; other cleared marks stay. When it lists any, it takes a
+    /// restore point (Rename descriptions when it sets the description).
     ///
     /// # Errors
     ///
     /// [`StoreError::Validation`] if a copied account would leave a
     /// transaction with the same From and To, or [`StoreError::Database`].
     pub async fn bulk_edit(&self, bulk: &BulkEdit) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let changed = write_bulk_edit(&mut tx, self.user, bulk).await?;
+        let mut tx = self.begin_write().await?;
+        if bulk.ids.is_empty() {
+            bump_version(&mut tx, self.user).await?;
+            tx.commit().await?;
+            return Ok(0);
+        }
+        let before = read_backup(&mut tx, self.user).await?;
+        let changed = write_bulk_edit(&mut tx, self.user, bulk, None).await?;
+        let count = usize::try_from(changed).unwrap_or(usize::MAX);
+        let (kind, label) = match bulk.memo.as_deref() {
+            Some(memo) => (
+                UndoKind::RenameDescriptions,
+                messages::undo_label_rename_descriptions(count, memo),
+            ),
+            None => (
+                UndoKind::EditMatching,
+                messages::undo_label_bulk_edit(count),
+            ),
+        };
+        record_undo(&mut tx, self.user, kind, &label, &before).await?;
         tx.commit().await?;
         Ok(changed)
     }
 
     /// Replaces a transaction's fields and copies `bulk`'s fields onto the
     /// transactions it lists, all in one database transaction: if anything
-    /// fails, nothing changes.
+    /// fails, nothing changes. With [`BulkScope::All`] the amount is never
+    /// copied; with [`BulkScope::ThisAndLater`] only listed transactions
+    /// dated on or after `draft.date` (the edited transaction's date as
+    /// saved) change, amount included. When `bulk` lists any, it takes a
+    /// restore point.
     ///
     /// Returns the updated transaction and how many others were changed.
     ///
@@ -676,11 +784,48 @@ impl UserStore {
         id: TransactionId,
         draft: &TransactionDraft,
         bulk: &BulkEdit,
+        scope: BulkScope,
     ) -> Result<(Transaction, u64)> {
         draft.validate()?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        if bulk.ids.is_empty() {
+            let saved = write_transaction(&mut tx, self.user, Some(id), draft).await?;
+            bump_version(&mut tx, self.user).await?;
+            tx.commit().await?;
+            return Ok((self.transaction(saved).await?, 0));
+        }
+        let memo: Option<String> =
+            sqlx::query_scalar("SELECT memo FROM transactions WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(self.user)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(memo) = memo else {
+            return Err(StoreError::NotFound {
+                kind: "transaction",
+                id: id.0,
+            });
+        };
+        let before = read_backup(&mut tx, self.user).await?;
         let saved = write_transaction(&mut tx, self.user, Some(id), draft).await?;
-        let matching = write_bulk_edit(&mut tx, self.user, bulk).await?;
+        let scoped;
+        let (bulk, since) = match scope {
+            BulkScope::All if bulk.amount.is_some() => {
+                scoped = BulkEdit {
+                    amount: None,
+                    ..bulk.clone()
+                };
+                (&scoped, None)
+            }
+            BulkScope::All => (bulk, None),
+            BulkScope::ThisAndLater => (bulk, Some(draft.date)),
+        };
+        let matching = write_bulk_edit(&mut tx, self.user, bulk, since).await?;
+        let count = usize::try_from(matching)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let label = messages::undo_label_edit_matching(count, &memo);
+        record_undo(&mut tx, self.user, UndoKind::EditMatching, &label, &before).await?;
         tx.commit().await?;
         Ok((self.transaction(saved).await?, matching))
     }
@@ -725,7 +870,7 @@ impl UserStore {
         let mut ids: Vec<i64> = request.transactions.iter().map(|id| id.0).collect();
         ids.sort_unstable();
         ids.dedup();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let marked: Vec<i64> = sqlx::query_scalar(
             "UPDATE transactions SET
                  from_cleared = from_cleared OR from_account_id = $3,
@@ -775,6 +920,7 @@ impl UserStore {
         .bind(request.balance.cents())
         .fetch_one(&mut *tx)
         .await?;
+        bump_version(&mut tx, self.user).await?;
         tx.commit().await?;
         Ok((row.into(), ids.len()))
     }
@@ -832,9 +978,10 @@ impl UserStore {
             .rule
             .dates_in(draft.start(), None, through)
             .map_err(ValidationError::from)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let id = write_repeat(&mut tx, self.user, None, draft, through).await?;
         let created = insert_occurrences(&mut tx, self.user, id, &dates).await?;
+        bump_version(&mut tx, self.user).await?;
         tx.commit().await?;
         Ok((self.repeat(id).await?, created))
     }
@@ -899,8 +1046,8 @@ impl UserStore {
     /// transaction. Its occurrences after `today` that weren't edited on
     /// their own are deleted and generated again through
     /// [`horizon`]`(today)`, skipping days that already have an edited
-    /// occurrence. Past occurrences stay as they are. Returns the repeat
-    /// and how many transactions were saved.
+    /// occurrence. Past occurrences stay as they are. Takes a restore point.
+    /// Returns the repeat and how many transactions were saved.
     ///
     /// # Errors
     ///
@@ -918,7 +1065,8 @@ impl UserStore {
             .rule
             .dates_in(draft.start(), Some(today), through)
             .map_err(ValidationError::from)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        let before = read_backup(&mut tx, self.user).await?;
         write_repeat(&mut tx, self.user, Some(id), draft, through).await?;
         delete_upcoming(&mut tx, self.user, id, today).await?;
         let edited: Vec<NaiveDate> = sqlx::query_scalar(
@@ -935,32 +1083,36 @@ impl UserStore {
             .filter(|date| !edited.contains(date))
             .collect();
         let created = insert_occurrences(&mut tx, self.user, id, &dates).await?;
+        let label = messages::undo_label_edit_repeat(&draft.transaction.memo);
+        record_undo(&mut tx, self.user, UndoKind::EditRepeat, &label, &before).await?;
         tx.commit().await?;
         Ok((self.repeat(id).await?, created))
     }
 
     /// Deletes a repeat and its occurrences after `today` that weren't
     /// edited on their own, in one database transaction. Past and edited
-    /// occurrences stay as ordinary transactions. Returns how many
-    /// transactions were deleted.
+    /// occurrences stay as ordinary transactions. Takes a restore point.
+    /// Returns how many transactions were deleted.
     ///
     /// # Errors
     ///
     /// [`StoreError::NotFound`] for a missing repeat (or another user's).
     pub async fn delete_repeat(&self, id: RepeatId, today: NaiveDate) -> Result<usize> {
-        let mut tx = self.pool.begin().await?;
-        let found: Option<RepeatId> =
-            sqlx::query_scalar("SELECT id FROM repeats WHERE id = $1 AND user_id = $2 FOR UPDATE")
-                .bind(id)
-                .bind(self.user)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if found.is_none() {
+        let mut tx = self.begin_write().await?;
+        let memo: Option<String> = sqlx::query_scalar(
+            "SELECT memo FROM repeats WHERE id = $1 AND user_id = $2 FOR UPDATE",
+        )
+        .bind(id)
+        .bind(self.user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(memo) = memo else {
             return Err(StoreError::NotFound {
                 kind: "repeat",
                 id: id.0,
             });
-        }
+        };
+        let before = read_backup(&mut tx, self.user).await?;
         let removed = delete_upcoming(&mut tx, self.user, id, today).await?;
         // The foreign key sets the remaining occurrences' `repeat_id` to NULL.
         sqlx::query("DELETE FROM repeats WHERE id = $1 AND user_id = $2")
@@ -968,6 +1120,8 @@ impl UserStore {
             .bind(self.user)
             .execute(&mut *tx)
             .await?;
+        let label = messages::undo_label_delete_repeat(&memo);
+        record_undo(&mut tx, self.user, UndoKind::DeleteRepeat, &label, &before).await?;
         tx.commit().await?;
         Ok(removed)
     }
@@ -987,8 +1141,9 @@ impl UserStore {
         draft: &TransactionDraft,
     ) -> Result<Transaction> {
         draft.validate()?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
         let saved = write_transaction(&mut tx, self.user, id, draft).await?;
+        bump_version(&mut tx, self.user).await?;
         tx.commit().await?;
         self.transaction(saved).await
     }
@@ -1025,6 +1180,178 @@ fn backup_repeat((repeat, id): (Repeat, u64)) -> BackupRepeat {
         until: repeat.rule.until,
         generated_through: repeat.generated_through,
     }
+}
+
+/// Adds one to the user's data version inside the caller's database
+/// transaction, returning the new version. Every write except settings and
+/// topping up repeats calls it once.
+async fn bump_version(conn: &mut PgConnection, user: UserId) -> Result<i64> {
+    let version = sqlx::query_scalar(
+        "UPDATE users SET data_version = data_version + 1 WHERE id = $1 RETURNING data_version",
+    )
+    .bind(user)
+    .fetch_one(conn)
+    .await?;
+    Ok(version)
+}
+
+/// Bumps the version and saves `before` (the data read by [`read_backup`]
+/// at the start of the same database transaction, before the change) as a
+/// restore point of `kind` labelled `label`, then deletes the user's points
+/// beyond the newest [`UNDO_POINTS_KEPT`]. If the caller's transaction
+/// fails later, the point goes with it.
+async fn record_undo(
+    conn: &mut PgConnection,
+    user: UserId,
+    kind: UndoKind,
+    label: &str,
+    before: &Backup,
+) -> Result<()> {
+    let version = bump_version(&mut *conn, user).await?;
+    sqlx::query(
+        "INSERT INTO undo_points (user_id, kind, label, data_version, backup)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(user)
+    .bind(kind.key())
+    .bind(label)
+    .bind(version)
+    .bind(Json(before))
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM undo_points WHERE user_id = $1 AND id NOT IN (
+             SELECT id FROM undo_points WHERE user_id = $1 ORDER BY id DESC LIMIT $2
+         )",
+    )
+    .bind(user)
+    .bind(i64::try_from(UNDO_POINTS_KEPT).unwrap_or(i64::MAX))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Deletes all the user's restore points (after Restore or Delete all
+/// data, when they no longer apply).
+async fn delete_undo_points(conn: &mut PgConnection, user: UserId) -> Result<()> {
+    sqlx::query("DELETE FROM undo_points WHERE user_id = $1")
+        .bind(user)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A restore point row: id, kind key, label, when, changes since.
+type UndoRow = (UndoId, String, String, DateTime<Utc>, i64);
+
+/// A restore point to undo: kind key, label, when, changes since, backup.
+type UndoBackupRow = (String, String, DateTime<Utc>, i64, Json<Backup>);
+
+fn undo_point((id, kind, label, created_at, since): UndoRow) -> UndoPoint {
+    UndoPoint {
+        id,
+        kind: UndoKind::from_key(&kind),
+        label,
+        created_at,
+        changes_since: u64::try_from(since).unwrap_or_default(),
+    }
+}
+
+/// Everything of `user`'s as a [`Backup`] (see [`UserStore::backup`]),
+/// read inside the caller's database transaction: a read-only one for a
+/// backup file, or a write that is about to take a restore point.
+async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result<Backup> {
+    let settings = read_settings(&mut *conn, user).await?;
+    let categories: Vec<Category> = sqlx::query_as(
+        "SELECT id, name, is_protected FROM categories WHERE user_id = $1
+         ORDER BY lower(name), id",
+    )
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    let accounts: Vec<Account> = sqlx::query_as(
+        "SELECT id, name, tracked FROM accounts WHERE user_id = $1 ORDER BY lower(name), id",
+    )
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    let repeats: Vec<RepeatRow> = sqlx::query_as(concat!(
+        repeat_select!(),
+        " WHERE r.user_id = $1 ORDER BY r.id"
+    ))
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    let transactions: Vec<TransactionRow> = sqlx::query_as(concat!(
+        transaction_select!(),
+        " WHERE t.user_id = $1 ORDER BY t.date, t.id"
+    ))
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    let reconciliations: Vec<(String, NaiveDate, i64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT a.name, r.statement_date, r.balance_cents, r.created_at
+         FROM reconciliations r JOIN accounts a ON a.id = r.account_id
+         WHERE r.user_id = $1 ORDER BY r.statement_date, r.id",
+    )
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let repeats: Vec<Repeat> = repeats.into_iter().map(Repeat::from).collect();
+    let file_id = |id: RepeatId| {
+        repeats
+            .iter()
+            .position(|r| r.id == id)
+            .and_then(|i| u64::try_from(i + 1).ok())
+    };
+    let mut backup = Backup::new(Utc::now().trunc_subsecs(0), settings);
+    backup.categories = categories
+        .into_iter()
+        .map(|c| BackupCategory { name: c.name })
+        .collect();
+    backup.accounts = accounts
+        .into_iter()
+        .map(|a| BackupAccount {
+            name: a.name,
+            tracked: a.tracked,
+        })
+        .collect();
+    backup.transactions = transactions
+        .into_iter()
+        .map(|row| {
+            let txn = Transaction::from(row);
+            let repeat = txn.repeat.and_then(file_id);
+            backup_transaction(txn, repeat)
+        })
+        .collect();
+    backup.repeats = repeats.into_iter().zip(1..).map(backup_repeat).collect();
+    backup.reconciliations = reconciliations
+        .into_iter()
+        .map(
+            |(account, statement_date, balance, created_at)| BackupReconciliation {
+                account,
+                statement_date,
+                balance: Money::from_cents(balance),
+                created_at,
+            },
+        )
+        .collect();
+    Ok(backup)
+}
+
+/// Replaces `user`'s data (not their settings) with a validated `backup`
+/// inside the caller's database transaction: deletes everything
+/// [`delete_all`] deletes, then inserts the categories, accounts, repeats,
+/// transactions and reconciliations. Returns what was deleted.
+async fn restore_data(conn: &mut PgConnection, user: UserId, backup: &Backup) -> Result<DataReset> {
+    let deleted = delete_all(conn, user).await?;
+    let categories = restore_categories(conn, user, backup).await?;
+    let accounts = restore_accounts(conn, user, backup).await?;
+    let repeats = restore_repeats(conn, user, backup, &categories, &accounts).await?;
+    restore_transactions(conn, user, backup, &categories, &accounts, &repeats).await?;
+    restore_reconciliations(conn, user, backup, &accounts).await?;
+    Ok(deleted)
 }
 
 /// The user's saved settings, the defaults when none are saved, and per
@@ -1359,11 +1686,20 @@ async fn merge_into(
 }
 
 /// Copies `bulk`'s set fields onto its transactions inside the caller's
-/// database transaction, creating new account and category names. Returns
+/// database transaction, creating new account and category names. With
+/// `since`, only listed transactions dated on or after it change. Returns
 /// how many transactions changed.
-async fn write_bulk_edit(conn: &mut PgConnection, user: UserId, bulk: &BulkEdit) -> Result<u64> {
+async fn write_bulk_edit(
+    conn: &mut PgConnection,
+    user: UserId,
+    bulk: &BulkEdit,
+    since: Option<NaiveDate>,
+) -> Result<u64> {
     if bulk.ids.is_empty() {
         return Ok(0);
+    }
+    if bulk.amount.is_some_and(|amount| amount.cents() <= 0) {
+        return Err(ValidationError::NonPositiveAmount.into());
     }
     let from = match bulk.from_account.as_deref() {
         Some(name) => Some(account_id(conn, user, require_name(name, "from account")?).await?),
@@ -1381,7 +1717,7 @@ async fn write_bulk_edit(conn: &mut PgConnection, user: UserId, bulk: &BulkEdit)
     let same_account: bool = sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT 1 FROM transactions
-             WHERE id = ANY($1) AND user_id = $4
+             WHERE id = ANY($1) AND user_id = $4 AND ($5::date IS NULL OR date >= $5)
                AND COALESCE($2, from_account_id) = COALESCE($3, to_account_id)
          )",
     )
@@ -1389,6 +1725,7 @@ async fn write_bulk_edit(conn: &mut PgConnection, user: UserId, bulk: &BulkEdit)
     .bind(from)
     .bind(to)
     .bind(user)
+    .bind(since)
     .fetch_one(&mut *conn)
     .await?;
     if same_account {
@@ -1400,9 +1737,10 @@ async fn write_bulk_edit(conn: &mut PgConnection, user: UserId, bulk: &BulkEdit)
              category_id = COALESCE($3, category_id),
              from_account_id = COALESCE($4, from_account_id),
              to_account_id = COALESCE($5, to_account_id),
+             amount_cents = COALESCE($8, amount_cents),
              from_cleared = from_cleared AND COALESCE($4, from_account_id) = from_account_id,
              to_cleared = to_cleared AND COALESCE($5, to_account_id) = to_account_id
-         WHERE id = ANY($1) AND user_id = $6",
+         WHERE id = ANY($1) AND user_id = $6 AND ($7::date IS NULL OR date >= $7)",
     )
     .bind(&ids)
     .bind(bulk.memo.as_deref().map(str::trim))
@@ -1410,6 +1748,8 @@ async fn write_bulk_edit(conn: &mut PgConnection, user: UserId, bulk: &BulkEdit)
     .bind(from)
     .bind(to)
     .bind(user)
+    .bind(since)
+    .bind(bulk.amount.map(Money::cents))
     .execute(&mut *conn)
     .await?
     .rows_affected();

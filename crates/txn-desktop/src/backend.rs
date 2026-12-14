@@ -10,6 +10,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use txn_client::{Client, ClientError};
 use txn_core::api::{DataReset, PasswordChange, RestoreSummary};
+use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{Backup, Snapshot, UserSettings};
 
 use crate::command::{Command, Outcome};
@@ -92,6 +93,18 @@ impl Backend {
             &self.runtime,
             async move { client.reset_all(&password).await },
         )
+    }
+
+    /// Fetches the restore points (newest first) in the background.
+    pub fn undo_points(&self) -> JoinHandle<Result<Vec<UndoPoint>, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.undo_points().await })
+    }
+
+    /// Undoes restore point `id` (and every change since) in the background.
+    pub fn undo(&self, id: UndoId) -> JoinHandle<Result<UndoSummary, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.undo(id).await })
     }
 
     /// Changes the user's password in the background. A wrong current

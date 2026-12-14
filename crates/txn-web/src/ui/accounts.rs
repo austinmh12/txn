@@ -82,7 +82,7 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                         let mut next = (*state).clone();
                         next.pattern_rename = None;
                         state.set(next);
-                        accounts::accounts_renamed(&result)
+                        messages::with_undo_hint(&accounts::accounts_renamed(&result))
                     });
                 }
                 Err(message) => ctx.notify.emit(Status::error(&message)),
@@ -170,7 +170,7 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                     if confirm(&question) {
                         ctx.submit(request, move |merge: AccountMerge| {
                             done();
-                            accounts::merged(&old_name, &merge)
+                            messages::with_undo_hint(&accounts::merged(&old_name, &merge))
                         });
                     }
                 }

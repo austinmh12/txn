@@ -11,8 +11,9 @@ use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{AccountUpdate, DataReset, PasswordChange, ReconcileRequest};
-use txn_core::bulk::{self, BulkEdit, DescriptionRename};
+use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
+use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
     Account, AccountId, Backup, BackupCounts, Category, Repeat, RepeatDraft, RepeatId, Snapshot,
     Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
@@ -74,6 +75,8 @@ pub enum Command {
         draft: TransactionDraft,
         /// What to copy to the matches.
         bulk: BulkEdit,
+        /// Which matches it is copied to.
+        scope: BulkScope,
     },
     /// Delete a transaction.
     DeleteTransaction(Transaction),
@@ -140,6 +143,11 @@ pub enum Command {
     },
     /// Change the signed-in user's password (`Debug` hides both).
     ChangePassword(PasswordChange),
+    /// Fetch the restore points for the Undo… list.
+    LoadUndo,
+    /// Put the data back to how it was before this restore point (and undo
+    /// every change made after it).
+    Undo(UndoPoint),
 }
 
 /// What a successfully executed [`Command`] did, used for the status line.
@@ -265,6 +273,10 @@ pub enum Outcome {
     SettingsSaved(SettingChange),
     /// The password was changed.
     PasswordChanged,
+    /// The restore points, newest first.
+    UndoPoints(Vec<UndoPoint>),
+    /// A restore point was undone.
+    Undone(UndoSummary),
 }
 
 impl Outcome {
@@ -272,28 +284,39 @@ impl Outcome {
     pub fn message(&self) -> Option<String> {
         let text = match self {
             // Written to its file (and reported) by `App::complete`.
-            Self::Reloaded | Self::BackedUp(_) => return None,
+            Self::Reloaded | Self::BackedUp(_) | Self::UndoPoints(_) => return None,
             Self::Synced => sync::SYNCED.to_owned(),
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
             Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
-            Self::RepeatUpdated { repeat, created } => messages::repeat_updated(repeat, *created),
-            Self::RepeatDeleted { repeat, removed } => messages::repeat_deleted(repeat, *removed),
+            Self::RepeatUpdated { repeat, created } => {
+                messages::with_undo_hint(&messages::repeat_updated(repeat, *created))
+            }
+            Self::RepeatDeleted { repeat, removed } => {
+                messages::with_undo_hint(&messages::repeat_deleted(repeat, *removed))
+            }
             Self::DescriptionsRenamed {
                 changed,
                 description,
-            } => bulk::descriptions_renamed(*changed, description),
+            } => messages::with_undo_hint(&bulk::descriptions_renamed(*changed, description)),
             Self::TransactionUpdated(txn) => messages::transaction_updated(txn),
             Self::TransactionsUpdated {
                 transaction,
                 matching,
-            } => messages::transactions_updated(transaction, *matching),
+            } => {
+                let status = messages::transactions_updated(transaction, *matching);
+                if *matching > 0 {
+                    messages::with_undo_hint(&status)
+                } else {
+                    status
+                }
+            }
             Self::TransactionDeleted(txn) => messages::transaction_deleted(txn),
             Self::CategoryCreated(category) => messages::category_created(category),
             Self::CategoryRenamed { old_name, category } => {
                 messages::category_renamed(old_name, category)
             }
             Self::CategoryDeleted { category, moved } => {
-                messages::category_deleted(category, *moved)
+                messages::with_undo_hint(&messages::category_deleted(category, *moved))
             }
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
@@ -303,8 +326,12 @@ impl Outcome {
                 usize::try_from(*changed).unwrap_or(usize::MAX),
                 *tracked,
             ),
-            Self::AccountsMerged { old_name, merge } => accounts::merged(old_name, merge),
-            Self::AccountsRenamed(result) => accounts::accounts_renamed(result),
+            Self::AccountsMerged { old_name, merge } => {
+                messages::with_undo_hint(&accounts::merged(old_name, merge))
+            }
+            Self::AccountsRenamed(result) => {
+                messages::with_undo_hint(&accounts::accounts_renamed(result))
+            }
             Self::Reconciled {
                 account,
                 date,
@@ -313,7 +340,14 @@ impl Outcome {
             Self::Imported {
                 imported,
                 duplicates,
-            } => messages::import_finished(*imported, *duplicates),
+            } => {
+                let status = messages::import_finished(*imported, *duplicates);
+                if *imported > 0 {
+                    messages::with_undo_hint(&status)
+                } else {
+                    status
+                }
+            }
             Self::DataReset(reset) => messages::data_reset(reset),
             Self::Restored {
                 created_on, counts, ..
@@ -328,6 +362,7 @@ impl Outcome {
                 messages::pie_slices_set(*slices)
             }
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
+            Self::Undone(summary) => messages::undone(&summary.point),
         };
         Some(text)
     }
@@ -372,6 +407,7 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         | Command::Quit
         | Command::SignOut
         | Command::BackUp { .. }
+        | Command::LoadUndo
         | Command::Reload => Outcome::Reloaded,
         Command::Sync => Outcome::Synced,
         Command::CreateTransaction(draft) => {
@@ -390,9 +426,14 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         Command::UpdateTransaction(id, draft) => {
             Outcome::TransactionUpdated(client.update_transaction(*id, draft).await?)
         }
-        Command::UpdateTransactionWithMatching { id, draft, bulk } => {
+        Command::UpdateTransactionWithMatching {
+            id,
+            draft,
+            bulk,
+            scope,
+        } => {
             let (transaction, matching) = client
-                .update_transaction_with_matching(*id, draft, bulk)
+                .update_transaction_with_matching(*id, draft, bulk, *scope)
                 .await?;
             Outcome::TransactionsUpdated {
                 transaction,
@@ -439,9 +480,24 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
             imported: client.import_transactions(batch).await?,
             duplicates: *duplicates,
         },
+        Command::ResetAll { .. } | Command::Restore { .. } | Command::Undo(_) => {
+            execute_data_change(client, command).await?
+        }
+    };
+    Ok(Completion {
+        data: Some(client.snapshot().await?),
+        outcome,
+    })
+}
+
+/// Runs the commands that replace all the user's data (delete all, restore,
+/// undo); any other command is a no-op reload.
+async fn execute_data_change(client: &Client, command: &Command) -> Result<Outcome, ClientError> {
+    Ok(match command {
         Command::ResetAll { password } => {
             Outcome::DataReset(client.reset_all(password.as_str()).await?)
         }
+        Command::Undo(point) => Outcome::Undone(client.undo(point.id).await?),
         Command::Restore {
             password,
             backup,
@@ -451,10 +507,7 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
             counts: client.restore(password.as_str(), backup).await?.restored,
             settings: client.settings().await?,
         },
-    };
-    Ok(Completion {
-        data: Some(client.snapshot().await?),
-        outcome,
+        _ => Outcome::Reloaded,
     })
 }
 
@@ -516,6 +569,7 @@ async fn execute_account(
             Outcome::PasswordChanged
         }
         Command::BackUp { .. } => Outcome::BackedUp(Box::new(client.backup().await?)),
+        Command::LoadUndo => Outcome::UndoPoints(client.undo_points().await?),
         _ => return Ok(None),
     }))
 }
@@ -536,6 +590,113 @@ pub fn error_text(command: &Command, error: &ClientError) -> String {
 mod tests {
     use super::*;
     use crate::test_support::{account, category, data};
+
+    fn point(label: &str, changes_since: u64) -> UndoPoint {
+        UndoPoint {
+            id: txn_core::undo::UndoId(7),
+            kind: txn_core::undo::UndoKind::MergeAccounts,
+            label: label.to_owned(),
+            created_at: chrono::Utc::now(),
+            changes_since,
+        }
+    }
+
+    #[test]
+    fn merged_accounts_carry_the_undo_hint() {
+        let outcome = Outcome::AccountsMerged {
+            old_name: "Ally 2".into(),
+            merge: AccountMerge {
+                account: account(2, "Ally", true),
+                moved: 3,
+                deleted: 0,
+            },
+        };
+        assert!(
+            outcome
+                .message()
+                .is_some_and(|m| m.ends_with(&format!("({})", messages::UNDO_HINT)))
+        );
+    }
+
+    #[test]
+    fn deleted_category_carries_the_undo_hint() {
+        let outcome = Outcome::CategoryDeleted {
+            category: category(2, "Groceries"),
+            moved: 3,
+        };
+        assert!(
+            outcome
+                .message()
+                .is_some_and(|m| m.contains(messages::UNDO_HINT))
+        );
+    }
+
+    #[test]
+    fn edit_without_matches_has_no_undo_hint() {
+        let outcome = Outcome::TransactionsUpdated {
+            transaction: data().transactions[1].clone(),
+            matching: 0,
+        };
+        assert!(
+            outcome
+                .message()
+                .is_some_and(|m| !m.contains(messages::UNDO_HINT))
+        );
+    }
+
+    #[test]
+    fn edit_with_matches_carries_the_undo_hint() {
+        let outcome = Outcome::TransactionsUpdated {
+            transaction: data().transactions[1].clone(),
+            matching: 2,
+        };
+        assert!(
+            outcome
+                .message()
+                .is_some_and(|m| m.contains(messages::UNDO_HINT))
+        );
+    }
+
+    #[test]
+    fn empty_import_has_no_undo_hint() {
+        let outcome = Outcome::Imported {
+            imported: 0,
+            duplicates: 4,
+        };
+        assert!(
+            outcome
+                .message()
+                .is_some_and(|m| !m.contains(messages::UNDO_HINT))
+        );
+    }
+
+    #[test]
+    fn import_carries_the_undo_hint() {
+        let outcome = Outcome::Imported {
+            imported: 5,
+            duplicates: 0,
+        };
+        assert!(
+            outcome
+                .message()
+                .is_some_and(|m| m.contains(messages::UNDO_HINT))
+        );
+    }
+
+    #[test]
+    fn undone_says_what_was_undone() {
+        let p = point("Merged \"A\" into \"B\"", 0);
+        let outcome = Outcome::Undone(UndoSummary {
+            point: p.clone(),
+            restored: BackupCounts::default(),
+        });
+        assert_eq!(outcome.message(), Some(messages::undone(&p)));
+    }
+
+    #[test]
+    fn undo_list_has_no_message() {
+        assert_eq!(Outcome::UndoPoints(vec![]).message(), None);
+    }
 
     #[test]
     fn reload_has_no_message() {
@@ -568,7 +729,9 @@ mod tests {
         };
         assert_eq!(
             outcome.message(),
-            Some(messages::repeat_updated(&repeat, 12))
+            Some(messages::with_undo_hint(&messages::repeat_updated(
+                &repeat, 12
+            )))
         );
     }
 
@@ -581,7 +744,9 @@ mod tests {
         };
         assert_eq!(
             outcome.message(),
-            Some(messages::repeat_deleted(&repeat, 12))
+            Some(messages::with_undo_hint(&messages::repeat_deleted(
+                &repeat, 12
+            )))
         );
     }
 
@@ -606,7 +771,9 @@ mod tests {
         };
         assert_eq!(
             outcome.message(),
-            Some("Deleted category \"Groceries\"; 3 transactions moved to \"Other\"".into())
+            Some(messages::with_undo_hint(
+                "Deleted category \"Groceries\"; 3 transactions moved to \"Other\""
+            ))
         );
     }
 

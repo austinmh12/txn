@@ -491,3 +491,54 @@ mod is_unauthorized {
         assert!(!ApiError::Network("offline".into()).is_unauthorized());
     }
 }
+
+mod undo {
+    use super::*;
+    use crate::undo::UndoId;
+
+    #[test]
+    fn undo_points_gets_undo() {
+        assert_eq!(
+            route(&ApiRequest::undo_points()),
+            (Method::Get, "/api/undo")
+        );
+    }
+
+    #[test]
+    fn undo_posts_to_the_point_without_a_body() {
+        let request = ApiRequest::undo(UndoId(7));
+        assert_eq!(
+            (route(&request), request.body.as_deref()),
+            ((Method::Post, "/api/undo/7"), None)
+        );
+    }
+}
+
+mod matching {
+    use super::*;
+    use crate::bulk::BulkScope;
+
+    #[test]
+    fn update_with_matching_sends_the_scope() {
+        let body = UpdateWithMatching {
+            draft: txn_draft(),
+            bulk: BulkEdit {
+                ids: vec![TransactionId(3)],
+                amount: Some(Money::from_cents(100)),
+                ..BulkEdit::default()
+            },
+            scope: BulkScope::ThisAndLater,
+        };
+        let request =
+            ApiRequest::update_transaction_with_matching(TransactionId(2), &body).unwrap();
+        let json = body_json(request.body.as_deref());
+        assert_eq!(
+            (route(&request), &json["scope"], &json["bulk"]["amount"]),
+            (
+                (Method::Put, "/api/transactions/2/matching"),
+                &json!("this_and_later"),
+                &json!(100)
+            )
+        );
+    }
+}

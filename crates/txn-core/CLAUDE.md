@@ -36,16 +36,17 @@ crypto crates out of the other modules. Check with
 | `snapshot` | `Snapshot`: everything a UI loads at once (JSON with an old `bills` key still reads; incl. `repeats`, by memo, and `reconciliations`, newest statement first; `last_reconciliation(account)`), plus Entry-page views (today, upcoming, totals), `CategoryUsage` (counts repeats too), `repeat(id)`, `repeat_of(txn)`, `repeat_upcoming(id, today)` (what deleting a repeat removes) |
 | `signin` | Sign-in page: `SignInForm` (server, username, password, remember; `credentials()` → `Credentials { username, password }` = `POST /api/session` body; `server_url()` → `ServerUrl`; `to_remember()`), `ServerUrl` (normalised `http(s)://host[:port]`; no scheme → `http` for localhost/127.0.0.1/[::1], else `https`), `SignInError` (`MissingServer`, `InvalidServer`, `MissingUsername`, `MissingPassword`, `.field()`), `SignInFocus` tab order (web skips Server), `Remembered { server, username }` (reads the old `host` key too), `validate_new_password` → `PasswordError` (`TooShort` under `MIN_PASSWORD_LENGTH` = 8 chars, `Mismatch`). Debug never shows passwords |
 | `settings` | `UserSettings { start_page, sync_minutes, pie_slices, theme, colors }`: per-user settings stored on the server, shared by every app. Lenient serde: a missing, unknown or unreadable field falls back to its default; `sync_minutes` and `pie_slices` (default 5, 1–8; message `messages::pie_slices_set`) are clamped (`clamped()`). `StartPage` (`ALL`, `key`, `from_key`, `label`, serde as the key; `Repeats` took the old Bills position and `from_key("bills")` reads as `Repeats`) and `Theme` (System/Light/Dark, lowercase) |
-| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording. Reconcile (one block): `RECONCILE_TITLE`, `RECONCILE_BUTTON`, labels, `RECONCILE_SIGN_HINT`, `TICK_ALL`/`UNTICK_ALL`/`RECONCILE_FINISH`, `RECONCILE_FINISH_HINT`, `NEVER_RECONCILED`, `reconcile_footer`, `reconciled(account, date, count)`, `last_reconciled`, `cleared_on(account)`, `reconcile_mismatch`, `not_on_account`, `nothing_to_reconcile`, form errors. Repeats: `repeat_note`, `REPEAT_UNTIL_HINT`, `repeat_created`, `repeat_updated`, `repeat_deleted`, `confirm_delete_repeat`, `part_of_repeat`, `describe_repeat`. Backup (one block): `BACK_UP_BUTTON`, `RESTORE_BUTTON`, `RESTORE`, `BACK_UP_FIRST`, `PASSWORD_LABEL`, `WRONG_PASSWORD`, `NOT_A_BACKUP`, `backed_up(counts, file)`, `confirm_restore(created_on, backup, current)`, `restored(created_on, counts)`, `confirm_delete_all_data(&Snapshot)`, `backup_*` errors. `plural` groups thousands ("1,234 transactions"). Sign-in ones: `signed_in(username)`, `SIGNING_IN`, `SIGNED_OUT`, `NOT_SIGNED_IN`, `BAD_LOGIN`, `PASSWORD_CHANGED`, `SETTINGS_SAVED`, `server_unreachable(server)`, `schema_out_of_date()` |
+| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording. Reconcile (one block): `RECONCILE_TITLE`, `RECONCILE_BUTTON`, labels, `RECONCILE_SIGN_HINT`, `TICK_ALL`/`UNTICK_ALL`/`RECONCILE_FINISH`, `RECONCILE_FINISH_HINT`, `NEVER_RECONCILED`, `reconcile_footer`, `reconciled(account, date, count)`, `last_reconciled`, `cleared_on(account)`, `reconcile_mismatch`, `not_on_account`, `nothing_to_reconcile`, form errors. Repeats: `repeat_note`, `REPEAT_UNTIL_HINT`, `repeat_created`, `repeat_updated`, `repeat_deleted`, `confirm_delete_repeat`, `part_of_repeat`, `describe_repeat`. Backup (one block): `BACK_UP_BUTTON`, `RESTORE_BUTTON`, `RESTORE`, `BACK_UP_FIRST`, `PASSWORD_LABEL`, `WRONG_PASSWORD`, `NOT_A_BACKUP`, `backed_up(counts, file)`, `confirm_restore(created_on, backup, current)`, `restored(created_on, counts)`, `confirm_delete_all_data(&Snapshot)`, `backup_*` errors. Undo: `UNDO_BUTTON`, `UNDO`, `NO_UNDO`, `UNDO_HINT` + `with_undo_hint(status)` (append after every undoable bulk change), `undo_time(point, now)` / `confirm_undo(point, now)` (`now: DateTime<FixedOffset>` gives the user's zone), `changes_since(point)`, `undone(point)`, `undo_label_*` (labels the store saves). Bulk edit: `ONLY_THIS_AND_LATER`, `also_apply(count, same_amount, amount_included)`. `plural` groups thousands ("1,234 transactions"). Sign-in ones: `signed_in(username)`, `SIGNING_IN`, `SIGNED_OUT`, `NOT_SIGNED_IN`, `BAD_LOGIN`, `PASSWORD_CHANGED`, `SETTINGS_SAVED`, `server_unreachable(server)`, `schema_out_of_date()` |
 | `sync` | Sync action + auto-sync interval: `SYNCED` and `interval_set(n)` messages, `parse_minutes` (1–60), `minutes_or_default` (60), `clamp_minutes`, `interval` → `Duration` |
 | `dates` | `parse_date` / `format_date` for user-typed dates |
 | `colors` | User colour `Palette` (accent, good, neutral, bad) as `#rrggbb`; each UI maps it to its own types |
 | `import` | CSV import pipeline (the largest module, see below) |
 | `export` | Import page's Export transactions: `ExportForm` (From/Until text, blank = no limit) → `DateRange` → `Export { csv, count, file_name }` in the import's columns, oldest first; `ExportError` (`BadDate`, `Reversed`, `Empty`) |
-| `bulk` | Matching transactions by description (`description_key`: trimmed, lowercase; "PayPal" also needs the same amount, `MATCH_AMOUNT_TOO`), `BulkEdit`, `UpdateWithMatching`, regex description renames |
+| `bulk` | Matching transactions by description (`description_key`: trimmed, lowercase; "PayPal" also needs the same amount, `MATCH_AMOUNT_TOO`), `BulkEdit` (`amount: Option<Money>`, serde default), `UpdateWithMatching { draft, bulk, scope }` (scope serde default `All`), regex description renames. `BulkScope::{All, ThisAndLater}` ("Only this and later ones": matches dated on or after the edited transaction's date **as saved**, i.e. the dialog's date; copies a changed amount too; `All` never copies the amount): `BulkEdit::plan_in(original, draft, txns, scope)` (`plan` = `All`), `matching_in(txns, original, date, scope)`, `apply_label_for(txns, original, draft, scope)` (count follows the scope and the draft's date; `None` only when nothing matches at all; text from `messages::also_apply`) |
+| `undo` | Restore points (pure): `UndoKind` (keys like `merge_accounts`; unknown → `Other`), `UndoPoint { id: UndoId, kind, label, created_at, changes_since }`, `UndoSummary { point, restored: BackupCounts }`, `UNDO_POINTS_KEPT` (10) |
 | `backup` | Full backup file (pure, compiles for wasm): `Backup { format: FORMAT ("txn-backup"), version: VERSION (1), created_at (UTC), settings, categories, accounts, repeats, transactions (oldest first), reconciliations }` with `BackupCategory`/`BackupAccount`/`BackupRepeat` (file-local `id`, `unit`)/`BackupTransaction` (`repeat` = file id)/`BackupReconciliation` (keeps `created_at`). References by **name** (ignoring case), never database ids; money in cents and ISO dates as everywhere. `Backup::from_json` (header first: other JSON → `NotABackup`, `version` > 1 → `NewerVersion`, bad JSON → `Unreadable` with serde's line/column) then `validate()`; `to_json_pretty`, `counts() -> BackupCounts` (`BackupCounts::of_snapshot` for current data), `created_on()` (UTC day), `suggested_file_name(date)`. `BackupError` (displays a `messages` text; also `ValidationError::Backup`). "Other"/"Start" references always resolve; a blank category means Other |
 | `api` | JSON request and response bodies shared by `txn-server` and its clients (`SessionResponse { token, username }`, `ReconcileRequest { statement_date, balance, transactions }`, `ReconcileResponse { reconciliation, cleared }`, `PasswordChange { current, new }` (Debug hides both), `ResetRequest { password }` and `RestoreRequest { password, backup }` (Debug hides the password), `RestoreSummary { deleted: DataReset, restored: BackupCounts }`, `SESSION_COOKIE`, …). The module docs list every route |
-| `api::request` | Pure request builders, one per route: `ApiRequest { method, path, body }` (`ApiRequest::sign_in(&Credentials)`, `sign_out()`, `settings()`, `save_settings`, `change_password`, `snapshot()`, list reads `categories()`/`accounts()`/`transactions()`, `create_repeat`/`update_repeat`/`delete_repeat`, `reconcile(account_id, &ReconcileRequest)`, `delete_all_data(password)` (`POST /api/data/reset`), `backup()`, `restore(password, &Backup)` (borrows the backup, no copy), …), `Method`, `ApiError` (`from_response`, `is_unauthorized`). Used by the web app and `txn-client`; tests in `api/request/tests.rs` |
+| `api::request` | Pure request builders, one per route: `ApiRequest { method, path, body }` (`ApiRequest::sign_in(&Credentials)`, `sign_out()`, `settings()`, `save_settings`, `change_password`, `snapshot()`, list reads `categories()`/`accounts()`/`transactions()`, `create_repeat`/`update_repeat`/`delete_repeat`, `reconcile(account_id, &ReconcileRequest)`, `delete_all_data(password)` (`POST /api/data/reset`), `backup()`, `restore(password, &Backup)` (borrows the backup, no copy), `undo_points()` (`GET /api/undo`), `undo(UndoId)` (`POST /api/undo/{id}`), …), `Method`, `ApiError` (`from_response`, `is_unauthorized`). Used by the web app and `txn-client`; tests in `api/request/tests.rs` |
 | `store` | `Store` (feature `db`) |
 | `testing` | `TestDb` (feature `testing`) |
 
@@ -71,7 +72,8 @@ crypto crates out of the other modules. Check with
 5. `ImportSession::plan` gives an `ImportBatch`, dropping rows that duplicate an existing
    transaction (cleared marks aren't compared). It refuses while bad rows or missing
    accounts remain. `ImportBatch::cleared_account` is the default account (if any); the
-   store saves every side on it cleared.
+   store saves every side on it cleared. `ImportBatch::file_name` (optional, serde default;
+   set with `with_file_name`) labels the import's restore point.
 
 `ImportDraft` is the JSON form of an unfinished import. Each UI stores it (desktop and tui
 on disk, web in browser storage). `ImportSession::to_csv` writes a "Save copy".
@@ -108,6 +110,22 @@ Only `txn-server`, `txn-admin` and tests use the store; the apps go through the 
   inserts categories (names matching the built-ins are skipped), accounts, repeats (file id →
   new id), transactions (UNNEST, 5,000 rows per statement) and reconciliations (keeping
   `created_at`). It doesn't call `extend_repeats`. The password check is the server's job.
+  The work is in free functions on a `PgConnection` (`read_backup`, `restore_data` = delete + insert,
+  no settings) so undo reuses them inside other transactions.
+- Writes and undo: every write method takes `begin_write()` (a transaction that first locks the
+  user's `users` row, so one user's writes run one at a time) and adds one to `users.data_version`
+  (`bump_version`) before committing; settings and `extend_repeats` don't. `data_version()` reads it.
+  Undoable bulk changes (`merge_accounts`, `rename_accounts`, `bulk_edit` and
+  `update_transaction_with_matching` with ids, `delete_category`, `update_repeat`, `delete_repeat`, a
+  non-empty `import_transactions`) read the `Backup` right after locking, make the change, then
+  `record_undo` (bump, insert into `undo_points` with the new version and a `messages::undo_label_*`
+  label, keep the newest `UNDO_POINTS_KEPT`); a failure rolls the point back with the change. Single
+  edits take no point. `undo_points()` (newest first, `changes_since` = current version − point's)
+  and `undo(id) -> UndoSummary` (one transaction: `restore_data` without settings, delete that point
+  and newer ones, bump; another user's id → `NotFound`). `restore` and `reset_all` delete all points.
+  `update_transaction_with_matching(id, draft, bulk, scope)`: `All` drops `bulk.amount`;
+  `ThisAndLater` only changes listed ids dated ≥ `draft.date`. `write_bulk_edit` copies `amount`
+  when set (must be > 0).
 - Reconcile: `reconciliations()` (newest statement first) and `reconcile(account, &ReconcileRequest)
   -> (Reconciliation, usize)` in one DB transaction: marks the account's side of each listed
   transaction cleared (another user's account → `NotFound`; an id that isn't the user's or
@@ -147,8 +165,9 @@ Only `txn-server`, `txn-admin` and tests use the store; the apps go through the 
 ## Schema (`migrations/`)
 
 The baseline `20261211000000_baseline.sql`, then `20261214000000_repeats.sql`,
-`20261215000000_reconcile.sql` and `20261216000000_remove_bills.sql` (drops the baseline's
-`bills` table; bills are gone). They mention
+`20261215000000_reconcile.sql`, `20261216000000_remove_bills.sql` (drops the baseline's
+`bills` table; bills are gone) and `20261217000000_undo.sql` (`users.data_version`,
+`undo_points(id, user_id, kind, label, created_at, data_version, backup JSONB)`). They mention
 no roles or grants (the Docker init script grants the app role access through default
 privileges).
 
@@ -195,6 +214,11 @@ CLAUDE.md).
     deleted occurrences, cleared sides, reconciliations, untracked account, empty category,
     custom settings), replacing data, built-ins, a refused or failing restore changes nothing,
     isolation, 12,000 transactions.
+  - `tests/undo.rs`: the data version per method family (and not for settings, `extend_repeats` or a
+    failed change), which changes take restore points and their labels, a failed change records
+    nothing, keeping 10, `changes_since`, undo (exact data back, settings kept, later changes,
+    newer points removed, undo again, another user's → `NotFound`), Restore/Delete all data clear
+    points, `ThisAndLater` in the store.
   - `tests/users.rs`: users, `authenticate`, passwords, sessions (expiry by moving
     `last_used_at` back with SQL), deleting a user with data, `check_migrations`.
 - Argon2 and blake2 build with `opt-level = 3` in the dev profile (root `Cargo.toml`) so

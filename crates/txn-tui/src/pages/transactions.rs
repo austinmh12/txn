@@ -1,7 +1,7 @@
 //! Transactions page: filter bar, sortable table, edit and delete.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use txn_core::bulk::{self, BulkEdit, DescriptionRename};
+use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::{
     AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionView, messages,
 };
@@ -74,6 +74,9 @@ pub struct TransactionsPage {
     /// Whether saving the edit also copies it to transactions with the same
     /// description (Ctrl+B in the edit dialog).
     pub apply_to_matching: bool,
+    /// Whether the bulk edit is limited to matches dated on or after the
+    /// edited transaction (Ctrl+L; only while `apply_to_matching` is on).
+    pub only_this_and_later: bool,
     /// Open description rename dialog.
     pub rename: Option<RenameDialog>,
 }
@@ -89,12 +92,29 @@ impl TransactionsPage {
         SortColumn::ALL[self.sort_cursor % SortColumn::ALL.len()]
     }
 
+    /// Which matches the open edit dialog's bulk edit copies to.
+    pub const fn scope(&self) -> BulkScope {
+        if self.only_this_and_later {
+            BulkScope::ThisAndLater
+        } else {
+            BulkScope::All
+        }
+    }
+
     /// The "Also apply to N other transactions…" label for the open edit
-    /// dialog; `None` when no other transaction matches.
+    /// dialog, following the form as typed and the "Only this and later
+    /// ones" box; `None` when no other transaction matches.
     pub fn apply_label(&self, data: &Snapshot) -> Option<String> {
-        let id = self.editor.as_ref()?.editing?;
-        let txn = data.transactions.iter().find(|t| t.id == id)?;
-        bulk::apply_label(&data.transactions, txn)
+        let editor = self.editor.as_ref()?;
+        let txn = data
+            .transactions
+            .iter()
+            .find(|t| Some(t.id) == editor.editing)?;
+        match editor.form.to_draft() {
+            Ok(draft) => bulk::apply_label_for(&data.transactions, txn, &draft, self.scope()),
+            // A half-typed form can't be counted yet: count every match.
+            Err(_) => bulk::apply_label(&data.transactions, txn),
+        }
     }
 
     /// Keeps the selection inside the table.
@@ -129,6 +149,17 @@ impl TransactionsPage {
                 }
                 return Reaction::Handled;
             }
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
+                if self.apply_to_matching {
+                    self.only_this_and_later = !self.only_this_and_later;
+                }
+                return Reaction::Handled;
+            }
+            let scope = if self.only_this_and_later {
+                BulkScope::ThisAndLater
+            } else {
+                BulkScope::All
+            };
             let reaction = editor.handle_key(key, data);
             if reaction == Reaction::Cancel {
                 self.editor = None;
@@ -136,12 +167,13 @@ impl TransactionsPage {
             }
             if let (true, Some(original), Reaction::Run(Command::UpdateTransaction(id, draft))) =
                 (self.apply_to_matching, original, &reaction)
-                && let Some(bulk) = BulkEdit::plan(original, draft, &data.transactions)
+                && let Some(bulk) = BulkEdit::plan_in(original, draft, &data.transactions, scope)
             {
                 return Reaction::Run(Command::UpdateTransactionWithMatching {
                     id: *id,
                     draft: draft.clone(),
                     bulk,
+                    scope,
                 });
             }
             return reaction;
@@ -177,6 +209,7 @@ impl TransactionsPage {
                 if let Some(txn) = selected {
                     self.editor = Some(EntryEditor::edit(txn).part_of_repeat(data.repeat_of(txn)));
                     self.apply_to_matching = false;
+                    self.only_this_and_later = false;
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete => {
@@ -439,6 +472,7 @@ mod tests {
     }
 
     mod apply_to_matching {
+        use txn_core::Money;
         use txn_core::bulk::BulkEdit;
 
         use super::*;
@@ -482,6 +516,95 @@ mod tests {
             let mut page = editing_rent();
             press_twin(&mut page, &ctrl('b'));
             assert!(page.apply_to_matching);
+        }
+
+        #[test]
+        fn ctrl_l_does_nothing_until_apply_is_ticked() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('l'));
+            assert!(!page.only_this_and_later);
+        }
+
+        #[test]
+        fn ctrl_l_toggles_only_this_and_later_once_ticked() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            press_twin(&mut page, &ctrl('l'));
+            assert!(page.only_this_and_later);
+        }
+
+        #[test]
+        fn reopening_the_dialog_clears_only_this_and_later() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            press_twin(&mut page, &ctrl('l'));
+            press_twin(&mut page, &key(KeyCode::Esc));
+            press_twin(&mut page, &ch('e'));
+            assert!(!page.only_this_and_later);
+        }
+
+        #[test]
+        fn all_scope_is_sent_by_default() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            let Reaction::Run(Command::UpdateTransactionWithMatching { scope, .. }) =
+                press_twin(&mut page, &ctrl('s'))
+            else {
+                panic!("not a bulk update");
+            };
+            assert_eq!(scope, BulkScope::All);
+        }
+
+        #[test]
+        fn only_later_skips_earlier_matches() {
+            // The twin is dated 11/1, before the edited 12/1 row.
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            press_twin(&mut page, &ctrl('l'));
+            assert!(matches!(
+                press_twin(&mut page, &ctrl('s')),
+                Reaction::Run(Command::UpdateTransaction(..))
+            ));
+        }
+
+        #[test]
+        fn only_later_copies_the_amount_to_later_matches() {
+            let mut page = editing_rent();
+            if let Some(editor) = &mut page.editor {
+                editor.form.date = date(2026, 10, 1);
+                editor.form.amount = "450".into();
+            }
+            press_twin(&mut page, &ctrl('b'));
+            press_twin(&mut page, &ctrl('l'));
+            let Reaction::Run(Command::UpdateTransactionWithMatching { bulk, scope, .. }) =
+                press_twin(&mut page, &ctrl('s'))
+            else {
+                panic!("not a bulk update");
+            };
+            assert_eq!(
+                (bulk.ids, bulk.amount, scope),
+                (
+                    vec![TransactionId(4)],
+                    Some(Money::from_cents(45_000)),
+                    BulkScope::ThisAndLater
+                )
+            );
+        }
+
+        #[test]
+        fn label_counts_follow_the_scope() {
+            let mut page = editing_rent();
+            press_twin(&mut page, &ctrl('b'));
+            let all = page.apply_label(&twin_data());
+            press_twin(&mut page, &ctrl('l'));
+            let later = page.apply_label(&twin_data());
+            assert_eq!(
+                (
+                    all.is_some_and(|l| l.contains("1 other transaction")),
+                    later.is_some_and(|l| l.contains("0 other transactions")),
+                ),
+                (true, true)
+            );
         }
 
         #[test]

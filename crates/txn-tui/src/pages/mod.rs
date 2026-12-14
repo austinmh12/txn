@@ -14,6 +14,7 @@ pub mod repeats;
 pub mod settings;
 pub mod summary;
 pub mod transactions;
+pub mod undo;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 

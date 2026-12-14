@@ -22,6 +22,7 @@ mod save_queue;
 mod settings;
 mod sync_state;
 mod ui;
+mod undo_flow;
 
 use std::cell::RefCell;
 use std::rc::Rc;

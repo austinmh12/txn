@@ -1460,3 +1460,35 @@ main.sign-in {
   font-variant-numeric: tabular-nums;
   font-weight: bold;
 }
+
+/* ---- undo list (Settings) ------------------------------------------------- */
+
+.undo-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow: auto;
+}
+
+.undo-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 0;
+}
+
+.undo-what small {
+  display: block;
+  opacity: 0.75;
+}
+
+label.apply-later {
+  margin-top: -4px;
+}
+
+label.apply-later:has(input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}

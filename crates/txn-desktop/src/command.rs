@@ -7,9 +7,9 @@ use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{AccountUpdate, DataReset, ReconcileRequest};
-use txn_core::bulk::{self, BulkEdit, DescriptionRename};
+use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
-use txn_core::messages;
+use txn_core::messages::{self, with_undo_hint};
 use txn_core::{
     Account, AccountId, Category, CategoryId, Repeat, RepeatDraft, RepeatId, Transaction,
     TransactionDraft, TransactionId,
@@ -47,6 +47,8 @@ pub enum Command {
         draft: TransactionDraft,
         /// What to copy to the matches (boxed to keep commands small).
         bulk: Box<BulkEdit>,
+        /// Which matches `bulk` covers (all, or only this and later ones).
+        scope: BulkScope,
     },
     /// Delete a transaction.
     DeleteTransaction(Transaction),
@@ -217,24 +219,34 @@ impl Outcome {
         match self {
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
             Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
-            Self::RepeatUpdated { repeat, created } => messages::repeat_updated(repeat, *created),
-            Self::RepeatDeleted { repeat, removed } => messages::repeat_deleted(repeat, *removed),
+            Self::RepeatUpdated { repeat, created } => {
+                with_undo_hint(&messages::repeat_updated(repeat, *created))
+            }
+            Self::RepeatDeleted { repeat, removed } => {
+                with_undo_hint(&messages::repeat_deleted(repeat, *removed))
+            }
             Self::DescriptionsRenamed {
                 changed,
                 description,
-            } => bulk::descriptions_renamed(*changed, description),
+            } => undoable_if(
+                *changed > 0,
+                bulk::descriptions_renamed(*changed, description),
+            ),
             Self::TransactionUpdated(txn) => messages::transaction_updated(txn),
             Self::TransactionsUpdated {
                 transaction,
                 matching,
-            } => messages::transactions_updated(transaction, *matching),
+            } => undoable_if(
+                *matching > 0,
+                messages::transactions_updated(transaction, *matching),
+            ),
             Self::TransactionDeleted(txn) => messages::transaction_deleted(txn),
             Self::CategoryCreated(category) => messages::category_created(category),
             Self::CategoryRenamed { old_name, category } => {
                 messages::category_renamed(old_name, category)
             }
             Self::CategoryDeleted { category, moved } => {
-                messages::category_deleted(category, *moved)
+                with_undo_hint(&messages::category_deleted(category, *moved))
             }
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
@@ -244,12 +256,17 @@ impl Outcome {
                 usize::try_from(*changed).unwrap_or(usize::MAX),
                 *tracked,
             ),
-            Self::AccountsMerged { old_name, merge } => accounts::merged(old_name, merge),
-            Self::AccountsRenamed(result) => accounts::accounts_renamed(result),
+            Self::AccountsMerged { old_name, merge } => {
+                with_undo_hint(&accounts::merged(old_name, merge))
+            }
+            Self::AccountsRenamed(result) => with_undo_hint(&accounts::accounts_renamed(result)),
             Self::Imported {
                 imported,
                 duplicates,
-            } => messages::import_finished(*imported, *duplicates),
+            } => undoable_if(
+                *imported > 0,
+                messages::import_finished(*imported, *duplicates),
+            ),
             Self::Reconciled {
                 account,
                 statement_date,
@@ -257,6 +274,15 @@ impl Outcome {
             } => messages::reconciled(account, *statement_date, *cleared),
             Self::DataReset(reset) => messages::data_reset(reset),
         }
+    }
+}
+
+/// `status` with the undo hint when something was actually changed.
+fn undoable_if(changed: bool, status: String) -> String {
+    if changed {
+        with_undo_hint(&status)
+    } else {
+        status
     }
 }
 
@@ -305,9 +331,14 @@ impl Command {
                 changed: store.bulk_edit(&bulk).await?,
                 description: rename.description.trim().to_owned(),
             },
-            Self::UpdateTransactionWithMatching { id, draft, bulk } => {
+            Self::UpdateTransactionWithMatching {
+                id,
+                draft,
+                bulk,
+                scope,
+            } => {
                 let (transaction, matching) = store
-                    .update_transaction_with_matching(id, &draft, &bulk)
+                    .update_transaction_with_matching(id, &draft, &bulk, scope)
                     .await?;
                 Outcome::TransactionsUpdated {
                     transaction,
@@ -381,7 +412,7 @@ mod tests {
         };
         assert_eq!(
             outcome.message(),
-            "Imported 3 transactions, skipped 1 duplicate"
+            "Imported 3 transactions, skipped 1 duplicate (Settings → Undo to reverse)"
         );
     }
 
@@ -432,7 +463,7 @@ mod tests {
             };
             assert_eq!(
                 outcome.message(),
-                "Updated repeat \"Rent\" ($1,200.00); 12 upcoming transactions saved"
+                "Updated repeat \"Rent\" ($1,200.00); 12 upcoming transactions saved (Settings → Undo to reverse)"
             );
         }
 
@@ -444,7 +475,7 @@ mod tests {
             };
             assert_eq!(
                 outcome.message(),
-                "Deleted repeat \"Rent\" ($1,200.00) and 12 upcoming transactions"
+                "Deleted repeat \"Rent\" ($1,200.00) and 12 upcoming transactions (Settings → Undo to reverse)"
             );
         }
 
@@ -465,7 +496,7 @@ mod tests {
             };
             assert_eq!(
                 outcome.message(),
-                "Deleted category \"Gas\"; 3 transactions moved to \"Other\""
+                "Deleted category \"Gas\"; 3 transactions moved to \"Other\" (Settings → Undo to reverse)"
             );
         }
 
@@ -493,7 +524,7 @@ mod tests {
             };
             assert_eq!(
                 outcome.message(),
-                "Merged \"Ally 2\" into \"Ally\"; 2 transactions moved"
+                "Merged \"Ally 2\" into \"Ally\"; 2 transactions moved (Settings → Undo to reverse)"
             );
         }
 
@@ -505,8 +536,35 @@ mod tests {
             };
             assert_eq!(
                 outcome.message(),
-                "Changed the description of 3 transactions to \"Amazon\""
+                "Changed the description of 3 transactions to \"Amazon\" (Settings → Undo to reverse)"
             );
+        }
+
+        #[test]
+        fn bulk_edit_with_matches_gets_the_undo_hint() {
+            let outcome = Outcome::TransactionsUpdated {
+                transaction: nat_grid(),
+                matching: 2,
+            };
+            assert!(outcome.message().ends_with("(Settings → Undo to reverse)"));
+        }
+
+        #[test]
+        fn edit_without_matches_gets_no_undo_hint() {
+            let outcome = Outcome::TransactionsUpdated {
+                transaction: nat_grid(),
+                matching: 0,
+            };
+            assert!(!outcome.message().contains("Undo"));
+        }
+
+        #[test]
+        fn empty_import_gets_no_undo_hint() {
+            let outcome = Outcome::Imported {
+                imported: 0,
+                duplicates: 4,
+            };
+            assert!(!outcome.message().contains("Undo"));
         }
 
         #[test]

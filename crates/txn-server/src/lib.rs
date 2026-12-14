@@ -53,6 +53,8 @@ pub fn router_with(state: AppState) -> Router {
             "/restore",
             post(routes::restore).layer(DefaultBodyLimit::max(RESTORE_BODY_LIMIT)),
         )
+        .route("/undo", get(routes::undo_points))
+        .route("/undo/{id}", post(routes::undo))
         .route(
             "/categories",
             get(routes::list_categories).post(routes::create_category),

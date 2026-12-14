@@ -31,6 +31,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   `pie_slices_commit` (`Save`/`Unchanged`/`Invalid`), `appearance_cache`,
   `PasswordForm` for Change password with `PasswordOutcome`, `LEGACY_STORAGE_KEYS`),
   `backup` (Settings' Back up / Restore / Delete all data: `backup_file(&Backup, today)` -> `BackupFile { file_name, json, message }`, `read_backup(text)` (core's `BackupError` text), `restored_status`, and `PasswordDialog { kind: DialogKind::{Restore(Rc<Backup>), DeleteAll}, prompt, password, error, busy }` with `can_confirm`, `begin() -> Option<ApiRequest>`, `failed(&ApiError) -> session_lost`: a 401 `BAD_LOGIN` keeps the dialog with `WRONG_PASSWORD` and clears the password, 429 and other errors show their text, any other 401 is a lost session),
+  `undo` (Settings' Undo… dialog: `UndoDialog { points, chosen, busy, error }` with `loading`, `loaded`, `rows(now) -> UndoRow { id, label, time, since }`, `empty_note` (`NO_UNDO`), `choose`, `back`, `confirm_text(now)` (`confirm_undo`), `begin() -> Option<ApiRequest>` (`POST /api/undo/{id}`), `failed(&ApiError) -> session_lost` (404 drops the point); `list_request`, `undone_status`),
   `signin` (`SignInState` over core's `SignInForm` with no Server field: `server` stays
   empty and `first_focus` replaces `first_empty_field`; `Screen` = sign-in page or app
   (`App { status, username, settings }`) with the transitions
@@ -69,6 +70,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     event saves). Sign out (Settings) sends `DELETE /api/session`.
   - `ui/settings.rs`: the Settings page and `ChangePassword` (`PUT /api/password`).
   - `ui/backup.rs`: `DataSection` (Back up and restore panel + Delete all data panel + their `Modal`). Back up = `GET /api/backup` then `download` (application/json). Restore… is a hidden-style `<input type=file accept=".json,application/json">` read with `http::read_text`, parsed with `read_backup` (errors go to the status line, nothing sent), then the password dialog; success reloads the snapshot and calls `on_restored`, which `SignedInApp` uses to re-fetch `GET /api/settings` (theme, colours, sync minutes apply). Delete all data uses the same dialog plus "Back up first" (runs Back up and keeps the dialog).
+    **Undo…** (next to Restore…) opens a `Modal`: the list is fetched (`GET /api/undo`) on every open (a generation counter drops a late answer after closing), each row has Undo, which shows `confirm_undo` with Undo / Cancel; success reloads the snapshot and shows `undone`. Time uses `Local::now().fixed_offset()`.
+  - Undoable changes (account merge, Rename accounts, Rename descriptions, edit dialog's Also apply with matches, category delete, repeat edit/delete, non-empty import) wrap their status in `messages::with_undo_hint`. The import batch carries `file_name` (`ImportState::import_request`).
+  - Transactions edit dialog: "Only this and later ones" checkbox under Also apply (disabled until it is ticked, reset on each Edit); `apply_label(state, data, scope)` and `save_with_matching_request(state, data, scope)` take a core `BulkScope`.
   - `ui/mod.rs`: `Ctx { data: Rc<Snapshot>, today, notify, reload, session_lost }` passed
     to every page through `PageProps`. `Ctx::submit(request, on_success)` sends a request,
     then reports and reloads. `Ctx::failed` sends any 401 to `session_lost` (back to

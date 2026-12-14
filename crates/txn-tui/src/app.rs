@@ -450,6 +450,13 @@ impl App {
             Command::ResetAll { .. } => self.settings.reset_done(),
             Command::BackUp { path } => self.finish_backup(path, &completion.outcome),
             Command::Restore { .. } => self.finish_restore(&completion.outcome),
+            Command::LoadUndo => {
+                if let Outcome::UndoPoints(points) = completion.outcome {
+                    self.settings
+                        .open_undo(points, chrono::Local::now().fixed_offset());
+                }
+            }
+            Command::Undo(_) => self.settings.undo_done(),
             Command::SaveSettings { settings, .. } => self.preferences = *settings,
             Command::ChangePassword(_) => self.settings.password_changed(),
             Command::Quit
@@ -1875,6 +1882,95 @@ mod tests {
         }
     }
 
+    mod undo {
+        use txn_core::BackupCounts;
+        use txn_core::undo::{UndoId, UndoKind, UndoPoint, UndoSummary};
+
+        use super::*;
+
+        fn point() -> UndoPoint {
+            UndoPoint {
+                id: UndoId(4),
+                kind: UndoKind::DeleteCategory,
+                label: "Deleted category \"Gas\"".into(),
+                created_at: chrono::DateTime::UNIX_EPOCH,
+                changes_since: 1,
+            }
+        }
+
+        fn on_settings() -> App {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app
+        }
+
+        fn listed(points: Vec<UndoPoint>) -> App {
+            let mut app = on_settings();
+            app.complete(
+                &Command::LoadUndo,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::UndoPoints(points),
+                }),
+            );
+            app
+        }
+
+        #[test]
+        fn u_on_settings_fetches_the_points() {
+            assert_eq!(on_settings().handle_key(ch('u')), Some(Command::LoadUndo));
+        }
+
+        #[test]
+        fn the_list_opens_when_the_points_arrive() {
+            assert!(listed(vec![point()]).settings.undo.is_some());
+        }
+
+        #[test]
+        fn q_does_not_quit_from_the_list() {
+            assert_eq!(listed(vec![point()]).handle_key(ch('q')), None);
+        }
+
+        #[test]
+        fn enter_then_y_runs_the_undo() {
+            let mut app = listed(vec![point()]);
+            app.handle_key(key(KeyCode::Enter));
+            assert_eq!(app.handle_key(ch('y')), Some(Command::Undo(point())));
+        }
+
+        #[test]
+        fn success_reloads_closes_and_reports() {
+            let mut app = listed(vec![point()]);
+            app.complete(
+                &Command::Undo(point()),
+                Ok(Completion {
+                    data: Some(data()),
+                    outcome: Outcome::Undone(UndoSummary {
+                        point: point(),
+                        restored: BackupCounts::default(),
+                    }),
+                }),
+            );
+            assert_eq!(
+                (app.settings.undo, app.status),
+                (
+                    None,
+                    Some(Status::info(txn_core::messages::undone(&point())))
+                )
+            );
+        }
+
+        #[test]
+        fn failure_keeps_the_list_open() {
+            let mut app = listed(vec![point()]);
+            app.complete(&Command::Undo(point()), Err("gone".into()));
+            assert_eq!(
+                (app.settings.undo.is_some(), app.status),
+                (true, Some(Status::error("gone")))
+            );
+        }
+    }
+
     mod reset_all {
         use txn_core::api::DataReset;
 
@@ -2418,7 +2514,9 @@ mod tests {
                 (app.import.session.is_none(), app.status.map(|s| s.text)),
                 (
                     true,
-                    Some("Imported 5 transactions, skipped 2 duplicates".into())
+                    Some(txn_core::messages::with_undo_hint(
+                        "Imported 5 transactions, skipped 2 duplicates"
+                    ))
                 )
             );
         }
@@ -2496,7 +2594,12 @@ mod tests {
             );
             assert_eq!(
                 (app.repeats.editor, app.status.map(|s| s.text)),
-                (None, Some(txn_core::messages::repeat_updated(&repeat, 3)))
+                (
+                    None,
+                    Some(txn_core::messages::with_undo_hint(
+                        &txn_core::messages::repeat_updated(&repeat, 3)
+                    ))
+                )
             );
         }
 
@@ -2594,7 +2697,9 @@ mod tests {
             );
             assert_eq!(
                 app.status.map(|s| s.text),
-                Some("Deleted category \"Groceries\"; 2 transactions moved to \"Other\"".into())
+                Some(txn_core::messages::with_undo_hint(
+                    "Deleted category \"Groceries\"; 2 transactions moved to \"Other\""
+                ))
             );
         }
 

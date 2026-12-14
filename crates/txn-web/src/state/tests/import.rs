@@ -528,6 +528,19 @@ mod importing {
     }
 
     #[test]
+    fn import_request_names_the_file_for_the_undo_label() {
+        let mut state = loaded();
+        apply(&mut state, ImportAction::SetDefault("Checking".into()));
+        apply(&mut state, ImportAction::SkipAll);
+        let expected = state.file_name.clone();
+        assert!(expected.is_some());
+        let request = state.import_request(&data()).unwrap().0.unwrap();
+        let batch: txn_core::import::ImportBatch =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(batch.file_name, expected);
+    }
+
+    #[test]
     fn import_request_with_missing_accounts_is_refused() {
         let mut state = loaded();
         assert_eq!(

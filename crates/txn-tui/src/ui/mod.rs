@@ -110,7 +110,7 @@ const LOOKAHEAD_HINT: &str =
 /// Context-sensitive key hints for the footer.
 fn hints(app: &App) -> &'static str {
     const FORM: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Esc cancel";
-    const FORM_WITH_MATCHING: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Ctrl+B apply to matching · Esc cancel";
+    const FORM_WITH_MATCHING: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Ctrl+B apply to matching · Ctrl+L only this and later · Esc cancel";
     const PROMPT: &str = "Enter save · Esc cancel";
     const FILTERING: &str = "Type to filter by name · Enter/Esc done";
     if app.confirm.is_some() {
@@ -168,6 +168,10 @@ fn hints(app: &App) -> &'static str {
         Page::Settings if app.settings.backup.is_some() => {
             "Type a file path · Enter or Ctrl+S back up · Esc cancel"
         }
+        Page::Settings if app.settings.undo.as_ref().is_some_and(|u| u.confirming) => {
+            "y undo · n/Esc back to the list"
+        }
+        Page::Settings if app.settings.undo.is_some() => "↑↓ choose · Enter undo… · Esc close",
         Page::Settings if app.settings.restore_path.is_some() => {
             "Type the backup file path · Enter choose · Esc cancel"
         }
@@ -177,31 +181,39 @@ fn hints(app: &App) -> &'static str {
         Page::Settings if app.settings.delete.is_some() => {
             "Type your password · Enter delete everything · Ctrl+B back up first · Esc cancel"
         }
-        Page::Settings => match app.settings.selected {
-            SettingsItem::StartPage => {
-                "↑↓ select · ←→ change startup tab · p password · b back up · r restore · d delete all data · s sign out · q quit"
-            }
-            SettingsItem::SyncMinutes => {
-                "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
-            }
-            SettingsItem::PieSlices => {
-                "Type a number (1-8) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
-            }
-            SettingsItem::ChangePassword => {
-                "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
-            }
-            SettingsItem::BackUp => {
-                "↑↓ select · Enter/b back up all data · r restore · d delete all data · q quit"
-            }
-            SettingsItem::Restore => {
-                "↑↓ select · Enter/r restore from a backup · b back up · d delete all data · q quit"
-            }
-            SettingsItem::DeleteAll => {
-                "↑↓ select · Enter/d delete all data · b back up · s sign out · q quit"
-            }
-            SettingsItem::SignOut => "↑↓ select · Enter/s sign out · d delete all data · q quit",
-        },
+        Page::Settings => settings_hint(app.settings.selected),
         Page::Import => import_hint(&app.import),
+    }
+}
+
+/// Footer hint of the Settings page for the highlighted item.
+fn settings_hint(selected: SettingsItem) -> &'static str {
+    match selected {
+        SettingsItem::StartPage => {
+            "↑↓ select · ←→ change startup tab · p password · b back up · r restore · u undo · d delete all data · s sign out · q quit"
+        }
+        SettingsItem::SyncMinutes => {
+            "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
+        }
+        SettingsItem::PieSlices => {
+            "Type a number (1-8) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
+        }
+        SettingsItem::ChangePassword => {
+            "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
+        }
+        SettingsItem::BackUp => {
+            "↑↓ select · Enter/b back up all data · r restore · d delete all data · q quit"
+        }
+        SettingsItem::Restore => {
+            "↑↓ select · Enter/r restore from a backup · b back up · d delete all data · q quit"
+        }
+        SettingsItem::Undo => {
+            "↑↓ select · Enter/u undo a recent bulk change · b back up · d delete all data · q quit"
+        }
+        SettingsItem::DeleteAll => {
+            "↑↓ select · Enter/d delete all data · b back up · s sign out · q quit"
+        }
+        SettingsItem::SignOut => "↑↓ select · Enter/s sign out · d delete all data · q quit",
     }
 }
 
@@ -1840,6 +1852,7 @@ soon,PAYROLL,1500
             app.handle_key(key(KeyCode::Down));
             app.handle_key(key(KeyCode::Down));
             app.handle_key(key(KeyCode::Down));
+            app.handle_key(key(KeyCode::Down));
             app
         }
 
@@ -2012,11 +2025,43 @@ soon,PAYROLL,1500
 
         #[test]
         fn sign_out_names_the_signed_in_server_and_user() {
-            let app = on_page().with_session(
+            let app = on_sign_out().with_session(
                 &txn_core::ServerUrl::parse("budget.example.com").unwrap(),
                 "me",
             );
+            // 32 rows is too short for the whole page; selecting Sign out scrolls to it.
             assert!(screen(&draw(&app)).contains("Signed in as me on https://budget.example.com"));
+        }
+
+        #[test]
+        fn short_terminal_shows_the_top_when_the_first_item_is_selected() {
+            let text = screen(&draw_sized(&on_page(), 160, 20));
+            assert!(text.contains("Startup tab"), "{text}");
+        }
+
+        #[test]
+        fn short_terminal_scrolls_to_the_last_item_when_it_is_selected() {
+            let text = screen(&draw_sized(&on_sign_out(), 160, 20));
+            assert!(text.contains("press s (or Enter)"), "{text}");
+        }
+
+        #[test]
+        fn short_terminal_shows_a_scrollbar_only_when_clipped() {
+            let clipped = screen(&draw_sized(&on_page(), 160, 20));
+            let fits = screen(&draw_sized(&on_page(), 160, 45));
+            assert!(clipped.contains('▼') && !fits.contains('▼'), "{clipped}");
+        }
+
+        #[test]
+        fn short_terminal_scrolls_only_as_far_as_needed() {
+            let mut app = on_sign_out();
+            draw_sized(&app, 160, 20);
+            app.handle_key(key(KeyCode::Up));
+            let text = screen(&draw_sized(&app, 160, 20));
+            assert!(
+                text.contains("Undo…") && text.contains("press s (or Enter)"),
+                "{text}"
+            );
         }
 
         #[test]

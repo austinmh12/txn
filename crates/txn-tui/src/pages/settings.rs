@@ -3,14 +3,16 @@
 //! password, backing up and restoring all data, deleting all data behind
 //! the user's password and signing out.
 
+use std::cell::Cell;
 use std::fmt;
 
-use chrono::{Local, NaiveDate};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::api::PasswordChange;
 use txn_core::backup::suggested_file_name;
 use txn_core::details::{self, parse_pie_slices};
 use txn_core::signin::{PasswordError, validate_new_password};
+use txn_core::undo::UndoPoint;
 use txn_core::{Backup, BackupCounts, Snapshot, UserSettings, messages, sync};
 
 use crate::app::Page;
@@ -18,6 +20,7 @@ use crate::command::Command;
 use crate::pages::backup::{
     DeleteDialog, DeleteKey, PathKey, PathPrompt, RestoreDialog, RestoreKey,
 };
+use crate::pages::undo::{UndoDialog, UndoKey};
 use crate::reaction::Reaction;
 use crate::text::{edit_text, is_plain};
 
@@ -37,6 +40,8 @@ pub enum SettingsItem {
     BackUp,
     /// Replacing all data with a backup file.
     Restore,
+    /// Undoing a recent bulk change.
+    Undo,
     /// Deleting all data.
     DeleteAll,
     /// Ending the session and going back to the sign-in screen.
@@ -45,13 +50,14 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::StartPage,
         Self::SyncMinutes,
         Self::PieSlices,
         Self::ChangePassword,
         Self::BackUp,
         Self::Restore,
+        Self::Undo,
         Self::DeleteAll,
         Self::SignOut,
     ];
@@ -192,10 +198,16 @@ pub struct SettingsPage {
     pub restore_path: Option<PathPrompt>,
     /// Open restore confirmation for the file that was read.
     pub restore: Option<RestoreDialog>,
+    /// Open Undo… list of restore points.
+    pub undo: Option<UndoDialog>,
     /// Text of the "Sync every … minutes" input as typed.
     pub sync_input: String,
     /// Text of the "Pie charts show the top … " input as typed.
     pub pie_input: String,
+    /// First visible content row when the page is taller than its area.
+    /// Drawing keeps the selected item in view, so it updates the offset
+    /// through a `Cell`.
+    pub scroll: Cell<u16>,
 }
 
 impl Default for SettingsPage {
@@ -207,8 +219,10 @@ impl Default for SettingsPage {
             backup: None,
             restore_path: None,
             restore: None,
+            undo: None,
             sync_input: sync::DEFAULT_MINUTES.to_string(),
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
+            scroll: Cell::new(0),
         }
     }
 }
@@ -221,6 +235,7 @@ impl SettingsPage {
             || self.backup.is_some()
             || self.restore_path.is_some()
             || self.restore.is_some()
+            || self.undo.is_some()
     }
 
     /// Handles a key given the saved `preferences`, the loaded `data` (for
@@ -232,6 +247,8 @@ impl SettingsPage {
     /// Enter on "Change password", opens the password dialog; `b`, or Enter
     /// on "Back up…", asks for the file to write; `r`, or Enter on
     /// "Restore…", asks for the file to read, then for the password;
+    /// `u`, or Enter on "Undo…", fetches the restore points (the list opens
+    /// when they arrive);
     /// `d`/Delete, or Enter on "Delete all data", opens the delete dialog
     /// (password, Enter deletes, Ctrl+B backs up first, Esc cancels); `s`,
     /// or Enter on "Sign out", signs out.
@@ -273,6 +290,9 @@ impl SettingsPage {
                 self.restore_path = Some(PathPrompt::new(""));
                 Reaction::Handled
             }
+            (KeyCode::Char('u'), _) | (KeyCode::Enter, SettingsItem::Undo) => {
+                Reaction::Run(Command::LoadUndo)
+            }
             (KeyCode::Char('p'), _) | (KeyCode::Enter, SettingsItem::ChangePassword) => {
                 self.password = Some(PasswordDialog::default());
                 Reaction::Handled
@@ -306,6 +326,16 @@ impl SettingsPage {
         data: &Snapshot,
         today: NaiveDate,
     ) -> Option<Reaction> {
+        if let Some(dialog) = &mut self.undo {
+            return Some(match dialog.handle_key(key) {
+                UndoKey::Handled => Reaction::Handled,
+                UndoKey::Close => {
+                    self.undo = None;
+                    Reaction::Handled
+                }
+                UndoKey::Submit(point) => Reaction::Run(Command::Undo(point)),
+            });
+        }
         if let Some(prompt) = &mut self.backup {
             return Some(match prompt.handle_key(key) {
                 PathKey::Handled => Reaction::Handled,
@@ -472,6 +502,16 @@ impl SettingsPage {
         self.backup = None;
     }
 
+    /// Opens the Undo… list of `points` (newest first), at `now`.
+    pub fn open_undo(&mut self, points: Vec<UndoPoint>, now: DateTime<FixedOffset>) {
+        self.undo = Some(UndoDialog::new(points, now));
+    }
+
+    /// Closes the Undo… list after a point was undone.
+    pub fn undo_done(&mut self) {
+        self.undo = None;
+    }
+
     /// Closes the restore confirmation after the backup was restored.
     pub fn restore_done(&mut self) {
         self.restore = None;
@@ -559,9 +599,16 @@ mod tests {
         page
     }
 
+    /// Page with "Undo…" selected.
+    fn on_undo() -> SettingsPage {
+        let mut page = on_restore();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Delete all data" selected.
     fn on_delete_all() -> SettingsPage {
-        let mut page = on_restore();
+        let mut page = on_undo();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -682,10 +729,47 @@ mod tests {
         }
 
         #[test]
-        fn up_from_delete_all_selects_restore() {
+        fn up_from_delete_all_selects_undo() {
             let mut page = on_delete_all();
             press(&mut page, &key(KeyCode::Up));
+            assert_eq!(page.selected, SettingsItem::Undo);
+        }
+
+        #[test]
+        fn up_from_undo_selects_restore() {
+            let mut page = on_undo();
+            press(&mut page, &key(KeyCode::Up));
             assert_eq!(page.selected, SettingsItem::Restore);
+        }
+
+        #[test]
+        fn u_asks_for_the_restore_points() {
+            let mut page = SettingsPage::default();
+            assert_eq!(press(&mut page, &ch('u')), Reaction::Run(Command::LoadUndo));
+        }
+
+        #[test]
+        fn enter_on_undo_asks_for_the_restore_points() {
+            let mut page = on_undo();
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Run(Command::LoadUndo)
+            );
+        }
+
+        #[test]
+        fn open_undo_dialog_counts_as_a_dialog() {
+            let mut page = SettingsPage::default();
+            page.open_undo(vec![], chrono::Local::now().fixed_offset());
+            assert!(page.dialog_open());
+        }
+
+        #[test]
+        fn esc_closes_the_undo_dialog() {
+            let mut page = SettingsPage::default();
+            page.open_undo(vec![], chrono::Local::now().fixed_offset());
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.undo, None);
         }
 
         #[test]

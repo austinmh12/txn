@@ -251,7 +251,12 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                         let _ = done.apply(ImportAction::Imported);
                         remove_draft(&key);
                         state.set(done);
-                        import_finished(response.imported, duplicates)
+                        let text = import_finished(response.imported, duplicates);
+                        if response.imported > 0 {
+                            txn_core::messages::with_undo_hint(&text)
+                        } else {
+                            text
+                        }
                     });
                 }
                 Err(message) => ctx.notify.emit(Status::error(&message)),

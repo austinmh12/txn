@@ -15,6 +15,7 @@ use txn_core::api::{
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
+use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
     Account, AccountId, Category, CategoryId, Credentials, RepeatDraft, RepeatId, Snapshot,
     StoreError, Transaction, TransactionDraft, TransactionId, User, UserSettings,
@@ -249,6 +250,25 @@ pub async fn restore(
     Ok(Json(summary))
 }
 
+// ---- undo -----------------------------------------------------------------
+
+/// The user's restore points, newest first.
+pub async fn undo_points(Session { store, .. }: Session) -> ApiResult<Json<Vec<UndoPoint>>> {
+    Ok(Json(store.undo_points().await?))
+}
+
+/// Puts the user's data back as it was before restore point `id`. No
+/// password: it only brings back the user's own recent data, after the app's
+/// confirmation.
+pub async fn undo(
+    Session { user, store, .. }: Session,
+    ApiPath(id): ApiPath<UndoId>,
+) -> ApiResult<Json<UndoSummary>> {
+    let summary = store.undo(id).await?;
+    tracing::info!(username = %user.username, kind = summary.point.kind.key(), "undid a change");
+    Ok(Json(summary))
+}
+
 // ---- categories -----------------------------------------------------------
 
 pub async fn list_categories(Session { store, .. }: Session) -> ApiResult<Json<Vec<Category>>> {
@@ -333,7 +353,7 @@ pub async fn update_transaction_with_matching(
     ApiJson(body): ApiJson<UpdateWithMatching>,
 ) -> ApiResult<Json<UpdatedWithMatching>> {
     let (transaction, matching) = store
-        .update_transaction_with_matching(id, &body.draft, &body.bulk)
+        .update_transaction_with_matching(id, &body.draft, &body.bulk, body.scope)
         .await?;
     Ok(Json(UpdatedWithMatching {
         transaction,

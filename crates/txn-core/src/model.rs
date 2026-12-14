@@ -57,6 +57,10 @@ id_type!(
     /// Database id of a [`Reconciliation`].
     ReconciliationId
 );
+id_type!(
+    /// Database id of an undo point ([`UndoPoint`](crate::undo::UndoPoint)).
+    UndoId
+);
 
 /// An app account. Every transaction, repeat, account and category belongs to
 /// one user, and users never see each other's data.

@@ -2437,3 +2437,185 @@ mod limits {
         assert_eq!(right(&app, "alice", "192.0.2.1").await, StatusCode::OK);
     }
 }
+
+mod undo {
+    use super::*;
+
+    /// Creates and deletes category "Gas", taking one restore point.
+    async fn delete_gas(app: &Router) {
+        let id = create_category(app, "Gas").await;
+        let (status, body) =
+            send(app, Method::DELETE, &format!("/api/categories/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn lists_restore_points_newest_first() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        delete_gas(&app).await;
+        create_category(&app, "Food").await;
+        let points = get(&app, "/api/undo").await;
+        assert_eq!(
+            (
+                points.as_array().unwrap().len(),
+                points[0]["kind"].clone(),
+                points[0]["label"].clone(),
+                points[0]["changes_since"].clone()
+            ),
+            (
+                1,
+                json!("delete_category"),
+                json!("Deleted category \"Gas\""),
+                json!(1)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_list_without_bulk_changes() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_category(&app, "Food").await;
+        assert_eq!(get(&app, "/api/undo").await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn undo_puts_the_data_back() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        delete_gas(&app).await;
+        let points = get(&app, "/api/undo").await;
+        let uri = format!("/api/undo/{}", points[0]["id"]);
+        let (status, summary) = send(&app, Method::POST, &uri, None).await;
+        assert_eq!(
+            (status, summary["point"]["label"].clone()),
+            (StatusCode::OK, json!("Deleted category \"Gas\""))
+        );
+        let names: Vec<Value> = get(&app, "/api/categories")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("Gas"), json!("Other"), json!("Start")]);
+        assert_eq!(get(&app, "/api/undo").await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn missing_point_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(&app, Method::POST, "/api/undo/999", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn another_users_point_is_not_found() {
+        let db = TestDb::new().await;
+        db.user("bob").await;
+        let alice = app(&db).await;
+        let bob = with_token(
+            router(db.store()),
+            &sign_in(&router(db.store()), "bob").await,
+        );
+        delete_gas(&alice).await;
+        let points = get(&alice, "/api/undo").await;
+        let uri = format!("/api/undo/{}", points[0]["id"]);
+        let (status, _) = send(&bob, Method::POST, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(get(&bob, "/api/undo").await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn needs_a_session() {
+        let db = TestDb::new().await;
+        let app = router(db.store());
+        let (status, _) = send(&app, Method::GET, "/api/undo", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn import_label_uses_the_file_name() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let batch = json!({
+            "transactions": [txn_body("Utilities")],
+            "file_name": "bank.csv",
+        });
+        let (status, body) =
+            send(&app, Method::POST, "/api/transactions/import", Some(batch)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let points = get(&app, "/api/undo").await;
+        assert_eq!(
+            points[0]["label"],
+            json!("Imported 1 transaction from \"bank.csv\"")
+        );
+    }
+}
+
+mod this_and_later {
+    use super::*;
+
+    async fn on(app: &Router, date: &str) -> Value {
+        let mut body = txn_body("Utilities");
+        body["date"] = json!(date);
+        let (status, txn) = send(app, Method::POST, "/api/transactions", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{txn}");
+        txn
+    }
+
+    #[tokio::test]
+    async fn copies_the_amount_to_later_matches_only() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let october = on(&app, "2026-10-24").await;
+        let november = on(&app, "2026-11-24").await;
+        let december = on(&app, "2026-12-24").await;
+        let mut draft = txn_body("Utilities");
+        draft["amount"] = json!(30_000);
+        let body = json!({
+            "draft": draft,
+            "bulk": { "ids": [october["id"], december["id"]], "amount": 30_000 },
+            "scope": "this_and_later",
+        });
+        let uri = format!("/api/transactions/{}/matching", november["id"]);
+        let (status, response) = send(&app, Method::PUT, &uri, Some(body)).await;
+        assert_eq!(
+            (status, response["matching"].clone()),
+            (StatusCode::OK, json!(1))
+        );
+        let amounts: Vec<Value> = get(&app, "/api/transactions")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["amount"].clone())
+            .collect();
+        assert_eq!(amounts, [json!(30_000), json!(30_000), json!(20_082)]);
+    }
+
+    #[tokio::test]
+    async fn without_a_scope_the_amount_is_not_copied() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let first = on(&app, "2026-10-24").await;
+        let second = on(&app, "2026-11-24").await;
+        let body = json!({
+            "draft": txn_body("Utilities"),
+            "bulk": { "ids": [second["id"]], "amount": 1, "category": "Power" },
+        });
+        let uri = format!("/api/transactions/{}/matching", first["id"]);
+        let (status, _) = send(&app, Method::PUT, &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let txns = get(&app, "/api/transactions").await;
+        assert_eq!(
+            (
+                txns[0]["amount"].clone(),
+                txns[0]["category"]["name"].clone()
+            ),
+            (json!(20_082), json!("Power"))
+        );
+    }
+}

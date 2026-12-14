@@ -2,7 +2,7 @@
 //! Transactions page.
 
 use chrono::NaiveDate;
-use txn_core::bulk::{self, BulkEdit, DescriptionRename, UpdateWithMatching};
+use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename, UpdateWithMatching};
 use txn_core::messages::capitalise;
 use txn_core::{
     AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionFilter, TransactionView,
@@ -58,25 +58,34 @@ pub fn header_label(view: &TransactionView, column: SortColumn) -> String {
 
 /// The "Also apply to N other transactions…" label while editing; `None`
 /// when no other transaction matches the one being edited.
-pub fn apply_label(state: &EntryState, data: &Snapshot) -> Option<String> {
+///
+/// Follows the dialog's current values and `scope` (core's
+/// `apply_label_for`), so call it again whenever either changes. While the
+/// form can't be read as a draft, it counts every match.
+pub fn apply_label(state: &EntryState, data: &Snapshot, scope: BulkScope) -> Option<String> {
     let original = editing_transaction(state, data)?;
-    bulk::apply_label(&data.transactions, original)
+    match state.form.to_draft() {
+        Ok(draft) => bulk::apply_label_for(&data.transactions, original, &draft, scope),
+        Err(_) => bulk::apply_label(&data.transactions, original),
+    }
 }
 
 /// The request saving the edit and copying its changed description,
-/// category and accounts to matching transactions. `None` when not editing,
-/// nothing matches or no copyable field changed (then save normally).
+/// category and accounts (and amount under `ThisAndLater`) to matching
+/// transactions in `scope`. `None` when not editing, nothing in scope
+/// matches or no copyable field changed (then save normally).
 pub fn save_with_matching_request(
     state: &EntryState,
     data: &Snapshot,
+    scope: BulkScope,
 ) -> Option<Result<ApiRequest, UiError>> {
     let original = editing_transaction(state, data)?;
     let draft = match state.form.to_draft() {
         Ok(draft) => draft,
         Err(error) => return Some(Err(error.into())),
     };
-    let bulk = BulkEdit::plan(original, &draft, &data.transactions)?;
-    let body = UpdateWithMatching { draft, bulk };
+    let bulk = BulkEdit::plan_in(original, &draft, &data.transactions, scope)?;
+    let body = UpdateWithMatching { draft, bulk, scope };
     Some(ApiRequest::update_transaction_with_matching(original.id, &body).map_err(UiError::from))
 }
 

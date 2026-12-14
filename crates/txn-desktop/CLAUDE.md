@@ -50,6 +50,8 @@ SettingsPage ──BackUpRequested──► TxnApp ──► Backend::backup ─
              ◄── back_up_finished (reopens Delete all data if it started from "Back up first")
 SettingsPage ──ProtectedRequested{DeleteAll | Restore(Backup), password}──► TxnApp ──► Backend::reset_all / restore
              ◄── protected_finished(Ok | Err(text for the dialog)); a restore also calls settings_restored
+SettingsPage ──UndoListRequested──► TxnApp ──► Backend::undo_points ──► SettingsPage::show_undo (UndoDialog)
+UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──► TxnApp ──► Backend::undo ──► undo_finished + reload
 ```
 
 - `ui/shell.rs`: `Shell` is the window's content. It owns the tokio `Handle` and the
@@ -87,6 +89,8 @@ SettingsPage ──ProtectedRequested{DeleteAll | Restore(Backup), password}─�
 | `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`). `load_rows`, `apply` and `from_draft` take the user's transactions and call `ImportSession::set_history` (history isn't in drafts); `set_history` refreshes it after a sync |
 | `backup_flow.rs` | Back up / Restore / Delete all data without a window: `write_backup` ("Backed up …" status), `read_backup` (`Backup::from_json`, errors go to the status and nothing is sent), `restore_prompt`/`restored_message` (backup's local date), `ProtectedAction`, `classify` (`BadLogin` becomes `WRONG_PASSWORD` for the dialog, 429 keeps the server text, `Unauthorized` ends the session), `can_submit` |
 | `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
+| `undo_flow.rs` | Undo list without a window: `now()` (local time as `FixedOffset`), `rows(points, now)` (`UndoRow`: label, `undo_time`, `changes_since`), `confirmation(points, id, now)` (`messages::confirm_undo`) |
+| `ui/undo_dialog.rs` | `UndoDialog`: content of the Undo dialog (Settings → Your data → Undo…). Lists restore points newest first with an Undo button each, or `NO_UNDO`; Undo swaps in the confirmation with Cancel / Undo; emits `UndoEvent::Confirm(UndoPoint)`; `rejected(message)` shows an error and allows a retry |
 | `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
 | `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/`: `remember_server`/`remember_username` (old `remember_host` still read; never the password) plus a cache of the last user's `theme` and `color.*` for the sign-in page; old `start_page`/`sync_minutes` keys are ignored. Also `THEMES`, `theme_label`, `theme_mode` for `txn_core::Theme`. Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
 | `dates.rs` | chrono ↔ jiff conversion (the gpui-component date picker uses `jiff`) |
@@ -125,6 +129,22 @@ SettingsPage ──ProtectedRequested{DeleteAll | Restore(Backup), password}─�
   dialog. There is no `Command::ResetAll` any more (the password stays out of `Command`).
 - A wrong password (`ClientError::BadLogin`) never ends the session: the dialog stays open showing
   `WRONG_PASSWORD`; 429 shows the server's text. Only `Unauthorized` signs out.
+
+### Undo (`ui/undo_dialog.rs`, `ui/settings_page.rs`, `ui/app.rs`)
+
+- **Undo…** (`messages::UNDO_BUTTON`, next to Back up… / Restore…) emits `UndoListRequested`;
+  `TxnApp::show_undo_list` fetches `Client::undo_points` every time and calls
+  `SettingsPage::show_undo`, which opens the dialog. Confirming emits `UndoRequested`;
+  `TxnApp::undo` calls `Client::undo`, shows `messages::undone` and reloads (settings are
+  unchanged by an undo). A failure (e.g. 404) stays in the dialog; `Unauthorized` signs out.
+- After an undoable change `Outcome::message()` appends `messages::with_undo_hint`: merge,
+  rename accounts, rename descriptions and the edit dialog's Also apply (only when something
+  changed), category delete, repeat edit/delete, import (when something was saved).
+- Transactions edit dialog: "Only this and later ones" checkbox (`messages::ONLY_THIS_AND_LATER`)
+  under "Also apply…", enabled only when that is ticked. The label is recomputed on each render
+  with `bulk::apply_label_for` from the form's current draft and `BulkScope`; `update_command`
+  plans with `BulkEdit::plan_in` and `Command::UpdateTransactionWithMatching` carries the `scope`.
+- Import sets `ImportBatch::with_file_name` so the undo label names the file.
 
 ### Details page (`ui/details_page.rs`)
 

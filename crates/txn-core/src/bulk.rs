@@ -5,10 +5,11 @@
 //! spaces and are not blank. Descriptions that say nothing about the
 //! purchase, such as `PayPal` debits, also need the same amount.
 
+use chrono::NaiveDate;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::messages::plural;
+use crate::messages::{self, plural};
 use crate::model::{Transaction, TransactionDraft, TransactionId, names_match};
 use crate::money::Money;
 
@@ -68,27 +69,90 @@ pub fn matching<'a>(transactions: &'a [Transaction], txn: &Transaction) -> Vec<&
         .collect()
 }
 
+/// Which matches the edit dialog's "Also apply" copies an edit to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BulkScope {
+    /// Every match; a changed amount is never copied.
+    #[default]
+    All,
+    /// "Only this and later ones": matches dated on or after the edited
+    /// transaction's date **as saved** (its original date, or the new one
+    /// when the dialog changes it). A changed amount is copied too.
+    ThisAndLater,
+}
+
+impl BulkScope {
+    /// Whether a match dated `date` is in scope when the edited transaction
+    /// is saved with date `edited`.
+    #[must_use]
+    pub fn includes(self, date: NaiveDate, edited: NaiveDate) -> bool {
+        match self {
+            Self::All => true,
+            Self::ThisAndLater => date >= edited,
+        }
+    }
+
+    /// Whether a changed amount is copied to the matches.
+    #[must_use]
+    pub const fn copies_amount(self) -> bool {
+        matches!(self, Self::ThisAndLater)
+    }
+}
+
+/// The other transactions with the same description as `original` that an
+/// edit saved with date `edited` copies to under `scope`.
+#[must_use]
+pub fn matching_in<'a>(
+    transactions: &'a [Transaction],
+    original: &Transaction,
+    edited: NaiveDate,
+    scope: BulkScope,
+) -> Vec<&'a Transaction> {
+    matching(transactions, original)
+        .into_iter()
+        .filter(|txn| scope.includes(txn.date, edited))
+        .collect()
+}
+
 /// Label of the "apply to matching" option for `txn`, e.g. `Also apply to 4
 /// other transactions with this description`; `None` when nothing matches.
+/// Counts every match ([`BulkScope::All`]); see [`apply_label_for`].
 #[must_use]
 pub fn apply_label(transactions: &[Transaction], txn: &Transaction) -> Option<String> {
     let count = matching(transactions, txn).len();
-    if count == 0 {
+    (count > 0).then(|| messages::also_apply(count, needs_same_amount(&txn.memo), false))
+}
+
+/// Label of the "apply to matching" option while `original` is being
+/// edited into `draft`, counting the matches in `scope` (dated on or after
+/// `draft.date` for [`BulkScope::ThisAndLater`]), e.g. `Also apply to 2
+/// other transactions with this description, amount included` when the
+/// scope copies a changed amount. `None` when nothing matches at all (the
+/// option is hidden); the count may be 0 under
+/// [`BulkScope::ThisAndLater`].
+#[must_use]
+pub fn apply_label_for(
+    transactions: &[Transaction],
+    original: &Transaction,
+    draft: &TransactionDraft,
+    scope: BulkScope,
+) -> Option<String> {
+    if matching(transactions, original).is_empty() {
         return None;
     }
-    let what = if needs_same_amount(&txn.memo) {
-        "this description and amount"
-    } else {
-        "this description"
-    };
-    Some(format!(
-        "Also apply to {} with {what}",
-        plural(count, "other transaction")
+    let count = matching_in(transactions, original, draft.date, scope).len();
+    let amount = scope.copies_amount() && draft.amount != original.amount;
+    Some(messages::also_apply(
+        count,
+        needs_same_amount(&original.memo),
+        amount,
     ))
 }
 
 /// The fields of an edit to copy to other transactions; `None` fields are
-/// left as they are. Dates and amounts are never copied.
+/// left as they are. Dates are never copied; the amount only with
+/// [`BulkScope::ThisAndLater`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BulkEdit {
     /// Transactions to change.
@@ -105,20 +169,37 @@ pub struct BulkEdit {
     /// New destination account name (created if new).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_account: Option<String>,
+    /// New amount (only planned with [`BulkScope::ThisAndLater`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<Money>,
 }
 
 impl BulkEdit {
     /// The changes `draft` makes to `original`, for every other transaction
-    /// matching `original`. Only fields that changed are copied. Matches the
-    /// change would leave with the same From and To account are left out.
-    ///
-    /// `None` when nothing matches or no copied field changed (e.g. only the
-    /// date or amount was edited).
+    /// matching `original`: [`BulkEdit::plan_in`] with [`BulkScope::All`].
     #[must_use]
     pub fn plan(
         original: &Transaction,
         draft: &TransactionDraft,
         transactions: &[Transaction],
+    ) -> Option<Self> {
+        Self::plan_in(original, draft, transactions, BulkScope::All)
+    }
+
+    /// The changes `draft` makes to `original`, for the other transactions
+    /// matching `original` in `scope` ([`matching_in`]). Only fields that
+    /// changed are copied; the amount only when the scope
+    /// [copies it](BulkScope::copies_amount). Matches the change would leave
+    /// with the same From and To account are left out.
+    ///
+    /// `None` when nothing in scope matches or no copied field changed (e.g.
+    /// only the date was edited).
+    #[must_use]
+    pub fn plan_in(
+        original: &Transaction,
+        draft: &TransactionDraft,
+        transactions: &[Transaction],
+        scope: BulkScope,
     ) -> Option<Self> {
         let changed =
             |new: &str, old: &str| (!names_match(new, old)).then(|| new.trim().to_owned());
@@ -127,10 +208,17 @@ impl BulkEdit {
         let category = changed(draft.category_name(), &original.category.name);
         let from_account = changed(&draft.from_account, &original.from.name);
         let to_account = changed(&draft.to_account, &original.to.name);
-        if memo.is_none() && category.is_none() && from_account.is_none() && to_account.is_none() {
+        let amount =
+            (scope.copies_amount() && draft.amount != original.amount).then_some(draft.amount);
+        if memo.is_none()
+            && category.is_none()
+            && from_account.is_none()
+            && to_account.is_none()
+            && amount.is_none()
+        {
             return None;
         }
-        let ids: Vec<TransactionId> = matching(transactions, original)
+        let ids: Vec<TransactionId> = matching_in(transactions, original, draft.date, scope)
             .into_iter()
             .filter(|txn| {
                 let from = from_account.as_deref().unwrap_or(&txn.from.name);
@@ -148,6 +236,7 @@ impl BulkEdit {
             category,
             from_account,
             to_account,
+            amount,
         })
     }
 }
@@ -160,6 +249,12 @@ pub struct UpdateWithMatching {
     pub draft: TransactionDraft,
     /// What to copy to the matching transactions.
     pub bulk: BulkEdit,
+    /// Which matches: the server copies only to listed ones in scope (dated
+    /// on or after `draft.date` for [`BulkScope::ThisAndLater`]) and never
+    /// copies the amount for [`BulkScope::All`]. Missing means `All`, as
+    /// before the scope existed.
+    #[serde(default)]
+    pub scope: BulkScope,
 }
 
 /// Response to [`UpdateWithMatching`].
@@ -717,6 +812,7 @@ mod tests {
                     category: Some("Utilities".into()),
                     from_account: None,
                     to_account: Some("National Grid".into()),
+                    amount: None,
                 })
             );
         }
@@ -795,6 +891,167 @@ mod tests {
             assert_eq!(
                 serde_json::to_string(&edit).unwrap(),
                 r#"{"ids":[2],"category":"Utilities"}"#
+            );
+        }
+    }
+
+    mod scope {
+        use super::*;
+
+        /// Rent on the 1st of Oct, Nov, Dec and Jan; the one in Nov is edited.
+        fn rents() -> Vec<Transaction> {
+            let t = |id, day| {
+                transaction(
+                    id,
+                    day,
+                    "RENT",
+                    150_000,
+                    &checking(),
+                    &account(6, "Landlord"),
+                )
+            };
+            vec![
+                t(1, date(2026, 10, 1)),
+                t(2, date(2026, 11, 1)),
+                t(3, date(2026, 12, 1)),
+                t(4, date(2027, 1, 1)),
+            ]
+        }
+
+        #[test]
+        fn this_and_later_plans_only_later_matches() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.category = "Housing".into();
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            assert_eq!(plan.ids, [TransactionId(3), TransactionId(4)]);
+        }
+
+        #[test]
+        fn this_and_later_uses_the_new_date() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.category = "Housing".into();
+            draft.date = date(2026, 12, 15);
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            assert_eq!(plan.ids, [TransactionId(4)]);
+        }
+
+        #[test]
+        fn this_and_later_includes_the_same_day() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.category = "Housing".into();
+            draft.date = date(2026, 12, 1);
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            assert_eq!(plan.ids, [TransactionId(3), TransactionId(4)]);
+        }
+
+        #[test]
+        fn this_and_later_copies_a_changed_amount() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.amount = Money::from_cents(160_000);
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            assert_eq!(plan.amount, Some(Money::from_cents(160_000)));
+        }
+
+        #[test]
+        fn all_never_copies_the_amount() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.amount = Money::from_cents(160_000);
+            assert_eq!(
+                BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::All),
+                None
+            );
+        }
+
+        #[test]
+        fn unchanged_amount_is_not_copied() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.category = "Housing".into();
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            assert_eq!(plan.amount, None);
+        }
+
+        #[test]
+        fn nothing_later_means_no_plan() {
+            let all = rents();
+            let mut draft = draft_of(&all[3]);
+            draft.category = "Housing".into();
+            assert_eq!(
+                BulkEdit::plan_in(&all[3], &draft, &all, BulkScope::ThisAndLater),
+                None
+            );
+        }
+
+        #[test]
+        fn label_counts_matches_in_scope() {
+            let all = rents();
+            let draft = draft_of(&all[1]);
+            assert_eq!(
+                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater).as_deref(),
+                Some("Also apply to 2 other transactions with this description")
+            );
+            assert_eq!(
+                apply_label_for(&all, &all[1], &draft, BulkScope::All).as_deref(),
+                Some("Also apply to 3 other transactions with this description")
+            );
+        }
+
+        #[test]
+        fn label_follows_a_changed_date() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.date = date(2027, 2, 1);
+            assert_eq!(
+                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater).as_deref(),
+                Some("Also apply to 0 other transactions with this description")
+            );
+        }
+
+        #[test]
+        fn label_mentions_a_copied_amount() {
+            let all = rents();
+            let mut draft = draft_of(&all[1]);
+            draft.amount = Money::from_cents(1);
+            assert_eq!(
+                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater).as_deref(),
+                Some("Also apply to 2 other transactions with this description, amount included")
+            );
+            assert_eq!(
+                apply_label_for(&all, &all[1], &draft, BulkScope::All).as_deref(),
+                Some("Also apply to 3 other transactions with this description")
+            );
+        }
+
+        #[test]
+        fn no_label_without_any_match() {
+            let all = transactions();
+            let draft = draft_of(&all[3]);
+            assert_eq!(
+                apply_label_for(&all, &all[3], &draft, BulkScope::ThisAndLater),
+                None
+            );
+        }
+
+        #[test]
+        fn scope_defaults_to_all_in_json() {
+            let body: UpdateWithMatching = serde_json::from_value(serde_json::json!({
+                "draft": draft_of(&rents()[0]),
+                "bulk": { "ids": [2] },
+            }))
+            .unwrap();
+            assert_eq!(body.scope, BulkScope::All);
+        }
+
+        #[test]
+        fn scope_json_is_snake_case() {
+            assert_eq!(
+                serde_json::to_string(&BulkScope::ThisAndLater).unwrap(),
+                "\"this_and_later\""
             );
         }
     }

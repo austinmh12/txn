@@ -12,11 +12,11 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
+    App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Window, div, px,
 };
-use txn_core::bulk::{self, BulkEdit, DescriptionRename};
-use txn_core::messages::{self, capitalise, confirm_delete_transaction};
+use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
+use txn_core::messages::{self, ONLY_THIS_AND_LATER, capitalise, confirm_delete_transaction};
 use txn_core::{
     AccountId, CategoryId, EntryForm, Snapshot, SortColumn, Transaction, TransactionDraft,
     TransactionFilter, TransactionId, TransactionView, launch_row,
@@ -81,6 +81,8 @@ pub struct TransactionsPage {
     /// Whether saving the edit also copies it to transactions with the same
     /// description.
     apply_to_matching: bool,
+    /// Whether that copy is limited to this and later transactions.
+    later_only: bool,
     /// Pattern and new description of the rename dialog.
     rename: DescriptionRename,
     rename_pattern: Entity<InputState>,
@@ -182,6 +184,7 @@ impl TransactionsPage {
             edit_form,
             editing: None,
             apply_to_matching: false,
+            later_only: false,
             rename: DescriptionRename::default(),
             rename_pattern,
             rename_description,
@@ -390,9 +393,40 @@ impl TransactionsPage {
 
     /// The "Also apply to N other transactions…" label for the transaction
     /// being edited; `None` when no other transaction matches.
-    pub fn apply_label(&self) -> Option<String> {
+    pub fn apply_label(&self, cx: &App) -> Option<String> {
         let txn = self.editing_transaction()?;
-        bulk::apply_label(&self.data.transactions, txn)
+        match self.current_draft(txn, cx) {
+            Some(draft) => {
+                bulk::apply_label_for(&self.data.transactions, txn, &draft, self.scope())
+            }
+            None => bulk::apply_label(&self.data.transactions, txn),
+        }
+    }
+
+    /// The edit dialog's values as they are now; the transaction's own
+    /// values while the form is not valid yet.
+    fn current_draft(&self, original: &Transaction, cx: &App) -> Option<TransactionDraft> {
+        self.edit_form
+            .read(cx)
+            .form()
+            .to_draft()
+            .or_else(|_| EntryForm::from_transaction(original).to_draft())
+            .ok()
+    }
+
+    /// Which matches "Also apply" covers.
+    fn scope(&self) -> BulkScope {
+        if self.later_only {
+            BulkScope::ThisAndLater
+        } else {
+            BulkScope::All
+        }
+    }
+
+    /// Ticks or unticks "Only this and later ones" for the open edit.
+    pub fn set_later_only(&mut self, later_only: bool, cx: &mut Context<Self>) {
+        self.later_only = later_only;
+        cx.notify();
     }
 
     /// Ticks or unticks "apply to matching" for the open edit.
@@ -410,15 +444,19 @@ impl TransactionsPage {
     /// changes to matching transactions when that is ticked and something
     /// copyable changed.
     fn update_command(&self, id: TransactionId, draft: TransactionDraft) -> Command {
+        let scope = self.scope();
         let bulk = self
             .editing_transaction()
             .filter(|_| self.apply_to_matching)
-            .and_then(|original| BulkEdit::plan(original, &draft, &self.data.transactions));
+            .and_then(|original| {
+                BulkEdit::plan_in(original, &draft, &self.data.transactions, scope)
+            });
         match bulk {
             Some(bulk) => Command::UpdateTransactionWithMatching {
                 id,
                 draft,
                 bulk: Box::new(bulk),
+                scope,
             },
             None => Command::UpdateTransaction(id, draft),
         }
@@ -440,6 +478,7 @@ impl TransactionsPage {
         let repeat_note = self.repeat_note(id);
         self.editing = Some(id);
         self.apply_to_matching = false;
+        self.later_only = false;
         self.edit_form
             .update(cx, |edit, cx| edit.load(form, window, cx));
         let edit_form = self.edit_form.clone();
@@ -447,8 +486,14 @@ impl TransactionsPage {
         window.open_dialog(cx, move |dialog, _, cx| {
             let option = page.upgrade().and_then(|entity| {
                 let page = entity.read(cx);
-                page.apply_label()
-                    .map(|label| (label, page.apply_to_matching, entity.downgrade()))
+                page.apply_label(cx).map(|label| {
+                    (
+                        label,
+                        page.apply_to_matching,
+                        page.later_only,
+                        entity.downgrade(),
+                    )
+                })
             });
             let page = page.clone();
             dialog
@@ -462,7 +507,8 @@ impl TransactionsPage {
                         .child(note)
                 }))
                 .child(edit_form.clone())
-                .children(option.map(|(label, ticked, page)| {
+                .children(option.map(|(label, ticked, later_only, page)| {
+                    let later_page = page.clone();
                     v_flex()
                         .gap_1()
                         .pt_2()
@@ -478,6 +524,20 @@ impl TransactionsPage {
                                         page.set_apply_to_matching(checked, cx);
                                     });
                                 }),
+                        )
+                        .child(
+                            div().pl_6().child(
+                                Checkbox::new("only-this-and-later")
+                                    .checked(later_only)
+                                    .disabled(!ticked)
+                                    .label(ONLY_THIS_AND_LATER)
+                                    .on_click(move |checked: &bool, _, cx| {
+                                        let checked = *checked;
+                                        let _ = later_page.update(cx, |page, cx| {
+                                            page.set_later_only(checked, cx);
+                                        });
+                                    }),
+                            ),
                         )
                         .child(
                             div()
@@ -792,6 +852,16 @@ mod tests {
     /// Edits transaction 3 (a second "Nat Grid" payment) with its To account
     /// changed to "National Grid", with "apply to matching" set to `ticked`.
     fn save_grid_edit(page: &Entity<TransactionsPage>, cx: &mut VisualTestContext, ticked: bool) {
+        save_grid_edit_scoped(page, cx, ticked, false);
+    }
+
+    /// Like [`save_grid_edit`] with "Only this and later ones" set to `later`.
+    fn save_grid_edit_scoped(
+        page: &Entity<TransactionsPage>,
+        cx: &mut VisualTestContext,
+        ticked: bool,
+        later: bool,
+    ) {
         page.update_in(cx, |page, window, cx| {
             let mut data = (*data()).clone();
             let mut twin = data.transactions[0].clone();
@@ -805,6 +875,7 @@ mod tests {
             page.set_data(Rc::new(data), window, cx);
             page.edit(TransactionId(1), window, cx);
             page.set_apply_to_matching(ticked, cx);
+            page.set_later_only(later, cx);
             let mut form = EntryForm::from_transaction(&page.data.transactions[0]);
             form.to_account = "National Grid".into();
             page.edit_form.update(cx, |edit, cx| {
@@ -822,7 +893,7 @@ mod tests {
         page.update_in(cx, |page, window, cx| {
             page.edit(TransactionId(1), window, cx);
         });
-        let label = page.read_with(cx, |page, _| page.apply_label());
+        let label = page.read_with(cx, TransactionsPage::apply_label);
         assert_eq!(
             label,
             Some("Also apply to 1 other transaction with this description".into())
@@ -835,7 +906,7 @@ mod tests {
         page.update_in(cx, |page, window, cx| {
             page.edit(TransactionId(2), window, cx);
         });
-        assert_eq!(page.read_with(cx, |page, _| page.apply_label()), None);
+        assert_eq!(page.read_with(cx, TransactionsPage::apply_label), None);
     }
 
     #[gpui_kit::test]
@@ -869,6 +940,56 @@ mod tests {
                 ..BulkEdit::default()
             })
         );
+    }
+
+    fn saved_scope(events: &Rc<RefCell<Vec<PageEvent>>>) -> Option<BulkScope> {
+        events.borrow().iter().find_map(|event| match event {
+            PageEvent::Run(Command::UpdateTransactionWithMatching { scope, .. }) => Some(*scope),
+            _ => None,
+        })
+    }
+
+    #[gpui_kit::test]
+    fn ticked_save_defaults_to_all_matches(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        save_grid_edit(&page, cx, true);
+        assert_eq!(saved_scope(&events), Some(BulkScope::All));
+    }
+
+    #[gpui_kit::test]
+    fn only_this_and_later_is_sent_with_the_save(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount(cx);
+        save_grid_edit_scoped(&page, cx, true, true);
+        assert_eq!(saved_scope(&events), Some(BulkScope::ThisAndLater));
+    }
+
+    #[gpui_kit::test]
+    fn the_label_follows_the_scope_and_a_changed_amount(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        save_grid_edit(&page, cx, false);
+        let label = page.update_in(cx, |page, window, cx| {
+            page.edit(TransactionId(1), window, cx);
+            let mut form = EntryForm::from_transaction(&page.data.transactions[0]);
+            form.amount = "99.00".into();
+            page.edit_form
+                .update(cx, |edit, cx| edit.load(form, window, cx));
+            page.set_later_only(true, cx);
+            page.apply_label(cx)
+        });
+        assert!(
+            label.is_some_and(|label| label.ends_with("amount included")),
+            "the amount is copied under ThisAndLater"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn opening_another_edit_clears_only_this_and_later(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.set_later_only(true, cx);
+            page.edit(TransactionId(2), window, cx);
+        });
+        assert!(!page.read_with(cx, |page, _| page.later_only));
     }
 
     #[gpui_kit::test]
