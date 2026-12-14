@@ -46,6 +46,10 @@ TxnApp ──backend: cmd.execute(&client)──► tokio  ──JoinHandle─�
        ◄── Outcome ── outcome.message() (txn_core::messages), reload Snapshot, push to pages
 SettingsPage ──SettingsChanged{settings, notice}──► TxnApp ──SaveQueue──► save_settings
 SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_password ──► password_change_finished
+SettingsPage ──BackUpRequested──► TxnApp ──► Backend::backup ──► prompt_for_new_path ──► write_backup
+             ◄── back_up_finished (reopens Delete all data if it started from "Back up first")
+SettingsPage ──ProtectedRequested{DeleteAll | Restore(Backup), password}──► TxnApp ──► Backend::reset_all / restore
+             ◄── protected_finished(Ok | Err(text for the dialog)); a restore also calls settings_restored
 ```
 
 - `ui/shell.rs`: `Shell` is the window's content. It owns the tokio `Handle` and the
@@ -69,7 +73,7 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
   runs the command, sets the status bar and reloads.
 - Logic that needs no window lives outside `ui/` so it can be unit tested without gpui:
   `grid.rs`, `import_flow.rs`, `export_flow.rs`, `command.rs`, `settings.rs`,
-  `import_draft.rs`, `save_queue.rs`, `dates.rs`.
+  `import_draft.rs`, `save_queue.rs`, `dates.rs`, `backup_flow.rs`.
 
 ## Files (`src/`)
 
@@ -81,6 +85,7 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 | `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next |
 | `grid.rs` | Window-independent table models (`Grid`) for the Accounts and Transactions pages |
 | `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`). `load_rows`, `apply` and `from_draft` take the user's transactions and call `ImportSession::set_history` (history isn't in drafts); `set_history` refreshes it after a sync |
+| `backup_flow.rs` | Back up / Restore / Delete all data without a window: `write_backup` ("Backed up …" status), `read_backup` (`Backup::from_json`, errors go to the status and nothing is sent), `restore_prompt`/`restored_message` (backup's local date), `ProtectedAction`, `classify` (`BadLogin` becomes `WRONG_PASSWORD` for the dialog, 429 keeps the server text, `Unauthorized` ends the session), `can_submit` |
 | `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
 | `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
 | `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/`: `remember_server`/`remember_username` (old `remember_host` still read; never the password) plus a cache of the last user's `theme` and `color.*` for the sign-in page; old `start_page`/`sync_minutes` keys are ignored. Also `THEMES`, `theme_label`, `theme_mode` for `txn_core::Theme`. Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
@@ -91,7 +96,8 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 | `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
 | `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-repeat-7`) |
-| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' Sync and pie-count boxes work the same; grid from `grid::lookahead_grid`), transactions (see below), repeats (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, Delete all data) |
+| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' Sync and pie-count boxes work the same; grid from `grid::lookahead_grid`), transactions (see below), repeats (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, and a "Your data" panel with Back up…, Restore… and Delete all data; see below) |
+| `ui/password_dialog.rs` | `PasswordDialog`: content of the Restore… and Delete all data dialogs: confirmation text, masked Password box, error line, confirm (disabled until a password is typed and while a request is out), Cancel and optionally "Back up first". Emits `PasswordEvent::Submit(password)` / `BackUpFirst`; `rejected(message)` shows the error and allows another try |
 | `ui/repeat_editor.rs` | `RepeatEditor`: the Edit Repeat dialog's content, mirroring `txn_core::RepeatForm` (Description, Amount, Category, From, To, read-only start date, Every + unit `Select`, Until with the `REPEAT_UNTIL_HINT`, `form.note(today)`); emits `RepeatEvent::Submit(RepeatDraft)` or `Invalid` |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs. `.editing()` (edit dialog only) adds the "Cleared on <From>" / "Cleared on <To>" checkboxes bound to `EntryForm::from_cleared`/`to_cleared` (`messages::cleared_on`; a side shows once its account is filled in) |
 | `ui/reconcile_dialog.rs` | `ReconcileDialog`: the Reconcile dialog's content, mirroring `txn_core::reconcile`. Step 1 is a `ReconcileForm` (account `AccountInput` over tracked accounts, statement date and balance text inputs, last-reconciled line, `RECONCILE_SIGN_HINT`, `ReconcileFormError` text, Continue); step 2 is a `Reconcile` (scrollable rows with a `Checkbox` each, Tick all / Untick all, live `footer()`, Finish enabled only at `can_finish()` with `finish_hint()` beside it, Back, Cancel). Emits `ReconcileEvent::Finish(Command::Reconcile{..})` or `Cancel`; `set_data` calls `Reconcile::refresh` so a sync keeps the ticks |
@@ -102,6 +108,23 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 | `ui/countdown.rs` | `repeat_every(period, …) -> Task`: the auto-sync timer; replacing the stored `Task` restarts it |
 | `ui/month_picker.rs` | ◀ Month Year ▶ / "This month", shared by Summary and Details |
 | `ui/choice.rs` | Item types for `Select` dropdowns |
+
+### Back up, Restore and Delete all data (`ui/settings_page.rs`, `ui/app.rs`)
+
+- **Back up…** emits `BackUpRequested`; `TxnApp::back_up` fetches `Client::backup`, asks for a
+  path with `prompt_for_new_path` (`suggested_file_name(today)`), writes `to_json_pretty()` and
+  shows `messages::backed_up`. Cancelling the save dialog does nothing.
+- **Restore…** (`SettingsPage::choose_restore_file`): `prompt_for_paths`, `read_backup`; a bad
+  file is a `PageEvent::Error` and nothing is sent. Otherwise the password dialog opens with
+  `messages::confirm_restore` (via `restore_prompt`). Submit emits `ProtectedRequested`; on success
+  `TxnApp` shows `messages::restored`, applies `backup.settings` (`SettingsPage::apply_settings`
+  without saving, `sync.set_minutes`, restart the timer, pie count, `SettingsSaved` so the shell
+  re-caches theme/colours) and reloads the snapshot.
+- **Delete all data** opens the same dialog with `messages::confirm_delete_all_data` and a
+  "Back up first" button: it closes the dialog, runs Back up… and `back_up_finished` reopens the
+  dialog. There is no `Command::ResetAll` any more (the password stays out of `Command`).
+- A wrong password (`ClientError::BadLogin`) never ends the session: the dialog stays open showing
+  `WRONG_PASSWORD`; 429 shows the server's text. Only `Unauthorized` signs out.
 
 ### Details page (`ui/details_page.rs`)
 

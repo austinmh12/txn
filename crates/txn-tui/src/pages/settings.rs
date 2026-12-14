@@ -1,30 +1,25 @@
 //! Settings page: the startup tab, how often to sync with the server, how
 //! many lines the Details pies show (all saved on the server as the user's [`UserSettings`]), changing the
-//! password, deleting all data behind a typed confirmation and signing out.
+//! password, backing up and restoring all data, deleting all data behind
+//! the user's password and signing out.
 
 use std::fmt;
 
+use chrono::{Local, NaiveDate};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::api::PasswordChange;
+use txn_core::backup::suggested_file_name;
 use txn_core::details::{self, parse_pie_slices};
 use txn_core::signin::{PasswordError, validate_new_password};
-use txn_core::{UserSettings, sync};
+use txn_core::{Backup, BackupCounts, Snapshot, UserSettings, messages, sync};
 
 use crate::app::Page;
 use crate::command::Command;
+use crate::pages::backup::{
+    DeleteDialog, DeleteKey, PathKey, PathPrompt, RestoreDialog, RestoreKey,
+};
 use crate::reaction::Reaction;
 use crate::text::{edit_text, is_plain};
-
-/// Word the user must type to confirm deleting all data.
-pub const CONFIRM_WORD: &str = "DELETE";
-
-/// What deleting all data removes, one line each in the confirmation
-/// dialog.
-pub const RESET_WARNING: [&str; 3] = [
-    "This permanently deletes all transactions, categories and accounts.",
-    "The built-in \"Other\" and \"Start\" categories are kept.",
-    "This cannot be undone.",
-];
 
 /// An item of the Settings page, in display order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -38,6 +33,10 @@ pub enum SettingsItem {
     PieSlices,
     /// Changing the password.
     ChangePassword,
+    /// Writing all data to a backup file.
+    BackUp,
+    /// Replacing all data with a backup file.
+    Restore,
     /// Deleting all data.
     DeleteAll,
     /// Ending the session and going back to the sign-in screen.
@@ -46,11 +45,13 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::StartPage,
         Self::SyncMinutes,
         Self::PieSlices,
         Self::ChangePassword,
+        Self::BackUp,
+        Self::Restore,
         Self::DeleteAll,
         Self::SignOut,
     ];
@@ -180,10 +181,17 @@ impl PasswordDialog {
 pub struct SettingsPage {
     /// The highlighted item.
     pub selected: SettingsItem,
-    /// Open "type DELETE to confirm" dialog: the text typed so far.
-    pub confirm: Option<String>,
+    /// Open Delete all data dialog (asks for the password).
+    pub delete: Option<DeleteDialog>,
     /// Open Change password dialog.
     pub password: Option<PasswordDialog>,
+    /// Open Back up… file prompt (over the delete dialog when it was
+    /// opened from there).
+    pub backup: Option<PathPrompt>,
+    /// Open Restore… prompt for the file to read.
+    pub restore_path: Option<PathPrompt>,
+    /// Open restore confirmation for the file that was read.
+    pub restore: Option<RestoreDialog>,
     /// Text of the "Sync every … minutes" input as typed.
     pub sync_input: String,
     /// Text of the "Pie charts show the top … " input as typed.
@@ -194,8 +202,11 @@ impl Default for SettingsPage {
     fn default() -> Self {
         Self {
             selected: SettingsItem::default(),
-            confirm: None,
+            delete: None,
             password: None,
+            backup: None,
+            restore_path: None,
+            restore: None,
             sync_input: sync::DEFAULT_MINUTES.to_string(),
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
         }
@@ -203,35 +214,38 @@ impl Default for SettingsPage {
 }
 
 impl SettingsPage {
-    /// Handles a key given the saved `preferences`: ↑/↓ select an item; on
-    /// the startup tab ←/→ (or Space) pick the previous/next page; on the
-    /// sync item digits, Backspace and Ctrl+U edit the minutes, Enter applies
-    /// them (an invalid value is reported and the saved one kept) and Esc
-    /// puts back the saved value; `d`/Delete, or Enter on "Delete all data",
-    /// opens the delete-all dialog; `p`, or Enter on "Change password",
-    /// opens the password dialog ([`PasswordDialog::handle_key`]); `s`, or
-    /// Enter on "Sign out", signs out. In the delete-all dialog, typing
-    /// edits, Enter confirms only when exactly [`CONFIRM_WORD`] was typed
-    /// and Esc cancels.
-    pub fn handle_key(&mut self, key: &KeyEvent, preferences: &UserSettings) -> Reaction {
+    /// Whether any dialog or prompt is open.
+    pub const fn dialog_open(&self) -> bool {
+        self.delete.is_some()
+            || self.password.is_some()
+            || self.backup.is_some()
+            || self.restore_path.is_some()
+            || self.restore.is_some()
+    }
+
+    /// Handles a key given the saved `preferences`, the loaded `data` (for
+    /// the restore and delete texts) and today's date (the suggested backup
+    /// name): ↑/↓ select an item; on the startup tab ←/→ (or Space) pick the
+    /// previous/next page; on the sync item digits, Backspace and Ctrl+U
+    /// edit the minutes, Enter applies them (an invalid value is reported
+    /// and the saved one kept) and Esc puts back the saved value; `p`, or
+    /// Enter on "Change password", opens the password dialog; `b`, or Enter
+    /// on "Back up…", asks for the file to write; `r`, or Enter on
+    /// "Restore…", asks for the file to read, then for the password;
+    /// `d`/Delete, or Enter on "Delete all data", opens the delete dialog
+    /// (password, Enter deletes, Ctrl+B backs up first, Esc cancels); `s`,
+    /// or Enter on "Sign out", signs out.
+    pub fn handle_key(
+        &mut self,
+        key: &KeyEvent,
+        preferences: &UserSettings,
+        data: &Snapshot,
+        today: NaiveDate,
+    ) -> Reaction {
+        if let Some(reaction) = self.handle_dialog_key(key, data, today) {
+            return reaction;
+        }
         let start_page = Page::from(preferences.start_page);
-        if let Some(dialog) = &mut self.password {
-            return dialog.handle_key(key).unwrap_or_else(|| {
-                self.password = None;
-                Reaction::Handled
-            });
-        }
-        if let Some(text) = &mut self.confirm {
-            return match key.code {
-                KeyCode::Esc => {
-                    self.confirm = None;
-                    Reaction::Handled
-                }
-                KeyCode::Enter if text.trim() == CONFIRM_WORD => Reaction::Run(Command::ResetAll),
-                KeyCode::Enter => Reaction::Error(mistyped_message()),
-                _ => Reaction::handled_if(edit_text(text, key)),
-            };
-        }
         if self.selected == SettingsItem::SyncMinutes
             && let Some(reaction) = self.handle_sync_key(key, preferences.sync_minutes)
         {
@@ -248,7 +262,15 @@ impl SettingsPage {
         match (key.code, self.selected) {
             (KeyCode::Char('d') | KeyCode::Delete, _)
             | (KeyCode::Enter, SettingsItem::DeleteAll) => {
-                self.confirm = Some(String::new());
+                self.delete = Some(DeleteDialog::default());
+                Reaction::Handled
+            }
+            (KeyCode::Char('b'), _) | (KeyCode::Enter, SettingsItem::BackUp) => {
+                self.backup = Some(backup_prompt(today));
+                Reaction::Handled
+            }
+            (KeyCode::Char('r'), _) | (KeyCode::Enter, SettingsItem::Restore) => {
+                self.restore_path = Some(PathPrompt::new(""));
                 Reaction::Handled
             }
             (KeyCode::Char('p'), _) | (KeyCode::Enter, SettingsItem::ChangePassword) => {
@@ -274,6 +296,99 @@ impl SettingsPage {
             }
             _ => Reaction::Ignored,
         }
+    }
+
+    /// Keys for the open dialog or prompt, the topmost first; `None` when
+    /// none is open.
+    fn handle_dialog_key(
+        &mut self,
+        key: &KeyEvent,
+        data: &Snapshot,
+        today: NaiveDate,
+    ) -> Option<Reaction> {
+        if let Some(prompt) = &mut self.backup {
+            return Some(match prompt.handle_key(key) {
+                PathKey::Handled => Reaction::Handled,
+                PathKey::Cancel => {
+                    self.backup = None;
+                    Reaction::Handled
+                }
+                PathKey::Error(message) => Reaction::Error(message),
+                PathKey::Submit(path) => Reaction::Run(Command::BackUp { path }),
+            });
+        }
+        if let Some(prompt) = &mut self.restore_path {
+            return Some(match prompt.handle_key(key) {
+                PathKey::Handled => Reaction::Handled,
+                PathKey::Cancel => {
+                    self.restore_path = None;
+                    Reaction::Handled
+                }
+                PathKey::Error(message) => Reaction::Error(message),
+                PathKey::Submit(path) => self.read_backup(&path, data),
+            });
+        }
+        if let Some(dialog) = &mut self.restore {
+            return Some(match dialog.handle_key(key) {
+                RestoreKey::Handled => Reaction::Handled,
+                RestoreKey::Cancel => {
+                    self.restore = None;
+                    Reaction::Handled
+                }
+                RestoreKey::Error(message) => Reaction::Error(message),
+                RestoreKey::Submit => Reaction::Run(dialog.command()),
+            });
+        }
+        if let Some(dialog) = &mut self.password {
+            return Some(dialog.handle_key(key).unwrap_or_else(|| {
+                self.password = None;
+                Reaction::Handled
+            }));
+        }
+        if let Some(dialog) = &mut self.delete {
+            return Some(match dialog.handle_key(key) {
+                DeleteKey::Handled => Reaction::Handled,
+                DeleteKey::Cancel => {
+                    self.delete = None;
+                    Reaction::Handled
+                }
+                DeleteKey::BackUpFirst => {
+                    self.backup = Some(backup_prompt(today));
+                    Reaction::Handled
+                }
+                DeleteKey::Error(message) => Reaction::Error(message),
+                DeleteKey::Submit => Reaction::Run(dialog.command()),
+            });
+        }
+        None
+    }
+
+    /// Reads and checks the backup file at `path`; on success the restore
+    /// confirmation opens in place of the path prompt, otherwise the error
+    /// is shown and the prompt stays (nothing is sent either way).
+    fn read_backup(&mut self, path: &str, data: &Snapshot) -> Reaction {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => return Reaction::Error(format!("Could not read \"{path}\": {error}")),
+        };
+        let backup = match Backup::from_json(&text) {
+            Ok(backup) => backup,
+            Err(error) => return Reaction::Error(error.to_string()),
+        };
+        let created_on = backup.created_at.with_timezone(&Local).date_naive();
+        let message = messages::confirm_restore(
+            created_on,
+            &backup.counts(),
+            &BackupCounts::of_snapshot(data),
+        );
+        self.restore_path = None;
+        self.restore = Some(RestoreDialog {
+            backup: Box::new(backup),
+            created_on,
+            message,
+            password: crate::pages::backup::Password::default(),
+        });
+        Reaction::Handled
     }
 
     /// The sync item's keys, given the saved interval `saved`; `None` leaves
@@ -344,29 +459,41 @@ impl SettingsPage {
 
     /// Closes the dialog after the data was deleted.
     pub fn reset_done(&mut self) {
-        self.confirm = None;
+        self.delete = None;
     }
 
     /// Closes the dialog after the password was changed.
     pub fn password_changed(&mut self) {
         self.password = None;
     }
+
+    /// Closes the Back up… prompt after the file was written.
+    pub fn backup_done(&mut self) {
+        self.backup = None;
+    }
+
+    /// Closes the restore confirmation after the backup was restored.
+    pub fn restore_done(&mut self) {
+        self.restore = None;
+    }
 }
 
-/// Error shown when Enter is pressed without the confirmation word.
-fn mistyped_message() -> String {
-    format!("Type {CONFIRM_WORD} to delete all data, or press Esc to cancel")
+/// The Back up… prompt, suggesting today's file name (a relative path goes
+/// in the current folder).
+fn backup_prompt(today: NaiveDate) -> PathPrompt {
+    PathPrompt::new(suggested_file_name(today))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{ch, ctrl, key};
+    use crate::pages::backup::{NO_PASSWORD, NO_PATH, Password};
+    use crate::test_support::{ch, ctrl, data, key, today};
 
     /// Sends `key` to `page` with the default settings (Summary as the
     /// startup tab, syncing every 60 minutes).
     fn press(page: &mut SettingsPage, key: &KeyEvent) -> Reaction {
-        page.handle_key(key, &UserSettings::default())
+        page.handle_key(key, &UserSettings::default(), &data(), today())
     }
 
     /// Settings with `start_page` as the startup tab.
@@ -418,9 +545,23 @@ mod tests {
         page
     }
 
+    /// Page with "Back up…" selected.
+    fn on_back_up() -> SettingsPage {
+        let mut page = on_change_password();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
+    /// Page with "Restore…" selected.
+    fn on_restore() -> SettingsPage {
+        let mut page = on_back_up();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Delete all data" selected.
     fn on_delete_all() -> SettingsPage {
-        let mut page = on_change_password();
+        let mut page = on_restore();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -453,7 +594,12 @@ mod tests {
         #[test]
         fn right_picks_the_next_page() {
             assert_eq!(
-                SettingsPage::default().handle_key(&key(KeyCode::Right), &starting_on(Page::Entry)),
+                SettingsPage::default().handle_key(
+                    &key(KeyCode::Right),
+                    &starting_on(Page::Entry),
+                    &data(),
+                    today()
+                ),
                 Reaction::SetStartPage(Page::Lookahead)
             );
         }
@@ -461,7 +607,12 @@ mod tests {
         #[test]
         fn left_picks_the_previous_page() {
             assert_eq!(
-                SettingsPage::default().handle_key(&key(KeyCode::Left), &starting_on(Page::Entry)),
+                SettingsPage::default().handle_key(
+                    &key(KeyCode::Left),
+                    &starting_on(Page::Entry),
+                    &data(),
+                    today()
+                ),
                 Reaction::SetStartPage(Page::Details)
             );
         }
@@ -469,7 +620,12 @@ mod tests {
         #[test]
         fn space_picks_the_next_page() {
             assert_eq!(
-                SettingsPage::default().handle_key(&ch(' '), &starting_on(Page::Settings)),
+                SettingsPage::default().handle_key(
+                    &ch(' '),
+                    &starting_on(Page::Settings),
+                    &data(),
+                    today()
+                ),
                 Reaction::SetStartPage(Page::Summary)
             );
         }
@@ -478,7 +634,7 @@ mod tests {
         fn enter_does_not_open_the_dialog() {
             let mut page = SettingsPage::default();
             press(&mut page, &key(KeyCode::Enter));
-            assert_eq!(page.confirm, None);
+            assert_eq!(page.delete, None);
         }
 
         #[test]
@@ -526,8 +682,22 @@ mod tests {
         }
 
         #[test]
-        fn up_from_delete_all_selects_change_password() {
+        fn up_from_delete_all_selects_restore() {
             let mut page = on_delete_all();
+            press(&mut page, &key(KeyCode::Up));
+            assert_eq!(page.selected, SettingsItem::Restore);
+        }
+
+        #[test]
+        fn up_from_restore_selects_back_up() {
+            let mut page = on_restore();
+            press(&mut page, &key(KeyCode::Up));
+            assert_eq!(page.selected, SettingsItem::BackUp);
+        }
+
+        #[test]
+        fn up_from_back_up_selects_change_password() {
+            let mut page = on_back_up();
             press(&mut page, &key(KeyCode::Up));
             assert_eq!(page.selected, SettingsItem::ChangePassword);
         }
@@ -568,7 +738,7 @@ mod tests {
         fn d_opens_the_dialog_from_the_startup_tab() {
             let mut page = SettingsPage::default();
             press(&mut page, &ch('d'));
-            assert_eq!(page.confirm, Some(String::new()));
+            assert_eq!(page.delete, Some(DeleteDialog::default()));
         }
     }
 
@@ -624,7 +794,7 @@ mod tests {
         fn d_still_opens_the_delete_dialog() {
             let mut page = on_sync();
             press(&mut page, &ch('d'));
-            assert_eq!(page.confirm, Some(String::new()));
+            assert_eq!(page.delete, Some(DeleteDialog::default()));
         }
 
         #[test]
@@ -686,6 +856,8 @@ mod tests {
                     sync_minutes: 20,
                     ..UserSettings::default()
                 },
+                &data(),
+                today(),
             );
             assert_eq!(page.sync_input, "20");
         }
@@ -820,6 +992,8 @@ mod tests {
                     pie_slices: 4,
                     ..UserSettings::default()
                 },
+                &data(),
+                today(),
             );
             assert_eq!(page.pie_input, "4");
         }
@@ -1040,14 +1214,14 @@ mod tests {
         fn enter_on_sign_out_does_not_open_the_delete_dialog() {
             let mut page = on_sign_out();
             press(&mut page, &key(KeyCode::Enter));
-            assert_eq!(page.confirm, None);
+            assert_eq!(page.delete, None);
         }
 
         #[test]
         fn s_in_the_delete_dialog_is_typed() {
             let mut page = typed("");
             press(&mut page, &ch('s'));
-            assert_eq!(page.confirm, Some("s".into()));
+            assert_eq!(page.delete.map(|d| d.password), Some(Password::new("s")));
         }
 
         #[test]
@@ -1061,21 +1235,21 @@ mod tests {
 
     #[test]
     fn d_opens_the_dialog() {
-        assert_eq!(typed("").confirm, Some(String::new()));
+        assert_eq!(typed("").delete, Some(DeleteDialog::default()));
     }
 
     #[test]
     fn enter_on_delete_all_opens_the_dialog() {
         let mut page = on_delete_all();
         press(&mut page, &key(KeyCode::Enter));
-        assert_eq!(page.confirm, Some(String::new()));
+        assert_eq!(page.delete, Some(DeleteDialog::default()));
     }
 
     #[test]
     fn delete_key_opens_the_dialog() {
         let mut page = SettingsPage::default();
         press(&mut page, &key(KeyCode::Delete));
-        assert_eq!(page.confirm, Some(String::new()));
+        assert!(page.delete.is_some());
     }
 
     #[test]
@@ -1093,107 +1267,314 @@ mod tests {
     }
 
     #[test]
-    fn typing_fills_the_dialog() {
-        assert_eq!(typed("DEL").confirm, Some("DEL".into()));
+    fn typing_fills_the_password() {
+        assert_eq!(
+            typed("pw").delete.map(|d| d.password),
+            Some(Password::new("pw"))
+        );
     }
 
     #[test]
-    fn q_in_the_dialog_is_typed() {
+    fn letters_in_the_dialog_are_typed_not_shortcuts() {
         let mut page = typed("");
         assert_eq!(press(&mut page, &ch('q')), Reaction::Handled);
     }
 
     #[test]
-    fn typing_delete_and_enter_resets_all_data() {
-        let mut page = typed(CONFIRM_WORD);
+    fn password_and_enter_resets_all_data() {
+        let mut page = typed("pw");
         assert_eq!(
             press(&mut page, &key(KeyCode::Enter)),
-            Reaction::Run(Command::ResetAll)
+            Reaction::Run(Command::ResetAll {
+                password: Password::new("pw")
+            })
         );
     }
 
     #[test]
-    fn surrounding_spaces_are_allowed() {
-        let mut page = typed(" DELETE ");
-        assert_eq!(
-            press(&mut page, &key(KeyCode::Enter)),
-            Reaction::Run(Command::ResetAll)
-        );
-    }
-
-    #[test]
-    fn enter_without_typing_is_refused() {
+    fn enter_without_a_password_is_refused() {
         let mut page = typed("");
         assert_eq!(
             press(&mut page, &key(KeyCode::Enter)),
-            Reaction::Error(mistyped_message())
-        );
-    }
-
-    #[test]
-    fn lowercase_word_is_refused() {
-        let mut page = typed("delete");
-        assert_eq!(
-            press(&mut page, &key(KeyCode::Enter)),
-            Reaction::Error(mistyped_message())
-        );
-    }
-
-    #[test]
-    fn y_does_not_confirm() {
-        let mut page = typed("y");
-        assert_eq!(
-            press(&mut page, &key(KeyCode::Enter)),
-            Reaction::Error(mistyped_message())
+            Reaction::Error(NO_PASSWORD.into())
         );
     }
 
     #[test]
     fn refused_enter_keeps_the_dialog_open() {
-        let mut page = typed("nope");
+        let mut page = typed("");
         press(&mut page, &key(KeyCode::Enter));
-        assert_eq!(page.confirm, Some("nope".into()));
+        assert!(page.delete.is_some());
     }
 
     #[test]
     fn esc_closes_the_dialog() {
-        let mut page = typed("DELETE");
+        let mut page = typed("pw");
         press(&mut page, &key(KeyCode::Esc));
-        assert_eq!(page.confirm, None);
-    }
-
-    #[test]
-    fn esc_does_not_run_anything() {
-        let mut page = typed("DELETE");
-        assert_eq!(press(&mut page, &key(KeyCode::Esc)), Reaction::Handled);
+        assert_eq!(page.delete, None);
     }
 
     #[test]
     fn ctrl_d_does_not_open_the_dialog() {
         let mut page = SettingsPage::default();
         press(&mut page, &ctrl('d'));
-        assert_eq!(page.confirm, None);
+        assert_eq!(page.delete, None);
     }
 
     #[test]
     fn reset_done_closes_the_dialog() {
-        let mut page = typed("DELETE");
+        let mut page = typed("pw");
         page.reset_done();
-        assert_eq!(page.confirm, None);
+        assert_eq!(page.delete, None);
     }
 
     #[test]
-    fn warning_names_everything_deleted_and_kept() {
-        assert!(
-            [
-                "transactions",
-                "categories",
-                "accounts",
-                "\"Other\"",
-                "\"Start\""
-            ]
-            .iter()
-            .all(|word| RESET_WARNING.concat().contains(word))
+    fn ctrl_b_in_the_dialog_opens_the_backup_prompt_with_todays_name() {
+        let mut page = typed("pw");
+        press(&mut page, &ctrl('b'));
+        assert_eq!(
+            page.backup,
+            Some(PathPrompt::new(suggested_file_name(today())))
         );
+    }
+
+    #[test]
+    fn backing_up_first_keeps_the_dialog_and_password() {
+        let mut page = typed("pw");
+        press(&mut page, &ctrl('b'));
+        assert_eq!(page.delete.map(|d| d.password), Some(Password::new("pw")));
+    }
+
+    #[test]
+    fn keys_go_to_the_backup_prompt_over_the_dialog() {
+        let mut page = typed("pw");
+        press(&mut page, &ctrl('b'));
+        press(&mut page, &key(KeyCode::Esc));
+        assert_eq!((page.backup.is_none(), page.delete.is_some()), (true, true));
+    }
+
+    mod backing_up {
+        use super::*;
+
+        #[test]
+        fn b_opens_the_prompt_with_the_suggested_name() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            assert_eq!(
+                page.backup,
+                Some(PathPrompt::new(suggested_file_name(today())))
+            );
+        }
+
+        #[test]
+        fn enter_on_the_item_opens_the_prompt() {
+            let mut page = on_back_up();
+            press(&mut page, &key(KeyCode::Enter));
+            assert!(page.backup.is_some());
+        }
+
+        #[test]
+        fn enter_sends_the_typed_path() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Run(Command::BackUp {
+                    path: suggested_file_name(today())
+                })
+            );
+        }
+
+        #[test]
+        fn ctrl_s_sends_the_path_too() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            assert!(matches!(
+                press(&mut page, &ctrl('s')),
+                Reaction::Run(Command::BackUp { .. })
+            ));
+        }
+
+        #[test]
+        fn a_cleared_path_is_refused() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            press(&mut page, &ctrl('u'));
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Error(NO_PATH.into())
+            );
+        }
+
+        #[test]
+        fn esc_cancels_without_a_command() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            assert_eq!(press(&mut page, &key(KeyCode::Esc)), Reaction::Handled);
+        }
+
+        #[test]
+        fn esc_closes_the_prompt() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.backup, None);
+        }
+
+        #[test]
+        fn failure_keeps_the_prompt_until_backup_done() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            press(&mut page, &key(KeyCode::Enter));
+            assert!(page.backup.is_some());
+        }
+
+        #[test]
+        fn backup_done_closes_the_prompt() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('b'));
+            page.backup_done();
+            assert_eq!(page.backup, None);
+        }
+
+        #[test]
+        fn b_on_the_sync_item_still_backs_up() {
+            let mut page = on_sync();
+            press(&mut page, &ch('b'));
+            assert!(page.backup.is_some());
+        }
+    }
+
+    mod restoring {
+        use chrono::Utc;
+
+        use super::*;
+
+        /// A temporary folder holding `name` with `text`, and its path.
+        fn file(name: &str, text: &str) -> (tempfile::TempDir, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let path = path.display().to_string();
+            (dir, path)
+        }
+
+        fn backup_json() -> String {
+            Backup::new(Utc::now(), UserSettings::default()).to_json_pretty()
+        }
+
+        /// Page whose Restore… prompt has `path` typed.
+        fn choosing(path: &str) -> SettingsPage {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('r'));
+            for c in path.chars() {
+                press(&mut page, &ch(c));
+            }
+            page
+        }
+
+        #[test]
+        fn r_opens_an_empty_prompt() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('r'));
+            assert_eq!(page.restore_path, Some(PathPrompt::new("")));
+        }
+
+        #[test]
+        fn enter_on_the_item_opens_the_prompt() {
+            let mut page = on_restore();
+            press(&mut page, &key(KeyCode::Enter));
+            assert!(page.restore_path.is_some());
+        }
+
+        #[test]
+        fn a_blank_path_is_refused() {
+            let mut page = choosing("");
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Error(NO_PATH.into())
+            );
+        }
+
+        #[test]
+        fn a_missing_file_is_reported_and_the_prompt_stays() {
+            let mut page = choosing("no-such-backup-file.json");
+            let reaction = press(&mut page, &key(KeyCode::Enter));
+            assert!(
+                matches!(&reaction, Reaction::Error(m) if m.contains("Could not read")),
+                "{reaction:?}"
+            );
+            assert!(page.restore_path.is_some());
+        }
+
+        #[test]
+        fn a_file_that_is_not_a_backup_is_reported_and_nothing_opens() {
+            let (_dir, path) = file("other.json", "{\"hello\": 1}");
+            let mut page = choosing(&path);
+            let reaction = press(&mut page, &key(KeyCode::Enter));
+            assert!(matches!(reaction, Reaction::Error(_)), "{reaction:?}");
+            assert!(page.restore.is_none());
+        }
+
+        #[test]
+        fn a_good_file_opens_the_confirmation_in_place_of_the_prompt() {
+            let (_dir, path) = file("b.json", &backup_json());
+            let mut page = choosing(&path);
+            press(&mut page, &key(KeyCode::Enter));
+            assert_eq!(
+                (page.restore_path.is_none(), page.restore.is_some()),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn the_confirmation_says_what_will_be_replaced() {
+            let (_dir, path) = file("b.json", &backup_json());
+            let mut page = choosing(&path);
+            press(&mut page, &key(KeyCode::Enter));
+            let message = page.restore.map(|d| d.message).unwrap_or_default();
+            assert!(message.starts_with("Replace all your data"), "{message}");
+        }
+
+        #[test]
+        fn enter_without_a_password_is_refused() {
+            let (_dir, path) = file("b.json", &backup_json());
+            let mut page = choosing(&path);
+            press(&mut page, &key(KeyCode::Enter));
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Error(NO_PASSWORD.into())
+            );
+        }
+
+        #[test]
+        fn password_and_enter_restores() {
+            let (_dir, path) = file("b.json", &backup_json());
+            let mut page = choosing(&path);
+            press(&mut page, &key(KeyCode::Enter));
+            press(&mut page, &ch('p'));
+            assert!(matches!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Run(Command::Restore { .. })
+            ));
+        }
+
+        #[test]
+        fn esc_cancels_the_confirmation() {
+            let (_dir, path) = file("b.json", &backup_json());
+            let mut page = choosing(&path);
+            press(&mut page, &key(KeyCode::Enter));
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.restore, None);
+        }
+
+        #[test]
+        fn restore_done_closes_the_confirmation() {
+            let (_dir, path) = file("b.json", &backup_json());
+            let mut page = choosing(&path);
+            press(&mut page, &key(KeyCode::Enter));
+            page.restore_done();
+            assert_eq!(page.restore, None);
+        }
     }
 }

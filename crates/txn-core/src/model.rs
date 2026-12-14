@@ -300,6 +300,9 @@ pub enum ValidationError {
     /// isn't the user's).
     #[error("{}", crate::messages::not_on_account(*.0))]
     NotOnAccount(TransactionId),
+    /// A backup can't be restored as it is.
+    #[error(transparent)]
+    Backup(#[from] crate::backup::BackupError),
     /// The cleared balance after reconciling doesn't match the statement.
     #[error("{}", crate::messages::reconcile_mismatch(*.statement, *.cleared))]
     Unbalanced {

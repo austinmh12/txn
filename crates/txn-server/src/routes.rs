@@ -9,13 +9,15 @@ use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
     AccountUpdate, DataReset, DeleteCategoryResponse, ImportResponse, MergeRequest, NameRequest,
-    PasswordChange, RepeatDeleted, RepeatSaved, SessionResponse, TrackedResponse,
+    PasswordChange, RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest, RestoreSummary,
+    SessionResponse, TrackedResponse,
 };
+use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
     Account, AccountId, Category, CategoryId, Credentials, RepeatDraft, RepeatId, Snapshot,
-    StoreError, Transaction, TransactionDraft, TransactionId, UserSettings,
+    StoreError, Transaction, TransactionDraft, TransactionId, User, UserSettings,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath};
@@ -184,10 +186,67 @@ pub async fn snapshot(Session { store, user, .. }: Session) -> ApiResult<Json<Sn
     Ok(Json(store.snapshot().await?))
 }
 
-// ---- reset ----------------------------------------------------------------
+// ---- reset, backup and restore --------------------------------------------
 
-pub async fn reset_all(Session { store, .. }: Session) -> ApiResult<Json<DataReset>> {
-    Ok(Json(store.reset_all().await?))
+/// Checks the signed-in user's password again before something that can't
+/// be undone, limited like `PUT /password`: 429 while locked (before
+/// checking), a wrong password is 401 `BAD_LOGIN` and counts as a failure,
+/// the right one clears the counts.
+async fn check_password(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    user: &User,
+    password: &str,
+) -> ApiResult<()> {
+    let keys = limit_keys(state, headers, extensions, &user.username);
+    refuse_if_locked(state, &keys)?;
+    match state.store().authenticate(&user.username, password).await {
+        Ok(_) => {
+            state.limits().succeeded(&keys);
+            Ok(())
+        }
+        Err(error) => {
+            if matches!(error, StoreError::BadLogin) {
+                tracing::warn!(username = %user.username, "wrong password for a destructive action");
+                record_failure(state, &keys);
+            }
+            Err(error.into())
+        }
+    }
+}
+
+/// Deletes all the user's data after checking their password.
+pub async fn reset_all(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Session { user, store, .. }: Session,
+    ApiJson(request): ApiJson<ResetRequest>,
+) -> ApiResult<Json<DataReset>> {
+    check_password(&state, &headers, &extensions, &user, &request.password).await?;
+    let reset = store.reset_all().await?;
+    tracing::info!(username = %user.username, "deleted all data");
+    Ok(Json(reset))
+}
+
+pub async fn backup(Session { store, .. }: Session) -> ApiResult<Json<Backup>> {
+    Ok(Json(store.backup().await?))
+}
+
+/// Replaces all the user's data with a backup after checking their
+/// password.
+pub async fn restore(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Session { user, store, .. }: Session,
+    ApiJson(request): ApiJson<RestoreRequest>,
+) -> ApiResult<Json<RestoreSummary>> {
+    check_password(&state, &headers, &extensions, &user, &request.password).await?;
+    let summary = store.restore(&request.backup).await?;
+    tracing::info!(username = %user.username, "restored a backup");
+    Ok(Json(summary))
 }
 
 // ---- categories -----------------------------------------------------------

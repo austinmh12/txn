@@ -30,6 +30,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   `PieSlicesSetting` (typed text + error of the "Pie charts show the top [N]" input) and
   `pie_slices_commit` (`Save`/`Unchanged`/`Invalid`), `appearance_cache`,
   `PasswordForm` for Change password with `PasswordOutcome`, `LEGACY_STORAGE_KEYS`),
+  `backup` (Settings' Back up / Restore / Delete all data: `backup_file(&Backup, today)` -> `BackupFile { file_name, json, message }`, `read_backup(text)` (core's `BackupError` text), `restored_status`, and `PasswordDialog { kind: DialogKind::{Restore(Rc<Backup>), DeleteAll}, prompt, password, error, busy }` with `can_confirm`, `begin() -> Option<ApiRequest>`, `failed(&ApiError) -> session_lost`: a 401 `BAD_LOGIN` keeps the dialog with `WRONG_PASSWORD` and clears the password, 429 and other errors show their text, any other 401 is a lost session),
   `signin` (`SignInState` over core's `SignInForm` with no Server field: `server` stays
   empty and `first_focus` replaces `first_empty_field`; `Screen` = sign-in page or app
   (`App { status, username, settings }`) with the transitions
@@ -67,6 +68,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     line) or `on_preview` (apply only, used while a colour picker is open; its `change`
     event saves). Sign out (Settings) sends `DELETE /api/session`.
   - `ui/settings.rs`: the Settings page and `ChangePassword` (`PUT /api/password`).
+  - `ui/backup.rs`: `DataSection` (Back up and restore panel + Delete all data panel + their `Modal`). Back up = `GET /api/backup` then `download` (application/json). Restore… is a hidden-style `<input type=file accept=".json,application/json">` read with `http::read_text`, parsed with `read_backup` (errors go to the status line, nothing sent), then the password dialog; success reloads the snapshot and calls `on_restored`, which `SignedInApp` uses to re-fetch `GET /api/settings` (theme, colours, sync minutes apply). Delete all data uses the same dialog plus "Back up first" (runs Back up and keeps the dialog).
   - `ui/mod.rs`: `Ctx { data: Rc<Snapshot>, today, notify, reload, session_lost }` passed
     to every page through `PageProps`. `Ctx::submit(request, on_success)` sends a request,
     then reports and reloads. `Ctx::failed` sends any 401 to `session_lost` (back to
@@ -105,8 +107,8 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     `SignedInApp` (the page unmounts when you leave it), is set by the effect that calls
     `scrollIntoView({ block: "center" })` on that row's `NodeRef`. An empty table (first load
     still running) or only future rows doesn't use it up.
-  - `ui/import.rs` has the only file-saving helper, `download` (a Blob URL on a temporary
-    `<a download>`), used by Save copy and Export transactions. Export needs no server
+  - `ui/import.rs` has the only file-saving helper, `download(name, mime, text)` (a Blob URL on a temporary
+    `<a download>`), used by Save copy, Export transactions and Back up. Export needs no server
     route: it runs `ExportForm::export` on `ctx.data.transactions`.
 - **`index.html`** (trunk entry, with a pre-paint script that applies the saved theme and
   colours; its favicon is the desktop app's `../txn-desktop/assets/icon.png`, bundled by

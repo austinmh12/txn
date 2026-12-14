@@ -9,8 +9,8 @@ use std::future::Future;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use txn_client::{Client, ClientError};
-use txn_core::api::PasswordChange;
-use txn_core::{Snapshot, UserSettings};
+use txn_core::api::{DataReset, PasswordChange, RestoreSummary};
+use txn_core::{Backup, Snapshot, UserSettings};
 
 use crate::command::{Command, Outcome};
 
@@ -63,6 +63,35 @@ impl Backend {
         spawn_on(&self.runtime, async move {
             client.save_settings(&settings).await
         })
+    }
+
+    /// Fetches a backup of all the user's data in the background.
+    pub fn backup(&self) -> JoinHandle<Result<Backup, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.backup().await })
+    }
+
+    /// Replaces all the user's data with `backup` in the background. A wrong
+    /// `password` gives [`ClientError::BadLogin`]; the session stays valid.
+    pub fn restore(
+        &self,
+        password: String,
+        backup: Backup,
+    ) -> JoinHandle<Result<RestoreSummary, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.restore(&password, &backup).await
+        })
+    }
+
+    /// Deletes all the user's data in the background (like [`Self::restore`]
+    /// for the password).
+    pub fn reset_all(&self, password: String) -> JoinHandle<Result<DataReset, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(
+            &self.runtime,
+            async move { client.reset_all(&password).await },
+        )
     }
 
     /// Changes the user's password in the background. A wrong current

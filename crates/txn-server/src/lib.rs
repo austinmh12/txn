@@ -16,14 +16,19 @@ pub mod throttle;
 use std::path::Path;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderValue;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, patch, post, put};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 pub use error::ApiError;
 pub use session::{AppState, Session};
 use txn_core::Store;
+
+/// Largest `POST /api/restore` body: a backup can hold tens of thousands of
+/// transactions. Other routes keep axum's 2 MB default.
+pub const RESTORE_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Builds the API router over `store`, with every route nested under `/api`
 /// and session cookies not marked `Secure`.
@@ -42,7 +47,12 @@ pub fn router_with(state: AppState) -> Router {
         )
         .route("/password", put(routes::change_password))
         .route("/snapshot", get(routes::snapshot))
-        .route("/data", delete(routes::reset_all))
+        .route("/data/reset", post(routes::reset_all))
+        .route("/backup", get(routes::backup))
+        .route(
+            "/restore",
+            post(routes::restore).layer(DefaultBodyLimit::max(RESTORE_BODY_LIMIT)),
+        )
         .route(
             "/categories",
             get(routes::list_categories).post(routes::create_category),

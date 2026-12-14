@@ -265,6 +265,28 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
             sync_setting.set(next);
         })
     };
+    // After a restore replaced the settings on the server: load and apply them.
+    let on_restored = {
+        let (current, settings, sync_setting) =
+            (current.clone(), settings.clone(), sync_setting.clone());
+        let (notify, session_lost) = (notify.clone(), session_lost.clone());
+        Callback::from(move |()| {
+            let (current, settings, sync_setting) =
+                (current.clone(), settings.clone(), sync_setting.clone());
+            let (notify, session_lost) = (notify.clone(), session_lost.clone());
+            spawn_local(async move {
+                match http::fetch_json::<UserSettings>(&ApiRequest::settings()).await {
+                    Ok(loaded) => {
+                        *current.borrow_mut() = loaded;
+                        sync_setting.set(SyncSetting::new(loaded.sync_minutes));
+                        settings.set(loaded);
+                    }
+                    Err(error) if error.is_unauthorized() => session_lost.emit(()),
+                    Err(error) => notify.emit(Status::error(&error)),
+                }
+            });
+        })
+    };
     // Applies a change for this page; `save` also sends it to the server.
     let change = {
         let settings = settings.clone();
@@ -348,7 +370,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         Page::Settings => html! {
             <SettingsPage ctx={ctx} username={props.username.clone()} settings={*settings}
                 {on_edit} {on_preview} {dark} sync={(*sync_setting).clone()}
-                {on_sync_minutes} {on_sign_out} />
+                {on_sync_minutes} {on_sign_out} {on_restored} />
         },
     };
     html! {

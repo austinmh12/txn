@@ -1,5 +1,5 @@
-//! The Settings page: the user's settings (kept on the server), Change
-//! password, and the wording of "Delete all data".
+//! The Settings page: the user's settings (kept on the server) and Change
+//! password. Back up, Restore and Delete all data are in [`super::backup`].
 //!
 //! Theme, start page, sync interval and colours are one [`UserSettings`] on
 //! the server, shared with the terminal and desktop apps. Each change is
@@ -13,7 +13,6 @@ use txn_core::api::PasswordChange;
 use txn_core::colors::{ColorRole, Rgb};
 use txn_core::details::{PieSlicesError, parse_pie_slices};
 use txn_core::messages::{BAD_LOGIN, PASSWORD_CHANGED, SETTINGS_SAVED, pie_slices_set};
-use txn_core::model::{OTHER_CATEGORY, START_CATEGORY};
 use txn_core::settings::UserSettings;
 use txn_core::{PasswordError, validate_new_password};
 
@@ -129,15 +128,6 @@ pub fn appearance_cache(settings: &UserSettings) -> [(&'static str, String); 2] 
         ),
         (COLORS_STORAGE_KEY, palette_json(&settings.colors)),
     ]
-}
-
-/// Confirmation question before deleting all data.
-pub fn reset_prompt() -> String {
-    format!(
-        "Permanently delete all transactions, categories and accounts? \
-         The built-in \"{OTHER_CATEGORY}\" and \"{START_CATEGORY}\" categories are kept. \
-         This cannot be undone."
-    )
 }
 
 /// A field of the Change password form.

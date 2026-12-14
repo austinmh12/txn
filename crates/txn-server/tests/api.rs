@@ -529,7 +529,7 @@ mod isolation {
         let db = TestDb::new().await;
         let (alice, bob) = two_users(&db).await;
         create_transaction(&alice, "Food").await;
-        send(&bob, Method::DELETE, "/api/data", None).await;
+        reset(&bob, TEST_PASSWORD).await;
         assert_eq!(
             get(&alice, "/api/transactions")
                 .await
@@ -1737,17 +1737,39 @@ mod repeats {
     }
 }
 
+/// `POST /api/data/reset` with `password`.
+async fn reset(app: &Router, password: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        Method::POST,
+        "/api/data/reset",
+        Some(json!({ "password": password })),
+    )
+    .await
+}
+
+/// `POST /api/restore` with `password` and `backup`.
+async fn restore(app: &Router, password: &str, backup: &Value) -> (StatusCode, Value) {
+    send(
+        app,
+        Method::POST,
+        "/api/restore",
+        Some(json!({ "password": password, "backup": backup })),
+    )
+    .await
+}
+
 mod reset_data {
     use super::*;
+    use txn_core::messages::BAD_LOGIN;
 
     #[tokio::test]
-    async fn delete_reports_what_was_removed() {
+    async fn reset_reports_what_was_removed() {
         let db = TestDb::new().await;
         let app = app(&db).await;
         create_transaction(&app, "Utilities").await;
-        let (status, body) = send(&app, Method::DELETE, "/api/data", None).await;
         assert_eq!(
-            (status, body),
+            reset(&app, TEST_PASSWORD).await,
             (
                 StatusCode::OK,
                 json!({ "transactions": 1, "accounts": 2, "categories": 1 })
@@ -1756,11 +1778,11 @@ mod reset_data {
     }
 
     #[tokio::test]
-    async fn delete_leaves_an_empty_snapshot() {
+    async fn reset_leaves_an_empty_snapshot() {
         let db = TestDb::new().await;
         let app = app(&db).await;
         create_transaction(&app, "Utilities").await;
-        send(&app, Method::DELETE, "/api/data", None).await;
+        reset(&app, TEST_PASSWORD).await;
         let snapshot = get(&app, "/api/snapshot").await;
         assert_eq!(
             (
@@ -1770,6 +1792,190 @@ mod reset_data {
             ),
             (0, 0, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_bad_login_and_deletes_nothing() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Utilities").await;
+        let answer = reset(&app, "not-my-password").await;
+        let left = get(&app, "/api/transactions")
+            .await
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(
+            (answer, left),
+            ((StatusCode::UNAUTHORIZED, json!({ "error": BAD_LOGIN })), 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_password_keeps_the_session() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        reset(&app, "not-my-password").await;
+        let (status, _) = send(&app, Method::GET, "/api/settings", None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn needs_a_session() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let (status, _) = reset(&app, TEST_PASSWORD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_old_delete_route_is_gone() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Utilities").await;
+        let (status, _) = send(&app, Method::DELETE, "/api/data", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+mod backup_restore {
+    use super::*;
+    use txn_core::api::RestoreSummary;
+    use txn_core::backup::Backup;
+    use txn_core::messages::BAD_LOGIN;
+
+    async fn two_users(db: &TestDb) -> (Router, Router) {
+        db.user("alice").await;
+        db.user("bob").await;
+        let app = router(db.store());
+        let alice = sign_in(&app, "alice").await;
+        let bob = sign_in(&app, "bob").await;
+        (with_token(app.clone(), &alice), with_token(app, &bob))
+    }
+
+    fn without_created_at(mut backup: Value) -> Value {
+        backup["created_at"] = Value::Null;
+        backup
+    }
+
+    #[tokio::test]
+    async fn backup_reads_as_a_backup() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Utilities").await;
+        let backup = get(&app, "/api/backup").await;
+        let parsed = Backup::from_json(&backup.to_string()).unwrap();
+        assert_eq!(parsed.transactions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn backup_needs_a_session() {
+        let db = TestDb::new().await;
+        let (status, _) = send(&router(db.store()), Method::GET, "/api/backup", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn restore_copies_one_users_backup_to_another() {
+        let db = TestDb::new().await;
+        let (alice, bob) = two_users(&db).await;
+        create_transaction(&alice, "Utilities").await;
+        let backup = get(&alice, "/api/backup").await;
+        let (status, _) = restore(&bob, TEST_PASSWORD, &backup).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            without_created_at(get(&bob, "/api/backup").await),
+            without_created_at(backup)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_answers_the_summary() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Utilities").await;
+        let backup = get(&app, "/api/backup").await;
+        let (status, body) = restore(&app, TEST_PASSWORD, &backup).await;
+        let summary: RestoreSummary = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            (
+                status,
+                summary.deleted.transactions,
+                summary.restored.transactions
+            ),
+            (StatusCode::OK, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_with_a_wrong_password_is_bad_login_and_changes_nothing() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let empty = get(&app, "/api/backup").await;
+        create_transaction(&app, "Utilities").await;
+        let answer = restore(&app, "not-my-password", &empty).await;
+        let left = get(&app, "/api/transactions")
+            .await
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(
+            (answer, left),
+            ((StatusCode::UNAUTHORIZED, json!({ "error": BAD_LOGIN })), 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_of_an_invalid_backup_is_unprocessable_with_the_message() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Utilities").await;
+        let mut backup = get(&app, "/api/backup").await;
+        backup["transactions"][0]["from"] = json!("Chekcing");
+        assert_eq!(
+            restore(&app, TEST_PASSWORD, &backup).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({
+                    "error": "Transaction 1 refers to account \"Chekcing\", which isn't in the backup"
+                })
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_accepts_bodies_over_two_megabytes() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Utilities").await;
+        let mut backup = get(&app, "/api/backup").await;
+        backup["transactions"][0]["memo"] = json!("x".repeat(3 * 1024 * 1024));
+        let (status, body) = restore(&app, TEST_PASSWORD, &backup).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn other_routes_keep_the_default_body_limit() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/api/categories",
+            Some(json!({ "name": "x".repeat(3 * 1024 * 1024) })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn restore_needs_a_session() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let backup = get(&app, "/api/backup").await;
+        let (status, _) = restore(&router(db.store()), TEST_PASSWORD, &backup).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
 
@@ -2166,5 +2372,68 @@ mod limits {
         let (_, body) =
             json_body(attempt(&app, "alice", "wrong-password", "192.0.2.1", None).await).await;
         assert_eq!(body, json!({ "error": BAD_LOGIN }));
+    }
+
+    async fn post_with_password(
+        app: &Router,
+        token: &str,
+        uri: &str,
+        password: &str,
+    ) -> axum::response::Response {
+        let body = if uri == "/api/restore" {
+            let backup =
+                json_body(respond_bearer(app, Method::GET, "/api/backup", None, token).await)
+                    .await
+                    .1;
+            json!({ "password": password, "backup": backup })
+        } else {
+            json!({ "password": password })
+        };
+        respond_bearer(app, Method::POST, uri, Some(body), token).await
+    }
+
+    async fn wrong_passwords_lock(uri: &str) -> (StatusCode, StatusCode) {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        for _ in 0..5 {
+            let response = post_with_password(&app, &token, uri, "nope").await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let locked = post_with_password(&app, &token, uri, TEST_PASSWORD).await;
+        (locked.status(), right(&app, "alice", "192.0.2.1").await)
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_lock_reset_and_sign_in() {
+        assert_eq!(
+            wrong_passwords_lock("/api/data/reset").await,
+            (StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_lock_restore_and_sign_in() {
+        assert_eq!(
+            wrong_passwords_lock("/api/restore").await,
+            (StatusCode::TOO_MANY_REQUESTS, StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_right_reset_password_clears_the_count() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let token = sign_in(&app, "alice").await;
+        for _ in 0..4 {
+            post_with_password(&app, &token, "/api/data/reset", "nope").await;
+        }
+        post_with_password(&app, &token, "/api/data/reset", TEST_PASSWORD).await;
+        for _ in 0..4 {
+            post_with_password(&app, &token, "/api/data/reset", "nope").await;
+        }
+        assert_eq!(right(&app, "alice", "192.0.2.1").await, StatusCode::OK);
     }
 }

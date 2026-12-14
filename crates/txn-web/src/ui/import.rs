@@ -27,6 +27,9 @@ use crate::state::export::{ExportState, exported_message};
 use crate::state::import::{DraftChange, ImportAction, ImportState, RELOAD_PROMPT, RowField};
 use crate::state::status::Status;
 
+/// MIME type of the CSV downloads.
+const CSV_MIME: &str = "text/csv;charset=utf-8";
+
 /// How many records the mapping step previews.
 const PREVIEW_RECORDS: usize = 5;
 
@@ -84,9 +87,10 @@ fn persist(key: &str, state: &mut ImportState, change: DraftChange, notify: &Cal
     }
 }
 
-/// Offers `text` as a download named `file_name`, so the browser saves it
-/// where the user chooses.
-fn download(file_name: &str, text: &str) -> Result<(), String> {
+/// Offers `text` as a download named `file_name` of type `mime_type` (e.g.
+/// `text/csv;charset=utf-8`), so the browser saves it where the user
+/// chooses. Also used by Back up on the Settings page.
+pub fn download(file_name: &str, mime_type: &str, text: &str) -> Result<(), String> {
     let fail = |error: JsValue| format!("Could not save the file: {error:?}");
     let window = web_sys::window().ok_or("Could not save the file: no window")?;
     let document = window
@@ -94,7 +98,7 @@ fn download(file_name: &str, text: &str) -> Result<(), String> {
         .ok_or("Could not save the file: no document")?;
     let parts = web_sys::js_sys::Array::of1(&JsValue::from_str(text));
     let options = web_sys::BlobPropertyBag::new();
-    options.set_type("text/csv;charset=utf-8");
+    options.set_type(mime_type);
     let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &options).map_err(fail)?;
     let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(fail)?;
     let link: web_sys::HtmlAnchorElement =
@@ -366,7 +370,7 @@ fn export_section(ctx: &Ctx, export: &UseStateHandle<ExportState>) -> Html {
             event.prevent_default();
             let mut next = (*export).clone();
             let status = match next.export(&ctx.data.transactions) {
-                Ok(file) => match download(&file.file_name, &file.csv) {
+                Ok(file) => match download(&file.file_name, CSV_MIME, &file.csv) {
                     Ok(()) => Status::success(exported_message(&file)),
                     Err(error) => Status::error(&error),
                 },
@@ -703,7 +707,7 @@ fn close_choice(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -
             let Some(copy) = &copy else {
                 return;
             };
-            match download(&copy.file_name, &copy.text) {
+            match download(&copy.file_name, CSV_MIME, &copy.text) {
                 Ok(()) => {
                     send.emit(ImportAction::SavedCopy);
                     notify.emit(Status::success(copy.message.clone()));

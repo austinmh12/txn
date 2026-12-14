@@ -13,6 +13,7 @@ pub mod lookahead_page;
 pub mod month_picker;
 pub mod name_input;
 pub mod palette;
+pub mod password_dialog;
 pub mod reconcile_dialog;
 pub mod repeat_editor;
 pub mod repeats_page;

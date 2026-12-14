@@ -14,8 +14,11 @@ the server and the web app.
   `sign_out(self)` ends it for all of them. `Debug` hides the token.
 - `username()`, `server()`; `settings()`, `save_settings(&UserSettings)`,
   `change_password(current, new)`.
-- One method per data route, named and typed like `txn_core::UserStore`'s (`snapshot`,
-  `reset_all`, `categories`, `create_category`, `update_transaction_with_matching`, …).
+- Backup: `backup() -> Backup`, `restore(password, &Backup) -> RestoreSummary`,
+  `reset_all(password) -> DataReset` (`POST /api/data/reset`). A wrong password is
+  `ClientError::BadLogin` (show `messages::WRONG_PASSWORD` in the dialog; not signed out); 429
+  while locked.
+- One method per data route, named and typed like `txn_core::UserStore`'s (`snapshot`, `categories`, `create_category`, `update_transaction_with_matching`, …).
   Wrapper responses are unwrapped (`delete_category` returns the moved count, and so on).
   Repeats: `create_repeat(&RepeatDraft) -> (Repeat, usize)`, `update_repeat(id, &RepeatDraft)
   -> (Repeat, usize)`, `delete_repeat(id) -> usize` (upcoming transactions removed).
@@ -29,8 +32,8 @@ the server and the web app.
 
 - `Unauthorized`: a 401 other than a bad login, i.e. the session is gone. Shows
   `NOT_SIGNED_IN`, and the UI returns to sign-in (`is_unauthorized()`).
-- `BadLogin`: a 401 whose message is `BAD_LOGIN` (sign-in, or a wrong current password in
-  `change_password`; the session is still fine).
+- `BadLogin`: a 401 whose message is `BAD_LOGIN` (sign-in, or a wrong password in
+  `change_password`, `reset_all` or `restore`; the session is still fine).
 - `Server { status, message }`: any other error status; shows the server's message (a 429
   from the sign-in limits reads `too_many_sign_ins`, shown as is).
 - `Unreachable { server, reason }`: the request never got a response. Shows

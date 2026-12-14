@@ -70,17 +70,53 @@ mod reads {
 mod data {
     use super::*;
 
+    use crate::backup::Backup;
+    use crate::settings::UserSettings;
+
+    fn backup() -> Backup {
+        let created = chrono::DateTime::parse_from_rfc3339("2026-12-14T19:40:00Z")
+            .unwrap()
+            .to_utc();
+        Backup::new(created, UserSettings::default())
+    }
+
     #[test]
-    fn delete_all_data_deletes_data_path() {
+    fn delete_all_data_posts_the_password_to_data_reset() {
+        let request = ApiRequest::delete_all_data("hunter2").unwrap();
         assert_eq!(
-            route(&ApiRequest::delete_all_data()),
-            (Method::Delete, "/api/data")
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Post, "/api/data/reset"),
+                json!({ "password": "hunter2" })
+            )
         );
     }
 
     #[test]
-    fn delete_all_data_has_no_body() {
-        assert_eq!(ApiRequest::delete_all_data().body, None);
+    fn delete_all_data_body_reads_as_reset_request() {
+        let request = ApiRequest::delete_all_data("hunter2").unwrap();
+        let body: crate::api::ResetRequest =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body.password, "hunter2");
+    }
+
+    #[test]
+    fn backup_gets_backup() {
+        assert_eq!(route(&ApiRequest::backup()), (Method::Get, "/api/backup"));
+    }
+
+    #[test]
+    fn restore_posts_to_restore() {
+        let request = ApiRequest::restore("hunter2", &backup()).unwrap();
+        assert_eq!(route(&request), (Method::Post, "/api/restore"));
+    }
+
+    #[test]
+    fn restore_body_reads_as_restore_request() {
+        let request = ApiRequest::restore("hunter2", &backup()).unwrap();
+        let body: crate::api::RestoreRequest =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!((body.password.as_str(), body.backup), ("hunter2", backup()));
     }
 }
 

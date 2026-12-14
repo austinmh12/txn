@@ -9,6 +9,7 @@ use super::{
     AccountUpdate, ErrorResponse, MergeRequest, NameRequest, PasswordChange, ReconcileRequest,
 };
 use crate::accounts::{RenameAccounts, TrackAll};
+use crate::backup::Backup;
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
 use crate::model::{AccountId, CategoryId, RepeatDraft, RepeatId, TransactionDraft, TransactionId};
@@ -149,11 +150,34 @@ impl ApiRequest {
         Self::with_json(Method::Put, "/password", change)
     }
 
-    /// `DELETE /api/data`: every transaction, repeat, account and user
-    /// category, answered with [`DataReset`](super::DataReset).
+    /// `POST /api/data/reset` with the user's `password`: deletes every
+    /// transaction, repeat, account, reconciliation and user category,
+    /// answered with [`DataReset`](super::DataReset). A wrong password
+    /// answers 401 [`BAD_LOGIN`](crate::messages::BAD_LOGIN).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn delete_all_data(password: &str) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/data/reset", &ResetBody { password })
+    }
+
+    /// `GET /api/backup`, answered with a [`Backup`] of all the user's data.
     #[must_use]
-    pub fn delete_all_data() -> Self {
-        Self::new(Method::Delete, "/data")
+    pub fn backup() -> Self {
+        Self::new(Method::Get, "/backup")
+    }
+
+    /// `POST /api/restore`: replaces all the user's data and settings with
+    /// `backup`, after checking `password`. Answered with
+    /// [`RestoreSummary`](super::RestoreSummary); a wrong password answers
+    /// 401 [`BAD_LOGIN`](crate::messages::BAD_LOGIN).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn restore(password: &str, backup: &Backup) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/restore", &RestoreBody { password, backup })
     }
 
     /// `GET /api/snapshot`: every category, account, transaction, repeat and
@@ -344,6 +368,20 @@ impl ApiRequest {
     pub fn delete_transaction(id: TransactionId) -> Self {
         Self::new(Method::Delete, &format!("/transactions/{id}"))
     }
+}
+
+/// [`ResetRequest`](super::ResetRequest) by reference.
+#[derive(Serialize)]
+struct ResetBody<'a> {
+    password: &'a str,
+}
+
+/// [`RestoreRequest`](super::RestoreRequest) by reference, so a large
+/// backup isn't copied to be sent.
+#[derive(Serialize)]
+struct RestoreBody<'a> {
+    password: &'a str,
+    backup: &'a Backup,
 }
 
 fn name_request(name: &str) -> NameRequest {

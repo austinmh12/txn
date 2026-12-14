@@ -24,7 +24,7 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
 - [x] **5. Limit sign-in attempts.** `sign_in` in `crates/txn-server/src/routes.rs` only logs a
   refused sign-in. Limit attempts per username and per IP address (e.g. a short lockout after N
   failures) before the server is reachable from outside.
-- [ ] **6. Full backup and restore.** Export writes transactions only, leaving out bills,
+- [x] **6. Full backup and restore.** Export writes transactions only, leaving out bills,
   tracked flags, empty categories and settings. Delete all data can't be undone, so add a full
   per-user JSON backup and restore.
 - [ ] **7. Undo for bulk changes.** Account merges, rename by pattern, bulk edit and deletes have
@@ -44,7 +44,7 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
   remove the "Sync every N minutes" setting.
 - [ ] **The "PayPal" rule is hard-coded.** Make `MATCH_AMOUNT_TOO` in `txn-core/src/bulk.rs` a
   per-user list in settings (Venmo, Amazon, Square…).
-- [ ] **Delete all data** should ask for the password, like Change password, and offer a backup
+- [x] **Delete all data** should ask for the password, like Change password, and offer a backup
   download first (item 6).
 - [ ] **Details** could compare with the previous month and the same month last year.
 

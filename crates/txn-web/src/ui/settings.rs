@@ -1,5 +1,6 @@
 //! Settings page: colour theme, start page, sync interval, custom colours,
-//! changing the password, signing out and deleting all data.
+//! changing the password and signing out; backing up, restoring and deleting
+//! all data are in [`super::backup`].
 //!
 //! The settings belong to the user and are kept on the server; the app
 //! shell loads them at sign-in and saves each change (see
@@ -8,7 +9,6 @@
 //! Browser storage can be missing or refuse access (private windows,
 //! blocked site data); every such failure is quietly ignored.
 
-use txn_core::api::DataReset;
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::settings::UserSettings;
@@ -17,7 +17,8 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
-use super::{Ctx, confirm, input_value, select_value};
+use super::backup::DataSection;
+use super::{Ctx, input_value, select_value};
 use crate::http;
 use crate::state::api::ApiRequest;
 use crate::state::colors::{palette_properties, picker_value};
@@ -25,7 +26,6 @@ use crate::state::pages::Page;
 use crate::state::settings::{
     LEGACY_STORAGE_KEYS, PasswordEdit, PasswordField, PasswordForm, PasswordOutcome,
     PieSlicesCommit, PieSlicesSetting, SettingsEdit, appearance_cache, pie_slices_commit,
-    reset_prompt,
 };
 use crate::state::status::Status;
 use crate::state::sync::SyncSetting;
@@ -132,6 +132,8 @@ pub struct SettingsProps {
     pub on_sync_minutes: Callback<String>,
     /// Signs out and returns to the sign-in page.
     pub on_sign_out: Callback<()>,
+    /// Reloads the user's settings after a restore replaced them.
+    pub on_restored: Callback<()>,
 }
 
 /// The Settings page.
@@ -196,17 +198,6 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
     };
     let pie_error = pie_setting.error_text();
     let colors = ColorRole::ALL.iter().map(|&role| color_row(props, role));
-    let delete_all = {
-        let ctx = props.ctx.clone();
-        Callback::from(move |_: MouseEvent| {
-            if !confirm(&reset_prompt()) {
-                return;
-            }
-            ctx.submit(Ok(ApiRequest::delete_all_data()), |removed: DataReset| {
-                txn_core::messages::data_reset(&removed)
-            });
-        })
-    };
 
     html! {
         <div class="settings narrow">
@@ -278,14 +269,7 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                     </button>
                 </div>
             </section>
-            <section class="panel danger-zone">
-                <h2>{ "Delete all data" }</h2>
-                <p>
-                    { "Permanently deletes every transaction, category and account. \
-                       The built-in \"Other\" and \"Start\" categories are kept. This cannot be undone." }
-                </p>
-                <button class="danger solid" onclick={delete_all}>{ "Delete all data" }</button>
-            </section>
+            <DataSection ctx={props.ctx.clone()} on_restored={props.on_restored.clone()} />
         </div>
     }
 }

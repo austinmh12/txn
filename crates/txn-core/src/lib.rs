@@ -30,6 +30,7 @@
 //! - [`export`]: writing transactions in a date range to CSV.
 //! - [`bulk`]: matching transactions by description, copying one edit to all
 //!   of them, and regex description renames.
+//! - [`backup`]: the backup file (Settings → Back up… / Restore…).
 //! - [`api`]: JSON bodies and request builders shared by the API server and
 //!   its clients.
 //! - `store` (feature `db`): Postgres persistence via sqlx.
@@ -41,6 +42,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod backup;
 pub mod balances;
 pub mod bulk;
 pub mod chart;
@@ -68,6 +70,7 @@ pub mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use backup::{Backup, BackupCounts, BackupError};
 pub use balances::{BalanceRow, BalanceSheet};
 pub use dates::{format_date, parse_date};
 pub use forms::{

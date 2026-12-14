@@ -6,23 +6,29 @@
 //! foreign keys in the schema back this up: a row can never point at another
 //! user's account or category.
 
-use chrono::NaiveDate;
+use std::collections::HashMap;
+
+use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use serde::Deserialize;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 
 use super::rows::{
     ReconciliationRow, RepeatRow, TransactionRow, repeat_select, transaction_select,
 };
 use super::{Result, StoreError, duplicate_or};
 use crate::accounts::{AccountMerge, AccountsRenamed};
-use crate::api::{AccountUpdate, DataReset, ReconcileRequest};
+use crate::api::{AccountUpdate, DataReset, ReconcileRequest, RestoreSummary};
+use crate::backup::{
+    Backup, BackupAccount, BackupCategory, BackupReconciliation, BackupRepeat, BackupTransaction,
+    category_or_other,
+};
 use crate::bulk::BulkEdit;
 use crate::import::ImportBatch;
 use crate::model::{
     Account, AccountId, Category, CategoryId, OTHER_CATEGORY, Reconciliation, Repeat, RepeatDraft,
-    RepeatId, Transaction, TransactionDraft, TransactionId, UserId, ValidationError, names_match,
-    require_name,
+    RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId, UserId,
+    ValidationError, names_match, require_name,
 };
 use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
@@ -57,14 +63,7 @@ impl UserStore {
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn settings(&self) -> Result<UserSettings> {
-        let saved: Option<Json<serde_json::Value>> =
-            sqlx::query_scalar("SELECT settings FROM user_settings WHERE user_id = $1")
-                .bind(self.user)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(saved
-            .and_then(|Json(value)| UserSettings::deserialize(value).ok())
-            .unwrap_or_default())
+        read_settings(&self.pool, self.user).await
     }
 
     /// Saves the user's settings, replacing any saved before. The sync
@@ -74,15 +73,7 @@ impl UserStore {
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn save_settings(&self, settings: &UserSettings) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO user_settings (user_id, settings) VALUES ($1, $2)
-             ON CONFLICT (user_id) DO UPDATE SET settings = EXCLUDED.settings",
-        )
-        .bind(self.user)
-        .bind(Json(settings.clamped()))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        write_settings(&self.pool, self.user, settings).await
     }
 
     // ---- reset ------------------------------------------------------------
@@ -96,28 +87,135 @@ impl UserStore {
     /// [`StoreError::Database`] on query failure; nothing is deleted then.
     pub async fn reset_all(&self) -> Result<DataReset> {
         let mut tx = self.pool.begin().await?;
-        let mut delete = async |sql: &'static str| -> Result<u64> {
-            Ok(sqlx::query(sql)
-                .bind(self.user)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected())
-        };
-        // Children first: transactions reference repeats, and transactions
-        // and repeats reference accounts and categories.
-        let transactions = delete("DELETE FROM transactions WHERE user_id = $1").await?;
-        delete("DELETE FROM repeats WHERE user_id = $1").await?;
-        // Deleting the accounts would cascade to these too.
-        delete("DELETE FROM reconciliations WHERE user_id = $1").await?;
-        let accounts = delete("DELETE FROM accounts WHERE user_id = $1").await?;
-        // The protect trigger would reject the built-ins, so skip them.
-        let categories =
-            delete("DELETE FROM categories WHERE user_id = $1 AND NOT is_protected").await?;
+        let reset = delete_all(&mut tx, self.user).await?;
         tx.commit().await?;
-        Ok(DataReset {
-            transactions,
-            accounts,
-            categories,
+        Ok(reset)
+    }
+
+    // ---- backup and restore -----------------------------------------------
+
+    /// Everything of this user's as a [`Backup`]: settings, categories and
+    /// accounts (alphabetical ignoring case), repeats (numbered 1, 2, 3… in
+    /// the order they were made), transactions (oldest first) and
+    /// reconciliations (oldest statement first), read in one read-only
+    /// `REPEATABLE READ` transaction so the parts agree. `created_at` is
+    /// now (UTC, whole seconds).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn backup(&self) -> Result<Backup> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let settings = read_settings(&mut *tx, self.user).await?;
+        let categories: Vec<Category> = sqlx::query_as(
+            "SELECT id, name, is_protected FROM categories WHERE user_id = $1
+             ORDER BY lower(name), id",
+        )
+        .bind(self.user)
+        .fetch_all(&mut *tx)
+        .await?;
+        let accounts: Vec<Account> = sqlx::query_as(
+            "SELECT id, name, tracked FROM accounts WHERE user_id = $1 ORDER BY lower(name), id",
+        )
+        .bind(self.user)
+        .fetch_all(&mut *tx)
+        .await?;
+        let repeats: Vec<RepeatRow> = sqlx::query_as(concat!(
+            repeat_select!(),
+            " WHERE r.user_id = $1 ORDER BY r.id"
+        ))
+        .bind(self.user)
+        .fetch_all(&mut *tx)
+        .await?;
+        let transactions: Vec<TransactionRow> = sqlx::query_as(concat!(
+            transaction_select!(),
+            " WHERE t.user_id = $1 ORDER BY t.date, t.id"
+        ))
+        .bind(self.user)
+        .fetch_all(&mut *tx)
+        .await?;
+        let reconciliations: Vec<(String, NaiveDate, i64, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT a.name, r.statement_date, r.balance_cents, r.created_at
+             FROM reconciliations r JOIN accounts a ON a.id = r.account_id
+             WHERE r.user_id = $1 ORDER BY r.statement_date, r.id",
+        )
+        .bind(self.user)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        let repeats: Vec<Repeat> = repeats.into_iter().map(Repeat::from).collect();
+        let file_id = |id: RepeatId| {
+            repeats
+                .iter()
+                .position(|r| r.id == id)
+                .and_then(|i| u64::try_from(i + 1).ok())
+        };
+        let mut backup = Backup::new(Utc::now().trunc_subsecs(0), settings);
+        backup.categories = categories
+            .into_iter()
+            .map(|c| BackupCategory { name: c.name })
+            .collect();
+        backup.accounts = accounts
+            .into_iter()
+            .map(|a| BackupAccount {
+                name: a.name,
+                tracked: a.tracked,
+            })
+            .collect();
+        backup.transactions = transactions
+            .into_iter()
+            .map(|row| {
+                let txn = Transaction::from(row);
+                let repeat = txn.repeat.and_then(file_id);
+                backup_transaction(txn, repeat)
+            })
+            .collect();
+        backup.repeats = repeats.into_iter().zip(1..).map(backup_repeat).collect();
+        backup.reconciliations = reconciliations
+            .into_iter()
+            .map(
+                |(account, statement_date, balance, created_at)| BackupReconciliation {
+                    account,
+                    statement_date,
+                    balance: Money::from_cents(balance),
+                    created_at,
+                },
+            )
+            .collect();
+        Ok(backup)
+    }
+
+    /// Replaces all this user's data and settings with `backup`, in one
+    /// database transaction: deletes everything [`reset_all`](Self::reset_all)
+    /// deletes, saves the settings, then the categories (names matching the
+    /// built-in "Other" and "Start", ignoring case, are the user's own
+    /// built-ins), accounts, repeats, transactions and reconciliations.
+    /// Repeats are not topped up here (`generated_through` is restored; the
+    /// next snapshot load tops them up). Other users are untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] with [`ValidationError::Backup`] if the
+    /// backup breaks a rule, or [`StoreError::Database`]; nothing changes
+    /// then.
+    pub async fn restore(&self, backup: &Backup) -> Result<RestoreSummary> {
+        backup.validate().map_err(ValidationError::from)?;
+        let mut tx = self.pool.begin().await?;
+        let deleted = delete_all(&mut tx, self.user).await?;
+        write_settings(&mut *tx, self.user, &backup.settings).await?;
+        let categories = restore_categories(&mut tx, self.user, backup).await?;
+        let accounts = restore_accounts(&mut tx, self.user, backup).await?;
+        let repeats = restore_repeats(&mut tx, self.user, backup, &categories, &accounts).await?;
+        restore_transactions(&mut tx, self.user, backup, &categories, &accounts, &repeats).await?;
+        restore_reconciliations(&mut tx, self.user, backup, &accounts).await?;
+        tx.commit().await?;
+        Ok(RestoreSummary {
+            deleted,
+            restored: backup.counts(),
         })
     }
 
@@ -894,6 +992,302 @@ impl UserStore {
         tx.commit().await?;
         self.transaction(saved).await
     }
+}
+
+/// `txn` as written in a backup, with its repeat's file-local id.
+fn backup_transaction(txn: Transaction, repeat: Option<u64>) -> BackupTransaction {
+    BackupTransaction {
+        date: txn.date,
+        memo: txn.memo,
+        amount: txn.amount,
+        category: txn.category.name,
+        from: txn.from.name,
+        to: txn.to.name,
+        repeat,
+        repeat_edited: txn.repeat_edited,
+        from_cleared: txn.from_cleared,
+        to_cleared: txn.to_cleared,
+    }
+}
+
+/// `repeat` as written in a backup, with file-local id `id`.
+fn backup_repeat((repeat, id): (Repeat, u64)) -> BackupRepeat {
+    BackupRepeat {
+        id,
+        memo: repeat.memo,
+        amount: repeat.amount,
+        category: repeat.category.name,
+        from: repeat.from.name,
+        to: repeat.to.name,
+        start_date: repeat.start,
+        every: repeat.rule.every,
+        unit: repeat.rule.interval,
+        until: repeat.rule.until,
+        generated_through: repeat.generated_through,
+    }
+}
+
+/// The user's saved settings, the defaults when none are saved, and per
+/// field when a saved one can't be read.
+async fn read_settings<'e>(conn: impl PgExecutor<'e>, user: UserId) -> Result<UserSettings> {
+    let saved: Option<Json<serde_json::Value>> =
+        sqlx::query_scalar("SELECT settings FROM user_settings WHERE user_id = $1")
+            .bind(user)
+            .fetch_optional(conn)
+            .await?;
+    Ok(saved
+        .and_then(|Json(value)| UserSettings::deserialize(value).ok())
+        .unwrap_or_default())
+}
+
+/// Saves the user's settings (clamped), replacing any saved before.
+async fn write_settings<'e>(
+    conn: impl PgExecutor<'e>,
+    user: UserId,
+    settings: &UserSettings,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO user_settings (user_id, settings) VALUES ($1, $2)
+         ON CONFLICT (user_id) DO UPDATE SET settings = EXCLUDED.settings",
+    )
+    .bind(user)
+    .bind(Json(settings.clamped()))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Deletes every transaction, repeat, reconciliation, account and user
+/// category of `user` inside the caller's database transaction, keeping the
+/// built-in categories. Returns what was removed.
+async fn delete_all(conn: &mut PgConnection, user: UserId) -> Result<DataReset> {
+    let mut delete = async |sql: &'static str| -> Result<u64> {
+        Ok(sqlx::query(sql)
+            .bind(user)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected())
+    };
+    // Children first: transactions reference repeats, and transactions
+    // and repeats reference accounts and categories.
+    let transactions = delete("DELETE FROM transactions WHERE user_id = $1").await?;
+    delete("DELETE FROM repeats WHERE user_id = $1").await?;
+    // Deleting the accounts would cascade to these too.
+    delete("DELETE FROM reconciliations WHERE user_id = $1").await?;
+    let accounts = delete("DELETE FROM accounts WHERE user_id = $1").await?;
+    // The protect trigger would reject the built-ins, so skip them.
+    let categories =
+        delete("DELETE FROM categories WHERE user_id = $1 AND NOT is_protected").await?;
+    Ok(DataReset {
+        transactions,
+        accounts,
+        categories,
+    })
+}
+
+/// Database ids by name key (trimmed, lower case), as restored.
+type IdsByName = HashMap<String, i64>;
+
+/// The key names are looked up by, like [`names_match`].
+fn name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Looks up a name the backup was validated to contain.
+fn lookup(ids: &IdsByName, name: &str) -> Result<i64> {
+    ids.get(&name_key(name)).copied().ok_or_else(|| {
+        StoreError::Validation(ValidationError::Blank(format!("\"{}\"", name.trim())))
+    })
+}
+
+/// Inserts the backup's categories other than the built-ins, returning the
+/// ids of all the user's categories by name.
+async fn restore_categories(
+    conn: &mut PgConnection,
+    user: UserId,
+    backup: &Backup,
+) -> Result<IdsByName> {
+    let names: Vec<&str> = backup
+        .categories
+        .iter()
+        .map(|c| c.name.trim())
+        .filter(|name| !names_match(name, OTHER_CATEGORY) && !names_match(name, START_CATEGORY))
+        .collect();
+    sqlx::query("INSERT INTO categories (user_id, name) SELECT $1, unnest($2::text[])")
+        .bind(user)
+        .bind(&names)
+        .execute(&mut *conn)
+        .await?;
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, name FROM categories WHERE user_id = $1")
+            .bind(user)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name)| (name_key(&name), id))
+        .collect())
+}
+
+/// Inserts the backup's accounts, returning their ids by name.
+async fn restore_accounts(
+    conn: &mut PgConnection,
+    user: UserId,
+    backup: &Backup,
+) -> Result<IdsByName> {
+    let names: Vec<&str> = backup.accounts.iter().map(|a| a.name.trim()).collect();
+    let tracked: Vec<bool> = backup.accounts.iter().map(|a| a.tracked).collect();
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "INSERT INTO accounts (user_id, name, tracked)
+         SELECT $1, n.name, n.tracked FROM unnest($2::text[], $3::bool[]) AS n(name, tracked)
+         RETURNING id, name",
+    )
+    .bind(user)
+    .bind(&names)
+    .bind(&tracked)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name)| (name_key(&name), id))
+        .collect())
+}
+
+/// Inserts the backup's repeats in file order, returning their database ids
+/// by file-local id.
+async fn restore_repeats(
+    conn: &mut PgConnection,
+    user: UserId,
+    backup: &Backup,
+    categories: &IdsByName,
+    accounts: &IdsByName,
+) -> Result<HashMap<u64, i64>> {
+    let mut ids = HashMap::with_capacity(backup.repeats.len());
+    for repeat in &backup.repeats {
+        let every = i32::try_from(repeat.every)
+            .map_err(|_| ValidationError::from(ScheduleError::BadPeriod))?;
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO repeats
+                 (user_id, memo, amount_cents, category_id, from_account_id, to_account_id,
+                  start_date, every, unit, until, generated_through)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        )
+        .bind(user)
+        .bind(repeat.memo.trim())
+        .bind(repeat.amount.cents())
+        .bind(lookup(categories, category_or_other(&repeat.category))?)
+        .bind(lookup(accounts, &repeat.from)?)
+        .bind(lookup(accounts, &repeat.to)?)
+        .bind(repeat.start_date)
+        .bind(every)
+        .bind(repeat.unit.key())
+        .bind(repeat.until)
+        .bind(repeat.generated_through)
+        .fetch_one(&mut *conn)
+        .await?;
+        ids.insert(repeat.id, id);
+    }
+    Ok(ids)
+}
+
+/// Rows per multi-row insert when restoring transactions.
+const RESTORE_CHUNK: usize = 5_000;
+
+/// Inserts the backup's transactions in file order, in chunks of
+/// [`RESTORE_CHUNK`] rows per statement.
+async fn restore_transactions(
+    conn: &mut PgConnection,
+    user: UserId,
+    backup: &Backup,
+    categories: &IdsByName,
+    accounts: &IdsByName,
+    repeats: &HashMap<u64, i64>,
+) -> Result<()> {
+    for chunk in backup.transactions.chunks(RESTORE_CHUNK) {
+        let mut dates = Vec::with_capacity(chunk.len());
+        let mut memos = Vec::with_capacity(chunk.len());
+        let mut amounts = Vec::with_capacity(chunk.len());
+        let mut category_ids = Vec::with_capacity(chunk.len());
+        let mut from_ids = Vec::with_capacity(chunk.len());
+        let mut to_ids = Vec::with_capacity(chunk.len());
+        let mut repeat_ids = Vec::with_capacity(chunk.len());
+        let mut edited = Vec::with_capacity(chunk.len());
+        let mut from_cleared = Vec::with_capacity(chunk.len());
+        let mut to_cleared = Vec::with_capacity(chunk.len());
+        for txn in chunk {
+            dates.push(txn.date);
+            memos.push(txn.memo.trim());
+            amounts.push(txn.amount.cents());
+            category_ids.push(lookup(categories, category_or_other(&txn.category))?);
+            from_ids.push(lookup(accounts, &txn.from)?);
+            to_ids.push(lookup(accounts, &txn.to)?);
+            repeat_ids.push(txn.repeat.and_then(|id| repeats.get(&id).copied()));
+            edited.push(txn.repeat_edited);
+            from_cleared.push(txn.from_cleared);
+            to_cleared.push(txn.to_cleared);
+        }
+        sqlx::query(
+            "INSERT INTO transactions
+                 (user_id, date, memo, amount_cents, category_id, from_account_id, to_account_id,
+                  repeat_id, repeat_edited, from_cleared, to_cleared)
+             SELECT $1, t.date, t.memo, t.amount_cents, t.category_id, t.from_account_id,
+                    t.to_account_id, t.repeat_id, t.repeat_edited, t.from_cleared, t.to_cleared
+             FROM unnest($2::date[], $3::text[], $4::int8[], $5::int8[],
+                                        $6::int8[], $7::int8[], $8::int8[], $9::bool[],
+                                        $10::bool[], $11::bool[])
+                 WITH ORDINALITY AS t(date, memo, amount_cents, category_id, from_account_id,
+                                      to_account_id, repeat_id, repeat_edited, from_cleared,
+                                      to_cleared, n)
+             ORDER BY t.n",
+        )
+        .bind(user)
+        .bind(&dates)
+        .bind(&memos)
+        .bind(&amounts)
+        .bind(&category_ids)
+        .bind(&from_ids)
+        .bind(&to_ids)
+        .bind(&repeat_ids)
+        .bind(&edited)
+        .bind(&from_cleared)
+        .bind(&to_cleared)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Inserts the backup's reconciliations, keeping when each was made.
+async fn restore_reconciliations(
+    conn: &mut PgConnection,
+    user: UserId,
+    backup: &Backup,
+    accounts: &IdsByName,
+) -> Result<()> {
+    let rows = &backup.reconciliations;
+    let account_ids = rows
+        .iter()
+        .map(|r| lookup(accounts, &r.account))
+        .collect::<Result<Vec<_>>>()?;
+    let dates: Vec<NaiveDate> = rows.iter().map(|r| r.statement_date).collect();
+    let balances: Vec<i64> = rows.iter().map(|r| r.balance.cents()).collect();
+    let created: Vec<DateTime<Utc>> = rows.iter().map(|r| r.created_at).collect();
+    sqlx::query(
+        "INSERT INTO reconciliations (user_id, account_id, statement_date, balance_cents,
+                                      created_at)
+         SELECT $1, r.account_id, r.statement_date, r.balance_cents, r.created_at
+         FROM unnest($2::int8[], $3::date[], $4::int8[], $5::timestamptz[])
+             WITH ORDINALITY AS r(account_id, statement_date, balance_cents, created_at, n)
+         ORDER BY r.n",
+    )
+    .bind(user)
+    .bind(&account_ids)
+    .bind(&dates)
+    .bind(&balances)
+    .bind(&created)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 /// Moves account `from`'s transactions and repeats to `into` and deletes

@@ -61,3 +61,29 @@ pub fn rent_repeat() -> Repeat {
         generated_through: date(2027, 12, 1),
     }
 }
+
+/// A valid, empty backup made on 2026-12-14.
+pub fn sample_backup() -> txn_core::Backup {
+    use chrono::{TimeZone as _, Utc};
+    use txn_core::backup::{BackupCategory, FORMAT, VERSION};
+    use txn_core::{OTHER_CATEGORY, START_CATEGORY, UserSettings};
+
+    txn_core::Backup {
+        format: FORMAT.to_owned(),
+        version: VERSION,
+        created_at: Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap(),
+        settings: UserSettings::default(),
+        categories: vec![
+            BackupCategory {
+                name: OTHER_CATEGORY.to_owned(),
+            },
+            BackupCategory {
+                name: START_CATEGORY.to_owned(),
+            },
+        ],
+        accounts: Vec::new(),
+        repeats: Vec::new(),
+        transactions: Vec::new(),
+        reconciliations: Vec::new(),
+    }
+}

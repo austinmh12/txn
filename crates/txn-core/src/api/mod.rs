@@ -23,7 +23,9 @@
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
 //! | `POST /repeats`, `PUT /repeats/{id}` | `RepeatDraft` | [`RepeatSaved`] (201 for `POST`) |
 //! | `DELETE /repeats/{id}` | | [`RepeatDeleted`] |
-//! | `DELETE /data` | | [`DataReset`] |
+//! | `POST /data/reset` | [`ResetRequest`] | [`DataReset`] |
+//! | `GET /backup` | | [`Backup`](crate::backup::Backup) |
+//! | `POST /restore` | [`RestoreRequest`] (up to 64 MB) | [`RestoreSummary`] |
 //!
 //! `GET /snapshot` first tops up every repeat's transactions to 12 months
 //! after the server's today ([`horizon`](crate::schedule::horizon)).
@@ -41,12 +43,23 @@
 //! answers 404; a transaction that isn't the user's or isn't on the account,
 //! or a balance that doesn't match, answers 422 and changes nothing.
 //!
+//! `POST /data/reset` and `POST /restore` ask for the user's password
+//! again, checked like `PUT /password`: while too many wrong passwords lock
+//! the user or address they answer 429 before checking it, and a wrong one
+//! answers 401 [`BAD_LOGIN`](crate::messages::BAD_LOGIN) (the session stays
+//! signed in; apps show [`WRONG_PASSWORD`](crate::messages::WRONG_PASSWORD)).
+//! `POST /restore` validates the backup (422 with the message), then in one
+//! database transaction deletes everything `POST /data/reset` deletes,
+//! replaces the settings and loads the backup: on any failure nothing
+//! changes.
+//!
 //! Every route except `POST /session` needs a session: the token from
 //! [`SessionResponse`] sent as `Authorization: Bearer <token>` (terminal and
 //! desktop) or the [`SESSION_COOKIE`] (web). A missing, unknown or expired
 //! session answers 401 with [`NOT_SIGNED_IN`](crate::messages::NOT_SIGNED_IN)
 //! and the app goes back to the sign-in page. A wrong username or password
-//! (signing in, or the current password in `PUT /password`) answers 401 with
+//! (signing in, the current password in `PUT /password`, or the password in
+//! `POST /data/reset` and `POST /restore`) answers 401 with
 //! [`BAD_LOGIN`](crate::messages::BAD_LOGIN). Every user sees only their own
 //! data.
 //!
@@ -60,6 +73,7 @@ use serde::{Deserialize, Serialize};
 
 use chrono::NaiveDate;
 
+use crate::backup::{Backup, BackupCounts};
 use crate::model::{AccountId, Reconciliation, Repeat, TransactionId};
 use crate::money::Money;
 
@@ -199,6 +213,52 @@ pub struct DataReset {
     pub categories: u64,
 }
 
+/// Body of `POST /data/reset`: the user's password, asked again because
+/// deleting everything can't be undone. `Debug` hides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetRequest {
+    /// The password the user signs in with.
+    pub password: String,
+}
+
+impl fmt::Debug for ResetRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetRequest")
+            .field("password", &"***")
+            .finish()
+    }
+}
+
+/// Body of `POST /restore`: the user's password and the backup that
+/// replaces all their data. `Debug` hides the password and shows only the
+/// backup's counts.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    /// The password the user signs in with.
+    pub password: String,
+    /// What to restore.
+    pub backup: Backup,
+}
+
+impl fmt::Debug for RestoreRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoreRequest")
+            .field("password", &"***")
+            .field("backup", &self.backup.counts())
+            .finish()
+    }
+}
+
+/// Response to restoring a backup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSummary {
+    /// What was deleted first.
+    pub deleted: DataReset,
+    /// What the backup held and is now saved
+    /// ([`Backup::counts`](crate::backup::Backup::counts)).
+    pub restored: BackupCounts,
+}
+
 /// Body of every error response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {
@@ -235,6 +295,30 @@ mod tests {
         );
         assert!(
             !["hunter2", "swordfish", "abc123"]
+                .iter()
+                .any(|secret| text.contains(secret)),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn debug_hides_reset_and_restore_passwords() {
+        let backup = Backup::new(
+            chrono::DateTime::UNIX_EPOCH,
+            crate::settings::UserSettings::default(),
+        );
+        let text = format!(
+            "{:?} {:?}",
+            ResetRequest {
+                password: "hunter2".into()
+            },
+            RestoreRequest {
+                password: "swordfish".into(),
+                backup
+            }
+        );
+        assert!(
+            !["hunter2", "swordfish"]
                 .iter()
                 .any(|secret| text.contains(secret)),
             "{text}"

@@ -166,14 +166,22 @@ mod tests {
         #[test]
         fn saved_change_restarts_the_countdown() {
             let (mut timer, start) = five_minutes();
-            timer.after(&Command::ResetAll, true, start + 4 * MINUTE);
+            timer.after(
+                &Command::CreateCategory("x".into()),
+                true,
+                start + 4 * MINUTE,
+            );
             assert_eq!(timer.next_due(), start + 9 * MINUTE);
         }
 
         #[test]
         fn failed_change_keeps_the_countdown() {
             let (mut timer, start) = five_minutes();
-            timer.after(&Command::ResetAll, false, start + 4 * MINUTE);
+            timer.after(
+                &Command::CreateCategory("x".into()),
+                false,
+                start + 4 * MINUTE,
+            );
             assert_eq!(timer.next_due(), start + 5 * MINUTE);
         }
     }

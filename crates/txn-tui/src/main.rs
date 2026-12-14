@@ -49,7 +49,7 @@ use txn_core::{Remembered, UserSettings};
 
 use crate::app::{App, Status};
 use crate::autosync::SyncTimer;
-use crate::command::{Command, execute};
+use crate::command::{Command, error_text, execute};
 use crate::draft::DraftStore;
 use crate::settings::Settings;
 use crate::signin::{SignInAction, SignInScreen};
@@ -256,6 +256,6 @@ async fn run(
             return Ok(Exit::SessionEnded);
         }
         timer.after(&command, result.is_ok(), Instant::now());
-        app.complete(&command, result.map_err(|e| e.to_string()));
+        app.complete(&command, result.map_err(|e| error_text(&command, &e)));
     }
 }

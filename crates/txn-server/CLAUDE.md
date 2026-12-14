@@ -31,6 +31,12 @@ one `Store`/`UserStore` method and returns the result as JSON.
   checked. A refusal doesn't extend the lock; a success clears the username's and IP's counts;
   a wrong current password in `PUT /api/password` counts for that user. State is in memory
   (`AppState::limits`, resets on restart); entries are dropped after 24 h and capped at 10,000.
+- `POST /api/data/reset` (`ResetRequest`) and `POST /api/restore` (`RestoreRequest`) ask for the
+  password again (`routes::check_password`, via `Store::authenticate` on the session's
+  username) with the same limits: 429 while locked (before checking), a wrong password is 401
+  `BAD_LOGIN` and counts for that user/IP (the session stays), success clears the counts.
+  `/api/restore` has a 64 MB body limit (`RESTORE_BODY_LIMIT`, `DefaultBodyLimit::max`); other
+  routes keep axum's 2 MB. `DELETE /api/data` is gone (404).
 - Client IP: `ConnectInfo<SocketAddr>` (`main.rs` serves with connect info); with
   `TXN_TRUST_PROXY` the last `X-Forwarded-For` address, falling back to the peer. Without
   connect info (router tests with `oneshot`) only the username is counted; tests add the IP
@@ -46,7 +52,7 @@ one `Store`/`UserStore` method and returns the result as JSON.
 | `src/lib.rs` | `router(store)` / `router_with(AppState)`: every route nested under `/api`; `with_web_app` (serves `crates/txn-web/dist` with an `index.html` fallback); `with_cors` (allows credentials so the cookie is sent); `parse_origins`, `parse_flag` |
 | `src/throttle.rs` | `SignInLimits` (injectable `Instant`, no sleeping in tests), `Key`, `client_ip`, `retry_after_secs` |
 | `src/session.rs` | `AppState` (`Store`, `with_secure_cookies`, `with_trust_proxy`, `limits()`), the `Session` extractor, `session_token`/`bearer_token`/`cookie_token`, `Set-Cookie` values |
-| `src/routes.rs` | `sign_in`/`sign_out`, `settings`/`save_settings`, `change_password`, then one handler per data route, each taking `Session { store, .. }`. "Today" for repeats is the server's local date (`chrono::Local`): `snapshot` first runs `extend_repeats(today)` (a failure is logged and the snapshot still loads); `create_repeat` (201), `update_repeat`, `delete_repeat` answer `RepeatSaved` / `RepeatDeleted`; `reconcile_account` (`POST /accounts/{id}/reconcile`, last in the file) answers `ReconcileResponse` (404 for another user's account, 422 with the message for a mismatch or a transaction not on the account) |
+| `src/routes.rs` | `sign_in`/`sign_out`, `settings`/`save_settings`, `change_password`, `check_password` + `reset_all`/`backup`/`restore`, then one handler per data route, each taking `Session { store, .. }`. "Today" for repeats is the server's local date (`chrono::Local`): `snapshot` first runs `extend_repeats(today)` (a failure is logged and the snapshot still loads); `create_repeat` (201), `update_repeat`, `delete_repeat` answer `RepeatSaved` / `RepeatDeleted`; `reconcile_account` (`POST /accounts/{id}/reconcile`, last in the file) answers `ReconcileResponse` (404 for another user's account, 422 with the message for a mismatch or a transaction not on the account) |
 | `src/error.rs` | `ApiError`: maps `StoreError` to a status (Validation/Password 422, NotFound/UserNotFound 404, Duplicate 409, ProtectedCategory 403, BadLogin 401, SchemaOutOfDate 503, Crypto/Migration/Database 500 with the message hidden), `NotSignedIn` (401), `TooManySignIns` (429 + `Retry-After`) and bad requests, with a `txn_core::api::ErrorResponse` body |
 | `tests/api.rs` | Integration tests for sessions, auth, isolation, settings, password and every data route |
 

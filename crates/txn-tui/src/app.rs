@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use txn_core::{BalanceSheet, Remembered, ServerUrl, Snapshot, StartPage, UserSettings, messages};
 
-use crate::command::{Command, Completion, SettingChange};
+use crate::command::{Command, Completion, Outcome, SettingChange};
 use crate::draft::DraftStore;
 use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::accounts::AccountsPage;
@@ -352,7 +352,10 @@ impl App {
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
             Page::Import => self.import.handle_key(&key, &self.data),
-            Page::Settings => self.settings.handle_key(&key, &self.preferences),
+            Page::Settings => {
+                self.settings
+                    .handle_key(&key, &self.preferences, &self.data, self.today)
+            }
         };
         match reaction {
             Reaction::Ignored if key.code == KeyCode::Char('q') && key.modifiers.is_empty() => {
@@ -444,7 +447,9 @@ impl App {
                     self.status = Some(Status::error(message));
                 }
             }
-            Command::ResetAll => self.settings.reset_done(),
+            Command::ResetAll { .. } => self.settings.reset_done(),
+            Command::BackUp { path } => self.finish_backup(path, &completion.outcome),
+            Command::Restore { .. } => self.finish_restore(&completion.outcome),
             Command::SaveSettings { settings, .. } => self.preferences = *settings,
             Command::ChangePassword(_) => self.settings.password_changed(),
             Command::Quit
@@ -457,6 +462,36 @@ impl App {
             | Command::SetAccountTracked(..)
             | Command::SetAccountsTracked(_) => {}
         }
+    }
+
+    /// Writes the fetched backup to `path` (relative to the current
+    /// folder) and reports it; the Back up… prompt closes only when the
+    /// file was written.
+    fn finish_backup(&mut self, path: &str, outcome: &Outcome) {
+        let Outcome::BackedUp(backup) = outcome else {
+            return;
+        };
+        if let Err(error) = std::fs::write(path, backup.to_json_pretty()) {
+            self.status = Some(Status::error(format!("Could not save \"{path}\": {error}")));
+            return;
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+        self.settings.backup_done();
+        self.status = Some(Status::info(messages::backed_up(&backup.counts(), &name)));
+    }
+
+    /// Applies a restore: the restored settings take effect and the dialog
+    /// closes.
+    fn finish_restore(&mut self, outcome: &Outcome) {
+        let Outcome::Restored { settings, .. } = outcome else {
+            return;
+        };
+        self.preferences = *settings;
+        self.settings.show_sync_minutes(settings.sync_minutes);
+        self.settings.show_pie_slices(settings.pie_slices);
+        self.settings.restore_done();
     }
 }
 
@@ -1203,7 +1238,7 @@ mod tests {
             let mut app = loaded();
             app.confirm = Some(Confirm {
                 message: "Delete?".into(),
-                command: Command::ResetAll,
+                command: Command::CreateCategory("x".into()),
             });
             app.complete(&Command::Sync, Ok(completion()));
             assert!(app.confirm.is_some());
@@ -1288,7 +1323,7 @@ mod tests {
             app.handle_key(ch('9'));
             app.confirm = Some(Confirm {
                 message: "Delete?".into(),
-                command: Command::ResetAll,
+                command: Command::CreateCategory("x".into()),
             });
             app.status = Some(Status::info("Working"));
             app
@@ -1844,7 +1879,7 @@ mod tests {
         use txn_core::api::DataReset;
 
         use super::*;
-        use crate::pages::settings::CONFIRM_WORD;
+        use crate::pages::backup::Password;
 
         fn on_settings() -> App {
             let mut app = loaded();
@@ -1852,7 +1887,7 @@ mod tests {
             app
         }
 
-        /// Settings page with the dialog open and `text` typed.
+        /// Settings page with the dialog open and `text` typed as the password.
         fn typed(text: &str) -> App {
             let mut app = on_settings();
             app.handle_key(ch('d'));
@@ -1860,6 +1895,12 @@ mod tests {
                 app.handle_key(ch(c));
             }
             app
+        }
+
+        fn reset_command() -> Command {
+            Command::ResetAll {
+                password: Password::new("pw"),
+            }
         }
 
         fn reset() -> DataReset {
@@ -1879,9 +1920,9 @@ mod tests {
         }
 
         fn completed() -> App {
-            let mut app = typed(CONFIRM_WORD);
+            let mut app = typed("pw");
             app.complete(
-                &Command::ResetAll,
+                &reset_command(),
                 Ok(Completion {
                     data: Some(emptied()),
                     outcome: Outcome::DataReset(reset()),
@@ -1901,23 +1942,23 @@ mod tests {
         }
 
         #[test]
-        fn typed_word_and_enter_runs_reset() {
+        fn password_and_enter_runs_reset() {
             assert_eq!(
-                typed(CONFIRM_WORD).handle_key(key(KeyCode::Enter)),
-                Some(Command::ResetAll)
+                typed("pw").handle_key(key(KeyCode::Enter)),
+                Some(reset_command())
             );
         }
 
         #[test]
-        fn mistyped_word_shows_an_error() {
-            let mut app = typed("DELET");
+        fn enter_without_a_password_shows_an_error() {
+            let mut app = typed("");
             app.handle_key(key(KeyCode::Enter));
             assert!(app.status.is_some_and(|s| s.is_error));
         }
 
         #[test]
-        fn mistyped_word_runs_nothing() {
-            assert_eq!(typed("yes").handle_key(key(KeyCode::Enter)), None);
+        fn enter_without_a_password_runs_nothing() {
+            assert_eq!(typed("").handle_key(key(KeyCode::Enter)), None);
         }
 
         #[test]
@@ -1936,7 +1977,7 @@ mod tests {
 
         #[test]
         fn success_closes_the_dialog() {
-            assert_eq!(completed().settings.confirm, None);
+            assert_eq!(completed().settings.delete, None);
         }
 
         #[test]
@@ -1950,17 +1991,260 @@ mod tests {
         }
 
         #[test]
-        fn failure_shows_the_error() {
-            let mut app = typed(CONFIRM_WORD);
-            app.complete(&Command::ResetAll, Err("database error: boom".into()));
-            assert_eq!(app.status, Some(Status::error("database error: boom")));
+        fn wrong_password_shows_the_error_and_keeps_the_dialog() {
+            let mut app = typed("pw");
+            app.complete(
+                &reset_command(),
+                Err(txn_core::messages::WRONG_PASSWORD.into()),
+            );
+            assert_eq!(
+                (app.status, app.settings.delete.is_some()),
+                (
+                    Some(Status::error(txn_core::messages::WRONG_PASSWORD)),
+                    true
+                )
+            );
         }
 
         #[test]
         fn failure_keeps_the_data() {
-            let mut app = typed(CONFIRM_WORD);
-            app.complete(&Command::ResetAll, Err("boom".into()));
+            let mut app = typed("pw");
+            app.complete(&reset_command(), Err("boom".into()));
             assert_eq!(app.data.transactions.len(), 3);
+        }
+    }
+
+    mod backup_and_restore {
+        use chrono::Utc;
+        use txn_core::{Backup, BackupCounts, UserSettings};
+
+        use super::*;
+        use crate::pages::backup::Password;
+
+        fn on_settings() -> App {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app
+        }
+
+        /// A backup holding `settings`.
+        fn backup(settings: UserSettings) -> Backup {
+            Backup::new(Utc::now(), settings)
+        }
+
+        /// Backing up to `path` completed with an (empty) backup.
+        fn backed_up(app: &mut App, path: &str) {
+            app.complete(
+                &Command::BackUp { path: path.into() },
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::BackedUp(Box::new(backup(UserSettings::default()))),
+                }),
+            );
+        }
+
+        #[test]
+        fn b_then_enter_asks_to_back_up_to_the_suggested_file() {
+            let mut app = on_settings();
+            app.handle_key(ch('b'));
+            assert_eq!(
+                app.handle_key(key(KeyCode::Enter)),
+                Some(Command::BackUp {
+                    path: txn_core::backup::suggested_file_name(today())
+                })
+            );
+        }
+
+        #[test]
+        fn the_backup_is_written_reported_and_the_prompt_closed() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("b.json").display().to_string();
+            let mut app = on_settings();
+            app.handle_key(ch('b'));
+            backed_up(&mut app, &path);
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                (
+                    Backup::from_json(&written).is_ok(),
+                    app.settings.backup,
+                    app.status
+                ),
+                (
+                    true,
+                    None,
+                    Some(Status::info(txn_core::messages::backed_up(
+                        &BackupCounts::default(),
+                        "b.json"
+                    )))
+                )
+            );
+        }
+
+        #[test]
+        fn an_unwritable_path_reports_an_error_and_keeps_the_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir
+                .path()
+                .join("missing")
+                .join("b.json")
+                .display()
+                .to_string();
+            let mut app = on_settings();
+            app.handle_key(ch('b'));
+            backed_up(&mut app, &path);
+            assert_eq!(
+                (
+                    app.status.is_some_and(|s| s.is_error),
+                    app.settings.backup.is_some()
+                ),
+                (true, true)
+            );
+        }
+
+        #[test]
+        fn a_failed_fetch_keeps_the_prompt() {
+            let mut app = on_settings();
+            app.handle_key(ch('b'));
+            app.complete(&Command::BackUp { path: "x".into() }, Err("down".into()));
+            assert!(app.settings.backup.is_some());
+        }
+
+        #[test]
+        fn backing_up_first_returns_to_the_delete_dialog() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("b.json").display().to_string();
+            let mut app = on_settings();
+            app.handle_key(ch('d'));
+            app.handle_key(ch('p'));
+            app.handle_key(ctrl('b'));
+            backed_up(&mut app, &path);
+            assert_eq!(
+                (
+                    app.settings.backup.is_none(),
+                    app.settings.delete.map(|d| d.password)
+                ),
+                (true, Some(Password::new("p")))
+            );
+        }
+
+        fn restore_command(password: &str) -> Command {
+            Command::Restore {
+                password: Password::new(password),
+                backup: Box::new(backup(UserSettings::default())),
+                created_on: today(),
+            }
+        }
+
+        fn restored(settings: UserSettings) -> Completion {
+            Completion {
+                data: Some(Snapshot::default()),
+                outcome: Outcome::Restored {
+                    created_on: today(),
+                    counts: BackupCounts::default(),
+                    settings,
+                },
+            }
+        }
+
+        /// The restore confirmation open for a backup file, `pw` typed.
+        fn confirming() -> (tempfile::TempDir, App) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("b.json");
+            std::fs::write(&path, backup(UserSettings::default()).to_json_pretty()).unwrap();
+            let mut app = on_settings();
+            app.handle_key(ch('r'));
+            for c in path.display().to_string().chars() {
+                app.handle_key(ch(c));
+            }
+            app.handle_key(key(KeyCode::Enter));
+            app.handle_key(ch('p'));
+            (dir, app)
+        }
+
+        #[test]
+        fn a_chosen_backup_waits_for_the_password() {
+            let (_dir, app) = confirming();
+            assert!(app.settings.restore.is_some());
+        }
+
+        #[test]
+        fn enter_sends_the_restore_with_the_password() {
+            let (_dir, mut app) = confirming();
+            let Some(Command::Restore { password, .. }) = app.handle_key(key(KeyCode::Enter))
+            else {
+                panic!("expected a restore");
+            };
+            assert_eq!(password, Password::new("p"));
+        }
+
+        #[test]
+        fn a_wrong_password_keeps_the_dialog_with_the_message() {
+            let (_dir, mut app) = confirming();
+            app.complete(
+                &restore_command("p"),
+                Err(txn_core::messages::WRONG_PASSWORD.into()),
+            );
+            assert_eq!(
+                (app.status, app.settings.restore.is_some()),
+                (
+                    Some(Status::error(txn_core::messages::WRONG_PASSWORD)),
+                    true
+                )
+            );
+        }
+
+        #[test]
+        fn success_reports_and_closes_the_dialog() {
+            let (_dir, mut app) = confirming();
+            app.complete(&restore_command("p"), Ok(restored(UserSettings::default())));
+            assert_eq!(
+                (app.status, app.settings.restore),
+                (
+                    Some(Status::info(txn_core::messages::restored(
+                        today(),
+                        &BackupCounts::default()
+                    ))),
+                    None
+                )
+            );
+        }
+
+        #[test]
+        fn success_applies_the_restored_settings() {
+            let (_dir, mut app) = confirming();
+            let settings = UserSettings {
+                sync_minutes: 15,
+                pie_slices: 3,
+                ..UserSettings::default()
+            };
+            app.complete(&restore_command("p"), Ok(restored(settings)));
+            assert_eq!(
+                (
+                    app.preferences,
+                    app.settings.sync_input.as_str(),
+                    app.settings.pie_input.as_str()
+                ),
+                (settings, "15", "3")
+            );
+        }
+
+        #[test]
+        fn a_file_that_is_not_a_backup_sends_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("x.json");
+            std::fs::write(&path, "[]").unwrap();
+            let mut app = on_settings();
+            app.handle_key(ch('r'));
+            for c in path.display().to_string().chars() {
+                app.handle_key(ch(c));
+            }
+            assert_eq!(
+                (
+                    app.handle_key(key(KeyCode::Enter)),
+                    app.status.is_some_and(|s| s.is_error)
+                ),
+                (None, true)
+            );
         }
     }
 

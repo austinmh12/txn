@@ -35,8 +35,9 @@ use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll
 use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
     AccountUpdate, DataReset, DeleteCategoryResponse, ImportResponse, PasswordChange,
-    RepeatDeleted, RepeatSaved, SessionResponse, TrackedResponse,
+    RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse, TrackedResponse,
 };
+use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
@@ -177,14 +178,40 @@ impl Client {
         self.call(ApiRequest::snapshot()).await
     }
 
-    /// Deletes every transaction, repeat, account and user category of this
-    /// user (the built-in "Other" and "Start" stay).
+    /// Deletes every transaction, repeat, account, reconciliation and user
+    /// category of this user (the built-in "Other" and "Start" stay), after
+    /// the server checks `password`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::BadLogin`] for a wrong password (the session is still
+    /// fine; show [`WRONG_PASSWORD`](txn_core::messages::WRONG_PASSWORD)),
+    /// [`ClientError::Server`] 429 while too many wrong passwords lock the
+    /// user, or see [`ClientError`].
+    pub async fn reset_all(&self, password: &str) -> Result<DataReset> {
+        self.call(ApiRequest::delete_all_data(password)?).await
+    }
+
+    /// A backup of all this user's data and settings.
     ///
     /// # Errors
     ///
     /// See [`ClientError`].
-    pub async fn reset_all(&self) -> Result<DataReset> {
-        self.call(ApiRequest::delete_all_data()).await
+    pub async fn backup(&self) -> Result<Backup> {
+        self.call(ApiRequest::backup()).await
+    }
+
+    /// Replaces all this user's data and settings with `backup`, after the
+    /// server checks `password`. Nothing changes if it fails.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::BadLogin`] for a wrong password (the session is still
+    /// fine; show [`WRONG_PASSWORD`](txn_core::messages::WRONG_PASSWORD)),
+    /// [`ClientError::Server`] 429 while locked or 422 for a backup that
+    /// breaks a rule, or see [`ClientError`].
+    pub async fn restore(&self, password: &str, backup: &Backup) -> Result<RestoreSummary> {
+        self.call(ApiRequest::restore(password, backup)?).await
     }
 
     // ---- categories ---------------------------------------------------------

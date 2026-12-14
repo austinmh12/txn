@@ -14,11 +14,12 @@ use txn_core::api::{AccountUpdate, DataReset, PasswordChange, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Category, Repeat, RepeatDraft, RepeatId, Snapshot, Transaction,
-    TransactionDraft, TransactionId, UserSettings, messages, sync,
+    Account, AccountId, Backup, BackupCounts, Category, Repeat, RepeatDraft, RepeatId, Snapshot,
+    Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;
+use crate::pages::backup::Password;
 
 /// Which setting a [`Command::SaveSettings`] changes, for the status line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +109,27 @@ pub enum Command {
         /// Rows left out as duplicates, for the status message.
         duplicates: usize,
     },
-    /// Delete every transaction, account and user category.
-    ResetAll,
+    /// Delete every transaction, account and user category, after the
+    /// server checks the password.
+    ResetAll {
+        /// The user's password (`Debug` hides it).
+        password: Password,
+    },
+    /// Fetch a backup of all the user's data and write it to `path`.
+    BackUp {
+        /// The file to write, as typed.
+        path: String,
+    },
+    /// Replace all the user's data and settings with a backup, after the
+    /// server checks the password.
+    Restore {
+        /// The user's password (`Debug` hides it).
+        password: Password,
+        /// The backup read from the chosen file.
+        backup: Box<Backup>,
+        /// The day it was made in the user's time zone, for the status.
+        created_on: NaiveDate,
+    },
     /// Save the user's settings on the server (all of them, so the theme
     /// and colours the terminal doesn't show are kept).
     SaveSettings {
@@ -229,6 +249,18 @@ pub enum Outcome {
     },
     /// All data was deleted; the counts say how much.
     DataReset(DataReset),
+    /// A backup was fetched; it still has to be written to its file.
+    BackedUp(Box<Backup>),
+    /// A backup was restored: what it held, and the user's settings as the
+    /// server now has them.
+    Restored {
+        /// The day the backup was made.
+        created_on: NaiveDate,
+        /// What was restored.
+        counts: BackupCounts,
+        /// The restored settings.
+        settings: UserSettings,
+    },
     /// The settings were saved on the server.
     SettingsSaved(SettingChange),
     /// The password was changed.
@@ -239,7 +271,8 @@ impl Outcome {
     /// Status text for the outcome, worded by [`txn_core::messages`].
     pub fn message(&self) -> Option<String> {
         let text = match self {
-            Self::Reloaded => return None,
+            // Written to its file (and reported) by `App::complete`.
+            Self::Reloaded | Self::BackedUp(_) => return None,
             Self::Synced => sync::SYNCED.to_owned(),
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
             Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
@@ -282,6 +315,9 @@ impl Outcome {
                 duplicates,
             } => messages::import_finished(*imported, *duplicates),
             Self::DataReset(reset) => messages::data_reset(reset),
+            Self::Restored {
+                created_on, counts, ..
+            } => messages::restored(*created_on, counts),
             Self::SettingsSaved(SettingChange::StartPage(page)) => {
                 format!("Startup tab set to {}", page.title())
             }
@@ -335,6 +371,7 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         | Command::ChangePassword(_)
         | Command::Quit
         | Command::SignOut
+        | Command::BackUp { .. }
         | Command::Reload => Outcome::Reloaded,
         Command::Sync => Outcome::Synced,
         Command::CreateTransaction(draft) => {
@@ -402,7 +439,18 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
             imported: client.import_transactions(batch).await?,
             duplicates: *duplicates,
         },
-        Command::ResetAll => Outcome::DataReset(client.reset_all().await?),
+        Command::ResetAll { password } => {
+            Outcome::DataReset(client.reset_all(password.as_str()).await?)
+        }
+        Command::Restore {
+            password,
+            backup,
+            created_on,
+        } => Outcome::Restored {
+            created_on: *created_on,
+            counts: client.restore(password.as_str(), backup).await?.restored,
+            settings: client.settings().await?,
+        },
     };
     Ok(Completion {
         data: Some(client.snapshot().await?),
@@ -467,8 +515,21 @@ async fn execute_account(
             client.change_password(&change.current, &change.new).await?;
             Outcome::PasswordChanged
         }
+        Command::BackUp { .. } => Outcome::BackedUp(Box::new(client.backup().await?)),
         _ => return Ok(None),
     }))
+}
+
+/// The status text for `error` from running `command`: a wrong password in
+/// Restore or Delete all data is [`messages::WRONG_PASSWORD`] (the session
+/// is fine), anything else the error's own text.
+pub fn error_text(command: &Command, error: &ClientError) -> String {
+    match (command, error) {
+        (Command::ResetAll { .. } | Command::Restore { .. }, ClientError::BadLogin) => {
+            messages::WRONG_PASSWORD.to_owned()
+        }
+        _ => error.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -604,6 +665,65 @@ mod tests {
             !text.contains("hunter22") && !text.contains("swordfish"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn wrong_password_on_delete_all_says_so() {
+        let command = Command::ResetAll {
+            password: Password::new("x"),
+        };
+        assert_eq!(
+            error_text(&command, &ClientError::BadLogin),
+            messages::WRONG_PASSWORD
+        );
+    }
+
+    #[test]
+    fn too_many_attempts_keeps_the_server_text() {
+        let command = Command::ResetAll {
+            password: Password::new("x"),
+        };
+        let error = ClientError::Server {
+            status: 429,
+            message: "Too many attempts".into(),
+        };
+        assert_eq!(error_text(&command, &error), "Too many attempts");
+    }
+
+    #[test]
+    fn bad_login_elsewhere_keeps_its_text() {
+        assert_eq!(
+            error_text(&Command::Reload, &ClientError::BadLogin),
+            ClientError::BadLogin.to_string()
+        );
+    }
+
+    #[test]
+    fn restored_reports_the_backup() {
+        let counts = BackupCounts {
+            transactions: 1234,
+            ..BackupCounts::default()
+        };
+        let created_on = crate::test_support::date(2026, 12, 14);
+        let outcome = Outcome::Restored {
+            created_on,
+            counts,
+            settings: UserSettings::default(),
+        };
+        assert_eq!(
+            outcome.message(),
+            Some(messages::restored(created_on, &counts))
+        );
+    }
+
+    #[test]
+    fn restore_debug_hides_the_password() {
+        let command = Command::Restore {
+            password: Password::new("hunter22"),
+            backup: Box::new(Backup::new(chrono::Utc::now(), UserSettings::default())),
+            created_on: crate::test_support::today(),
+        };
+        assert!(!format!("{command:?}").contains("hunter22"));
     }
 
     #[test]

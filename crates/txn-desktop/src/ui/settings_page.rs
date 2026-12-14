@@ -1,7 +1,8 @@
 //! Settings page: the light, dark or system theme, the page shown after
 //! signing in, the minutes between automatic syncs and the
 //! accent/good/neutral/bad colours (the user's [`UserSettings`], saved on the
-//! server), changing the password, signing out and deleting all data.
+//! server), changing the password, signing out, backing up, restoring and
+//! deleting all data.
 //!
 //! Each change applies at once and emits [`SettingsChanged`] with the whole
 //! settings; the app saves them on the server and reports the result.
@@ -10,10 +11,16 @@
 //! the box loses focus, checked by [`txn_core::sync::parse_minutes`]. The
 //! "Pie charts show the top" box works the same with
 //! [`txn_core::details::parse_pie_slices`].
+//!
+//! Back up… only asks the app to fetch and save a backup. Restore… reads
+//! and checks a backup file here, then (like Delete all data) opens a
+//! [`PasswordDialog`]; the typed password goes to the app as a
+//! [`ProtectedRequested`] and the app answers with
+//! [`SettingsPage::protected_finished`].
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -24,27 +31,38 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
+    div, px,
 };
 use txn_core::api::PasswordChange;
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::parse_pie_slices;
-use txn_core::messages::{pie_slices_set, plural};
+use txn_core::messages::RESTORE;
+use txn_core::messages::pie_slices_set;
+use txn_core::messages::{BACK_UP_BUTTON, RESTORE_BUTTON, confirm_delete_all_data};
 use txn_core::sync::{interval_set, parse_minutes};
 use txn_core::{
-    OTHER_CATEGORY, START_CATEGORY, Snapshot, Theme, UserSettings, validate_new_password,
+    Backup, OTHER_CATEGORY, START_CATEGORY, Snapshot, Theme, UserSettings, validate_new_password,
 };
 
-use crate::command::Command;
+use crate::backup_flow::{ProtectedAction, read_backup, restore_prompt};
 use crate::settings::{THEMES, theme_label, theme_mode};
 use crate::ui::app::Page;
 use crate::ui::choice::{Choice, page_choices};
 use crate::ui::palette::{apply_accent, from_hsla, set_active_palette, to_hsla};
+use crate::ui::password_dialog::{PasswordDialog, PasswordEvent, PasswordPrompt};
 use crate::ui::style::panel;
 use crate::ui::{PageEvent, row_id};
 
 /// Width of each settings panel.
 const PANEL_WIDTH: f32 = 560.;
+
+/// The open password dialog and what it will do.
+struct OpenPrompt {
+    dialog: Entity<PasswordDialog>,
+    action: ProtectedAction,
+    _subscription: Subscription,
+}
 
 /// The start-page dropdown.
 type PageSelect = SelectState<Vec<Choice<Page>>>;
@@ -72,6 +90,11 @@ pub struct SettingsPage {
     confirm_password: Entity<InputState>,
     /// A password change is on its way to the server.
     changing_password: bool,
+    /// The password dialog, while one is open.
+    prompt: Option<OpenPrompt>,
+    /// "Back up first" was pressed: reopen Delete all data once the backup
+    /// attempt is over.
+    return_to_delete: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -110,6 +133,25 @@ impl EventEmitter<SettingsChanged> for SettingsPage {}
 pub struct ChangePasswordRequested(pub PasswordChange);
 
 impl EventEmitter<ChangePasswordRequested> for SettingsPage {}
+
+/// The user pressed Back up…; the app fetches the backup and asks where to
+/// save it, then answers with [`SettingsPage::back_up_finished`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackUpRequested;
+
+impl EventEmitter<BackUpRequested> for SettingsPage {}
+
+/// The user confirmed a password dialog. The app runs the action and
+/// answers with [`SettingsPage::protected_finished`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectedRequested {
+    /// What to do.
+    pub action: ProtectedAction,
+    /// The password the user typed.
+    pub password: String,
+}
+
+impl EventEmitter<ProtectedRequested> for SettingsPage {}
 
 impl SettingsPage {
     /// Creates the page and applies the user's theme and colours to the app.
@@ -208,6 +250,8 @@ impl SettingsPage {
             new_password,
             confirm_password,
             changing_password: false,
+            prompt: None,
+            return_to_delete: false,
             _subscriptions: subscriptions,
         }
     }
@@ -377,25 +421,184 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Asks for confirmation before deleting all data.
+    /// Applies settings the server now holds (after a restore): theme,
+    /// colours, start page and the number boxes, without saving anything.
+    pub fn apply_settings(
+        &mut self,
+        settings: UserSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = settings;
+        set_active_palette(settings.colors, cx);
+        apply_appearance(settings.theme, &settings.colors, true, window, cx);
+        for role in ColorRole::ALL {
+            self.sync_picker(role, window, cx);
+        }
+        let page = Page::from(settings.start_page);
+        self.start_page.update(cx, |select, cx| {
+            select.set_selected_value(&page, window, cx);
+        });
+        self.sync_committed = settings.sync_minutes.to_string();
+        self.pie_committed = settings.pie_slices.to_string();
+        let (sync, pie) = (self.sync_committed.clone(), self.pie_committed.clone());
+        self.sync_input
+            .update(cx, |input, cx| input.set_value(sync, window, cx));
+        self.pie_input
+            .update(cx, |input, cx| input.set_value(pie, window, cx));
+        cx.notify();
+    }
+
+    /// Asks the app to fetch a backup and save it to a file.
+    pub fn back_up(cx: &mut Context<Self>) {
+        cx.emit(BackUpRequested);
+    }
+
+    /// The app finished Back up… (saved, cancelled or failed). If it was
+    /// started from Delete all data, that dialog opens again.
+    pub fn back_up_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.return_to_delete) {
+            self.request_reset(window, cx);
+        }
+    }
+
+    /// Asks for a backup file to restore, reads and checks it, then asks
+    /// for confirmation. A file that cannot be used is reported and nothing
+    /// is sent to the server.
+    pub fn choose_restore_file(window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(RESTORE_BUTTON.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let backup = read_backup(&path);
+            // The update only fails if the window has closed.
+            let _ = this.update_in(cx, |this, window, cx| match backup {
+                Ok(backup) => this.request_restore(backup, window, cx),
+                Err(message) => cx.emit(PageEvent::Error(message)),
+            });
+        })
+        .detach();
+    }
+
+    /// Asks for confirmation and the password before replacing all data
+    /// with `backup`.
+    pub fn request_restore(&mut self, backup: Backup, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = PasswordPrompt {
+            text: restore_prompt(&backup, &self.data),
+            confirm: RESTORE,
+            danger: true,
+            back_up_first: false,
+        };
+        self.open_prompt(
+            prompt,
+            ProtectedAction::Restore(Box::new(backup)),
+            window,
+            cx,
+        );
+    }
+
+    /// Asks for confirmation and the password before deleting all data.
     pub fn request_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = confirm_reset(&self.data);
+        let prompt = PasswordPrompt {
+            text: confirm_delete_all_data(&self.data),
+            confirm: "Delete everything",
+            danger: true,
+            back_up_first: true,
+        };
+        self.open_prompt(prompt, ProtectedAction::DeleteAll, window, cx);
+    }
+
+    /// Opens the password dialog for `action`.
+    fn open_prompt(
+        &mut self,
+        prompt: PasswordPrompt,
+        action: ProtectedAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = match action {
+            ProtectedAction::Restore(_) => RESTORE,
+            ProtectedAction::DeleteAll => "Delete all data",
+        };
+        let dialog = cx.new(|cx| PasswordDialog::new(prompt, window, cx));
+        let subscription = cx.subscribe_in(
+            &dialog,
+            window,
+            |this, _, event: &PasswordEvent, window, cx| match event {
+                PasswordEvent::Submit(password) => {
+                    if let Some(open) = &this.prompt {
+                        cx.emit(ProtectedRequested {
+                            action: open.action.clone(),
+                            password: password.clone(),
+                        });
+                    }
+                }
+                PasswordEvent::BackUpFirst => {
+                    this.return_to_delete = true;
+                    this.close_prompt(window, cx);
+                    Self::back_up(cx);
+                }
+            },
+        );
+        self.prompt = Some(OpenPrompt {
+            dialog: dialog.clone(),
+            action,
+            _subscription: subscription,
+        });
+        dialog.update(cx, |dialog, cx| dialog.focus(window, cx));
         let page = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        window.open_dialog(cx, move |dialog_box, _, _| {
             let page = page.clone();
-            alert
-                .title("Delete all data")
-                .description(prompt.clone())
-                .show_cancel(true)
-                .ok_text("Delete everything")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| page.update(cx, |_, cx| Self::confirm_reset(cx)).is_ok())
+            dialog_box
+                .title(title)
+                .w(px(480.))
+                .child(dialog.clone())
+                .on_close(move |_, _, cx| {
+                    let _ = page.update(cx, |page, _| page.prompt = None);
+                })
         });
     }
 
-    /// Asks the app to delete all data (after the user confirmed).
-    pub fn confirm_reset(cx: &mut Context<Self>) {
-        cx.emit(PageEvent::Run(Command::ResetAll));
+    /// Closes the password dialog, if open.
+    fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt.take().is_some() {
+            window.close_dialog(cx);
+        }
+    }
+
+    /// The app finished the action the password dialog asked for: on
+    /// success the dialog closes; otherwise it stays open showing
+    /// `message` (wrong password, too many attempts …).
+    pub fn protected_finished(
+        &mut self,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => self.close_prompt(window, cx),
+            Err(message) => {
+                if let Some(open) = &self.prompt {
+                    open.dialog
+                        .update(cx, |dialog, cx| dialog.rejected(message, cx));
+                }
+            }
+        }
+    }
+
+    /// The open password dialog.
+    #[cfg(test)]
+    pub fn prompt_dialog(&self) -> Option<Entity<PasswordDialog>> {
+        self.prompt.as_ref().map(|open| open.dialog.clone())
     }
 
     fn render_theme(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -616,27 +819,48 @@ impl SettingsPage {
     }
 
     fn render_danger(cx: &mut Context<Self>) -> impl IntoElement {
-        panel("Danger zone", cx).w(px(PANEL_WIDTH)).child(
+        let row = |text: String, buttons: Vec<Button>| {
             h_flex()
                 .gap_3()
                 .p_2()
                 .justify_between()
-                // min_w_0 lets the text wrap instead of pushing the button
-                // out of the panel; the button keeps its full width.
-                .child(div().flex_1().min_w_0().text_sm().child(format!(
-                    "Permanently delete every transaction, category and \
+                // min_w_0 lets the text wrap instead of pushing the buttons
+                // out of the panel; the buttons keep their full width.
+                .child(div().flex_1().min_w_0().text_sm().child(text))
+                .child(h_flex().gap_2().flex_shrink_0().children(buttons))
+        };
+        panel("Your data", cx).w(px(PANEL_WIDTH)).child(
+            v_flex()
+                .child(row(
+                    "Save everything (settings too) to a file, or replace everything \
+                         with a backup file. Restoring asks for your password."
+                        .to_owned(),
+                    vec![
+                        Button::new("back-up")
+                            .label(BACK_UP_BUTTON)
+                            .on_click(cx.listener(|_, _, _, cx| Self::back_up(cx))),
+                        Button::new("restore")
+                            .label(RESTORE_BUTTON)
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                Self::choose_restore_file(window, cx);
+                            })),
+                    ],
+                ))
+                .child(row(
+                    format!(
+                        "Permanently delete every transaction, category and \
                              account. The built-in \"{OTHER_CATEGORY}\" and \
-                             \"{START_CATEGORY}\" categories are kept."
-                )))
-                .child(
-                    Button::new("delete-all-data")
-                        .flex_shrink_0()
-                        .label("Delete all data")
-                        .danger()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.request_reset(window, cx);
-                        })),
-                ),
+                             \"{START_CATEGORY}\" categories are kept. Asks for your password."
+                    ),
+                    vec![
+                        Button::new("delete-all-data")
+                            .label("Delete all data")
+                            .danger()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_reset(window, cx);
+                            })),
+                    ],
+                )),
         )
     }
 }
@@ -722,22 +946,6 @@ fn shown_color(colors: &Palette, role: ColorRole, cx: &App) -> Hsla {
     }
 }
 
-/// The confirmation shown before deleting all data, with what will go.
-fn confirm_reset(data: &Snapshot) -> String {
-    let categories = data.categories.iter().filter(|c| !c.is_protected).count();
-    let categories = if categories == 1 {
-        "1 category".to_owned()
-    } else {
-        format!("{categories} categories")
-    };
-    format!(
-        "Permanently delete all data? This removes {}, {} and {categories}, and cannot be \
-         undone. The built-in \"{OTHER_CATEGORY}\" and \"{START_CATEGORY}\" categories are kept.",
-        plural(data.transactions.len(), "transaction"),
-        plural(data.accounts.len(), "account"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -747,7 +955,6 @@ mod tests {
     use txn_core::StartPage;
 
     use super::*;
-    use crate::fixtures::{account, category, date, txn};
     use crate::ui::palette::active_palette;
 
     fn mount(
@@ -867,17 +1074,6 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(events.borrow().is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn confirm_reset_emits_reset_all(cx: &mut TestAppContext) {
-        let (page, events, cx) = mount(cx, UserSettings::default());
-        page.update_in(cx, |_, _, cx| SettingsPage::confirm_reset(cx));
-        cx.run_until_parked();
-        assert_eq!(
-            events.borrow().as_slice(),
-            [PageEvent::Run(Command::ResetAll)]
-        );
     }
 
     #[gpui_kit::test]
@@ -1444,33 +1640,250 @@ mod tests {
         }
     }
 
-    mod confirm_reset {
-        use super::*;
+    mod backup_restore {
+        use gpui_kit::WindowOptions;
 
-        #[test]
-        fn counts_what_will_be_deleted_except_builtin_categories() {
-            let checking = account(1, "Checking", true);
-            let shop = account(2, "Shop", false);
-            let data = Snapshot {
-                categories: vec![
-                    category(1, OTHER_CATEGORY),
-                    category(2, START_CATEGORY),
-                    category(3, "Gas"),
-                ],
-                accounts: vec![checking.clone(), shop.clone()],
-                transactions: vec![
-                    txn(1, date(2026, 1, 1), 100, &checking, &shop),
-                    txn(2, date(2026, 1, 2), 200, &checking, &shop),
-                ],
-                repeats: Vec::new(),
-                reconciliations: Vec::new(),
-            };
+        use super::*;
+        use crate::fixtures::sample_backup;
+
+        /// The page in a window with a Root (dialogs need one).
+        fn mount_root(
+            cx: &mut TestAppContext,
+        ) -> (
+            Entity<SettingsPage>,
+            Rc<RefCell<Vec<PageEvent>>>,
+            &mut VisualTestContext,
+        ) {
+            cx.update(gpui_kit::init);
+            let (window, page) = cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| SettingsPage::new(UserSettings::default(), window, cx))
+                })
+                .unwrap()
+            });
+            let cx = VisualTestContext::from_window(window, cx).into_mut();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&page, move |_, event: &PageEvent, _| {
+                    sink.borrow_mut().push(event.clone());
+                })
+                .detach();
+            });
+            (page, events, cx)
+        }
+
+        fn protected(
+            page: &Entity<SettingsPage>,
+            cx: &mut VisualTestContext,
+        ) -> Rc<RefCell<Vec<ProtectedRequested>>> {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(page, move |_, event: &ProtectedRequested, _| {
+                    sink.borrow_mut().push(event.clone());
+                })
+                .detach();
+            });
+            seen
+        }
+
+        fn back_ups(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> Rc<RefCell<u32>> {
+            let seen = Rc::new(RefCell::new(0));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(page, move |_, _: &BackUpRequested, _| {
+                    *sink.borrow_mut() += 1;
+                })
+                .detach();
+            });
+            seen
+        }
+
+        fn dialog(
+            page: &Entity<SettingsPage>,
+            cx: &mut VisualTestContext,
+        ) -> Entity<PasswordDialog> {
+            page.read_with(cx, |page, _| page.prompt_dialog().unwrap())
+        }
+
+        fn type_password(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, text: &str) {
+            let dialog = dialog(page, cx);
+            let input = dialog.read_with(cx, |dialog, _| dialog.input_for_test());
+            input.update_in(cx, |input, window, cx| input.set_value(text, window, cx));
+            cx.run_until_parked();
+        }
+
+        fn open_reset(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) {
+            page.update_in(cx, SettingsPage::request_reset);
+        }
+
+        fn has_dialog(cx: &mut VisualTestContext) -> bool {
+            cx.update(gpui_kit::component::WindowExt::has_active_dialog)
+        }
+
+        #[gpui_kit::test]
+        fn back_up_asks_the_app(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = back_ups(&page, cx);
+            page.update_in(cx, |_, _, cx| SettingsPage::back_up(cx));
+            cx.run_until_parked();
+            assert_eq!(*seen.borrow(), 1);
+        }
+
+        #[gpui_kit::test]
+        fn delete_all_opens_a_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            open_reset(&page, cx);
+            assert!(has_dialog(cx));
+        }
+
+        #[gpui_kit::test]
+        fn delete_all_sends_the_password(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = protected(&page, cx);
+            open_reset(&page, cx);
+            type_password(&page, cx, "secret");
+            dialog(&page, cx).update(cx, PasswordDialog::submit);
+            cx.run_until_parked();
             assert_eq!(
-                confirm_reset(&data),
-                "Permanently delete all data? This removes 2 transactions, 2 accounts \
-                 and 1 category, and cannot be undone. The built-in \"Other\" and \"Start\" \
-                 categories are kept."
+                seen.borrow().as_slice(),
+                [ProtectedRequested {
+                    action: ProtectedAction::DeleteAll,
+                    password: "secret".into(),
+                }]
             );
+        }
+
+        #[gpui_kit::test]
+        fn delete_all_without_a_password_sends_nothing(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = protected(&page, cx);
+            open_reset(&page, cx);
+            dialog(&page, cx).update(cx, PasswordDialog::submit);
+            cx.run_until_parked();
+            assert!(seen.borrow().is_empty());
+        }
+
+        #[gpui_kit::test]
+        fn back_up_first_asks_for_a_backup_and_closes_the_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = back_ups(&page, cx);
+            open_reset(&page, cx);
+            dialog(&page, cx).update(cx, |_, cx| cx.emit(PasswordEvent::BackUpFirst));
+            cx.run_until_parked();
+            assert_eq!((*seen.borrow(), has_dialog(cx)), (1, false));
+        }
+
+        #[gpui_kit::test]
+        fn finishing_the_backup_reopens_delete_all(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            open_reset(&page, cx);
+            dialog(&page, cx).update(cx, |_, cx| cx.emit(PasswordEvent::BackUpFirst));
+            cx.run_until_parked();
+            page.update_in(cx, SettingsPage::back_up_finished);
+            assert!(has_dialog(cx));
+        }
+
+        #[gpui_kit::test]
+        fn a_plain_backup_does_not_open_delete_all(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            page.update_in(cx, SettingsPage::back_up_finished);
+            assert!(!has_dialog(cx));
+        }
+
+        #[gpui_kit::test]
+        fn wrong_password_keeps_the_dialog_open_with_the_message(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            open_reset(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.protected_finished(Err("Wrong password".into()), window, cx);
+            });
+            let error = dialog(&page, cx).read_with(cx, |d, _| d.error().map(str::to_owned));
+            assert_eq!(
+                (has_dialog(cx), error.as_deref()),
+                (true, Some("Wrong password"))
+            );
+        }
+
+        #[gpui_kit::test]
+        fn success_closes_the_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            open_reset(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.protected_finished(Ok(()), window, cx);
+            });
+            assert!(!has_dialog(cx));
+        }
+
+        #[gpui_kit::test]
+        fn restore_confirmation_sends_the_backup_and_password(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = protected(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.request_restore(sample_backup(), window, cx);
+            });
+            type_password(&page, cx, "secret");
+            dialog(&page, cx).update(cx, PasswordDialog::submit);
+            cx.run_until_parked();
+            assert_eq!(
+                seen.borrow().as_slice(),
+                [ProtectedRequested {
+                    action: ProtectedAction::Restore(Box::new(sample_backup())),
+                    password: "secret".into(),
+                }]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn restored_settings_are_applied(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let restored = UserSettings {
+                theme: Theme::Dark,
+                sync_minutes: 17,
+                pie_slices: 3,
+                start_page: StartPage::Entry,
+                ..UserSettings::default()
+            };
+            page.update_in(cx, |page, window, cx| {
+                page.apply_settings(restored, window, cx);
+            });
+            let (settings, dark) = (
+                page.read_with(cx, |page, _| *page.settings()),
+                cx.update(|_, cx| cx.theme().is_dark()),
+            );
+            assert_eq!((settings, dark), (restored, true));
+        }
+
+        #[gpui_kit::test]
+        fn restored_settings_fill_the_number_boxes(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let restored = UserSettings {
+                sync_minutes: 17,
+                pie_slices: 3,
+                ..UserSettings::default()
+            };
+            page.update_in(cx, |page, window, cx| {
+                page.apply_settings(restored, window, cx);
+            });
+            let (sync, pie) = page.read_with(cx, |page, _| {
+                (page.sync_input.clone(), page.pie_input.clone())
+            });
+            let text = |input: &Entity<InputState>, cx: &mut VisualTestContext| {
+                input.read_with(cx, |input, _| input.value().to_string())
+            };
+            assert_eq!((text(&sync, cx), text(&pie, cx)), ("17".into(), "3".into()));
+        }
+
+        #[gpui_kit::test]
+        fn applying_settings_saves_nothing(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = changes(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.apply_settings(dark(), window, cx);
+            });
+            cx.run_until_parked();
+            assert!(seen.borrow().is_empty());
         }
     }
 }

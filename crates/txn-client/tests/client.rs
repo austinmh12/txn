@@ -576,7 +576,7 @@ mod data {
             .await
             .unwrap();
         let before = client.snapshot().await.unwrap();
-        let reset = client.reset_all().await.unwrap();
+        let reset = client.reset_all(TEST_PASSWORD).await.unwrap();
         let after = client.snapshot().await.unwrap();
         assert_eq!(
             (
@@ -586,6 +586,53 @@ mod data {
             ),
             (1, 1, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn reset_all_with_a_wrong_password_is_bad_login_not_signed_out() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let err = client.reset_all("not-my-password").await.unwrap_err();
+        assert_eq!(
+            (err, client.snapshot().await.is_ok()),
+            (ClientError::BadLogin, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_into_another_user() {
+        let server = Server::start().await;
+        let alice = server.sign_in("alice").await;
+        let bob = server.sign_in("bob").await;
+        alice
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let backup = alice.backup().await.unwrap();
+        let summary = bob.restore(TEST_PASSWORD, &backup).await.unwrap();
+        let again = bob.backup().await.unwrap();
+        assert_eq!(
+            (
+                summary.restored,
+                txn_core::Backup {
+                    created_at: backup.created_at,
+                    ..again
+                }
+            ),
+            (backup.counts(), backup)
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_with_a_wrong_password_is_bad_login() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let backup = client.backup().await.unwrap();
+        let err = client
+            .restore("not-my-password", &backup)
+            .await
+            .unwrap_err();
+        assert_eq!(err, ClientError::BadLogin);
     }
 
     #[tokio::test]

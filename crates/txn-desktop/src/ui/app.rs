@@ -28,10 +28,14 @@ use gpui_kit::{
 use txn_client::ClientError;
 use txn_core::api::PasswordChange;
 use txn_core::messages::{NOT_SIGNED_IN, PASSWORD_CHANGED, SIGNED_OUT};
-use txn_core::{Snapshot, StartPage, UserSettings};
+use txn_core::{Backup, Snapshot, StartPage, UserSettings};
 
 use crate::backend::Backend;
-use crate::command::Command;
+use crate::backup_flow::{
+    ProtectedAction, Rejection, classify, restored_message, start_directory, write_backup,
+};
+use crate::command::{Command, Outcome};
+use crate::dates::today;
 use crate::import_draft::DraftStore;
 use crate::save_queue::SaveQueue;
 use crate::sync_state::{Reason, Report, SyncState, Ticket};
@@ -45,7 +49,8 @@ use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
 use crate::ui::repeats_page::RepeatsPage;
 use crate::ui::settings_page::{
-    ChangePasswordRequested, SettingsChanged, SettingsPage, SignOutRequested, SyncIntervalChanged,
+    BackUpRequested, ChangePasswordRequested, ProtectedRequested, SettingsChanged, SettingsPage,
+    SignOutRequested, SyncIntervalChanged,
 };
 use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
@@ -275,6 +280,20 @@ impl TxnApp {
                     this.change_password(event.0.clone(), window, cx);
                 },
             ),
+            cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, _: &BackUpRequested, window, cx| {
+                    this.back_up(window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event: &ProtectedRequested, window, cx| {
+                    this.protected(event.clone(), window, cx);
+                },
+            ),
         ];
         let mut this = Self {
             backend,
@@ -408,6 +427,133 @@ impl TxnApp {
             });
         })
         .detach();
+    }
+
+    /// Fetches a backup, asks where to save it and writes it. The Settings
+    /// page hears when the attempt is over, however it ended.
+    fn back_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend.backup();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(backup) => Self::choose_backup_path(backup, window, cx),
+                Err(Failure::SessionEnded) => this.session_ended(cx),
+                Err(Failure::Message(message)) => {
+                    this.status = Status::Error(message);
+                    this.back_up_finished(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where to save `backup` and writes it there.
+    fn choose_backup_path(backup: Backup, window: &mut Window, cx: &mut Context<Self>) {
+        let name = txn_core::backup::suggested_file_name(today());
+        let chosen = cx.prompt_for_new_path(&start_directory(), Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(path))) => Some(path),
+                _ => None,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(path) = path {
+                    this.status = match write_backup(&path, &backup) {
+                        Ok(message) => Status::Success(message),
+                        Err(message) => Status::Error(message),
+                    };
+                }
+                this.back_up_finished(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn back_up_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings
+            .update(cx, |page, cx| page.back_up_finished(window, cx));
+        cx.notify();
+    }
+
+    /// Runs a password-protected action. The Settings page's dialog closes
+    /// on success and shows the reason (wrong password, too many attempts)
+    /// otherwise; a wrong password never ends the session.
+    fn protected(
+        &mut self,
+        request: ProtectedRequested,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ProtectedRequested { action, password } = request;
+        match action {
+            ProtectedAction::DeleteAll => {
+                let task = self.backend.reset_all(password);
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = classify(task.await);
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let result = result.map(|reset| Outcome::DataReset(reset).message());
+                        this.protected_done(result, None, window, cx);
+                    });
+                })
+                .detach();
+            }
+            ProtectedAction::Restore(backup) => {
+                let task = self.backend.restore(password, (*backup).clone());
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = classify(task.await);
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        let result = result.map(|_| restored_message(&backup));
+                        this.protected_done(result, Some(backup.settings), window, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// A protected action finished: report it, reload, and for a restore
+    /// apply the restored settings.
+    fn protected_done(
+        &mut self,
+        result: Result<String, Rejection>,
+        restored: Option<UserSettings>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let finished = match result {
+            Ok(message) => {
+                self.status = Status::Success(message);
+                Ok(())
+            }
+            Err(Rejection::SessionEnded) => return self.session_ended(cx),
+            Err(Rejection::Dialog(message)) => Err(message),
+        };
+        let succeeded = finished.is_ok();
+        self.settings
+            .update(cx, |page, cx| page.protected_finished(finished, window, cx));
+        if succeeded {
+            if let Some(settings) = restored {
+                self.settings_restored(settings, window, cx);
+            }
+            self.reload(Reason::Command, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Applies the settings a restore brought back everywhere they show.
+    fn settings_restored(
+        &mut self,
+        settings: UserSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync.set_minutes(settings.sync_minutes);
+        self.restart_auto_sync(window, cx);
+        self.details
+            .update(cx, |page, cx| page.set_pie_slices(settings.pie_slices, cx));
+        self.settings
+            .update(cx, |page, cx| page.apply_settings(settings, window, cx));
+        cx.emit(SettingsSaved(settings));
     }
 
     /// Starts the countdown to the next automatic sync afresh.

@@ -165,12 +165,21 @@ fn hints(app: &App) -> &'static str {
         Page::Settings if app.settings.password.is_some() => {
             "Type passwords · Tab/Shift-Tab or ↑↓ box · Enter change password · Esc cancel"
         }
-        Page::Settings if app.settings.confirm.is_some() => {
-            "Type DELETE · Enter delete everything · Esc cancel"
+        Page::Settings if app.settings.backup.is_some() => {
+            "Type a file path · Enter or Ctrl+S back up · Esc cancel"
+        }
+        Page::Settings if app.settings.restore_path.is_some() => {
+            "Type the backup file path · Enter choose · Esc cancel"
+        }
+        Page::Settings if app.settings.restore.is_some() => {
+            "Type your password · Enter restore · Esc cancel"
+        }
+        Page::Settings if app.settings.delete.is_some() => {
+            "Type your password · Enter delete everything · Ctrl+B back up first · Esc cancel"
         }
         Page::Settings => match app.settings.selected {
             SettingsItem::StartPage => {
-                "↑↓ select · ←→ change startup tab · p change password · d delete all data · s sign out · q quit"
+                "↑↓ select · ←→ change startup tab · p password · b back up · r restore · d delete all data · s sign out · q quit"
             }
             SettingsItem::SyncMinutes => {
                 "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
@@ -181,7 +190,15 @@ fn hints(app: &App) -> &'static str {
             SettingsItem::ChangePassword => {
                 "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
             }
-            SettingsItem::DeleteAll => "↑↓ select · Enter/d delete all data · s sign out · q quit",
+            SettingsItem::BackUp => {
+                "↑↓ select · Enter/b back up all data · r restore · d delete all data · q quit"
+            }
+            SettingsItem::Restore => {
+                "↑↓ select · Enter/r restore from a backup · b back up · d delete all data · q quit"
+            }
+            SettingsItem::DeleteAll => {
+                "↑↓ select · Enter/d delete all data · b back up · s sign out · q quit"
+            }
             SettingsItem::SignOut => "↑↓ select · Enter/s sign out · d delete all data · q quit",
         },
         Page::Import => import_hint(&app.import),
@@ -1821,6 +1838,8 @@ soon,PAYROLL,1500
         fn on_delete_all() -> App {
             let mut app = on_change_password();
             app.handle_key(key(KeyCode::Down));
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(key(KeyCode::Down));
             app
         }
 
@@ -1963,7 +1982,7 @@ soon,PAYROLL,1500
         fn footer_explains_the_startup_tab_keys() {
             assert!(
                 screen(&draw(&on_page()))
-                    .contains("↑↓ select · ←→ change startup tab · p change password")
+                    .contains("↑↓ select · ←→ change startup tab · p password")
             );
         }
 
@@ -2006,36 +2025,64 @@ soon,PAYROLL,1500
         }
 
         #[test]
-        fn dialog_warns_what_is_deleted() {
+        fn dialog_says_what_is_deleted() {
             let text = screen(&draw(&typed("")));
             assert!(
-                text.contains("transactions, categories and accounts"),
+                text.contains("Permanently delete all data? This removes 3 transactions"),
                 "{text}"
             );
         }
 
         #[test]
+        fn back_up_and_restore_are_listed() {
+            let text = screen(&draw(&on_page()));
+            assert!(
+                text.contains("Back up…") && text.contains("Restore…"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn back_up_prompt_shows_the_suggested_file() {
+            let mut app = on_page();
+            app.handle_key(ch('b'));
+            let text = screen(&draw(&app));
+            assert!(text.contains("txn-backup-"), "{text}");
+        }
+
+        #[test]
+        fn delete_dialog_offers_backing_up_first() {
+            assert!(screen(&draw(&typed(""))).contains("Ctrl+B back up first"));
+        }
+
+        #[test]
         fn dialog_says_built_ins_are_kept() {
             let text = screen(&draw(&typed("")));
-            assert!(text.contains("\"Other\" and \"Start\""), "{text}");
+            assert!(
+                text.contains("built-in") && text.contains("Start"),
+                "{text}"
+            );
         }
 
         #[test]
-        fn dialog_asks_to_type_the_word() {
-            assert!(screen(&draw(&typed(""))).contains("Type DELETE"));
+        fn dialog_asks_for_the_password() {
+            assert!(screen(&draw(&typed(""))).contains("Password:"));
         }
 
         #[test]
-        fn dialog_shows_typed_text() {
-            assert!(screen(&draw(&typed("DELX"))).contains("DELX"));
+        fn dialog_masks_the_typed_password() {
+            let text = screen(&draw(&typed("hunter22")));
+            assert!(
+                text.contains("••••••••") && !text.contains("hunter22"),
+                "{text}"
+            );
         }
 
         #[test]
         fn footer_explains_the_dialog() {
-            assert!(
-                screen(&draw(&typed("")))
-                    .contains("Type DELETE · Enter delete everything · Esc cancel")
-            );
+            assert!(screen(&draw(&typed(""))).contains(
+                "Type your password · Enter delete everything · Ctrl+B back up first · Esc cancel"
+            ));
         }
     }
 

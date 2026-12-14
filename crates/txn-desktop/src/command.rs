@@ -104,9 +104,6 @@ pub enum Command {
         /// Statement date, balance and the ticked transactions.
         request: ReconcileRequest,
     },
-    /// Delete every transaction, account and user category, keeping
-    /// the built-in "Other" and "Start" categories.
-    ResetAll,
 }
 
 /// What a successful [`Command`] saved.
@@ -367,7 +364,6 @@ impl Command {
                 duplicates,
             },
             Self::Reconcile { account, request } => reconcile(store, account, &request).await?,
-            Self::ResetAll => Outcome::DataReset(store.reset_all().await?),
         })
     }
 }
