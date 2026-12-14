@@ -3,6 +3,7 @@
 use txn_core::{Account, Bill, BillColumn, BillId, BillView, messages};
 use yew::prelude::*;
 
+use super::repeats::RepeatsPanel;
 use super::widgets::{Modal, account_input, amount_cell, category_input, save_hint};
 use super::{PageProps, confirm, on_input};
 use crate::state::api::ApiRequest;
@@ -142,6 +143,7 @@ pub fn BillsPage(props: &PageProps) -> Html {
         <button type="button" onclick={close_edit.reform(|_: MouseEvent| ())}>{ "Cancel" }</button>
     };
     html! {
+        <>
         <div class="split">
             <section class="panel grow">
                 <h2>{ "Bills" }</h2>
@@ -175,5 +177,7 @@ pub fn BillsPage(props: &PageProps) -> Html {
                 </Modal>
             }
         </div>
+        <RepeatsPanel ctx={ctx.clone()} />
+        </>
     }
 }

@@ -1,9 +1,10 @@
 //! Builders shared by the state tests.
 
 use chrono::NaiveDate;
+use txn_core::schedule::{Interval, Schedule};
 use txn_core::{
-    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, START_CATEGORY,
-    Snapshot, Transaction, TransactionId,
+    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat,
+    RepeatId, START_CATEGORY, Snapshot, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -54,6 +55,8 @@ pub fn txn(
         category: category(1, OTHER_CATEGORY),
         from: from.clone(),
         to: to.clone(),
+        repeat: None,
+        repeat_edited: false,
     }
 }
 
@@ -65,6 +68,25 @@ pub fn spotify() -> Bill {
         category: category(5, "Subscription"),
         from: Some(checking()),
         to: None,
+    }
+}
+
+/// A monthly repeat with no end, from Empower Checking to Nat Grid.
+pub fn rent_repeat() -> Repeat {
+    Repeat {
+        id: RepeatId(3),
+        memo: "Rent".into(),
+        amount: Money::from_cents(120_000),
+        category: category(1, OTHER_CATEGORY),
+        from: checking(),
+        to: grid(),
+        start: date(2026, 11, 1),
+        rule: Schedule {
+            every: 1,
+            interval: Interval::Month,
+            until: None,
+        },
+        generated_through: date(2027, 11, 1),
     }
 }
 
@@ -101,6 +123,7 @@ pub fn data() -> Snapshot {
                 &grid(),
             ),
         ],
+        repeats: Vec::new(),
     }
 }
 

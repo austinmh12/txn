@@ -41,13 +41,9 @@ pub enum EntryAction {
 pub enum EntrySubmit {
     /// One transaction: answered with the saved `Transaction`.
     One(ApiRequest),
-    /// A repeating entry: answered with `CreatedResponse`.
-    Repeating {
-        /// The batch request.
-        request: ApiRequest,
-        /// Status message once saved.
-        message: String,
-    },
+    /// A repeat: answered with `RepeatSaved`, whose status message is
+    /// `messages::repeat_created`.
+    Repeat(ApiRequest),
 }
 
 /// A change to the Entry page's balance check.
@@ -128,8 +124,7 @@ impl EntryState {
         }
     }
 
-    /// The request saving a new entry: one transaction, or one per repeat
-    /// date as a batch.
+    /// The request saving a new entry: one transaction, or a repeat.
     ///
     /// # Errors
     ///
@@ -138,10 +133,7 @@ impl EntryState {
     pub fn submit_request(&self) -> Result<EntrySubmit, UiError> {
         match self.form.to_save()? {
             EntrySave::One(draft) => Ok(EntrySubmit::One(ApiRequest::create_transaction(&draft)?)),
-            EntrySave::Repeating(drafts) => Ok(EntrySubmit::Repeating {
-                request: ApiRequest::create_transactions(&drafts)?,
-                message: messages::transactions_created(&drafts),
-            }),
+            EntrySave::Repeat(draft) => Ok(EntrySubmit::Repeat(ApiRequest::create_repeat(&draft)?)),
         }
     }
 

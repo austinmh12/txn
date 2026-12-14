@@ -17,6 +17,8 @@ the server and the web app.
 - One method per data route, named and typed like `txn_core::UserStore`'s (`snapshot`,
   `reset_all`, `categories`, `create_category`, `update_transaction_with_matching`, …).
   Wrapper responses are unwrapped (`delete_category` returns the moved count, and so on).
+  Repeats: `create_repeat(&RepeatDraft) -> (Repeat, usize)`, `update_repeat(id, &RepeatDraft)
+  -> (Repeat, usize)`, `delete_repeat(id) -> usize` (upcoming transactions removed).
 - Timeouts: 10 s to connect, 120 s per request.
 
 ## Errors (`src/error.rs`)

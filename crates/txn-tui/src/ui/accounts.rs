@@ -91,7 +91,12 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     if let (Some(dialog), Some(rename)) = (&page.rename, page.account_rename()) {
         let preview = (!rename.pattern.trim().is_empty()).then(|| {
             rename
-                .preview(&app.data.accounts, &app.data.transactions, &app.data.bills)
+                .preview(
+                    &app.data.accounts,
+                    &app.data.transactions,
+                    &app.data.bills,
+                    &app.data.repeats,
+                )
                 .map(|preview| preview.note())
                 .map_err(|error| txn_core::messages::capitalise(&error.to_string()))
         });

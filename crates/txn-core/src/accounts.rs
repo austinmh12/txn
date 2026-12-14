@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bulk::{DescriptionRename, RenameError};
 use crate::messages::plural;
-use crate::model::{Account, AccountId, Bill, Transaction, names_match};
+use crate::model::{Account, AccountId, Bill, Repeat, Transaction, names_match};
 
 /// What the Track All / Untrack All button does for the listed accounts:
 /// track every untracked one, or untrack them all once all are tracked.
@@ -78,6 +78,30 @@ pub struct MergePreview {
     pub deleted: usize,
     /// Bills that refer to the merged account.
     pub bills: usize,
+    /// Repeats that move to the remaining account.
+    pub repeats: usize,
+    /// Repeats between the two accounts, deleted with their transactions.
+    pub deleted_repeats: usize,
+}
+
+/// `"a"`, `"a and b"`, `"a, b and c"`.
+fn join_list(parts: &[String]) -> String {
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// `"1 transaction"`, `"2 transactions and 1 repeat"`, or empty when both
+/// are zero.
+fn deleted_between(transactions: usize, repeats: usize) -> String {
+    let parts: Vec<String> = [(transactions, "transaction"), (repeats, "repeat")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, noun)| plural(count, noun))
+        .collect();
+    join_list(&parts)
 }
 
 impl MergePreview {
@@ -86,9 +110,15 @@ impl MergePreview {
     pub fn new(
         transactions: &[Transaction],
         bills: &[Bill],
+        repeats: &[Repeat],
         from: AccountId,
         into: AccountId,
     ) -> Self {
+        let repeat_touches = |r: &&Repeat| r.from.id == from || r.to.id == from;
+        let repeat_between = |r: &&Repeat| {
+            (r.from.id == from && r.to.id == into) || (r.from.id == into && r.to.id == from)
+        };
+        let deleted_repeats = repeats.iter().filter(repeat_between).count();
         let touches = |t: &&Transaction| t.from.id == from || t.to.id == from;
         let between = |t: &&Transaction| {
             (t.from.id == from && t.to.id == into) || (t.from.id == into && t.to.id == from)
@@ -104,6 +134,8 @@ impl MergePreview {
                         || b.to.as_ref().is_some_and(|a| a.id == from)
                 })
                 .count(),
+            repeats: repeats.iter().filter(repeat_touches).count() - deleted_repeats,
+            deleted_repeats,
         }
     }
 }
@@ -128,27 +160,28 @@ pub fn confirm_merge(from: &Account, into: &Account, preview: MergePreview) -> S
         "\"{}\" is already an account. Merge \"{}\" into it?",
         into.name, from.name
     );
-    let parts: Vec<String> = [(preview.moved, "transaction"), (preview.bills, "bill")]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, noun)| plural(count, noun))
-        .collect();
+    let parts: Vec<String> = [
+        (preview.moved, "transaction"),
+        (preview.bills, "bill"),
+        (preview.repeats, "repeat"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, noun)| plural(count, noun))
+    .collect();
     let mut text = if parts.is_empty() {
         format!("{question} \"{}\" will be deleted.", from.name)
     } else {
         format!(
             "{question} {} will move to \"{}\" and \"{}\" will be deleted.",
-            parts.join(" and "),
+            join_list(&parts),
             into.name,
             from.name
         )
     };
-    if preview.deleted > 0 {
-        let _ = write!(
-            text,
-            " {} between them will be deleted.",
-            plural(preview.deleted, "transaction")
-        );
+    let between = deleted_between(preview.deleted, preview.deleted_repeats);
+    if !between.is_empty() {
+        let _ = write!(text, " {between} between them will be deleted.");
     }
     text
 }
@@ -264,8 +297,8 @@ impl AccountRename {
         }
     }
 
-    /// What renaming would do to `accounts`; `transactions` and `bills` are
-    /// counted for the merges.
+    /// What renaming would do to `accounts`; `transactions`, `bills` and
+    /// `repeats` are counted for the merges.
     ///
     /// # Errors
     ///
@@ -276,6 +309,7 @@ impl AccountRename {
         accounts: &[Account],
         transactions: &[Transaction],
         bills: &[Bill],
+        repeats: &[Repeat],
     ) -> Result<AccountRenamePreview, RenameError> {
         let names: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
         let found: Vec<&Account> = self
@@ -313,6 +347,14 @@ impl AccountRename {
                     || b.to.as_ref().is_some_and(|a| from(a.id))
             })
             .count();
+        let deleted_repeats = repeats
+            .iter()
+            .filter(|r| group(r.from.id) && group(r.to.id) && (from(r.from.id) || from(r.to.id)))
+            .count();
+        let touched_repeats = repeats
+            .iter()
+            .filter(|r| from(r.from.id) || from(r.to.id))
+            .count();
         Ok(AccountRenamePreview {
             matches: found.iter().map(|a| a.name.clone()).collect(),
             target: target.clone(),
@@ -321,6 +363,8 @@ impl AccountRename {
                 moved: touched - deleted,
                 deleted,
                 bills,
+                repeats: touched_repeats - deleted_repeats,
+                deleted_repeats,
             },
         })
     }
@@ -333,7 +377,7 @@ impl AccountRename {
     /// [`RenameError::NameUnchanged`] when the only match already has the
     /// new name.
     pub fn plan(&self, accounts: &[Account]) -> Result<RenameAccounts, RenameError> {
-        let preview = self.preview(accounts, &[], &[])?;
+        let preview = self.preview(accounts, &[], &[], &[])?;
         let name = self.name.trim();
         if name.is_empty() {
             return Err(RenameError::BlankName);
@@ -361,16 +405,18 @@ impl AccountRename {
         let parts: Vec<String> = [
             (preview.merge.moved, "transaction"),
             (preview.merge.bills, "bill"),
+            (preview.merge.repeats, "repeat"),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, noun)| plural(n, noun))
         .collect();
-        let single = parts.len() == 1 && preview.merge.moved + preview.merge.bills == 1;
+        let single = parts.len() == 1
+            && preview.merge.moved + preview.merge.bills + preview.merge.repeats == 1;
         let moves = match (parts.is_empty(), single) {
             (true, _) => String::new(),
             (false, true) => format!("{} moves to it and ", parts[0]),
-            (false, false) => format!("{} move to it and ", parts.join(" and ")),
+            (false, false) => format!("{} move to it and ", join_list(&parts)),
         };
         let deleted = match preview.merged.len() {
             1 => "1 account is deleted.".to_owned(),
@@ -386,12 +432,9 @@ impl AccountRename {
             plural(preview.matches.len(), "account"),
             self.pattern.trim(),
         );
-        if preview.merge.deleted > 0 {
-            let _ = write!(
-                text,
-                " {} between them will be deleted.",
-                plural(preview.merge.deleted, "transaction")
-            );
+        let between = deleted_between(preview.merge.deleted, preview.merge.deleted_repeats);
+        if !between.is_empty() {
+            let _ = write!(text, " {between} between them will be deleted.");
         }
         text
     }
@@ -444,7 +487,7 @@ pub fn tracking_changed(count: usize, tracked: bool) -> String {
 mod tests {
     use super::*;
     use crate::model::BillId;
-    use crate::model::fixtures::{account, category, date, transaction};
+    use crate::model::fixtures::{account, category, date, repeat, transaction};
     use crate::money::Money;
 
     fn untracked(id: i64, name: &str) -> Account {
@@ -542,7 +585,7 @@ mod tests {
         #[test]
         fn whole_name_must_match_and_matches_merge_into_the_first() {
             let preview = rename("amazon.*", "Amazon")
-                .preview(&accounts(), &transactions(), &[])
+                .preview(&accounts(), &transactions(), &[], &[])
                 .unwrap();
             assert_eq!(
                 (
@@ -556,7 +599,7 @@ mod tests {
                     MergePreview {
                         moved: 1,
                         deleted: 1,
-                        bills: 0
+                        ..MergePreview::default()
                     }
                 )
             );
@@ -565,7 +608,7 @@ mod tests {
         #[test]
         fn existing_account_with_the_new_name_is_kept() {
             let preview = rename("amazon.*", "checking")
-                .preview(&accounts(), &transactions(), &[])
+                .preview(&accounts(), &transactions(), &[], &[])
                 .unwrap();
             assert_eq!(
                 (
@@ -573,6 +616,24 @@ mod tests {
                     preview.merged.iter().map(|a| a.id).collect::<Vec<_>>()
                 ),
                 (AccountId(3), vec![AccountId(1), AccountId(2)])
+            );
+        }
+
+        #[test]
+        fn repeats_of_merged_accounts_are_counted() {
+            let a = accounts();
+            let mut moving = repeat(1, "Rent", 100, date(2026, 1, 1));
+            moving.from = a[2].clone();
+            moving.to = a[1].clone();
+            let mut between = repeat(2, "Save", 100, date(2026, 1, 1));
+            between.from = a[0].clone();
+            between.to = a[1].clone();
+            let preview = rename("amazon.*", "Amazon")
+                .preview(&a, &[], &[], &[moving, between])
+                .unwrap();
+            assert_eq!(
+                (preview.merge.repeats, preview.merge.deleted_repeats),
+                (1, 1)
             );
         }
 
@@ -625,7 +686,7 @@ mod tests {
         #[test]
         fn note_names_matches_and_says_they_merge() {
             let preview = rename("amazon.*", "Amazon")
-                .preview(&accounts(), &[], &[])
+                .preview(&accounts(), &[], &[], &[])
                 .unwrap();
             assert_eq!(
                 preview.note(),
@@ -636,7 +697,9 @@ mod tests {
         #[test]
         fn confirmation_for_a_merge() {
             let rename = rename("amazon.*", "Amazon");
-            let preview = rename.preview(&accounts(), &transactions(), &[]).unwrap();
+            let preview = rename
+                .preview(&accounts(), &transactions(), &[], &[])
+                .unwrap();
             assert_eq!(
                 rename.confirm(&preview),
                 "Rename 2 accounts matching \"amazon.*\" to \"Amazon\"? They become one account: \
@@ -648,7 +711,7 @@ mod tests {
         #[test]
         fn confirmation_for_a_single_rename() {
             let rename = rename("checking", "Main");
-            let preview = rename.preview(&accounts(), &[], &[]).unwrap();
+            let preview = rename.preview(&accounts(), &[], &[], &[]).unwrap();
             assert_eq!(
                 rename.confirm(&preview),
                 "Rename account \"Checking\" to \"Main\"?"
@@ -718,7 +781,22 @@ mod tests {
                 from: Some(ally2),
                 to: None,
             }];
-            MergePreview::new(&transactions, &bills, AccountId(2), AccountId(1))
+            let mut moving = repeat(1, "Rent", 100, date(2026, 1, 1));
+            moving.from = account(2, "Ally 2");
+            moving.to = account(3, "Grid");
+            let mut between = repeat(2, "Save", 100, date(2026, 1, 1));
+            between.from = account(1, "Ally");
+            between.to = account(2, "Ally 2");
+            let mut other = repeat(3, "Gas", 100, date(2026, 1, 1));
+            other.from = account(1, "Ally");
+            other.to = account(3, "Grid");
+            MergePreview::new(
+                &transactions,
+                &bills,
+                &[moving, between, other],
+                AccountId(2),
+                AccountId(1),
+            )
         }
 
         #[test]
@@ -728,7 +806,9 @@ mod tests {
                 MergePreview {
                     moved: 2,
                     deleted: 1,
-                    bills: 1
+                    bills: 1,
+                    repeats: 1,
+                    deleted_repeats: 1
                 }
             );
         }
@@ -738,8 +818,8 @@ mod tests {
             assert_eq!(
                 confirm_merge(&account(2, "Ally 2"), &account(1, "Ally"), preview()),
                 "\"Ally\" is already an account. Merge \"Ally 2\" into it? \
-                 2 transactions and 1 bill will move to \"Ally\" and \"Ally 2\" will be deleted. \
-                 1 transaction between them will be deleted."
+                 2 transactions, 1 bill and 1 repeat will move to \"Ally\" and \"Ally 2\" \
+                 will be deleted. 1 transaction and 1 repeat between them will be deleted."
             );
         }
 

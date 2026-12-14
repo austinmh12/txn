@@ -80,7 +80,7 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 | `command.rs` | `Command` (data changes) with `Command::execute(&Client)`; `Outcome` with `message()` for the status bar |
 | `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next |
 | `grid.rs` | Window-independent table models (`Grid`) for the Accounts and Transactions pages |
-| `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`) |
+| `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`). `load_rows`, `apply` and `from_draft` take the user's transactions and call `ImportSession::set_history` (history isn't in drafts); `set_history` refreshes it after a sync |
 | `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
 | `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
 | `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/`: `remember_server`/`remember_username` (old `remember_host` still read; never the password) plus a cache of the last user's `theme` and `color.*` for the sign-in page; old `start_page`/`sync_minutes` keys are ignored. Also `THEMES`, `theme_label`, `theme_mode` for `txn_core::Theme`. Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
@@ -91,7 +91,8 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
 | `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
 | `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-bill-7`) |
-| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' Sync and pie-count boxes work the same; grid from `grid::lookahead_grid`), transactions (see below), bills, categories, accounts, import (largest; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, Delete all data) |
+| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' Sync and pie-count boxes work the same; grid from `grid::lookahead_grid`), transactions (see below), bills (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, Delete all data) |
+| `ui/repeat_editor.rs` | `RepeatEditor`: the Edit Repeat dialog's content, mirroring `txn_core::RepeatForm` (Description, Amount, Category, From, To, read-only start date, Every + unit `Select`, Until with the `REPEAT_UNTIL_HINT`, `form.note(today)`); emits `RepeatEvent::Submit(RepeatDraft)` or `Invalid` |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs |
 | `ui/table.rs` | `DataTable` delegate that draws a `Grid` (sheet styling, sortable headers, Edit/Delete) |
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark; `series_color`/`swatch` map a `txn_core::chart` colour slot to the light or dark series palette (Summary chart, Details pies) |
@@ -126,6 +127,18 @@ SettingsPage ──ChangePasswordRequested──► TxnApp ──► change_pass
   month and view changes reset it. The tooltip (debug selector `details-pie-tooltip`) is an
   absolute popover-styled box 12 px from the cursor, opening towards the pie's centre; the
   slice's legend row gets `list_hover` as background.
+
+### Bills page (`ui/bills_page.rs`)
+
+- Left column: the Bills table above the Repeats table (`RepeatView`/`RepeatColumn`,
+  sortable headers, Next column depends on `today`), then the New/Edit Bill form.
+- Repeat Edit opens a dialog holding a fresh `RepeatEditor`; Save emits
+  `Command::UpdateRepeat(id, draft)` and the dialog closes in `command_succeeded` (also closes
+  if that repeat is deleted). Delete confirms with `confirm_delete_repeat(repeat,
+  snapshot.repeat_upcoming(id, today))`, then `Command::DeleteRepeat(repeat)`. Statuses come
+  from `Outcome::RepeatUpdated/RepeatDeleted` (`messages::repeat_updated/deleted`).
+- The Transactions edit dialog shows `messages::part_of_repeat` above the form when the
+  transaction has a `repeat` (`TransactionsPage::repeat_note`).
 
 ### Transactions page (`ui/transactions_page.rs`)
 

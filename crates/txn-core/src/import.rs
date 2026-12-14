@@ -18,6 +18,11 @@
 //!    account takes the From side of negative amounts and the To side of
 //!    positive ones, and the user is asked for each account still missing,
 //!    or can skip one or all of them to use the row's description instead.
+//!    Before asking, a side the file and the default account leave blank is
+//!    filled from the user's existing transactions: the newest one with the
+//!    same description (see [`ImportSession::set_history`]); a blank category
+//!    is filled the same way. Filled values are marked [`Filled::History`] or
+//!    [`FilledCategory::History`] and can still be edited or answered over.
 //! 5. [`ImportSession::plan`] turns the rows into an [`ImportBatch`] for the
 //!    store, leaving out rows identical to existing transactions. It is
 //!    refused while bad rows or missing accounts remain.
@@ -28,15 +33,21 @@
 //! [`parse_csv`] is the older one-step reader: default options, detected
 //! columns, and an error if any row is unreadable.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::bulk::{DescriptionRename, RenameError, RenamePreview, same_description};
+use crate::bulk::{
+    DescriptionRename, RenameError, RenamePreview, description_key, needs_same_amount,
+    same_description,
+};
 use crate::dates::{format_date, parse_date};
 use crate::messages::plural;
-use crate::model::{Transaction, TransactionDraft, ValidationError, names_match};
+use crate::model::{
+    OTHER_CATEGORY, START_CATEGORY, Transaction, TransactionDraft, ValidationError, names_match,
+};
 use crate::money::Money;
 
 /// Columns a file must have, by their display names.
@@ -670,6 +681,9 @@ pub enum Filled {
     Default(String),
     /// Typed by the user.
     Typed(String),
+    /// The account of the newest earlier transaction with the same
+    /// description (see [`ImportSession::set_history`]); it already exists.
+    History(String),
     /// The row's description, after the user skipped the row (created
     /// untracked when new).
     Memo(String),
@@ -680,12 +694,13 @@ pub enum Filled {
 impl Filled {
     /// Which side keeps its account when both name the same one: the
     /// file beats the user's typing, which beats the default account,
-    /// which beats a skipped description.
+    /// which beats history, which beats a skipped description.
     const fn strength(&self) -> u8 {
         match self {
-            Self::File(_) => 4,
-            Self::Typed(_) => 3,
-            Self::Default(_) => 2,
+            Self::File(_) => 5,
+            Self::Typed(_) => 4,
+            Self::Default(_) => 3,
+            Self::History(_) => 2,
             Self::Memo(_) => 1,
             Self::Missing => 0,
         }
@@ -695,11 +710,108 @@ impl Filled {
     #[must_use]
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::File(name) | Self::Default(name) | Self::Typed(name) | Self::Memo(name) => {
-                Some(name)
-            }
+            Self::File(name)
+            | Self::Default(name)
+            | Self::Typed(name)
+            | Self::History(name)
+            | Self::Memo(name) => Some(name),
             Self::Missing => None,
         }
+    }
+}
+
+/// Where a row's category comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilledCategory {
+    /// Named in the file (or typed when editing the row).
+    File(String),
+    /// The category of the newest earlier transaction with the same
+    /// description (never Start; Other counts as blank).
+    History(String),
+    /// None: the transaction saves as "Other".
+    Blank,
+}
+
+impl FilledCategory {
+    /// The category name; empty when [`FilledCategory::Blank`].
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::File(name) | Self::History(name) => name,
+            Self::Blank => "",
+        }
+    }
+
+    /// Whether it was filled in from earlier transactions, so the preview
+    /// can label it ([`crate::messages::FROM_HISTORY`]).
+    #[must_use]
+    pub const fn from_history(&self) -> bool {
+        matches!(self, Self::History(_))
+    }
+}
+
+/// One earlier transaction, kept for filling in blank import fields.
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    /// Positive, as stored on transactions.
+    amount: Money,
+    category: String,
+    from: String,
+    to: String,
+}
+
+/// Earlier transactions indexed by [`description_key`], newest first, so
+/// each import row costs one hash lookup rather than a scan of everything.
+///
+/// It is derived from the user's saved data, not part of the import, so
+/// every `ImportSession` compares equal whatever history it holds (a
+/// session restored from a draft equals the one that was saved).
+#[derive(Debug, Clone, Default)]
+struct History(HashMap<String, Vec<HistoryEntry>>);
+
+impl PartialEq for History {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for History {}
+
+impl History {
+    fn new(transactions: &[Transaction]) -> Self {
+        let mut newest_first: Vec<&Transaction> = transactions.iter().collect();
+        newest_first.sort_by_key(|txn| std::cmp::Reverse((txn.date, txn.id)));
+        let mut index: HashMap<String, Vec<HistoryEntry>> = HashMap::new();
+        for txn in newest_first {
+            let key = description_key(&txn.memo);
+            if key.is_empty() {
+                continue;
+            }
+            index.entry(key).or_default().push(HistoryEntry {
+                amount: txn.amount,
+                category: txn.category.name.clone(),
+                from: txn.from.name.clone(),
+                to: txn.to.name.clone(),
+            });
+        }
+        Self(index)
+    }
+
+    /// Earlier transactions matching `row` the way [`same_description`]
+    /// does, newest first.
+    fn matches<'a>(&'a self, row: &'a ImportRow) -> impl Iterator<Item = &'a HistoryEntry> {
+        let key = description_key(&row.memo);
+        let amount_too = needs_same_amount(&row.memo);
+        let amount = if row.amount.is_negative() {
+            -row.amount
+        } else {
+            row.amount
+        };
+        self.0
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(move |entry| !key.is_empty() && (!amount_too || entry.amount == amount))
     }
 }
 
@@ -753,6 +865,9 @@ pub struct ImportSession {
     /// One `[From, To]` slot per row, kept in step with `rows`.
     answers: Vec<[Option<Answer>; 2]>,
     skip_all: bool,
+    /// Not saved: rebuilt by [`ImportSession::set_history`].
+    #[serde(skip)]
+    history: History,
 }
 
 /// [`ImportSession`] as stored, checked before use so that a damaged draft
@@ -786,6 +901,7 @@ impl TryFrom<SessionData> for ImportSession {
             default_account: data.default_account,
             answers: data.answers,
             skip_all: data.skip_all,
+            history: History::default(),
         })
     }
 }
@@ -801,7 +917,51 @@ impl ImportSession {
             default_account: String::new(),
             answers,
             skip_all: false,
+            history: History::default(),
         }
+    }
+
+    /// Replaces the earlier transactions used to fill blank accounts and
+    /// categories (see [`Filled::History`], [`ImportSession::category`]).
+    ///
+    /// Call it with the user's current transactions after creating or
+    /// restoring a session (history is not saved in a draft) and again after
+    /// every sync or reload, so the fill always reflects the current data.
+    /// It indexes `transactions` once; later lookups do not scan them.
+    pub fn set_history(&mut self, transactions: &[Transaction]) {
+        self.history = History::new(transactions);
+    }
+
+    /// How many account sides are filled in from history, for the
+    /// [`crate::messages::filled_from_history`] status.
+    #[must_use]
+    pub fn history_filled_count(&self) -> usize {
+        (0..self.rows.len())
+            .flat_map(|i| [(i, Side::From), (i, Side::To)])
+            .filter(|&(i, side)| matches!(self.account(i, side), Filled::History(_)))
+            .count()
+    }
+
+    /// Where row `index`'s category comes from: the file, or when it has
+    /// none, the newest earlier transaction with the same description whose
+    /// category is neither Start nor Other.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of range.
+    #[must_use]
+    pub fn category(&self, index: usize) -> FilledCategory {
+        let row = &self.rows[index];
+        if !row.category.trim().is_empty() {
+            return FilledCategory::File(row.category.clone());
+        }
+        self.history
+            .matches(row)
+            .map(|entry| entry.category.as_str())
+            .find(|name| !names_match(name, OTHER_CATEGORY) && !names_match(name, START_CATEGORY))
+            .map_or(FilledCategory::Blank, |name| {
+                FilledCategory::History(name.to_owned())
+            })
     }
 
     /// The rows being imported.
@@ -943,7 +1103,9 @@ impl ImportSession {
     ///
     /// In order: accounts named in the file, then the user's answers; then
     /// the default account on its side, unless the other side already is
-    /// that account; then, after Skip all, the description on any side
+    /// that account; then history on any side still missing (the newest
+    /// match whose account does not clash with the other side); then, after
+    /// Skip all, the description on any side
     /// still missing, unless the other side already is that name. A clash
     /// left after that (e.g. a skipped description renamed to the other
     /// side's account) drops the weaker side back to missing so it is
@@ -985,6 +1147,18 @@ impl ImportSession {
             && !clash(filled[1 - ds].name(), Some(&self.default_account))
         {
             filled[ds] = Filled::Default(self.default_account.clone());
+        }
+        for side in 0..2 {
+            if filled[side] == Filled::Missing {
+                let other = filled[1 - side].name();
+                let found = self.history.matches(row).find_map(|entry| {
+                    let name = if side == 0 { &entry.from } else { &entry.to };
+                    (!clash(other, Some(name))).then(|| name.clone())
+                });
+                if let Some(name) = found {
+                    filled[side] = Filled::History(name);
+                }
+            }
         }
         if self.skip_all {
             for side in 0..2 {
@@ -1185,7 +1359,7 @@ impl ImportSession {
             date: format_date(row.date),
             memo: row.memo.clone(),
             amount: row.amount.to_input_string(),
-            category: row.category.clone(),
+            category: self.category(index).name().to_owned(),
             from: account(Side::From),
             to: account(Side::To),
         }
@@ -1228,6 +1402,7 @@ impl ImportSession {
         let date = parse_date(&form.date)
             .ok_or_else(|| error(format!("\"{}\" is not a date", form.date.trim())))?;
         let amount = parse_amount(form.amount.trim()).map_err(error)?;
+        let current_category = self.category(index);
         let flipped = amount.is_negative() != self.rows[index].amount.is_negative();
         for side in [Side::From, Side::To] {
             let typed = match side {
@@ -1253,7 +1428,10 @@ impl ImportSession {
         row.date = date;
         form.memo.trim().clone_into(&mut row.memo);
         row.amount = amount;
-        form.category.trim().clone_into(&mut row.category);
+        let category = form.category.trim();
+        if !(current_category.from_history() && category == current_category.name()) {
+            category.clone_into(&mut row.category);
+        }
         Ok(())
     }
 
@@ -1295,7 +1473,7 @@ impl ImportSession {
                 } else {
                     row.amount
                 },
-                category: row.category.clone(),
+                category: self.category(index).name().to_owned(),
                 from_account: from.name().unwrap_or_default().to_owned(),
                 to_account: to.name().unwrap_or_default().to_owned(),
             };
@@ -2288,6 +2466,381 @@ mod tests {
     fn loaded(csv: &str) -> ImportSession {
         let t = table(csv);
         t.session(&t.detect_columns()).unwrap()
+    }
+
+    mod history {
+        use super::*;
+        use crate::model::fixtures::category;
+
+        fn past(id: i64, day: u32, memo: &str, cents: i64, from: &str, to: &str) -> Transaction {
+            transaction(
+                id,
+                date(2026, 10, day),
+                memo,
+                cents,
+                &account(1, from),
+                &account(2, to),
+            )
+        }
+
+        fn in_category(mut txn: Transaction, name: &str) -> Transaction {
+            txn.category = category(9, name);
+            txn
+        }
+
+        fn with(history: &[Transaction]) -> ImportSession {
+            let mut s = session(BANK);
+            s.set_history(history);
+            s
+        }
+
+        fn names(s: &ImportSession, index: usize) -> [Option<String>; 2] {
+            [Side::From, Side::To].map(|side| s.account(index, side).name().map(str::to_owned))
+        }
+
+        #[test]
+        fn fills_missing_sides_from_the_newest_match() {
+            let s = with(&[
+                past(1, 1, "STARBUCKS", 400, "Old", "Cafe"),
+                past(2, 20, "STARBUCKS", 500, "Card", "Beans"),
+            ]);
+            assert_eq!(s.account(0, Side::From), Filled::History("Card".into()));
+            assert_eq!(s.account(0, Side::To), Filled::History("Beans".into()));
+        }
+
+        #[test]
+        fn newest_is_by_date_then_id_not_slice_order() {
+            let s = with(&[
+                past(5, 20, "STARBUCKS", 500, "Card", "Beans"),
+                past(9, 20, "STARBUCKS", 500, "Wallet", "Shop"),
+                past(7, 1, "STARBUCKS", 500, "Old", "Cafe"),
+            ]);
+            assert_eq!(names(&s, 0), [Some("Wallet".into()), Some("Shop".into())]);
+        }
+
+        #[test]
+        fn ignores_case_and_surrounding_spaces() {
+            let s = with(&[past(1, 1, "  starbucks ", 500, "Card", "Beans")]);
+            assert_eq!(s.account(0, Side::To), Filled::History("Beans".into()));
+        }
+
+        #[test]
+        fn other_descriptions_do_not_match() {
+            let s = with(&[past(1, 1, "Starbucks Reserve", 500, "Card", "Beans")]);
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn blank_descriptions_never_match() {
+            let mut s = session("Date,Description,Amount\n11/3/2026,,-5.00\n");
+            s.set_history(&[past(1, 1, "", 500, "Card", "Beans")]);
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn paypal_needs_the_same_amount() {
+            let mut s = session("Date,Description,Amount\n11/3/2026,PAYPAL *XFER,-5.00\n");
+            s.set_history(&[
+                past(1, 20, "PAYPAL *XFER", 700, "Card", "Wrong"),
+                past(2, 1, "PAYPAL *XFER", 500, "Card", "Right"),
+            ]);
+            assert_eq!(s.account(0, Side::To), Filled::History("Right".into()));
+        }
+
+        #[test]
+        fn paypal_without_the_same_amount_stays_missing() {
+            let mut s = session("Date,Description,Amount\n11/3/2026,PAYPAL *XFER,-5.00\n");
+            s.set_history(&[past(1, 20, "PAYPAL *XFER", 700, "Card", "Wrong")]);
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn file_accounts_beat_history() {
+            let mut s = session("Date,Description,Amount,To\n11/3/2026,STARBUCKS,-5.00,Mine\n");
+            s.set_history(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s.account(0, Side::To), Filled::File("Mine".into()));
+        }
+
+        #[test]
+        fn typed_answers_beat_history() {
+            let mut s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            s.answer(0, Side::To, Answer::Account("Mine".into()))
+                .unwrap();
+            assert_eq!(s.account(0, Side::To), Filled::Typed("Mine".into()));
+        }
+
+        #[test]
+        fn default_account_beats_history_on_its_side() {
+            let mut s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            s.set_default_account("Checking");
+            assert_eq!(
+                names(&s, 0),
+                [Some("Checking".into()), Some("Beans".into())]
+            );
+        }
+
+        #[test]
+        fn history_beats_skip_all() {
+            let mut s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            s.skip_all();
+            assert_eq!(s.account(0, Side::To), Filled::History("Beans".into()));
+        }
+
+        #[test]
+        fn skip_all_still_covers_unmatched_rows() {
+            let mut s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            s.skip_all();
+            assert_eq!(s.account(1, Side::From), Filled::Memo("PAYROLL".into()));
+        }
+
+        #[test]
+        fn skips_a_match_that_clashes_with_the_other_side() {
+            let mut s = session("Date,Description,Amount,From\n11/3/2026,STARBUCKS,-5.00,Beans\n");
+            s.set_history(&[
+                past(1, 1, "STARBUCKS", 500, "Card", "Cafe"),
+                past(2, 20, "STARBUCKS", 500, "Card", "beans"),
+            ]);
+            assert_eq!(s.account(0, Side::To), Filled::History("Cafe".into()));
+        }
+
+        #[test]
+        fn stays_missing_when_every_match_clashes() {
+            let mut s = session("Date,Description,Amount,From\n11/3/2026,STARBUCKS,-5.00,Beans\n");
+            s.set_history(&[past(2, 20, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn both_sides_come_from_matches_that_do_not_clash() {
+            let s = with(&[
+                past(1, 1, "STARBUCKS", 500, "Card", "Beans"),
+                past(2, 20, "STARBUCKS", 500, "Beans", "Card"),
+            ]);
+            assert_eq!(names(&s, 0), [Some("Beans".into()), Some("Card".into())]);
+        }
+
+        #[test]
+        fn history_sides_are_not_asked_about() {
+            let s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s.next_question(), Some((1, Side::From)));
+        }
+
+        #[test]
+        fn missing_count_drops_for_history_sides() {
+            let s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s.missing_count(), 2);
+        }
+
+        #[test]
+        fn counts_accounts_filled_from_history() {
+            let s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s.history_filled_count(), 2);
+        }
+
+        #[test]
+        fn counts_nothing_without_history() {
+            assert_eq!(session(BANK).history_filled_count(), 0);
+        }
+
+        #[test]
+        fn plan_uses_history_accounts_without_creating_them() {
+            let mut s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            s.answer(1, Side::From, Answer::Account("Employer".into()))
+                .unwrap();
+            s.answer(1, Side::To, Answer::Account("Checking".into()))
+                .unwrap();
+            let batch = s.plan(&[]).unwrap().batch;
+            let first = &batch.transactions[0];
+            assert_eq!(
+                (first.from_account.as_str(), first.to_account.as_str()),
+                ("Card", "Beans")
+            );
+            assert_eq!(batch.untracked_accounts, Vec::<String>::new());
+        }
+
+        #[test]
+        fn plan_is_refused_until_unmatched_sides_are_answered() {
+            let s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s.plan(&[]), Err(ImportError::Unanswered(2)));
+        }
+
+        #[test]
+        fn category_comes_from_the_newest_match_when_the_file_has_none() {
+            let s = with(&[
+                in_category(past(1, 1, "STARBUCKS", 500, "Card", "Beans"), "Dining"),
+                in_category(past(2, 20, "STARBUCKS", 500, "Card", "Beans"), "Coffee"),
+            ]);
+            assert_eq!(s.category(0), FilledCategory::History("Coffee".into()));
+        }
+
+        #[test]
+        fn category_from_the_file_wins() {
+            let mut s =
+                session("Date,Description,Amount,Category\n11/3/2026,STARBUCKS,-5.00,Treats\n");
+            s.set_history(&[in_category(
+                past(1, 1, "STARBUCKS", 500, "Card", "Beans"),
+                "Coffee",
+            )]);
+            assert_eq!(s.category(0), FilledCategory::File("Treats".into()));
+        }
+
+        #[test]
+        fn category_is_blank_without_a_match() {
+            assert_eq!(with(&[]).category(0), FilledCategory::Blank);
+        }
+
+        #[test]
+        fn start_category_never_counts() {
+            let s = with(&[
+                in_category(past(1, 1, "STARBUCKS", 500, "Card", "Beans"), "Coffee"),
+                in_category(past(2, 20, "STARBUCKS", 500, "Card", "Beans"), "Start"),
+            ]);
+            assert_eq!(s.category(0), FilledCategory::History("Coffee".into()));
+        }
+
+        #[test]
+        fn other_category_is_like_blank() {
+            let s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s.category(0), FilledCategory::Blank);
+        }
+
+        #[test]
+        fn category_name_is_empty_when_blank() {
+            assert_eq!(FilledCategory::Blank.name(), "");
+        }
+
+        #[test]
+        fn only_history_categories_are_from_history() {
+            assert_eq!(
+                (
+                    FilledCategory::History("A".into()).from_history(),
+                    FilledCategory::File("A".into()).from_history()
+                ),
+                (true, false)
+            );
+        }
+
+        #[test]
+        fn row_form_and_plan_use_the_history_category() {
+            let mut s = with(&[in_category(
+                past(1, 1, "STARBUCKS", 500, "Card", "Beans"),
+                "Coffee",
+            )]);
+            s.answer(1, Side::From, Answer::Account("Employer".into()))
+                .unwrap();
+            s.answer(1, Side::To, Answer::Account("Checking".into()))
+                .unwrap();
+            let planned = s.plan(&[]).unwrap().batch.transactions[0].category.clone();
+            assert_eq!(
+                (s.row_form(0).category, planned),
+                ("Coffee".into(), "Coffee".into())
+            );
+        }
+
+        #[test]
+        fn to_csv_writes_the_filled_in_values() {
+            let s = with(&[in_category(
+                past(1, 1, "STARBUCKS", 500, "Card", "Beans"),
+                "Coffee",
+            )]);
+            assert!(
+                s.to_csv()
+                    .contains("11/3/2026,STARBUCKS,-5.40,Coffee,Card,Beans")
+            );
+        }
+
+        #[test]
+        fn history_is_not_serialised() {
+            let s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert!(!serde_json::to_string(&s).unwrap().contains("Beans"));
+        }
+
+        #[test]
+        fn a_restored_draft_needs_history_again() {
+            let s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            let json = serde_json::to_string(&s).unwrap();
+            let mut restored: ImportSession = serde_json::from_str(&json).unwrap();
+            assert_eq!(restored.account(0, Side::To), Filled::Missing);
+            restored.set_history(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(
+                restored.account(0, Side::To),
+                Filled::History("Beans".into())
+            );
+        }
+
+        #[test]
+        fn history_does_not_affect_equality() {
+            let mut s = session(BANK);
+            let other = s.clone();
+            s.set_history(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            assert_eq!(s, other);
+        }
+
+        #[test]
+        fn set_history_replaces_the_previous_index() {
+            let mut s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            s.set_history(&[]);
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn clearing_a_side_falls_back_to_history() {
+            let mut s = with(&[past(1, 1, "STARBUCKS", 500, "Card", "Beans")]);
+            let mut form = s.row_form(0);
+            form.to = "Mine".into();
+            s.edit_row(0, &form).unwrap();
+            form.to.clear();
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.account(0, Side::To), Filled::History("Beans".into()));
+        }
+
+        #[test]
+        fn clearing_a_side_without_history_asks_again() {
+            let mut s = session(BANK);
+            let mut form = s.row_form(0);
+            form.to = "Mine".into();
+            s.edit_row(0, &form).unwrap();
+            form.to.clear();
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn saving_a_form_unchanged_keeps_sides_and_category_from_history() {
+            let mut s = with(&[in_category(
+                past(1, 1, "STARBUCKS", 500, "Card", "Beans"),
+                "Coffee",
+            )]);
+            let form = s.row_form(0);
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(
+                (s.account(0, Side::To), s.category(0)),
+                (
+                    Filled::History("Beans".into()),
+                    FilledCategory::History("Coffee".into())
+                )
+            );
+        }
+
+        #[test]
+        fn editing_the_category_overrides_history() {
+            let mut s = with(&[in_category(
+                past(1, 1, "STARBUCKS", 500, "Card", "Beans"),
+                "Coffee",
+            )]);
+            let mut form = s.row_form(0);
+            form.category = "Treats".into();
+            s.edit_row(0, &form).unwrap();
+            assert_eq!(s.category(0), FilledCategory::File("Treats".into()));
+        }
+
+        #[test]
+        fn history_side_loses_a_clash_to_the_default_account() {
+            let mut s = session("Date,Description,Amount\n11/3/2026,PAYROLL,10.00\n");
+            s.set_default_account("Checking");
+            s.set_history(&[past(1, 1, "PAYROLL", 1000, "Checking", "Beans")]);
+            assert_eq!(names(&s, 0), [None, Some("Checking".into())]);
+        }
     }
 
     mod field {

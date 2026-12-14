@@ -905,6 +905,10 @@ td.missing.asked {
   outline-offset: -2px;
 }
 
+td.from-history small {
+  font-style: italic;
+}
+
 td.from-memo {
   font-style: italic;
   color: var(--muted);

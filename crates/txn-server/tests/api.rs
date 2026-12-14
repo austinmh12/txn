@@ -499,6 +499,32 @@ mod isolation {
     }
 
     #[tokio::test]
+    async fn a_user_cannot_edit_or_delete_anothers_repeat() {
+        let db = TestDb::new().await;
+        let (alice, bob) = two_users(&db).await;
+        let (_, saved) = send(
+            &alice,
+            Method::POST,
+            "/api/repeats",
+            Some(repeats::body("2020-01-01", "2022-01-01")),
+        )
+        .await;
+        let uri = format!("/api/repeats/{}", saved["repeat"]["id"]);
+        let (put, _) = send(
+            &bob,
+            Method::PUT,
+            &uri,
+            Some(repeats::body("2020-01-01", "2021-01-01")),
+        )
+        .await;
+        let (delete, _) = send(&bob, Method::DELETE, &uri, None).await;
+        assert_eq!(
+            (put, delete),
+            (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
+        );
+    }
+
+    #[tokio::test]
     async fn resetting_data_leaves_other_users_alone() {
         let db = TestDb::new().await;
         let (alice, bob) = two_users(&db).await;
@@ -1412,6 +1438,7 @@ mod snapshot {
                 "accounts": get(&app, "/api/accounts").await,
                 "bills": get(&app, "/api/bills").await,
                 "transactions": get(&app, "/api/transactions").await,
+                "repeats": [],
             })
         );
     }
@@ -1619,22 +1646,6 @@ mod new_routes {
     }
 
     #[tokio::test]
-    async fn batch_creates_every_transaction() {
-        let db = TestDb::new().await;
-        let app = app(&db).await;
-        let mut second = txn_body("Utilities");
-        second["date"] = json!("2026-12-24");
-        let body = json!([txn_body("Utilities"), second]);
-        let (status, response) =
-            send(&app, Method::POST, "/api/transactions/batch", Some(body)).await;
-        let listed = get(&app, "/api/transactions").await;
-        assert_eq!(
-            (status, response, listed.as_array().unwrap().len()),
-            (StatusCode::CREATED, json!({ "created": 2 }), 2)
-        );
-    }
-
-    #[tokio::test]
     async fn bulk_changes_descriptions() {
         let db = TestDb::new().await;
         let app = app(&db).await;
@@ -1723,6 +1734,166 @@ mod new_routes {
         let uri = format!("/api/accounts/{from}/merge");
         let (status, _) = send(&app, Method::POST, &uri, Some(json!({ "into": 999 }))).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+mod repeats {
+    use super::*;
+
+    /// A yearly rent repeat from `start` until `until` (dates as
+    /// `YYYY-MM-DD`; `until` may be JSON null for no end).
+    pub fn body(start: &str, until: impl Into<Value>) -> Value {
+        json!({
+            "transaction": {
+                "date": start,
+                "memo": "Rent",
+                "amount": 120_000,
+                "category": "Housing",
+                "from_account": "Checking",
+                "to_account": "Landlord",
+            },
+            "rule": { "every": 1, "interval": "year", "until": until.into() },
+        })
+    }
+
+    fn tomorrow() -> String {
+        (chrono::Local::now().date_naive() + chrono::Days::new(1)).to_string()
+    }
+
+    async fn create(app: &Router, body: Value) -> Value {
+        let (status, saved) = send(app, Method::POST, "/api/repeats", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        saved
+    }
+
+    #[tokio::test]
+    async fn create_saves_the_repeat_and_its_transactions() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let saved = create(&app, body("2020-01-01", "2022-01-01")).await;
+        let listed = get(&app, "/api/transactions").await;
+        assert_eq!(
+            (
+                saved["created"].clone(),
+                saved["repeat"]["memo"].clone(),
+                listed.as_array().unwrap().len()
+            ),
+            (json!(3), json!("Rent"), 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn created_transactions_are_linked() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let saved = create(&app, body("2020-01-01", "2022-01-01")).await;
+        let listed = get(&app, "/api/transactions").await;
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["repeat"] == saved["repeat"]["id"]),
+            "{listed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_zero_period() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let mut bad = body("2020-01-01", Value::Null);
+        bad["rule"]["every"] = json!(0);
+        let (status, _) = send(&app, Method::POST, "/api/repeats", Some(bad)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn update_replaces_upcoming_transactions() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let day = tomorrow();
+        let saved = create(&app, body(&day, day.clone())).await;
+        let mut pricier = body(&day, day.clone());
+        pricier["transaction"]["amount"] = json!(150_000);
+        let uri = format!("/api/repeats/{}", saved["repeat"]["id"]);
+        let (status, updated) = send(&app, Method::PUT, &uri, Some(pricier)).await;
+        let listed = get(&app, "/api/transactions").await;
+        assert_eq!(
+            (
+                status,
+                updated["created"].clone(),
+                updated["repeat"]["amount"].clone(),
+                listed[0]["amount"].clone()
+            ),
+            (StatusCode::OK, json!(1), json!(150_000), json!(150_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn update_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            "/api/repeats/999",
+            Some(body("2020-01-01", Value::Null)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_upcoming_and_keeps_past_transactions() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create(&app, body("2020-01-01", "2022-01-01")).await;
+        let day = tomorrow();
+        let upcoming = create(&app, body(&day, day.clone())).await;
+        let uri = format!("/api/repeats/{}", upcoming["repeat"]["id"]);
+        let (status, deleted) = send(&app, Method::DELETE, &uri, None).await;
+        let listed = get(&app, "/api/transactions").await;
+        assert_eq!(
+            (status, deleted, listed.as_array().unwrap().len()),
+            (StatusCode::OK, json!({ "removed": 1 }), 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(&app, Method::DELETE, "/api/repeats/999", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn snapshot_lists_repeats() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create(&app, body("2020-01-01", "2022-01-01")).await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(snapshot["repeats"][0]["memo"], json!("Rent"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_tops_up_repeats_first() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create(&app, body("2020-01-01", "2022-01-01")).await;
+        // As if it had been created before any occurrence was generated.
+        let pool = db.store().pool().clone();
+        sqlx::query("DELETE FROM transactions")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE repeats SET generated_through = '2019-12-31'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(snapshot["transactions"].as_array().unwrap().len(), 3);
     }
 }
 

@@ -279,3 +279,38 @@ mod launch_scroll {
         assert_eq!(pick(false, &[20, 25]), None);
     }
 }
+
+mod repeat_note {
+    use super::*;
+    use crate::state::tests::fixtures::{data, rent_repeat};
+
+    fn with_repeat() -> Snapshot {
+        let mut snapshot = data();
+        snapshot.repeats = vec![rent_repeat()];
+        snapshot.transactions[3].repeat = Some(rent_repeat().id);
+        snapshot
+    }
+
+    #[test]
+    fn occurrence_shows_part_of_repeat() {
+        let snapshot = with_repeat();
+        let state = EntryState::editing(&snapshot.transactions[3]);
+        assert_eq!(
+            repeat_note(&state, &snapshot),
+            Some(txn_core::messages::part_of_repeat(&rent_repeat()))
+        );
+    }
+
+    #[test]
+    fn plain_transaction_has_no_note() {
+        let snapshot = with_repeat();
+        let state = EntryState::editing(&snapshot.transactions[0]);
+        assert_eq!(repeat_note(&state, &snapshot), None);
+    }
+
+    #[test]
+    fn new_transaction_has_no_note() {
+        let state = EntryState::new(date(2026, 12, 1));
+        assert_eq!(repeat_note(&state, &with_repeat()), None);
+    }
+}

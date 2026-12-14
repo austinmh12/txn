@@ -2,9 +2,10 @@
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use txn_core::schedule::{Interval, Schedule};
 use txn_core::{
-    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, START_CATEGORY,
-    Snapshot, Transaction, TransactionId,
+    Account, AccountId, Bill, BillId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat,
+    RepeatId, START_CATEGORY, Snapshot, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -64,6 +65,8 @@ pub fn transaction(
         category: category(2, "Groceries"),
         from: from.clone(),
         to: to.clone(),
+        repeat: None,
+        repeat_edited: false,
     }
 }
 
@@ -97,6 +100,26 @@ pub fn spotify() -> Bill {
     }
 }
 
+/// A monthly repeat "Rent" of $500 from Empower Checking to Nat Grid, from
+/// 12/1/2026 with no end.
+pub fn rent_repeat() -> Repeat {
+    Repeat {
+        id: RepeatId(4),
+        memo: "Rent".into(),
+        amount: Money::from_cents(50_000),
+        category: category(3, "Subscription"),
+        from: account(1, "Empower Checking", true),
+        to: account(3, "Nat Grid", false),
+        start: date(2026, 12, 1),
+        rule: Schedule {
+            every: 1,
+            interval: Interval::Month,
+            until: None,
+        },
+        generated_through: date(2027, 11, 1),
+    }
+}
+
 /// A small data set: one bill and three transactions (one yesterday, one
 /// today, one next week).
 pub fn data() -> Snapshot {
@@ -119,5 +142,6 @@ pub fn data() -> Snapshot {
                 &checking,
             ),
         ],
+        repeats: Vec::new(),
     }
 }

@@ -12,8 +12,8 @@
 use txn_core::api::ImportResponse;
 use txn_core::export::ExportField;
 use txn_core::format_date;
-use txn_core::import::{Field, Filled, ImportSession, Side};
-use txn_core::messages::{import_finished, plural};
+use txn_core::import::{Field, Filled, FilledCategory, ImportSession, Side};
+use txn_core::messages::{FROM_HISTORY, import_finished, plural};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::closure::Closure;
 use web_sys::wasm_bindgen::{JsCast, JsValue};
@@ -138,11 +138,14 @@ pub fn ImportPage(props: &ImportProps) -> Html {
         let state = state.clone();
         let notify = ctx.notify.clone();
         let key = props.draft_key.clone();
+        let data = ctx.data.clone();
         Callback::from(move |action: ImportAction| {
             let change = action.draft_change();
             let mut next = (*state).clone();
-            if let Err(message) = next.apply(action) {
-                notify.emit(Status::error(&message));
+            match next.apply_with_history(action, &data.transactions) {
+                Ok(Some(message)) => notify.emit(Status::success(message)),
+                Ok(None) => {}
+                Err(message) => notify.emit(Status::error(&message)),
             }
             persist(&key, &mut next, change, &notify);
             state.set(next);
@@ -765,6 +768,17 @@ fn row_editor(ctx: &Ctx, state: &ImportState, send: &Callback<ImportAction>) -> 
     })
 }
 
+/// A preview cell filled in from the user's earlier transactions: the name
+/// and the `from history` label.
+fn history_cell(name: &str) -> Html {
+    html! {
+        <td class="from-history">
+            { name.to_owned() }
+            <small class="note">{ format!(" {FROM_HISTORY}") }</small>
+        </td>
+    }
+}
+
 /// Line | Date | Description | Amount | Category | From | To for every
 /// row, each with an Edit button.
 fn preview(session: &ImportSession, send: &Callback<ImportAction>) -> Html {
@@ -779,7 +793,12 @@ fn preview(session: &ImportSession, send: &Callback<ImportAction>) -> Html {
             Filled::File(name) | Filled::Default(name) | Filled::Typed(name) => {
                 html! { <td>{ name }</td> }
             }
+            Filled::History(name) => history_cell(&name),
         }
+    };
+    let category = |index: usize| match session.category(index) {
+        FilledCategory::History(name) => history_cell(&name),
+        other => html! { <td>{ other.name().to_owned() }</td> },
     };
     html! {
         <section class="panel">
@@ -801,7 +820,7 @@ fn preview(session: &ImportSession, send: &Callback<ImportAction>) -> Html {
                         <td>{ format_date(row.date) }</td>
                         <td>{ row.memo.clone() }</td>
                         <td class="money">{ row.amount.to_string() }</td>
-                        <td>{ row.category.clone() }</td>
+                        { category(index) }
                         { account(index, Side::From) }
                         { account(index, Side::To) }
                         <td class="actions">

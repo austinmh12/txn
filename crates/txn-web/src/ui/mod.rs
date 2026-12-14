@@ -10,6 +10,7 @@ pub mod entry;
 pub mod import;
 pub mod lookahead;
 pub mod month_picker;
+pub mod repeats;
 pub mod settings;
 pub mod signin;
 pub mod summary;

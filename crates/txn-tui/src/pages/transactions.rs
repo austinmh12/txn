@@ -175,7 +175,7 @@ impl TransactionsPage {
             KeyCode::BackTab => self.focus = TxnFocus::DateTo,
             KeyCode::Char('e') | KeyCode::Enter => {
                 if let Some(txn) = selected {
-                    self.editor = Some(EntryEditor::edit(txn));
+                    self.editor = Some(EntryEditor::edit(txn).part_of_repeat(data.repeat_of(txn)));
                     self.apply_to_matching = false;
                 }
             }
@@ -400,6 +400,41 @@ mod tests {
             press(&mut page, &ch('e'));
             press(&mut page, &ch('!'));
             assert_eq!(page.editor.map(|e| e.form.memo), Some("Rent!".into()));
+        }
+    }
+
+    mod repeat_occurrence {
+        use txn_core::{RepeatId, messages};
+
+        use super::*;
+        use crate::test_support::rent_repeat;
+
+        fn with_repeat() -> Snapshot {
+            let mut data = data();
+            data.repeats = vec![rent_repeat()];
+            // The "Rent" row (id 3) is an occurrence of the repeat.
+            data.transactions[0].repeat = Some(RepeatId(4));
+            data
+        }
+
+        fn editing(data: &Snapshot) -> TransactionsPage {
+            let mut page = TransactionsPage::default();
+            page.handle_key(&ch('e'), data);
+            page
+        }
+
+        #[test]
+        fn editing_an_occurrence_shows_the_repeat_note() {
+            let data = with_repeat();
+            assert_eq!(
+                editing(&data).editor.and_then(|e| e.part_of),
+                Some(messages::part_of_repeat(&rent_repeat()))
+            );
+        }
+
+        #[test]
+        fn editing_a_plain_transaction_shows_none() {
+            assert_eq!(editing(&data()).editor.and_then(|e| e.part_of), None);
         }
     }
 

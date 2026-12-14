@@ -16,7 +16,7 @@ use crate::state::format::date_input_value;
 use crate::state::status::Status;
 use crate::state::transactions::{
     FilterAction, RenameAction, apply_filter, apply_label, apply_rename, header_label,
-    launch_scroll, rename_note, rename_request, save_with_matching_request,
+    launch_scroll, rename_note, rename_request, repeat_note, save_with_matching_request,
 };
 
 /// Props of [`TransactionsPage`].
@@ -248,6 +248,9 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
                 <Modal label={state.title()} on_close={on_cancel.clone()}>
                 <TransactionForm ctx={ctx.clone()} state={state.clone()} {on_action} {on_save}
                     on_cancel={Some(on_cancel)} id_prefix="edit">
+                if let Some(note) = repeat_note(state, &ctx.data) {
+                    <p class="repeat-note">{ note }</p>
+                }
                 if let Some(label) = apply_label(state, &ctx.data) {
                     <label class="apply-matching">
                         <input type="checkbox" checked={*apply_matching}

@@ -1,7 +1,10 @@
 //! Pieces shared by several pages.
 
-use txn_core::schedule::{Interval, end_of_year};
-use txn_core::{Category, CategoryId, Money, Named, Transaction, completions, format_date};
+use chrono::NaiveDate;
+use txn_core::schedule::Interval;
+use txn_core::{
+    Category, CategoryId, Money, Named, Transaction, completions, format_date, messages,
+};
 use web_sys::HtmlElement;
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
@@ -314,7 +317,7 @@ pub struct TransactionFormProps {
 }
 
 /// Repeat, Every and Until rows plus a note saying what Save creates.
-fn repeat_rows(state: &EntryState, send: &Callback<EntryAction>) -> Html {
+fn repeat_rows(state: &EntryState, send: &Callback<EntryAction>, today: NaiveDate) -> Html {
     let form = &state.form;
     let options = std::iter::once(("", "Never"))
         .chain(Interval::ALL.map(|i| (i.label(), i.label())))
@@ -324,7 +327,11 @@ fn repeat_rows(state: &EntryState, send: &Callback<EntryAction>) -> Html {
         });
     let detail = form.repeat.map(|interval| {
         let unit = interval.label().to_lowercase();
-        let plural = if form.repeat_every.trim() == "1" { "" } else { "s" };
+        let plural = if form.repeat_every.trim() == "1" {
+            ""
+        } else {
+            "s"
+        };
         html! {
             <>
                 <tr>
@@ -341,14 +348,14 @@ fn repeat_rows(state: &EntryState, send: &Callback<EntryAction>) -> Html {
                         <input type="date" value={form.repeat_until.clone()}
                             oninput={on_input(send, EntryAction::Until)} />
                         <small class="note">
-                            { format!(" blank = end of year ({})", format_date(end_of_year(form.date))) }
+                            { format!(" {}", messages::REPEAT_UNTIL_HINT) }
                         </small>
                     </td>
                 </tr>
             </>
         }
     });
-    let summary = form.repeat_note().map(|result| match result {
+    let summary = form.repeat_note(today).map(|result| match result {
         Ok(text) => html! { <tr><td colspan="2" class="repeat-note">{ text }</td></tr> },
         Err(text) => html! { <tr><td colspan="2" class="repeat-note error">{ text }</td></tr> },
     });
@@ -423,7 +430,7 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
                         &form.to_account, send.reform(EntryAction::To)) }</td>
                 </tr>
                 if props.repeatable {
-                    { repeat_rows(&props.state, send) }
+                    { repeat_rows(&props.state, send, props.ctx.today) }
                 }
             </table>
             { props.children.clone() }

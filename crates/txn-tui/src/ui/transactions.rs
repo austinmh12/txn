@@ -37,12 +37,19 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(editor) = &page.editor {
         let label = page.apply_label(&app.data);
         let extra = if label.is_some() { BULK_ROWS } else { 0 };
-        let height = u16::try_from(editor_height(SUGGESTION_LIMIT)).unwrap_or(u16::MAX) + extra;
+        // The note that the transaction is part of a repeat may wrap.
+        let note = if editor.part_of.is_some() {
+            NOTE_ROWS
+        } else {
+            0
+        };
+        let height =
+            u16::try_from(editor_height(SUGGESTION_LIMIT)).unwrap_or(u16::MAX) + extra + note;
         let dialog = popup(area, 64, height);
         frame.render_widget(Clear, dialog);
         let [form_area, bulk_area] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(extra)]).areas(dialog);
-        render_form(frame, form_area, editor, &app.data, true);
+        render_form(frame, form_area, editor, &app.data, app.today, true);
         if let Some(label) = label {
             render_apply_to_matching(page.apply_to_matching, &label, frame, bulk_area);
         }
@@ -61,6 +68,9 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
 
 /// Rows under the edit dialog for the "apply to matching" option.
 const BULK_ROWS: u16 = 5;
+
+/// Rows the "part of a repeat" note takes in the edit dialog.
+const NOTE_ROWS: u16 = 2;
 
 /// `[x] Also apply to N other transactions…` with what it copies.
 fn render_apply_to_matching(ticked: bool, label: &str, frame: &mut Frame, area: Rect) {

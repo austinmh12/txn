@@ -6,14 +6,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, CreatedResponse, DataReset, DeleteCategoryResponse, ImportResponse,
-    MergeRequest, NameRequest, PasswordChange, SessionResponse, TrackedResponse,
+    AccountUpdate, DataReset, DeleteCategoryResponse, ImportResponse, MergeRequest, NameRequest,
+    PasswordChange, RepeatDeleted, RepeatSaved, SessionResponse, TrackedResponse,
 };
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, Snapshot,
-    Transaction, TransactionDraft, TransactionId, UserSettings,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, RepeatDraft,
+    RepeatId, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath};
@@ -110,7 +110,18 @@ pub async fn change_password(
 
 // ---- snapshot -------------------------------------------------------------
 
-pub async fn snapshot(Session { store, .. }: Session) -> ApiResult<Json<Snapshot>> {
+/// The server's local date: what "today" means for repeats.
+fn today() -> chrono::NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+/// Tops up the user's repeats to 12 months after today, then loads
+/// everything. A failure while topping up is logged and the snapshot still
+/// loads.
+pub async fn snapshot(Session { store, user, .. }: Session) -> ApiResult<Json<Snapshot>> {
+    if let Err(error) = store.extend_repeats(today()).await {
+        tracing::error!(username = %user.username, %error, "could not top up repeats");
+    }
     Ok(Json(store.snapshot().await?))
 }
 
@@ -284,15 +295,34 @@ pub async fn merge_account(
     Ok(Json(store.merge_accounts(id, body.into).await?))
 }
 
-// ---- transactions: repeating entries and bulk edits ------------------------
+// ---- repeats --------------------------------------------------------------
 
-pub async fn create_transactions(
+pub async fn create_repeat(
     Session { store, .. }: Session,
-    ApiJson(drafts): ApiJson<Vec<TransactionDraft>>,
-) -> ApiResult<Created<CreatedResponse>> {
-    let created = store.create_transactions(&drafts).await?;
-    Ok((StatusCode::CREATED, Json(CreatedResponse { created })))
+    ApiJson(draft): ApiJson<RepeatDraft>,
+) -> ApiResult<Created<RepeatSaved>> {
+    let (repeat, created) = store.create_repeat(&draft, today()).await?;
+    Ok((StatusCode::CREATED, Json(RepeatSaved { repeat, created })))
 }
+
+pub async fn update_repeat(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<RepeatId>,
+    ApiJson(draft): ApiJson<RepeatDraft>,
+) -> ApiResult<Json<RepeatSaved>> {
+    let (repeat, created) = store.update_repeat(id, &draft, today()).await?;
+    Ok(Json(RepeatSaved { repeat, created }))
+}
+
+pub async fn delete_repeat(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<RepeatId>,
+) -> ApiResult<Json<RepeatDeleted>> {
+    let removed = store.delete_repeat(id, today()).await?;
+    Ok(Json(RepeatDeleted { removed }))
+}
+
+// ---- transactions: bulk edits ----------------------------------------------
 
 pub async fn bulk_edit_transactions(
     Session { store, .. }: Session,

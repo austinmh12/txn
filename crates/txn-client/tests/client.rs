@@ -431,13 +431,15 @@ mod transactions {
     }
 
     #[tokio::test]
-    async fn batch_import_bulk_and_matching() {
+    async fn import_bulk_and_matching() {
         let server = Server::start().await;
         let client = server.sign_in("alice").await;
-        let created = client
-            .create_transactions(&[txn_draft("Shop", "Food"), txn_draft("Shop", "Food")])
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            client
+                .create_transaction(&txn_draft("Shop", "Food"))
+                .await
+                .unwrap();
+        }
         let imported = client
             .import_transactions(&ImportBatch {
                 transactions: vec![txn_draft("Imported", "Food")],
@@ -474,8 +476,81 @@ mod transactions {
             .await
             .unwrap();
         assert_eq!(
-            (created, imported, changed, saved.memo.as_str(), matching),
-            (2, 1, 2, "Corner Store", 1)
+            (imported, changed, saved.memo.as_str(), matching),
+            (1, 2, "Corner Store", 1)
+        );
+    }
+}
+
+mod repeats {
+    use txn_core::schedule::{Interval, Schedule};
+    use txn_core::{RepeatDraft, RepeatId};
+
+    use super::*;
+
+    /// Yearly from 2020 through 2022: three past transactions.
+    fn yearly(memo: &str) -> RepeatDraft {
+        RepeatDraft {
+            transaction: TransactionDraft {
+                date: NaiveDate::from_ymd_opt(2020, 1, 1).unwrap(),
+                ..txn_draft(memo, "Housing")
+            },
+            rule: Schedule {
+                every: 1,
+                interval: Interval::Year,
+                until: NaiveDate::from_ymd_opt(2022, 1, 1),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn create_update_and_delete() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let (repeat, created) = client.create_repeat(&yearly("Rent")).await.unwrap();
+        let (updated, regenerated) = client
+            .update_repeat(repeat.id, &yearly("Rent 2"))
+            .await
+            .unwrap();
+        let removed = client.delete_repeat(repeat.id).await.unwrap();
+        let snapshot = client.snapshot().await.unwrap();
+        assert_eq!(
+            (
+                created,
+                updated.memo.as_str(),
+                regenerated,
+                removed,
+                snapshot.transactions.len(),
+                snapshot.repeats.len()
+            ),
+            (3, "Rent 2", 0, 0, 3, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn another_users_repeat_is_not_found() {
+        let server = Server::start().await;
+        let alice = server.sign_in("alice").await;
+        let bob = server.sign_in("bob").await;
+        let (repeat, _) = alice.create_repeat(&yearly("Rent")).await.unwrap();
+        let err = bob.delete_repeat(repeat.id).await.unwrap_err();
+        assert!(
+            matches!(err, ClientError::Server { status: 404, .. }),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_repeat_is_not_found() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let err = client
+            .update_repeat(RepeatId(999), &yearly("Rent"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::Server { status: 404, .. }),
+            "{err:?}"
         );
     }
 }

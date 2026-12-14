@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use txn_core::format_date;
 use txn_core::import::{BadRow, Field, Filled, ImportSession, Side};
-use txn_core::messages::plural;
+use txn_core::messages::{self, plural};
 
 use crate::app::App;
 use crate::fields::name_suggestions;
@@ -542,14 +542,21 @@ fn render_preview(page: &ImportPage, session: &ImportSession, frame: &mut Frame,
                     .fg(Color::DarkGray),
             )),
             Filled::Default(name) => Cell::from(Span::styled(name, Style::new().fg(Color::Cyan))),
+            Filled::History(name) => from_history_cell(name),
             Filled::File(name) | Filled::Typed(name) => Cell::from(name),
+        };
+        let category = session.category(index);
+        let category_cell = if category.from_history() {
+            from_history_cell(category.name().to_owned())
+        } else {
+            Cell::from(category.name().to_owned())
         };
         Row::new([
             Cell::from(row.line.to_string()),
             Cell::from(format_date(row.date)),
             Cell::from(row.memo.clone()),
             Cell::from(Line::from(row.amount.to_string()).right_aligned()),
-            Cell::from(row.category.clone()),
+            category_cell,
             account(Side::From),
             account(Side::To),
         ])
@@ -601,6 +608,18 @@ fn render_preview(page: &ImportPage, session: &ImportSession, frame: &mut Frame,
     });
     let mut state = TableState::default().with_offset(offset);
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+/// A name filled in from earlier transactions: coloured like the default
+/// account, followed by the grey `from history` label.
+fn from_history_cell(name: String) -> Cell<'static> {
+    Cell::from(Line::from(vec![
+        Span::styled(name, Style::new().fg(Color::Cyan)),
+        Span::styled(
+            format!(" {}", messages::FROM_HISTORY),
+            Style::new().fg(Color::DarkGray),
+        ),
+    ]))
 }
 
 /// Columns taken by the focus marker and a label in the row editor.

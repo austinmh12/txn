@@ -9,10 +9,11 @@ use crate::balances::balance_on;
 use crate::dates::{format_date, parse_date};
 use crate::matching::find_by_name;
 use crate::model::{
-    Account, Bill, BillDraft, BillId, Transaction, TransactionDraft, ValidationError,
+    Account, Bill, BillDraft, BillId, Repeat, RepeatDraft, Transaction, TransactionDraft,
+    ValidationError,
 };
 use crate::money::{Money, ParseMoneyError};
-use crate::schedule::{Interval, Schedule, ScheduleError, dates_note};
+use crate::schedule::{Interval, Schedule, ScheduleError, horizon};
 
 /// Why a form could not be turned into a draft.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -106,7 +107,7 @@ pub struct EntryForm {
     pub repeat: Option<Interval>,
     /// Repeat period as typed: how many intervals apart occurrences are.
     pub repeat_every: String,
-    /// Last repeat date as typed; blank means the end of the date's year.
+    /// Last repeat date as typed; blank means no end.
     pub repeat_until: String,
     applied_bill: Option<BillId>,
 }
@@ -116,8 +117,9 @@ pub struct EntryForm {
 pub enum EntrySave {
     /// One transaction.
     One(TransactionDraft),
-    /// One transaction per repeat date, in date order.
-    Repeating(Vec<TransactionDraft>),
+    /// A repeat: saved with `create_repeat`, which generates its
+    /// transactions.
+    Repeat(RepeatDraft),
 }
 
 impl EntryForm {
@@ -259,55 +261,26 @@ impl EntryForm {
     /// [`ScheduleError::BadPeriod`] or [`ScheduleError::BadEndDate`] for
     /// unreadable text.
     pub fn schedule(&self) -> Result<Option<Schedule>, ScheduleError> {
-        let Some(interval) = self.repeat else {
-            return Ok(None);
-        };
-        let every = self
-            .repeat_every
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|n| *n > 0)
-            .ok_or(ScheduleError::BadPeriod)?;
-        let until = match self.repeat_until.trim() {
-            "" => None,
-            text => {
-                Some(parse_date(text).ok_or_else(|| ScheduleError::BadEndDate(text.to_owned()))?)
-            }
-        };
-        Ok(Some(Schedule {
-            every,
-            interval,
-            until,
-        }))
+        self.repeat
+            .map(|interval| parse_schedule(interval, &self.repeat_every, &self.repeat_until))
+            .transpose()
     }
 
-    /// The dates the form saves on: just [`EntryForm::date`] unless it repeats.
-    ///
-    /// # Errors
-    ///
-    /// The [`ScheduleError`] of unusable repeat options.
-    pub fn dates(&self) -> Result<Vec<NaiveDate>, ScheduleError> {
-        match self.schedule()? {
-            Some(schedule) => schedule.dates(self.date),
-            None => Ok(vec![self.date]),
-        }
-    }
-
-    /// Note shown under the repeat options, e.g. `Saves 6 transactions:
-    /// 11/25/2026 to 12/30/2026`, or why they can't be used; `None` when the
-    /// transaction doesn't repeat.
+    /// Note shown under the repeat options on `today`, e.g. `Repeats every
+    /// month from 12/10/2026, no end: saves 13 transactions through
+    /// 12/10/2027 now and adds more as time passes`, or why they can't be
+    /// used; `None` when the transaction doesn't repeat.
     #[must_use]
-    pub fn repeat_note(&self) -> Option<Result<String, String>> {
-        self.repeat?;
-        Some(
-            self.dates()
-                .map(|dates| dates_note(&dates))
-                .map_err(|e| crate::messages::capitalise(&e.to_string())),
-        )
+    pub fn repeat_note(&self, today: NaiveDate) -> Option<Result<String, String>> {
+        let schedule = match self.schedule() {
+            Ok(schedule) => schedule?,
+            Err(e) => return Some(Err(crate::messages::capitalise(&e.to_string()))),
+        };
+        Some(schedule_note(&schedule, self.date, today))
     }
 
-    /// Builds what Save creates: one draft, or one per repeat date.
+    /// Builds what Save creates: one draft, or a repeat. A repeat whose end
+    /// date leaves room for only its first date saves just that one.
     ///
     /// # Errors
     ///
@@ -315,25 +288,169 @@ impl EntryForm {
     /// repeat options.
     pub fn to_save(&self) -> Result<EntrySave, FormError> {
         let draft = self.to_draft()?;
-        if self.repeat.is_none() {
+        let Some(rule) = self.schedule()? else {
+            return Ok(EntrySave::One(draft));
+        };
+        rule.validate(draft.date)?;
+        if rule.occurrences(draft.date).nth(1).is_none() {
             return Ok(EntrySave::One(draft));
         }
-        let dates = self.dates()?;
-        if let [date] = dates.as_slice() {
-            return Ok(EntrySave::One(TransactionDraft {
-                date: *date,
-                ..draft
-            }));
+        Ok(EntrySave::Repeat(RepeatDraft {
+            transaction: draft,
+            rule,
+        }))
+    }
+}
+
+/// Reads the repeat options' text: `every` must be a whole number of at
+/// least 1, and a blank `until` means no end.
+fn parse_schedule(interval: Interval, every: &str, until: &str) -> Result<Schedule, ScheduleError> {
+    let every = every
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or(ScheduleError::BadPeriod)?;
+    let until = match until.trim() {
+        "" => None,
+        text => Some(parse_date(text).ok_or_else(|| ScheduleError::BadEndDate(text.to_owned()))?),
+    };
+    Ok(Schedule {
+        every,
+        interval,
+        until,
+    })
+}
+
+/// [`messages::repeat_note`](crate::messages::repeat_note) for `rule` from
+/// `start` saved on `today`, or the capitalised reason it can't be saved.
+fn schedule_note(rule: &Schedule, start: NaiveDate, today: NaiveDate) -> Result<String, String> {
+    let through = horizon(today);
+    let dates = rule
+        .dates_in(start, None, through)
+        .map_err(|e| crate::messages::capitalise(&e.to_string()))?;
+    let more_later = rule.until.is_none_or(|until| until > through);
+    Ok(crate::messages::repeat_note(
+        rule, start, &dates, more_later,
+    ))
+}
+
+/// Text input state of the repeat editor (Bills page → Repeats → Edit).
+/// Saving replaces the repeat's upcoming transactions; past ones and ones
+/// edited on their own stay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepeatForm {
+    /// First occurrence; later ones are counted from it.
+    pub start: NaiveDate,
+    /// Free-form memo.
+    pub memo: String,
+    /// Raw amount text as typed.
+    pub amount: String,
+    /// Category name as typed; blank saves as "Other".
+    pub category: String,
+    /// Source account name as typed.
+    pub from_account: String,
+    /// Destination account name as typed.
+    pub to_account: String,
+    /// Repeat period as typed.
+    pub every: String,
+    /// The unit; [`Interval::label`] gives its text.
+    pub unit: Interval,
+    /// Last date as typed; blank means no end.
+    pub until: String,
+}
+
+impl RepeatForm {
+    /// A form pre-filled from an existing repeat.
+    #[must_use]
+    pub fn from_repeat(repeat: &Repeat) -> Self {
+        Self {
+            start: repeat.start,
+            memo: repeat.memo.clone(),
+            amount: repeat.amount.to_input_string(),
+            category: repeat.category.name.clone(),
+            from_account: repeat.from.name.clone(),
+            to_account: repeat.to.name.clone(),
+            every: repeat.rule.every.to_string(),
+            unit: repeat.rule.interval,
+            until: repeat.rule.until.map(format_date).unwrap_or_default(),
         }
-        Ok(EntrySave::Repeating(
-            dates
-                .into_iter()
-                .map(|date| TransactionDraft {
-                    date,
-                    ..draft.clone()
-                })
-                .collect(),
-        ))
+    }
+
+    /// Required fields that still block saving, in form order.
+    #[must_use]
+    pub fn missing_fields(&self) -> Vec<FormField> {
+        let amount_ok = Money::parse(&self.amount).is_ok_and(Money::is_positive);
+        [
+            (!amount_ok, FormField::Amount),
+            (is_blank(&self.from_account), FormField::From),
+            (is_blank(&self.to_account), FormField::To),
+        ]
+        .into_iter()
+        .filter_map(|(missing, field)| missing.then_some(field))
+        .collect()
+    }
+
+    /// Whether the Save button should be enabled.
+    #[must_use]
+    pub fn can_save(&self) -> bool {
+        self.missing_fields().is_empty()
+    }
+
+    /// Hint shown next to a disabled Save button.
+    #[must_use]
+    pub fn save_hint(&self) -> Option<String> {
+        save_hint(&self.missing_fields())
+    }
+
+    /// Rewrites the amount text rounded to two decimals; unreadable text is
+    /// left unchanged.
+    pub fn round_amount(&mut self) {
+        round_amount_text(&mut self.amount);
+    }
+
+    /// The repeat options.
+    ///
+    /// # Errors
+    ///
+    /// [`ScheduleError::BadPeriod`] or [`ScheduleError::BadEndDate`] for
+    /// unreadable text.
+    pub fn schedule(&self) -> Result<Schedule, ScheduleError> {
+        parse_schedule(self.unit, &self.every, &self.until)
+    }
+
+    /// Note under the repeat options on `today`, worded as on the Entry
+    /// page, or why they can't be used.
+    ///
+    /// # Errors
+    ///
+    /// The capitalised reason the options can't be used.
+    pub fn note(&self, today: NaiveDate) -> Result<String, String> {
+        let rule = self
+            .schedule()
+            .map_err(|e| crate::messages::capitalise(&e.to_string()))?;
+        schedule_note(&rule, self.start, today)
+    }
+
+    /// Builds a validated draft for `update_repeat`.
+    ///
+    /// # Errors
+    ///
+    /// [`FormError::Amount`], [`FormError::Schedule`] or
+    /// [`FormError::Validation`].
+    pub fn to_draft(&self) -> Result<RepeatDraft, FormError> {
+        let transaction = TransactionDraft {
+            date: self.start,
+            memo: self.memo.trim().to_owned(),
+            amount: Money::parse(&self.amount)?,
+            category: self.category.trim().to_owned(),
+            from_account: self.from_account.trim().to_owned(),
+            to_account: self.to_account.trim().to_owned(),
+        };
+        transaction.validate()?;
+        let rule = self.schedule()?;
+        rule.validate(self.start)?;
+        Ok(RepeatDraft { transaction, rule })
     }
 }
 
@@ -785,10 +902,10 @@ mod tests {
             }
         }
 
-        fn dates(save: EntrySave) -> Vec<NaiveDate> {
-            match save {
-                EntrySave::One(draft) => vec![draft.date],
-                EntrySave::Repeating(drafts) => drafts.iter().map(|d| d.date).collect(),
+        fn repeat_draft(form: &EntryForm) -> RepeatDraft {
+            match form.to_save().unwrap() {
+                EntrySave::Repeat(draft) => draft,
+                EntrySave::One(_) => panic!("not repeating"),
             }
         }
 
@@ -804,24 +921,25 @@ mod tests {
         }
 
         #[test]
-        fn weekly_saves_one_draft_per_week_to_the_end_of_the_year() {
+        fn weekly_saves_a_repeat_with_no_end() {
             assert_eq!(
-                dates(weekly().to_save().unwrap()),
-                [
-                    date(2026, 12, 10),
-                    date(2026, 12, 17),
-                    date(2026, 12, 24),
-                    date(2026, 12, 31)
-                ]
+                repeat_draft(&weekly()).rule,
+                Schedule {
+                    every: 1,
+                    interval: Interval::Week,
+                    until: None
+                }
             );
         }
 
         #[test]
-        fn repeated_drafts_share_everything_but_the_date() {
-            let EntrySave::Repeating(drafts) = weekly().to_save().unwrap() else {
-                panic!("not repeating");
-            };
-            assert_eq!(drafts[3].to_account, "Nat Grid");
+        fn repeat_starts_on_the_form_date() {
+            assert_eq!(repeat_draft(&weekly()).start(), date(2026, 12, 10));
+        }
+
+        #[test]
+        fn repeat_carries_the_transaction() {
+            assert_eq!(repeat_draft(&weekly()).transaction.to_account, "Nat Grid");
         }
 
         #[test]
@@ -830,10 +948,7 @@ mod tests {
                 repeat_until: "12/20/2026".into(),
                 ..weekly()
             };
-            assert_eq!(
-                dates(form.to_save().unwrap()),
-                [date(2026, 12, 10), date(2026, 12, 17)]
-            );
+            assert_eq!(repeat_draft(&form).rule.until, Some(date(2026, 12, 20)));
         }
 
         #[test]
@@ -872,10 +987,44 @@ mod tests {
         }
 
         #[test]
-        fn note_describes_the_dates() {
+        fn end_before_the_date_is_refused() {
+            let form = EntryForm {
+                repeat_until: "12/1/2026".into(),
+                ..weekly()
+            };
+            assert!(matches!(
+                form.to_save(),
+                Err(FormError::Schedule(ScheduleError::EndBeforeStart { .. }))
+            ));
+        }
+
+        #[test]
+        fn note_without_end_counts_to_the_horizon() {
+            let form = EntryForm {
+                repeat: Some(Interval::Month),
+                ..weekly()
+            };
             assert_eq!(
-                weekly().repeat_note(),
-                Some(Ok("Saves 4 transactions: 12/10/2026 to 12/31/2026".into()))
+                form.repeat_note(date(2026, 12, 10)),
+                Some(Ok("Repeats every month from 12/10/2026, no end: saves 13 \
+                         transactions through 12/10/2027 now and adds more as time passes"
+                    .into()))
+            );
+        }
+
+        #[test]
+        fn note_with_end() {
+            let form = EntryForm {
+                repeat: Some(Interval::Month),
+                repeat_until: "3/10/2027".into(),
+                ..weekly()
+            };
+            assert_eq!(
+                form.repeat_note(date(2026, 12, 10)),
+                Some(Ok(
+                    "Repeats every month from 12/10/2026 until 3/10/2027: saves 4 transactions"
+                        .into()
+                ))
             );
         }
 
@@ -886,7 +1035,7 @@ mod tests {
                 ..weekly()
             };
             assert_eq!(
-                form.repeat_note(),
+                form.repeat_note(date(2026, 12, 10)),
                 Some(Err(
                     "Repeat every must be a whole number of at least 1".into()
                 ))
@@ -894,8 +1043,21 @@ mod tests {
         }
 
         #[test]
+        fn note_explains_too_many() {
+            let form = EntryForm {
+                repeat: Some(Interval::Day),
+                date: date(2020, 1, 1),
+                ..weekly()
+            };
+            assert!(matches!(
+                form.repeat_note(date(2026, 12, 10)),
+                Some(Err(text)) if text.starts_with("The repeat would create more than")
+            ));
+        }
+
+        #[test]
         fn no_note_without_repeat() {
-            assert_eq!(filled_entry().repeat_note(), None);
+            assert_eq!(filled_entry().repeat_note(date(2026, 12, 10)), None);
         }
 
         #[test]
@@ -903,6 +1065,99 @@ mod tests {
             let mut form = weekly();
             form.clear();
             assert_eq!(form.repeat, None);
+        }
+    }
+
+    mod repeat_form {
+        use super::*;
+        use crate::model::fixtures::repeat;
+
+        fn rent() -> Repeat {
+            let mut rent = repeat(1, "Rent", 120_000, date(2026, 1, 10));
+            rent.rule.every = 2;
+            rent.rule.until = Some(date(2027, 1, 10));
+            rent
+        }
+
+        #[test]
+        fn from_repeat_copies_every_field() {
+            assert_eq!(
+                RepeatForm::from_repeat(&rent()),
+                RepeatForm {
+                    start: date(2026, 1, 10),
+                    memo: "Rent".into(),
+                    amount: "1200.00".into(),
+                    category: "Other".into(),
+                    from_account: "Checking".into(),
+                    to_account: "Landlord".into(),
+                    every: "2".into(),
+                    unit: Interval::Month,
+                    until: "1/10/2027".into(),
+                }
+            );
+        }
+
+        #[test]
+        fn to_draft_round_trips() {
+            let draft = RepeatForm::from_repeat(&rent()).to_draft().unwrap();
+            assert_eq!(
+                (draft.start(), draft.rule, draft.transaction.amount),
+                (date(2026, 1, 10), rent().rule, Money::from_cents(120_000))
+            );
+        }
+
+        #[test]
+        fn blank_until_means_no_end() {
+            let form = RepeatForm {
+                until: " ".into(),
+                ..RepeatForm::from_repeat(&rent())
+            };
+            assert_eq!(form.to_draft().unwrap().rule.until, None);
+        }
+
+        #[test]
+        fn bad_period_is_reported() {
+            let form = RepeatForm {
+                every: "0".into(),
+                ..RepeatForm::from_repeat(&rent())
+            };
+            assert_eq!(
+                form.to_draft(),
+                Err(FormError::Schedule(ScheduleError::BadPeriod))
+            );
+        }
+
+        #[test]
+        fn same_accounts_are_refused() {
+            let form = RepeatForm {
+                to_account: "checking".into(),
+                ..RepeatForm::from_repeat(&rent())
+            };
+            assert_eq!(
+                form.to_draft(),
+                Err(FormError::Validation(ValidationError::SameAccount))
+            );
+        }
+
+        #[test]
+        fn missing_fields_in_form_order() {
+            let form = RepeatForm {
+                amount: String::new(),
+                to_account: String::new(),
+                ..RepeatForm::from_repeat(&rent())
+            };
+            assert_eq!(form.missing_fields(), [FormField::Amount, FormField::To]);
+        }
+
+        #[test]
+        fn note_uses_the_entry_wording() {
+            assert_eq!(
+                RepeatForm::from_repeat(&rent()).note(date(2026, 12, 14)),
+                Ok(
+                    "Repeats every 2 months from 1/10/2026 until 1/10/2027: saves 7 transactions"
+                        .into()
+                )
+            );
         }
     }
 

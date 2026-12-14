@@ -305,6 +305,110 @@ mod writes {
     }
 }
 
+mod repeats {
+    use txn_core::schedule::{Interval, Schedule};
+    use txn_core::{Repeat, RepeatDraft};
+
+    use super::*;
+
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
+    }
+
+    fn monthly(memo: &str) -> RepeatDraft {
+        RepeatDraft {
+            transaction: draft(memo),
+            rule: Schedule {
+                every: 1,
+                interval: Interval::Month,
+                until: None,
+            },
+        }
+    }
+
+    /// Alice and Bob, each with a monthly repeat using the same names.
+    async fn two_repeats(db: &TestDb) -> (UserStore, Repeat, UserStore, Repeat) {
+        let (_, alice) = db.user("alice").await;
+        let (_, bob) = db.user("bob").await;
+        let alices = alice.create_repeat(&monthly("Alice's"), today()).await;
+        let bobs = bob.create_repeat(&monthly("Bob's"), today()).await;
+        (alice, alices.unwrap().0, bob, bobs.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn snapshot_shows_only_own_repeats() {
+        let db = TestDb::new().await;
+        let (alice, _, _, _) = two_repeats(&db).await;
+        let memos: Vec<String> = alice
+            .snapshot()
+            .await
+            .unwrap()
+            .repeats
+            .into_iter()
+            .map(|r| r.memo)
+            .collect();
+        assert_eq!(memos, ["Alice's"]);
+    }
+
+    #[tokio::test]
+    async fn updating_another_users_repeat_is_not_found() {
+        let db = TestDb::new().await;
+        let (alice, _, _, bobs) = two_repeats(&db).await;
+        let result = alice
+            .update_repeat(bobs.id, &monthly("Mine now"), today())
+            .await;
+        assert!(is_not_found(&result), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn updating_another_users_repeat_leaves_their_rows() {
+        let db = TestDb::new().await;
+        let (alice, _, bob, bobs) = two_repeats(&db).await;
+        let _ = alice
+            .update_repeat(bobs.id, &monthly("Mine now"), today())
+            .await;
+        let txns = bob.transactions().await.unwrap();
+        assert!(
+            txns.len() == 13 && txns.iter().all(|t| t.memo == "Bob's"),
+            "{txns:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_another_users_repeat_is_not_found() {
+        let db = TestDb::new().await;
+        let (alice, _, bob, bobs) = two_repeats(&db).await;
+        let result = alice.delete_repeat(bobs.id, today()).await;
+        assert!(
+            is_not_found(&result) && bob.transactions().await.unwrap().len() == 13,
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extend_tops_up_only_own_repeats() {
+        let db = TestDb::new().await;
+        let (alice, _, bob, _) = two_repeats(&db).await;
+        let later = NaiveDate::from_ymd_opt(2027, 3, 1).unwrap();
+        alice.extend_repeats(later).await.unwrap();
+        assert_eq!(
+            (
+                alice.transactions().await.unwrap().len(),
+                bob.transactions().await.unwrap().len()
+            ),
+            (16, 13)
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_keeps_another_users_repeats() {
+        let db = TestDb::new().await;
+        let (alice, _, bob, _) = two_repeats(&db).await;
+        alice.reset_all().await.unwrap();
+        assert_eq!(bob.repeats().await.unwrap().len(), 1);
+    }
+}
+
 mod reset_all {
     use super::*;
 

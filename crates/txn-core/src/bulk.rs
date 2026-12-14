@@ -24,6 +24,21 @@ pub fn needs_same_amount(memo: &str) -> bool {
     MATCH_AMOUNT_TOO.iter().any(|word| lower.contains(word))
 }
 
+/// The key two descriptions share when they match, ignoring the amount:
+/// trimmed and lowercased. Blank descriptions never match anything (see
+/// [`same_description`]), but still have a key (the empty string), so
+/// callers indexing by key must skip blank ones.
+///
+/// ```
+/// use txn_core::bulk::description_key;
+///
+/// assert_eq!(description_key("  NGRID Bill "), "ngrid bill");
+/// ```
+#[must_use]
+pub fn description_key(memo: &str) -> String {
+    memo.trim().to_lowercase()
+}
+
 /// Whether a row with `memo` and `amount` matches one with `other_memo` and
 /// `other_amount`.
 ///
@@ -38,7 +53,7 @@ pub fn needs_same_amount(memo: &str) -> bool {
 #[must_use]
 pub fn same_description(memo: &str, amount: Money, other_memo: &str, other_amount: Money) -> bool {
     !memo.trim().is_empty()
-        && names_match(memo, other_memo)
+        && description_key(memo) == description_key(other_memo)
         && (!needs_same_amount(memo) || amount == other_amount)
 }
 
@@ -479,6 +494,29 @@ mod tests {
 
     fn ids(found: &[&Transaction]) -> Vec<i64> {
         found.iter().map(|t| t.id.0).collect()
+    }
+
+    mod description_key {
+        use super::*;
+
+        #[test]
+        fn ignores_case_and_surrounding_spaces() {
+            assert_eq!(description_key("  NGrid Bill "), "ngrid bill");
+        }
+
+        #[test]
+        fn blank_description_has_an_empty_key() {
+            assert_eq!(description_key("   "), "");
+        }
+
+        #[test]
+        fn equal_keys_mean_same_description() {
+            let amount = Money::from_cents(100);
+            assert_eq!(
+                description_key("A b") == description_key(" a B"),
+                same_description("A b", amount, " a B", amount)
+            );
+        }
     }
 
     mod matching {

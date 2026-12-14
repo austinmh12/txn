@@ -33,7 +33,7 @@ one `Store`/`UserStore` method and returns the result as JSON.
 | `src/main.rs` | Reads env, `Store::connect`, `check_migrations` (exits with `messages::schema_out_of_date()` if behind), builds the router, serves with graceful shutdown |
 | `src/lib.rs` | `router(store)` / `router_with(AppState)`: every route nested under `/api`; `with_web_app` (serves `crates/txn-web/dist` with an `index.html` fallback); `with_cors` (allows credentials so the cookie is sent); `parse_origins`, `parse_flag` |
 | `src/session.rs` | `AppState` (`Store` + `with_secure_cookies`), the `Session` extractor, `session_token`/`bearer_token`/`cookie_token`, `Set-Cookie` values |
-| `src/routes.rs` | `sign_in`/`sign_out`, `settings`/`save_settings`, `change_password`, then one handler per data route, each taking `Session { store, .. }` |
+| `src/routes.rs` | `sign_in`/`sign_out`, `settings`/`save_settings`, `change_password`, then one handler per data route, each taking `Session { store, .. }`. "Today" for repeats is the server's local date (`chrono::Local`): `snapshot` first runs `extend_repeats(today)` (a failure is logged and the snapshot still loads); `create_repeat` (201), `update_repeat`, `delete_repeat` answer `RepeatSaved` / `RepeatDeleted` |
 | `src/error.rs` | `ApiError`: maps `StoreError` to a status (Validation/Password 422, NotFound/UserNotFound 404, Duplicate 409, ProtectedCategory 403, BadLogin 401, SchemaOutOfDate 503, Crypto/Migration/Database 500 with the message hidden), `NotSignedIn` (401) and bad requests, with a `txn_core::api::ErrorResponse` body |
 | `tests/api.rs` | Integration tests for sessions, auth, isolation, settings, password and every data route |
 

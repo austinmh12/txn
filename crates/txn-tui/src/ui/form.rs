@@ -1,5 +1,6 @@
 //! Rendering of the transaction and bill forms.
 
+use chrono::NaiveDate;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -25,12 +26,14 @@ const CLEAR_BUTTON: &str = "[ Ctrl+L Clear ]";
 /// Rows reserved under the Save button for its (wrapped) hint.
 pub const SAVE_HINT_ROWS: usize = 2;
 
-/// Draws `editor` in a bordered panel. `active` panels show focus and cursor.
+/// Draws `editor` in a bordered panel; `today` dates the repeat note.
+/// `active` panels show focus and cursor.
 pub fn render_form(
     frame: &mut Frame,
     area: Rect,
     editor: &impl FormEditor,
     data: &Snapshot,
+    today: NaiveDate,
     active: bool,
 ) {
     let block = panel(editor.title(), active);
@@ -84,7 +87,7 @@ pub fn render_form(
             spans.push(Span::styled(suffix, grey));
         }
         lines.push(Line::from(spans));
-        if let Some((note, problem)) = editor.note_after(field) {
+        if let Some((note, problem)) = editor.note_after(field, today) {
             let style = if problem {
                 Style::new().fg(Color::Red)
             } else {

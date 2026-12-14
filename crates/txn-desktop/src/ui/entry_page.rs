@@ -75,8 +75,8 @@ impl EntryPage {
                     FormEvent::Submit(draft) => {
                         PageEvent::Run(Command::CreateTransaction(draft.clone()))
                     }
-                    FormEvent::SubmitMany(drafts) => {
-                        PageEvent::Run(Command::CreateTransactions(drafts.clone()))
+                    FormEvent::SubmitRepeat(draft) => {
+                        PageEvent::Run(Command::CreateRepeat(draft.clone()))
                     }
                     FormEvent::Invalid(message) => PageEvent::Error(message.clone()),
                 });
@@ -152,7 +152,7 @@ impl EntryPage {
     ) {
         if matches!(
             command,
-            Command::CreateTransaction(_) | Command::CreateTransactions(_)
+            Command::CreateTransaction(_) | Command::CreateRepeat(_)
         ) {
             self.form.update(cx, |form, cx| form.clear(window, cx));
         }

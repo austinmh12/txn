@@ -26,7 +26,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Constraint::Fill(1),
     ])
     .areas(area);
-    render_form(frame, form_area, &app.entry, &app.data, true);
+    render_form(frame, form_area, &app.entry, &app.data, app.today, true);
     let [balances_area, check_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(CHECK_ROWS)])
             .areas(balances_area);

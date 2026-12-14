@@ -1,11 +1,11 @@
-//! Sorting and filtering for the transactions and bills tables.
+//! Sorting and filtering for the transactions, bills and repeats tables.
 
 use std::cmp::Ordering;
 
 use chrono::NaiveDate;
 use regex::{Regex, RegexBuilder};
 
-use crate::model::{Account, AccountId, Bill, CategoryId, Transaction};
+use crate::model::{Account, AccountId, Bill, CategoryId, Repeat, Transaction};
 
 /// A sortable column of the transactions table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -347,6 +347,162 @@ impl BillView {
             BillColumn::Category => compare_text(&a.category.name, &b.category.name),
             BillColumn::From => compare_text(name(a.from.as_ref()), name(b.from.as_ref())),
             BillColumn::To => compare_text(name(a.to.as_ref()), name(b.to.as_ref())),
+        }
+    }
+}
+
+/// A sortable column of the repeats table (Bills page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RepeatColumn {
+    /// Memo.
+    Memo,
+    /// Amount.
+    Amount,
+    /// Category name.
+    Category,
+    /// Source account name.
+    From,
+    /// Destination account name.
+    To,
+    /// How often, e.g. `every month`; sorted by the length of the period.
+    Every,
+    /// Next occurrence on or after today; ended repeats sort last.
+    Next,
+    /// End date; `No end` sorts last.
+    Until,
+}
+
+impl RepeatColumn {
+    /// Every column in display order.
+    pub const ALL: [Self; 8] = [
+        Self::Memo,
+        Self::Amount,
+        Self::Category,
+        Self::From,
+        Self::To,
+        Self::Every,
+        Self::Next,
+        Self::Until,
+    ];
+
+    /// Column header text.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Memo => "Memo",
+            Self::Amount => "Amount",
+            Self::Category => "Category",
+            Self::From => "From",
+            Self::To => "To",
+            Self::Every => "Every",
+            Self::Next => "Next",
+            Self::Until => "Until",
+        }
+    }
+
+    /// The cell text of `repeat` in this column on `today`: the Every
+    /// column reads `every month` / `every 2 weeks`, Next is blank once the
+    /// repeat has ended, and Until reads [`NO_END`] when there is none.
+    #[must_use]
+    pub fn cell(self, repeat: &Repeat, today: NaiveDate) -> String {
+        match self {
+            Self::Memo => repeat.memo.clone(),
+            Self::Amount => repeat.amount.to_string(),
+            Self::Category => repeat.category.name.clone(),
+            Self::From => repeat.from.name.clone(),
+            Self::To => repeat.to.name.clone(),
+            Self::Every => repeat.rule.every_text(),
+            Self::Next => repeat
+                .next_date(today)
+                .map(crate::dates::format_date)
+                .unwrap_or_default(),
+            Self::Until => repeat
+                .rule
+                .until
+                .map_or_else(|| NO_END.to_owned(), crate::dates::format_date),
+        }
+    }
+}
+
+/// The repeats table's Until cell for a repeat with no end.
+pub const NO_END: &str = "No end";
+
+/// Sort state of the repeats table; defaults to memo ascending, like bills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatView {
+    /// Column the rows are ordered by.
+    pub sort: RepeatColumn,
+    /// Order direction.
+    pub direction: SortDirection,
+}
+
+impl Default for RepeatView {
+    fn default() -> Self {
+        Self {
+            sort: RepeatColumn::Memo,
+            direction: SortDirection::Ascending,
+        }
+    }
+}
+
+impl RepeatView {
+    /// Handles a click on a column header: the current column flips
+    /// direction, a new column starts ascending.
+    pub fn toggle_sort(&mut self, column: RepeatColumn) {
+        if self.sort == column {
+            self.direction = self.direction.flipped();
+        } else {
+            self.sort = column;
+            self.direction = SortDirection::Ascending;
+        }
+    }
+
+    /// The repeats in display order on `today` (the Next column depends on
+    /// it); ties are broken by memo, then id.
+    #[must_use]
+    pub fn apply<'a>(&self, repeats: &'a [Repeat], today: NaiveDate) -> Vec<&'a Repeat> {
+        let mut rows: Vec<&Repeat> = repeats.iter().collect();
+        rows.sort_by(|a, b| {
+            let primary = self.compare(a, b, today);
+            let primary = match self.direction {
+                SortDirection::Ascending => primary,
+                SortDirection::Descending => primary.reverse(),
+            };
+            primary
+                .then_with(|| compare_text(&a.memo, &b.memo))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    fn compare(self, a: &Repeat, b: &Repeat, today: NaiveDate) -> Ordering {
+        // `None` (ended, or no end) sorts after every date.
+        fn later_none(a: Option<NaiveDate>, b: Option<NaiveDate>) -> Ordering {
+            match (a, b) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            }
+        }
+        fn period_days(repeat: &Repeat) -> u64 {
+            let unit = match repeat.rule.interval {
+                crate::schedule::Interval::Day => 1,
+                crate::schedule::Interval::Week => 7,
+                crate::schedule::Interval::Month => 30,
+                crate::schedule::Interval::Year => 365,
+            };
+            u64::from(repeat.rule.every) * unit
+        }
+        match self.sort {
+            RepeatColumn::Memo => compare_text(&a.memo, &b.memo),
+            RepeatColumn::Amount => a.amount.cmp(&b.amount),
+            RepeatColumn::Category => compare_text(&a.category.name, &b.category.name),
+            RepeatColumn::From => compare_text(&a.from.name, &b.from.name),
+            RepeatColumn::To => compare_text(&a.to.name, &b.to.name),
+            RepeatColumn::Every => period_days(a).cmp(&period_days(b)),
+            RepeatColumn::Next => later_none(a.next_date(today), b.next_date(today)),
+            RepeatColumn::Until => later_none(a.rule.until, b.rule.until),
         }
     }
 }
@@ -772,6 +928,93 @@ mod tests {
                 direction: SortDirection::Ascending,
             };
             assert_eq!(sorted(view), [2, 3, 1]);
+        }
+    }
+
+    mod repeats {
+        use super::*;
+        use crate::model::fixtures::repeat;
+        use crate::schedule::Interval;
+
+        fn today() -> NaiveDate {
+            date(2026, 12, 14)
+        }
+
+        fn repeats() -> Vec<Repeat> {
+            let mut rent = repeat(1, "rent", 120_000, date(2026, 1, 1));
+            rent.rule.until = Some(date(2027, 6, 1));
+            let mut gym = repeat(2, "Gym", 3_000, date(2026, 12, 20));
+            gym.rule.interval = Interval::Week;
+            let mut old = repeat(3, "Alarm", 2_000, date(2025, 1, 1));
+            old.rule.until = Some(date(2025, 6, 1));
+            vec![rent, gym, old]
+        }
+
+        fn sorted(sort: RepeatColumn) -> Vec<i64> {
+            let repeats = repeats();
+            RepeatView {
+                sort,
+                direction: SortDirection::Ascending,
+            }
+            .apply(&repeats, today())
+            .iter()
+            .map(|r| r.id.0)
+            .collect()
+        }
+
+        #[test]
+        fn default_is_memo_ascending_ignoring_case() {
+            let repeats = repeats();
+            let ids: Vec<i64> = RepeatView::default()
+                .apply(&repeats, today())
+                .iter()
+                .map(|r| r.id.0)
+                .collect();
+            assert_eq!(ids, [3, 2, 1]);
+        }
+
+        #[test]
+        fn next_sorts_ended_repeats_last() {
+            assert_eq!(sorted(RepeatColumn::Next), [2, 1, 3]);
+        }
+
+        #[test]
+        fn until_sorts_no_end_last() {
+            assert_eq!(sorted(RepeatColumn::Until), [3, 1, 2]);
+        }
+
+        #[test]
+        fn every_sorts_by_period_length() {
+            assert_eq!(sorted(RepeatColumn::Every), [2, 3, 1]);
+        }
+
+        #[test]
+        fn toggling_memo_flips_to_descending() {
+            let mut view = RepeatView::default();
+            view.toggle_sort(RepeatColumn::Memo);
+            assert_eq!(view.direction, SortDirection::Descending);
+        }
+
+        #[test]
+        fn every_cell_reads_every_n_units() {
+            let mut gym = repeats()[1].clone();
+            gym.rule.every = 2;
+            assert_eq!(RepeatColumn::Every.cell(&gym, today()), "every 2 weeks");
+        }
+
+        #[test]
+        fn until_cell_without_end_reads_no_end() {
+            assert_eq!(RepeatColumn::Until.cell(&repeats()[1], today()), NO_END);
+        }
+
+        #[test]
+        fn next_cell_is_the_next_date() {
+            assert_eq!(RepeatColumn::Next.cell(&repeats()[0], today()), "1/1/2027");
+        }
+
+        #[test]
+        fn next_cell_is_blank_once_ended() {
+            assert_eq!(RepeatColumn::Next.cell(&repeats()[2], today()), "");
         }
     }
 

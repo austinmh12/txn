@@ -1,20 +1,44 @@
-//! Repeating transactions entered on the Entry page.
+//! Repeating transactions entered on the Entry page and kept as a repeat.
 //!
 //! A [`Schedule`] repeats a transaction every `every` days, weeks, months or
-//! years from its date until an end date, which defaults to the end of the
-//! transaction's year. Every occurrence is saved as its own transaction.
+//! years from its first date, until an end date or (with no end date) for
+//! ever. Occurrences are saved as real transactions up to [`horizon`]: 12
+//! months ([`HORIZON_MONTHS`]) after today, and more are added as time passes.
 
-use chrono::{Datelike, Days, Months, NaiveDate};
+use chrono::{Days, Months, NaiveDate};
+use serde::{Deserialize, Serialize};
 
 use crate::dates::format_date;
-use crate::messages::plural;
 
-/// Most transactions one schedule may create, so a typo such as a daily
-/// repeat ending years away can't flood the database.
+/// Most transactions one schedule may create at once, so a typo such as a
+/// daily repeat starting years ago can't flood the database.
 pub const MAX_OCCURRENCES: usize = 1_000;
 
-/// The unit a [`Schedule`] repeats by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// How many months after today a repeat's transactions are generated.
+pub const HORIZON_MONTHS: u32 = 12;
+
+/// The last day a repeat's transactions are generated through on `today`:
+/// [`HORIZON_MONTHS`] months later (the month's last day when shorter).
+///
+/// ```
+/// # use chrono::NaiveDate;
+/// let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+/// assert_eq!(
+///     txn_core::schedule::horizon(today),
+///     NaiveDate::from_ymd_opt(2027, 12, 10).unwrap()
+/// );
+/// ```
+#[must_use]
+pub fn horizon(today: NaiveDate) -> NaiveDate {
+    today
+        .checked_add_months(Months::new(HORIZON_MONTHS))
+        .unwrap_or(NaiveDate::MAX)
+}
+
+/// The unit a [`Schedule`] repeats by. Serialized in lower case (`"day"`,
+/// `"week"`, `"month"`, `"year"`), as stored in the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Interval {
     /// Every N days.
     Day,
@@ -42,7 +66,18 @@ impl Interval {
         }
     }
 
-    /// The interval named `label`, ignoring case.
+    /// `"day"`, `"week"`, `"month"` or `"year"`: the stored form.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+
+    /// The interval named `label` (or its key), ignoring case.
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
         Self::ALL
@@ -66,7 +101,7 @@ impl Interval {
 }
 
 /// Why a schedule can't be used.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum ScheduleError {
     /// The period is not a whole number of at least 1.
     #[error("repeat every must be a whole number of at least 1")]
@@ -82,33 +117,55 @@ pub enum ScheduleError {
         /// End date.
         end: NaiveDate,
     },
-    /// The schedule would create more than [`MAX_OCCURRENCES`] transactions.
+    /// The schedule would create more than [`MAX_OCCURRENCES`] transactions
+    /// at once.
     #[error(
-        "the repeat would create more than {MAX_OCCURRENCES} transactions; choose an earlier end date"
+        "the repeat would create more than {MAX_OCCURRENCES} transactions; choose a later start or an earlier end date"
     )]
     TooMany,
 }
 
 /// How a transaction repeats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Schedule {
     /// How many intervals apart occurrences are; at least 1.
     pub every: u32,
     /// The unit.
     pub interval: Interval,
-    /// Last day an occurrence may fall on; `None` means the end of the
-    /// starting date's year.
+    /// Last day an occurrence may fall on; `None` means no end.
+    #[serde(default)]
     pub until: Option<NaiveDate>,
 }
 
 impl Schedule {
-    /// The last day an occurrence may fall on.
-    #[must_use]
-    pub fn end(&self, start: NaiveDate) -> NaiveDate {
-        self.until.unwrap_or_else(|| end_of_year(start))
+    /// Checks the schedule can be used from `start`.
+    ///
+    /// # Errors
+    ///
+    /// [`ScheduleError::BadPeriod`] for `every == 0`, or
+    /// [`ScheduleError::EndBeforeStart`] when `until` is before `start`.
+    pub fn validate(&self, start: NaiveDate) -> Result<(), ScheduleError> {
+        if self.every == 0 {
+            return Err(ScheduleError::BadPeriod);
+        }
+        match self.until {
+            Some(end) if end < start => Err(ScheduleError::EndBeforeStart { start, end }),
+            _ => Ok(()),
+        }
     }
 
-    /// Every occurrence from `start` (included) through [`Schedule::end`].
+    /// Every occurrence anchored at `start` (included), through `until`,
+    /// without limit when there is no end. Stops at the end of the calendar.
+    pub(crate) fn occurrences(&self, start: NaiveDate) -> impl Iterator<Item = NaiveDate> + '_ {
+        // A zero period would repeat `start` for ever.
+        let last_n = if self.every == 0 { 0 } else { u32::MAX };
+        (0..=last_n)
+            .map_while(move |n| self.interval.nth(start, self.every, n))
+            .take_while(|date| self.until.is_none_or(|end| *date <= end))
+    }
+
+    /// Occurrences anchored at `start`, strictly after `after` (when given)
+    /// and on or before the earlier of `until` and `through`.
     ///
     /// ```
     /// # use chrono::NaiveDate;
@@ -116,57 +173,49 @@ impl Schedule {
     ///
     /// let day = |m, d| NaiveDate::from_ymd_opt(2026, m, d).unwrap();
     /// let weekly = Schedule { every: 1, interval: Interval::Week, until: None };
-    /// let dates = weekly.dates(day(12, 10)).unwrap();
+    /// let dates = weekly.dates_in(day(12, 3), Some(day(12, 3)), day(12, 31)).unwrap();
     /// assert_eq!(dates, [day(12, 10), day(12, 17), day(12, 24), day(12, 31)]);
     /// ```
     ///
     /// # Errors
     ///
-    /// [`ScheduleError::BadPeriod`] for `every == 0`,
-    /// [`ScheduleError::EndBeforeStart`] or [`ScheduleError::TooMany`].
-    pub fn dates(&self, start: NaiveDate) -> Result<Vec<NaiveDate>, ScheduleError> {
-        if self.every == 0 {
-            return Err(ScheduleError::BadPeriod);
-        }
-        let end = self.end(start);
-        if end < start {
-            return Err(ScheduleError::EndBeforeStart { start, end });
-        }
-        let mut dates = Vec::new();
-        for n in 0.. {
-            match self.interval.nth(start, self.every, n) {
-                Some(date) if date <= end => {
-                    if dates.len() == MAX_OCCURRENCES {
-                        return Err(ScheduleError::TooMany);
-                    }
-                    dates.push(date);
-                }
-                _ => break,
-            }
+    /// As [`Schedule::validate`], or [`ScheduleError::TooMany`] for more than
+    /// [`MAX_OCCURRENCES`] dates.
+    pub fn dates_in(
+        &self,
+        start: NaiveDate,
+        after: Option<NaiveDate>,
+        through: NaiveDate,
+    ) -> Result<Vec<NaiveDate>, ScheduleError> {
+        self.validate(start)?;
+        let dates: Vec<NaiveDate> = self
+            .occurrences(start)
+            .skip_while(|date| after.is_some_and(|after| *date <= after))
+            .take_while(|date| *date <= through)
+            .take(MAX_OCCURRENCES + 1)
+            .collect();
+        if dates.len() > MAX_OCCURRENCES {
+            return Err(ScheduleError::TooMany);
         }
         Ok(dates)
     }
-}
 
-/// December 31 of `date`'s year.
-#[must_use]
-pub fn end_of_year(date: NaiveDate) -> NaiveDate {
-    NaiveDate::from_ymd_opt(date.year(), 12, 31).unwrap_or(date)
-}
+    /// The first occurrence anchored at `start` on or after `date`; `None`
+    /// once the schedule has ended.
+    #[must_use]
+    pub fn next_on_or_after(&self, start: NaiveDate, date: NaiveDate) -> Option<NaiveDate> {
+        self.occurrences(start).find(|d| *d >= date)
+    }
 
-/// Note shown under the repeat options, e.g.
-/// `Saves 4 transactions: 12/10/2026 to 12/31/2026`.
-#[must_use]
-pub fn dates_note(dates: &[NaiveDate]) -> String {
-    match (dates.first(), dates.last()) {
-        (Some(first), Some(last)) if dates.len() > 1 => format!(
-            "Saves {}: {} to {}",
-            plural(dates.len(), "transaction"),
-            format_date(*first),
-            format_date(*last)
-        ),
-        (Some(first), _) => format!("Saves 1 transaction on {}", format_date(*first)),
-        _ => "Saves nothing".to_owned(),
+    /// `"every month"`, `"every 2 weeks"`.
+    #[must_use]
+    pub fn every_text(&self) -> String {
+        let unit = self.interval.key();
+        if self.every == 1 {
+            format!("every {unit}")
+        } else {
+            format!("every {} {unit}s", self.every)
+        }
     }
 }
 
@@ -183,13 +232,13 @@ mod tests {
         }
     }
 
-    mod dates {
+    mod dates_in {
         use super::*;
 
         #[test]
-        fn weekly_without_end_runs_to_the_end_of_the_year() {
+        fn from_the_start_through_a_date() {
             let dates = schedule(1, Interval::Week, None)
-                .dates(date(2026, 12, 10))
+                .dates_in(date(2026, 12, 10), None, date(2026, 12, 31))
                 .unwrap();
             assert_eq!(
                 dates,
@@ -203,9 +252,33 @@ mod tests {
         }
 
         #[test]
-        fn every_two_days_until_an_end_date() {
+        fn after_is_excluded() {
+            let dates = schedule(1, Interval::Week, None)
+                .dates_in(
+                    date(2026, 12, 10),
+                    Some(date(2026, 12, 17)),
+                    date(2026, 12, 31),
+                )
+                .unwrap();
+            assert_eq!(dates, [date(2026, 12, 24), date(2026, 12, 31)]);
+        }
+
+        #[test]
+        fn after_between_occurrences_starts_at_the_next() {
+            let dates = schedule(1, Interval::Week, None)
+                .dates_in(
+                    date(2026, 12, 10),
+                    Some(date(2026, 12, 20)),
+                    date(2026, 12, 31),
+                )
+                .unwrap();
+            assert_eq!(dates, [date(2026, 12, 24), date(2026, 12, 31)]);
+        }
+
+        #[test]
+        fn until_before_through_ends_it() {
             let dates = schedule(2, Interval::Day, Some(date(2026, 11, 30)))
-                .dates(date(2026, 11, 25))
+                .dates_in(date(2026, 11, 25), None, date(2027, 1, 1))
                 .unwrap();
             assert_eq!(
                 dates,
@@ -214,60 +287,52 @@ mod tests {
         }
 
         #[test]
-        fn end_date_is_included() {
+        fn until_is_included() {
             let dates = schedule(1, Interval::Day, Some(date(2026, 11, 26)))
-                .dates(date(2026, 11, 25))
+                .dates_in(date(2026, 11, 25), None, date(2027, 1, 1))
                 .unwrap();
             assert_eq!(dates.last(), Some(&date(2026, 11, 26)));
         }
 
         #[test]
-        fn monthly_on_the_31st_uses_the_last_day_of_short_months() {
-            let dates = schedule(1, Interval::Month, Some(date(2027, 3, 31)))
-                .dates(date(2027, 1, 31))
+        fn through_before_start_is_empty() {
+            let dates = schedule(1, Interval::Day, None)
+                .dates_in(date(2026, 11, 25), None, date(2026, 11, 1))
                 .unwrap();
-            assert_eq!(
-                dates,
-                [date(2027, 1, 31), date(2027, 2, 28), date(2027, 3, 31)]
-            );
+            assert_eq!(dates.len(), 0);
         }
 
         #[test]
-        fn quarterly() {
-            let dates = schedule(3, Interval::Month, None)
-                .dates(date(2026, 1, 15))
+        fn monthly_on_the_31st_counts_from_the_anchor() {
+            let dates = schedule(1, Interval::Month, None)
+                .dates_in(
+                    date(2027, 1, 31),
+                    Some(date(2027, 1, 31)),
+                    date(2027, 4, 30),
+                )
                 .unwrap();
             assert_eq!(
                 dates,
-                [
-                    date(2026, 1, 15),
-                    date(2026, 4, 15),
-                    date(2026, 7, 15),
-                    date(2026, 10, 15)
-                ]
+                [date(2027, 2, 28), date(2027, 3, 31), date(2027, 4, 30)]
             );
         }
 
         #[test]
         fn yearly_on_leap_day() {
-            let dates = schedule(1, Interval::Year, Some(date(2029, 12, 31)))
-                .dates(date(2028, 2, 29))
+            let dates = schedule(1, Interval::Year, None)
+                .dates_in(date(2028, 2, 29), None, date(2029, 12, 31))
                 .unwrap();
             assert_eq!(dates, [date(2028, 2, 29), date(2029, 2, 28)]);
         }
 
         #[test]
-        fn yearly_without_end_is_just_the_start() {
-            let dates = schedule(1, Interval::Year, None)
-                .dates(date(2026, 11, 25))
-                .unwrap();
-            assert_eq!(dates, [date(2026, 11, 25)]);
-        }
-
-        #[test]
         fn zero_period_is_refused() {
             assert_eq!(
-                schedule(0, Interval::Day, None).dates(date(2026, 11, 25)),
+                schedule(0, Interval::Day, None).dates_in(
+                    date(2026, 11, 25),
+                    None,
+                    date(2026, 12, 1)
+                ),
                 Err(ScheduleError::BadPeriod)
             );
         }
@@ -275,7 +340,11 @@ mod tests {
         #[test]
         fn end_before_start_is_refused() {
             assert_eq!(
-                schedule(1, Interval::Day, Some(date(2026, 11, 1))).dates(date(2026, 11, 25)),
+                schedule(1, Interval::Day, Some(date(2026, 11, 1))).dates_in(
+                    date(2026, 11, 25),
+                    None,
+                    date(2026, 12, 1)
+                ),
                 Err(ScheduleError::EndBeforeStart {
                     start: date(2026, 11, 25),
                     end: date(2026, 11, 1)
@@ -286,7 +355,7 @@ mod tests {
         #[test]
         fn too_many_occurrences_are_refused() {
             assert_eq!(
-                schedule(1, Interval::Day, Some(date(2030, 1, 1))).dates(date(2026, 1, 1)),
+                schedule(1, Interval::Day, None).dates_in(date(2026, 1, 1), None, date(2030, 1, 1)),
                 Err(ScheduleError::TooMany)
             );
         }
@@ -294,17 +363,69 @@ mod tests {
         #[test]
         fn exactly_the_limit_is_allowed() {
             let start = date(2026, 1, 1);
-            let until = start
+            let through = start
                 .checked_add_days(Days::new(u64::try_from(MAX_OCCURRENCES).unwrap() - 1))
                 .unwrap();
             assert_eq!(
-                schedule(1, Interval::Day, Some(until))
-                    .dates(start)
+                schedule(1, Interval::Day, None)
+                    .dates_in(start, None, through)
                     .unwrap()
                     .len(),
                 MAX_OCCURRENCES
             );
         }
+
+        #[test]
+        fn the_limit_counts_only_dates_after_after() {
+            let dates = schedule(1, Interval::Day, None)
+                .dates_in(date(2020, 1, 1), Some(date(2026, 1, 1)), date(2026, 1, 3))
+                .unwrap();
+            assert_eq!(dates, [date(2026, 1, 2), date(2026, 1, 3)]);
+        }
+    }
+
+    #[test]
+    fn horizon_is_twelve_months_on() {
+        assert_eq!(horizon(date(2026, 12, 14)), date(2027, 12, 14));
+    }
+
+    #[test]
+    fn horizon_from_leap_day_is_the_last_of_february() {
+        assert_eq!(horizon(date(2028, 2, 29)), date(2029, 2, 28));
+    }
+
+    #[test]
+    fn next_on_or_after_includes_the_day_itself() {
+        let monthly = schedule(1, Interval::Month, None);
+        assert_eq!(
+            monthly.next_on_or_after(date(2026, 1, 10), date(2026, 3, 10)),
+            Some(date(2026, 3, 10))
+        );
+    }
+
+    #[test]
+    fn next_on_or_after_is_none_once_ended() {
+        let monthly = schedule(1, Interval::Month, Some(date(2026, 2, 10)));
+        assert_eq!(
+            monthly.next_on_or_after(date(2026, 1, 10), date(2026, 3, 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn every_text_for_one() {
+        assert_eq!(
+            schedule(1, Interval::Month, None).every_text(),
+            "every month"
+        );
+    }
+
+    #[test]
+    fn every_text_for_several() {
+        assert_eq!(
+            schedule(2, Interval::Week, None).every_text(),
+            "every 2 weeks"
+        );
     }
 
     #[test]
@@ -313,19 +434,17 @@ mod tests {
     }
 
     #[test]
-    fn note_names_count_and_range() {
+    fn interval_serializes_as_its_key() {
         assert_eq!(
-            dates_note(&[date(2026, 12, 10), date(2026, 12, 17)]),
-            "Saves 2 transactions: 12/10/2026 to 12/17/2026"
+            serde_json::to_string(&Interval::Month).unwrap(),
+            "\"month\""
         );
     }
 
     #[test]
-    fn note_for_a_single_date() {
-        assert_eq!(
-            dates_note(&[date(2026, 12, 10)]),
-            "Saves 1 transaction on 12/10/2026"
-        );
+    fn schedule_without_until_reads_as_no_end() {
+        let rule: Schedule = serde_json::from_str(r#"{"every":1,"interval":"day"}"#).unwrap();
+        assert_eq!(rule.until, None);
     }
 
     #[test]

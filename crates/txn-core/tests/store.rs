@@ -1069,47 +1069,624 @@ mod bulk_edit {
     }
 }
 
-mod create_many {
+mod repeats {
+    use txn_core::schedule::{Interval, Schedule, ScheduleError};
+    use txn_core::{Repeat, RepeatDraft, RepeatId, Transaction};
+
     use super::*;
 
-    fn weekly(days: &[u32]) -> Vec<TransactionDraft> {
-        days.iter()
-            .map(|day| TransactionDraft {
-                date: date(*day),
-                ..draft("Utilities", "Checking", "Grid")
-            })
-            .collect()
+    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
     }
 
-    #[tokio::test]
-    async fn saves_every_draft() {
-        let db = TestDb::new().await;
-        let store = alice(&db).await;
-        let created = store
-            .create_transactions(&weekly(&[3, 10, 17]))
+    /// The day every test runs on unless it moves time on.
+    fn today() -> NaiveDate {
+        day(2026, 12, 14)
+    }
+
+    fn monthly(start: NaiveDate, until: Option<NaiveDate>) -> RepeatDraft {
+        RepeatDraft {
+            transaction: TransactionDraft {
+                date: start,
+                memo: "Rent".into(),
+                ..draft("Housing", "Checking", "Landlord")
+            },
+            rule: Schedule {
+                every: 1,
+                interval: Interval::Month,
+                until,
+            },
+        }
+    }
+
+    async fn series(store: &UserStore, id: RepeatId) -> Vec<Transaction> {
+        let mut rows: Vec<Transaction> = store
+            .transactions()
             .await
-            .unwrap();
-        let dates: Vec<NaiveDate> = store
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.repeat == Some(id))
+            .collect();
+        rows.sort_by_key(|t| t.date);
+        rows
+    }
+
+    async fn dates(store: &UserStore) -> Vec<NaiveDate> {
+        let mut dates: Vec<NaiveDate> = store
             .transactions()
             .await
             .unwrap()
             .iter()
             .map(|t| t.date)
             .collect();
-        assert_eq!((created, dates), (3, vec![date(17), date(10), date(3)]));
+        dates.sort();
+        dates
+    }
+
+    /// Rent on the 10th from Oct 10 2026, no end: 3 past and 12 upcoming
+    /// occurrences on `today()`.
+    async fn rent(store: &UserStore) -> Repeat {
+        store
+            .create_repeat(&monthly(day(2026, 10, 10), None), today())
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn repeat(store: &UserStore, id: RepeatId) -> Repeat {
+        store
+            .repeats()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == id)
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn invalid_draft_saves_nothing() {
+    async fn create_saves_occurrences_through_the_horizon() {
         let db = TestDb::new().await;
         let store = alice(&db).await;
-        let mut drafts = weekly(&[3, 10]);
-        drafts[1].to_account = "checking".into();
-        let result = store.create_transactions(&drafts).await;
+        let (_, created) = store
+            .create_repeat(&monthly(day(2026, 12, 10), None), today())
+            .await
+            .unwrap();
+        let dates = dates(&store).await;
         assert_eq!(
-            (result.is_err(), store.transactions().await.unwrap().len()),
-            (true, 0)
+            (created, dates.first(), dates.last()),
+            (13, Some(&day(2026, 12, 10)), Some(&day(2027, 12, 10)))
         );
+    }
+
+    #[tokio::test]
+    async fn create_links_every_occurrence() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        assert_eq!(series(&store, rent.id).await.len(), 15);
+    }
+
+    #[tokio::test]
+    async fn create_returns_the_saved_repeat() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        assert_eq!(
+            (
+                rent.memo.as_str(),
+                rent.amount,
+                rent.category.name.as_str(),
+                rent.from.name.as_str(),
+                rent.to.name.as_str(),
+                rent.start,
+                rent.rule,
+                rent.generated_through
+            ),
+            (
+                "Rent",
+                Money::from_cents(20_082),
+                "Housing",
+                "Checking",
+                "Landlord",
+                day(2026, 10, 10),
+                monthly(day(2026, 10, 10), None).rule,
+                day(2027, 12, 14)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn create_with_an_end_stops_there() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (_, created) = store
+            .create_repeat(&monthly(day(2026, 12, 10), Some(day(2027, 3, 10))), today())
+            .await
+            .unwrap();
+        assert_eq!(created, 4);
+    }
+
+    #[tokio::test]
+    async fn create_reuses_names_ignoring_case() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        store
+            .create_transaction(&draft("housing", "CHECKING", "landlord"))
+            .await
+            .unwrap();
+        let rent = rent(&store).await;
+        assert_eq!(
+            (
+                rent.from.name.as_str(),
+                store.accounts().await.unwrap().len()
+            ),
+            ("CHECKING", 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_zero_period() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let mut draft = monthly(day(2026, 12, 10), None);
+        draft.rule.every = 0;
+        let err = store.create_repeat(&draft, today()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::Validation(ValidationError::Repeat(ScheduleError::BadPeriod))
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_refuses_too_many_and_saves_nothing() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let mut draft = monthly(day(2020, 1, 1), None);
+        draft.rule.interval = Interval::Day;
+        let err = store.create_repeat(&draft, today()).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::Validation(ValidationError::Repeat(ScheduleError::TooMany))
+            ) && store.repeats().await.unwrap().is_empty()
+                && store.accounts().await.unwrap().is_empty(),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn extend_adds_occurrences_as_today_moves_on() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let added = store.extend_repeats(day(2027, 2, 14)).await.unwrap();
+        let rows = series(&store, rent.id).await;
+        assert_eq!(
+            (added, rows.len(), rows.last().map(|t| t.date)),
+            (2, 17, Some(day(2028, 2, 10)))
+        );
+    }
+
+    #[tokio::test]
+    async fn extend_advances_generated_through() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        store.extend_repeats(day(2027, 2, 14)).await.unwrap();
+        assert_eq!(
+            repeat(&store, rent.id).await.generated_through,
+            day(2028, 2, 14)
+        );
+    }
+
+    #[tokio::test]
+    async fn extend_is_idempotent() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        rent(&store).await;
+        store.extend_repeats(day(2027, 2, 14)).await.unwrap();
+        assert_eq!(store.extend_repeats(day(2027, 2, 14)).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn extend_on_the_same_day_adds_nothing() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        rent(&store).await;
+        assert_eq!(store.extend_repeats(today()).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn extend_stops_at_the_end_date() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        store
+            .create_repeat(&monthly(day(2026, 12, 10), Some(day(2028, 1, 10))), today())
+            .await
+            .unwrap();
+        assert_eq!(store.extend_repeats(day(2027, 6, 1)).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn extend_catches_up_after_a_long_absence() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let mut daily = monthly(day(2026, 12, 14), None);
+        daily.rule.interval = Interval::Day;
+        store.create_repeat(&daily, today()).await.unwrap();
+        // Three years on: more than MAX_OCCURRENCES days to fill in.
+        let added = store.extend_repeats(day(2029, 12, 14)).await.unwrap();
+        assert_eq!(
+            dates(&store).await.last(),
+            Some(&day(2030, 12, 14)),
+            "added {added}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_occurrence_does_not_come_back() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let gone = series(&store, rent.id).await[5].id;
+        store.delete_transaction(gone).await.unwrap();
+        store.extend_repeats(day(2027, 1, 1)).await.unwrap();
+        assert_eq!(series(&store, rent.id).await.len(), 14);
+    }
+
+    #[tokio::test]
+    async fn editing_an_occurrence_marks_it() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let first = series(&store, rent.id).await[4].clone();
+        let saved = store
+            .update_transaction(
+                first.id,
+                &TransactionDraft {
+                    date: first.date,
+                    memo: "Rent (late)".into(),
+                    ..draft("Housing", "Checking", "Landlord")
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!((saved.repeat, saved.repeat_edited), (Some(rent.id), true));
+    }
+
+    #[tokio::test]
+    async fn new_occurrences_are_not_marked_edited() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        assert!(
+            series(&store, rent.id)
+                .await
+                .iter()
+                .all(|t| !t.repeat_edited)
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_an_unlinked_transaction_leaves_it_unmarked() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let txn = store
+            .create_transaction(&draft("Other", "A", "B"))
+            .await
+            .unwrap();
+        let saved = store
+            .update_transaction(txn.id, &draft("Other", "A", "C"))
+            .await
+            .unwrap();
+        assert!(!saved.repeat_edited);
+    }
+
+    #[tokio::test]
+    async fn bulk_edit_does_not_mark_occurrences() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let ids: Vec<_> = series(&store, rent.id).await.iter().map(|t| t.id).collect();
+        store
+            .bulk_edit(&txn_core::bulk::BulkEdit {
+                ids,
+                memo: Some("Rent!".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            series(&store, rent.id)
+                .await
+                .iter()
+                .all(|t| !t.repeat_edited)
+        );
+    }
+
+    fn pricier(start: NaiveDate) -> RepeatDraft {
+        let mut draft = monthly(start, None);
+        draft.transaction.amount = Money::from_cents(30_000);
+        draft
+    }
+
+    #[tokio::test]
+    async fn update_replaces_upcoming_occurrences() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let (_, created) = store
+            .update_repeat(rent.id, &pricier(day(2026, 10, 10)), today())
+            .await
+            .unwrap();
+        let upcoming: Vec<Money> = series(&store, rent.id)
+            .await
+            .iter()
+            .filter(|t| t.date > today())
+            .map(|t| t.amount)
+            .collect();
+        assert_eq!(
+            (created, upcoming),
+            (12, vec![Money::from_cents(30_000); 12])
+        );
+    }
+
+    #[tokio::test]
+    async fn update_keeps_past_occurrences() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        store
+            .update_repeat(rent.id, &pricier(day(2026, 10, 10)), today())
+            .await
+            .unwrap();
+        let past: Vec<Money> = series(&store, rent.id)
+            .await
+            .iter()
+            .filter(|t| t.date <= today())
+            .map(|t| t.amount)
+            .collect();
+        assert_eq!(past, vec![Money::from_cents(20_082); 3]);
+    }
+
+    #[tokio::test]
+    async fn update_keeps_edited_occurrences_and_skips_their_dates() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let edited = series(&store, rent.id).await[4].clone();
+        store
+            .update_transaction(
+                edited.id,
+                &TransactionDraft {
+                    date: edited.date,
+                    memo: "Rent (edited)".into(),
+                    ..draft("Housing", "Checking", "Landlord")
+                },
+            )
+            .await
+            .unwrap();
+        let (_, created) = store
+            .update_repeat(rent.id, &pricier(day(2026, 10, 10)), today())
+            .await
+            .unwrap();
+        let on_that_day: Vec<String> = series(&store, rent.id)
+            .await
+            .into_iter()
+            .filter(|t| t.date == edited.date)
+            .map(|t| t.memo)
+            .collect();
+        assert_eq!((created, on_that_day), (11, vec!["Rent (edited)".into()]));
+    }
+
+    #[tokio::test]
+    async fn update_can_move_the_start() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let (saved, _) = store
+            .update_repeat(rent.id, &monthly(day(2026, 10, 15), None), today())
+            .await
+            .unwrap();
+        let days: Vec<u32> = series(&store, rent.id)
+            .await
+            .iter()
+            .map(|t| chrono::Datelike::day(&t.date))
+            .collect();
+        let mut expected = vec![10; 3];
+        expected.extend([15; 12]);
+        assert_eq!((saved.start, days), (day(2026, 10, 15), expected));
+    }
+
+    #[tokio::test]
+    async fn update_resets_generated_through() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let (saved, _) = store
+            .update_repeat(rent.id, &pricier(day(2026, 10, 10)), day(2027, 1, 1))
+            .await
+            .unwrap();
+        assert_eq!(saved.generated_through, day(2028, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn update_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let err = store
+            .update_repeat(RepeatId(999), &pricier(today()), today())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn update_rejects_an_invalid_draft() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let mut draft = pricier(day(2026, 10, 10));
+        draft.transaction.to_account = "checking".into();
+        let err = store
+            .update_repeat(rent.id, &draft, today())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Validation(ValidationError::SameAccount))
+                && series(&store, rent.id).await.len() == 15,
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_removes_upcoming_occurrences() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let removed = store.delete_repeat(rent.id, today()).await.unwrap();
+        assert_eq!((removed, dates(&store).await.len()), (12, 3));
+    }
+
+    #[tokio::test]
+    async fn delete_unlinks_past_and_edited_occurrences() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        let edited = series(&store, rent.id).await[6].clone();
+        store
+            .update_transaction(
+                edited.id,
+                &TransactionDraft {
+                    date: edited.date,
+                    ..draft("Housing", "Checking", "Landlord")
+                },
+            )
+            .await
+            .unwrap();
+        let removed = store.delete_repeat(rent.id, today()).await.unwrap();
+        let kept = store.transactions().await.unwrap();
+        assert_eq!(
+            (
+                removed,
+                kept.len(),
+                kept.iter().all(|t| t.repeat.is_none()),
+                store.repeats().await.unwrap().len()
+            ),
+            (11, 4, true, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_missing_is_not_found() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let err = store
+            .delete_repeat(RepeatId(999), today())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NotFound { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_lists_repeats_by_memo() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        for memo in ["rent", "Gym", "alarm"] {
+            let mut draft = monthly(day(2026, 12, 10), None);
+            draft.transaction.memo = memo.into();
+            store.create_repeat(&draft, today()).await.unwrap();
+        }
+        let memos: Vec<String> = store
+            .snapshot()
+            .await
+            .unwrap()
+            .repeats
+            .into_iter()
+            .map(|r| r.memo)
+            .collect();
+        assert_eq!(memos, ["alarm", "Gym", "rent"]);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_category_moves_its_repeats_to_other() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        store.delete_category(rent.category.id).await.unwrap();
+        assert_eq!(repeat(&store, rent.id).await.category.name, OTHER_CATEGORY);
+    }
+
+    async fn account_id(store: &UserStore, name: &str) -> txn_core::AccountId {
+        store
+            .accounts()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn merging_accounts_moves_repeats() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        store
+            .create_transaction(&draft("Other", "Main", "Shop"))
+            .await
+            .unwrap();
+        let main = account_id(&store, "Main").await;
+        store.merge_accounts(rent.from.id, main).await.unwrap();
+        assert_eq!(repeat(&store, rent.id).await.from.name, "Main");
+    }
+
+    #[tokio::test]
+    async fn merging_accounts_deletes_repeats_between_them() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        store
+            .merge_accounts(rent.from.id, rent.to.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                store.repeats().await.unwrap().len(),
+                store.transactions().await.unwrap().len()
+            ),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_accounts_moves_repeats() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let rent = rent(&store).await;
+        store
+            .create_transaction(&draft("Other", "Checking 2", "Shop"))
+            .await
+            .unwrap();
+        let other = account_id(&store, "Checking 2").await;
+        let renamed = store
+            .rename_accounts(&[other, rent.from.id], "Bank")
+            .await
+            .unwrap();
+        assert_eq!(repeat(&store, rent.id).await.from.id, renamed.account.id);
+    }
+
+    #[tokio::test]
+    async fn reset_all_removes_repeats() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        rent(&store).await;
+        store.reset_all().await.unwrap();
+        assert_eq!(store.repeats().await.unwrap().len(), 0);
     }
 }
 

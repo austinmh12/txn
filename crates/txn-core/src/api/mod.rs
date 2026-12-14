@@ -18,12 +18,21 @@
 //! | `POST /accounts/{id}/merge` | [`MergeRequest`] | [`AccountMerge`](crate::accounts::AccountMerge) |
 //! | `GET/POST /bills`, `PUT/DELETE /bills/{id}` | `BillDraft` | `Bill` |
 //! | `GET/POST /transactions`, `PUT/DELETE /transactions/{id}` | `TransactionDraft` | `Transaction` |
-//! | `POST /transactions/batch` | `Vec<TransactionDraft>` | [`CreatedResponse`] |
 //! | `PUT /transactions/bulk` | [`BulkEdit`](crate::bulk::BulkEdit) | [`BulkEdited`](crate::bulk::BulkEdited) |
 //! | `PUT /transactions/{id}/matching` | [`UpdateWithMatching`](crate::bulk::UpdateWithMatching) | [`UpdatedWithMatching`](crate::bulk::UpdatedWithMatching) |
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
+//! | `POST /repeats`, `PUT /repeats/{id}` | `RepeatDraft` | [`RepeatSaved`] (201 for `POST`) |
+//! | `DELETE /repeats/{id}` | | [`RepeatDeleted`] |
 //! | `DELETE /data` | | [`DataReset`] |
 //!
+//! `GET /snapshot` first tops up every repeat's transactions to 12 months
+//! after the server's today ([`horizon`](crate::schedule::horizon)).
+//! `POST /repeats` saves the repeat and its transactions from its start
+//! through the horizon (or its end). `PUT /repeats/{id}` replaces its
+//! transactions after today that weren't edited on their own; past ones stay.
+//! `DELETE /repeats/{id}` deletes those same upcoming transactions and the
+//! repeat; past and edited ones stay as ordinary transactions. Another
+//! user's repeat id answers 404.//!
 //! Every route except `POST /session` needs a session: the token from
 //! [`SessionResponse`] sent as `Authorization: Bearer <token>` (terminal and
 //! desktop) or the [`SESSION_COOKIE`] (web). A missing, unknown or expired
@@ -41,7 +50,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::AccountId;
+use crate::model::{AccountId, Repeat};
 
 /// Name of the `HttpOnly` cookie that carries the web session token.
 pub const SESSION_COOKIE: &str = "txn_session";
@@ -122,11 +131,20 @@ pub struct TrackedResponse {
     pub changed: u64,
 }
 
-/// Response to saving several transactions at once (a repeating entry).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreatedResponse {
-    /// Transactions saved.
+/// Response to creating or editing a repeat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepeatSaved {
+    /// The repeat as saved.
+    pub repeat: Repeat,
+    /// Transactions generated for it now.
     pub created: usize,
+}
+
+/// Response to deleting a repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepeatDeleted {
+    /// Upcoming transactions deleted with it.
+    pub removed: usize,
 }
 
 /// Response to importing transactions.

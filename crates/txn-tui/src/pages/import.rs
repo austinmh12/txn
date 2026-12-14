@@ -11,13 +11,13 @@
 use std::path::Path;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use txn_core::Snapshot;
 use txn_core::bulk::rows_renamed;
 use txn_core::import::{
     Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
     RowForm, import_exported, read_csv,
 };
-use txn_core::messages::{capitalise, plural};
+use txn_core::messages::{capitalise, filled_from_history, plural};
+use txn_core::{Snapshot, Transaction};
 
 use crate::command::Command;
 use crate::draft::DraftStore;
@@ -279,9 +279,33 @@ pub struct ImportPage {
     pub drafts: Option<DraftStore>,
     /// The draft as last written to [`ImportPage::drafts`].
     saved: Option<ImportDraft>,
+    /// The user's transactions, to fill blank accounts and categories from
+    /// (see [`ImportPage::set_history`]).
+    history: Vec<Transaction>,
+    /// Whether [`ImportPage::set_history`] has run since launch, so a
+    /// restored draft is reported once the data first arrives.
+    history_set: bool,
 }
 
 impl ImportPage {
+    /// Remembers the user's current `transactions` and gives them to the
+    /// loaded session, so blank accounts and categories are filled from
+    /// earlier transactions. Call it after every sync or reload.
+    ///
+    /// Returns the status to show when this is the first data since launch
+    /// and a restored draft got accounts from history.
+    pub fn set_history(&mut self, transactions: &[Transaction]) -> Option<String> {
+        self.history = transactions.to_vec();
+        let first = !std::mem::replace(&mut self.history_set, true);
+        let session = self.session.as_mut()?;
+        session.set_history(&self.history);
+        if first {
+            filled_from_history(session.history_filled_count())
+        } else {
+            None
+        }
+    }
+
     /// The focusable parts, in Tab order.
     pub fn focusable(&self) -> Vec<ImportFocus> {
         let mut parts = vec![ImportFocus::Path];
@@ -362,6 +386,10 @@ impl ImportPage {
         self.skip_text = skip_text(file.options.skip_rows);
         self.file = Some(file);
         self.session.clone_from(&draft.session);
+        // History isn't saved in a draft.
+        if let Some(session) = &mut self.session {
+            session.set_history(&self.history);
+        }
         self.default_account = self
             .session
             .as_ref()
@@ -436,6 +464,7 @@ impl ImportPage {
         match table.session(&file.columns) {
             Ok(mut session) => {
                 session.set_default_account(&self.default_account);
+                session.set_history(&self.history);
                 let message = loaded_message(&session);
                 self.session = Some(session);
                 self.reset_rows_view();
@@ -1159,14 +1188,19 @@ pub fn copy_path(original: &str) -> String {
     }
 }
 
-/// Status after loading rows: `Loaded 3 rows; 1 needs fixing`.
+/// Status after loading rows: `Loaded 3 rows; 1 needs fixing`, then
+/// `. Filled 2 accounts from earlier transactions` when history helped.
 fn loaded_message(session: &ImportSession) -> String {
     let bad = session.bad_rows().len();
     let loaded = format!("Loaded {}", plural(session.rows().len() + bad, "row"));
-    match bad {
+    let loaded = match bad {
         0 => loaded,
         1 => format!("{loaded}; 1 needs fixing"),
         _ => format!("{loaded}; {bad} need fixing"),
+    };
+    match filled_from_history(session.history_filled_count()) {
+        Some(filled) => format!("{loaded}. {filled}"),
+        None => loaded,
     }
 }
 
@@ -1226,6 +1260,20 @@ mod tests {
         page.focus = ImportFocus::Default;
         typed(&mut page, "Checking");
         page
+    }
+
+    /// A Starbucks purchase from Checking, to fill the file's blank side.
+    fn starbucks_history() -> Vec<Transaction> {
+        let checking = crate::test_support::account(1, "Empower Checking", true);
+        let shop = crate::test_support::account(9, "Starbucks", false);
+        vec![crate::test_support::transaction(
+            50,
+            crate::test_support::date(2026, 10, 1),
+            "STARBUCKS",
+            540,
+            &checking,
+            &shop,
+        )]
     }
 
     fn row_count(page: &ImportPage) -> Option<usize> {
@@ -2105,6 +2153,93 @@ mod tests {
         fn without_a_store_nothing_is_saved() {
             let mut page = loaded();
             assert_eq!(press(&mut page, ctrl('a')), Reaction::Handled);
+        }
+    }
+
+    mod history {
+        use super::*;
+
+        fn from_history(page: &ImportPage) -> usize {
+            page.session
+                .as_ref()
+                .map_or(0, ImportSession::history_filled_count)
+        }
+
+        fn draft_store() -> (tempfile::TempDir, DraftStore) {
+            let dir = tempfile::tempdir().unwrap();
+            let store = DraftStore::new(dir.path().to_path_buf());
+            (dir, store)
+        }
+
+        /// A draft of `BANK` loaded into a store.
+        fn saved_draft() -> (tempfile::TempDir, DraftStore) {
+            let (dir, store) = draft_store();
+            let mut page = ImportPage::default();
+            assert_eq!(page.attach_drafts(store.clone()), Ok(None));
+            page.set_history(&starbucks_history());
+            page.load_text("bank.csv", BANK);
+            press(&mut page, ctrl('l'));
+            (dir, store)
+        }
+
+        #[test]
+        fn loading_rows_fills_from_history() {
+            let mut page = mapping(BANK);
+            page.set_history(&starbucks_history());
+            page.load_rows();
+            assert_eq!(from_history(&page), 2);
+        }
+
+        #[test]
+        fn loading_reports_the_accounts_filled() {
+            let mut page = mapping(BANK);
+            page.set_history(&starbucks_history());
+            assert_eq!(
+                page.load_rows(),
+                Reaction::Notice(
+                    "Loaded 2 rows. Filled 2 accounts from earlier transactions".into()
+                )
+            );
+        }
+
+        #[test]
+        fn loading_without_history_says_nothing_extra() {
+            let mut page = mapping(BANK);
+            assert_eq!(page.load_rows(), Reaction::Notice("Loaded 2 rows".into()));
+        }
+
+        #[test]
+        fn a_sync_refills_the_loaded_session() {
+            let mut page = loaded();
+            page.set_history(&starbucks_history());
+            assert_eq!(from_history(&page), 2);
+        }
+
+        #[test]
+        fn a_later_sync_reports_nothing() {
+            let mut page = loaded();
+            page.set_history(&[]);
+            assert_eq!(page.set_history(&starbucks_history()), None);
+        }
+
+        #[test]
+        fn first_data_after_restoring_a_draft_reports_the_fill() {
+            let (_dir, store) = saved_draft();
+            let mut restored = ImportPage::default();
+            let _ = restored.attach_drafts(store);
+            assert_eq!(
+                restored.set_history(&starbucks_history()),
+                Some("Filled 2 accounts from earlier transactions".into())
+            );
+        }
+
+        #[test]
+        fn a_draft_restored_after_the_data_is_filled_at_once() {
+            let (_dir, store) = saved_draft();
+            let mut restored = ImportPage::default();
+            restored.set_history(&starbucks_history());
+            let _ = restored.attach_drafts(store);
+            assert_eq!(from_history(&restored), 2);
         }
     }
 

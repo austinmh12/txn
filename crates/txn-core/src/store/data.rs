@@ -1,25 +1,30 @@
-//! [`UserStore`]: one user's categories, accounts, bills, transactions and
-//! settings.
+//! [`UserStore`]: one user's categories, accounts, bills, transactions,
+//! repeats and settings.
 //!
 //! Every query is limited to the user's own rows, so an id belonging to
 //! someone else behaves exactly like one that doesn't exist. Composite
 //! foreign keys in the schema back this up: a row can never point at another
 //! user's account or category.
 
+use chrono::NaiveDate;
 use serde::Deserialize;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 
-use super::rows::{BillRow, TransactionRow, bill_select, transaction_select};
+use super::rows::{
+    BillRow, RepeatRow, TransactionRow, bill_select, repeat_select, transaction_select,
+};
 use super::{Result, StoreError, duplicate_or};
 use crate::accounts::{AccountMerge, AccountsRenamed};
 use crate::api::{AccountUpdate, DataReset};
 use crate::bulk::BulkEdit;
 use crate::import::ImportBatch;
 use crate::model::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY, Transaction,
-    TransactionDraft, TransactionId, UserId, ValidationError, require_name,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, OTHER_CATEGORY, Repeat,
+    RepeatDraft, RepeatId, Transaction, TransactionDraft, TransactionId, UserId, ValidationError,
+    require_name,
 };
+use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
 use crate::settings::UserSettings;
 use crate::snapshot::Snapshot;
 
@@ -81,8 +86,8 @@ impl UserStore {
 
     // ---- reset ------------------------------------------------------------
 
-    /// Deletes every transaction, bill, account and user category of this
-    /// user in one database transaction. Their built-in "Other" and "Start"
+    /// Deletes every transaction, repeat, bill, account and user category of
+    /// this user in one database transaction. Their built-in "Other" and "Start"
     /// categories are kept; other users are untouched.
     ///
     /// # Errors
@@ -97,9 +102,10 @@ impl UserStore {
                 .await?
                 .rows_affected())
         };
-        // Children first: transactions and bills reference accounts and
-        // categories.
+        // Children first: transactions reference repeats, and transactions,
+        // repeats and bills reference accounts and categories.
         let transactions = delete("DELETE FROM transactions WHERE user_id = $1").await?;
+        delete("DELETE FROM repeats WHERE user_id = $1").await?;
         let bills = delete("DELETE FROM bills WHERE user_id = $1").await?;
         let accounts = delete("DELETE FROM accounts WHERE user_id = $1").await?;
         // The protect trigger would reject the built-ins, so skip them.
@@ -189,7 +195,8 @@ impl UserStore {
         .map_err(|e| duplicate_or(e, "category", name))
     }
 
-    /// Deletes a category, moving its transactions and bills to "Other".
+    /// Deletes a category, moving its transactions, bills and repeats to
+    /// "Other".
     ///
     /// Returns how many transactions were moved.
     ///
@@ -210,12 +217,17 @@ impl UserStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        sqlx::query("UPDATE bills SET category_id = $3 WHERE category_id = $1 AND user_id = $2")
-            .bind(id)
-            .bind(self.user)
-            .bind(other.id)
-            .execute(&mut *tx)
-            .await?;
+        for sql in [
+            "UPDATE bills SET category_id = $3 WHERE category_id = $1 AND user_id = $2",
+            "UPDATE repeats SET category_id = $3 WHERE category_id = $1 AND user_id = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(self.user)
+                .bind(other.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("DELETE FROM categories WHERE id = $1 AND user_id = $2")
             .bind(id)
             .bind(self.user)
@@ -330,9 +342,10 @@ impl UserStore {
     }
 
     /// Merges account `from` into `into` in one database transaction:
-    /// transactions and bills move to `into`, transactions between the two
-    /// are deleted (they would go from `into` to itself), a bill between the
-    /// two loses its `from` side, and `from` is deleted.
+    /// transactions, repeats and bills move to `into`, transactions and
+    /// repeats between the two are deleted (they would go from `into` to
+    /// itself), a bill between the two loses its `from` side, and `from` is
+    /// deleted.
     ///
     /// # Errors
     ///
@@ -408,23 +421,27 @@ impl UserStore {
         })
     }
 
-    /// Loads categories, accounts, bills and transactions in one go.
+    /// Loads categories, accounts, bills, transactions and repeats in one
+    /// go. It does not top up repeats; call [`UserStore::extend_repeats`]
+    /// first.
     ///
     /// # Errors
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let (categories, accounts, bills, transactions) = tokio::try_join!(
+        let (categories, accounts, bills, transactions, repeats) = tokio::try_join!(
             self.categories(),
             self.accounts(),
             self.bills(),
-            self.transactions()
+            self.transactions(),
+            self.repeats()
         )?;
         Ok(Snapshot {
             categories,
             accounts,
             bills,
             transactions,
+            repeats,
         })
     }
 
@@ -557,7 +574,8 @@ impl UserStore {
         self.save_transaction(None, draft).await
     }
 
-    /// Replaces a transaction's fields.
+    /// Replaces a transaction's fields. An occurrence of a repeat is marked
+    /// edited, so editing or deleting the repeat leaves it alone.
     ///
     /// # Errors
     ///
@@ -623,25 +641,6 @@ impl UserStore {
         Ok(batch.transactions.len())
     }
 
-    /// Saves several new transactions (a repeating entry) in one database
-    /// transaction: either all are saved or none.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Validation`] if any draft breaks a rule (nothing is
-    /// saved), or [`StoreError::Database`].
-    pub async fn create_transactions(&self, drafts: &[TransactionDraft]) -> Result<usize> {
-        for draft in drafts {
-            draft.validate()?;
-        }
-        let mut tx = self.pool.begin().await?;
-        for draft in drafts {
-            write_transaction(&mut tx, self.user, None, draft).await?;
-        }
-        tx.commit().await?;
-        Ok(drafts.len())
-    }
-
     /// Copies `bulk`'s set fields onto the transactions it lists, all in one
     /// database transaction. Returns how many changed. Ids of other users'
     /// transactions are ignored.
@@ -681,6 +680,199 @@ impl UserStore {
         Ok((self.transaction(saved).await?, matching))
     }
 
+    // ---- repeats ----------------------------------------------------------
+
+    /// All repeats, alphabetical by memo ignoring case.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn repeats(&self) -> Result<Vec<Repeat>> {
+        let rows: Vec<RepeatRow> = sqlx::query_as(concat!(
+            repeat_select!(),
+            " WHERE r.user_id = $1 ORDER BY lower(r.memo), r.id"
+        ))
+        .bind(self.user)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Repeat::from).collect())
+    }
+
+    async fn repeat(&self, id: RepeatId) -> Result<Repeat> {
+        let row: Option<RepeatRow> = sqlx::query_as(concat!(
+            repeat_select!(),
+            " WHERE r.id = $1 AND r.user_id = $2"
+        ))
+        .bind(id)
+        .bind(self.user)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(Repeat::from).ok_or(StoreError::NotFound {
+            kind: "repeat",
+            id: id.0,
+        })
+    }
+
+    /// Saves a repeat and its occurrences from its start through the earlier
+    /// of its end and [`horizon`]`(today)`, in one database transaction,
+    /// creating any new account or category names. Returns the repeat and
+    /// how many transactions were saved.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] if the draft breaks a rule, including
+    /// [`ScheduleError::TooMany`] occurrences at once; nothing is saved.
+    pub async fn create_repeat(
+        &self,
+        draft: &RepeatDraft,
+        today: NaiveDate,
+    ) -> Result<(Repeat, usize)> {
+        draft.validate()?;
+        let through = horizon(today);
+        let dates = draft
+            .rule
+            .dates_in(draft.start(), None, through)
+            .map_err(ValidationError::from)?;
+        let mut tx = self.pool.begin().await?;
+        let id = write_repeat(&mut tx, self.user, None, draft, through).await?;
+        let created = insert_occurrences(&mut tx, self.user, id, &dates).await?;
+        tx.commit().await?;
+        Ok((self.repeat(id).await?, created))
+    }
+
+    /// Tops up every repeat: adds the occurrences after its
+    /// `generated_through` up to the earlier of its end and
+    /// [`horizon`]`(today)`, then moves `generated_through` on. Running it
+    /// again on the same day adds nothing. Returns how many transactions
+    /// were added.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure; nothing is added then.
+    pub async fn extend_repeats(&self, today: NaiveDate) -> Result<usize> {
+        let through = horizon(today);
+        let mut tx = self.pool.begin().await?;
+        // Locking the rows makes concurrent snapshot loads wait, and then
+        // see the advanced `generated_through`.
+        let due: Vec<RepeatRow> = sqlx::query_as(concat!(
+            repeat_select!(),
+            " WHERE r.user_id = $1 AND r.generated_through < LEAST(COALESCE(r.until, $2), $2)
+              FOR UPDATE OF r"
+        ))
+        .bind(self.user)
+        .bind(through)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut added = 0;
+        for repeat in due.into_iter().map(Repeat::from) {
+            let end = repeat
+                .rule
+                .until
+                .map_or(through, |until| until.min(through));
+            let mut after = repeat.generated_through;
+            // In chunks, so a long absence can't build one huge insert.
+            loop {
+                let dates: Vec<NaiveDate> = repeat
+                    .rule
+                    .occurrences(repeat.start)
+                    .skip_while(|date| *date <= after)
+                    .take_while(|date| *date <= end)
+                    .take(MAX_OCCURRENCES)
+                    .collect();
+                added += insert_occurrences(&mut tx, self.user, repeat.id, &dates).await?;
+                match dates.last() {
+                    Some(last) if dates.len() == MAX_OCCURRENCES => after = *last,
+                    _ => break,
+                }
+            }
+            sqlx::query("UPDATE repeats SET generated_through = $3 WHERE id = $1 AND user_id = $2")
+                .bind(repeat.id)
+                .bind(self.user)
+                .bind(end)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    /// Replaces a repeat's rule (its start may change too) in one database
+    /// transaction. Its occurrences after `today` that weren't edited on
+    /// their own are deleted and generated again through
+    /// [`horizon`]`(today)`, skipping days that already have an edited
+    /// occurrence. Past occurrences stay as they are. Returns the repeat
+    /// and how many transactions were saved.
+    ///
+    /// # Errors
+    ///
+    /// As [`UserStore::create_repeat`], plus [`StoreError::NotFound`] for a
+    /// missing repeat (or another user's).
+    pub async fn update_repeat(
+        &self,
+        id: RepeatId,
+        draft: &RepeatDraft,
+        today: NaiveDate,
+    ) -> Result<(Repeat, usize)> {
+        draft.validate()?;
+        let through = horizon(today);
+        let dates = draft
+            .rule
+            .dates_in(draft.start(), Some(today), through)
+            .map_err(ValidationError::from)?;
+        let mut tx = self.pool.begin().await?;
+        write_repeat(&mut tx, self.user, Some(id), draft, through).await?;
+        delete_upcoming(&mut tx, self.user, id, today).await?;
+        let edited: Vec<NaiveDate> = sqlx::query_scalar(
+            "SELECT date FROM transactions
+             WHERE user_id = $1 AND repeat_id = $2 AND date > $3 AND repeat_edited",
+        )
+        .bind(self.user)
+        .bind(id)
+        .bind(today)
+        .fetch_all(&mut *tx)
+        .await?;
+        let dates: Vec<NaiveDate> = dates
+            .into_iter()
+            .filter(|date| !edited.contains(date))
+            .collect();
+        let created = insert_occurrences(&mut tx, self.user, id, &dates).await?;
+        tx.commit().await?;
+        Ok((self.repeat(id).await?, created))
+    }
+
+    /// Deletes a repeat and its occurrences after `today` that weren't
+    /// edited on their own, in one database transaction. Past and edited
+    /// occurrences stay as ordinary transactions. Returns how many
+    /// transactions were deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for a missing repeat (or another user's).
+    pub async fn delete_repeat(&self, id: RepeatId, today: NaiveDate) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let found: Option<RepeatId> =
+            sqlx::query_scalar("SELECT id FROM repeats WHERE id = $1 AND user_id = $2 FOR UPDATE")
+                .bind(id)
+                .bind(self.user)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Err(StoreError::NotFound {
+                kind: "repeat",
+                id: id.0,
+            });
+        }
+        let removed = delete_upcoming(&mut tx, self.user, id, today).await?;
+        // The foreign key sets the remaining occurrences' `repeat_id` to NULL.
+        sqlx::query("DELETE FROM repeats WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(self.user)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(removed)
+    }
+
     async fn transaction(&self, id: TransactionId) -> Result<Transaction> {
         let row: TransactionRow =
             sqlx::query_as(concat!(transaction_select!(), " WHERE t.id = $1"))
@@ -703,9 +895,10 @@ impl UserStore {
     }
 }
 
-/// Moves account `from`'s transactions and bills to `into` and deletes
-/// `from`, inside the caller's database transaction. Transactions between
-/// the two are deleted; a bill between the two loses its `from` side.
+/// Moves account `from`'s transactions, repeats and bills to `into` and
+/// deletes `from`, inside the caller's database transaction. Transactions
+/// and repeats between the two are deleted; a bill between the two loses
+/// its `from` side.
 /// Returns how many transactions moved and how many were deleted.
 async fn merge_into(
     conn: &mut PgConnection,
@@ -725,6 +918,30 @@ async fn merge_into(
     .execute(&mut *conn)
     .await?
     .rows_affected();
+    // Their transactions are gone with the ones above; past ones too, as
+    // they would also go from `into` to itself.
+    sqlx::query(
+        "DELETE FROM repeats
+             WHERE user_id = $3
+               AND ((from_account_id = $1 AND to_account_id = $2)
+                 OR (from_account_id = $2 AND to_account_id = $1))",
+    )
+    .bind(from)
+    .bind(into)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE repeats SET
+                 from_account_id = CASE WHEN from_account_id = $1 THEN $2 ELSE from_account_id END,
+                 to_account_id = CASE WHEN to_account_id = $1 THEN $2 ELSE to_account_id END
+             WHERE user_id = $3 AND (from_account_id = $1 OR to_account_id = $1)",
+    )
+    .bind(from)
+    .bind(into)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
     let moved = sqlx::query(
         "UPDATE transactions SET
                  from_account_id = CASE WHEN from_account_id = $1 THEN $2 ELSE from_account_id END,
@@ -831,7 +1048,8 @@ async fn write_transaction(
     let category = category_id(&mut *conn, user, draft.category_name()).await?;
     let sql = if id.is_some() {
         "UPDATE transactions SET date = $2, memo = $3, amount_cents = $4, category_id = $5,
-                from_account_id = $6, to_account_id = $7
+                from_account_id = $6, to_account_id = $7,
+                repeat_edited = (repeat_id IS NOT NULL)
          WHERE user_id = $1 AND id = $8 RETURNING id"
     } else {
         "INSERT INTO transactions
@@ -855,6 +1073,107 @@ async fn write_transaction(
         kind: "transaction",
         id: id.map_or(0, |i| i.0),
     })
+}
+
+/// Inserts (`id` is `None`) or replaces a repeat's row inside the caller's
+/// database transaction, creating new account and category names, with
+/// `generated_through` set as given. Its transactions are left alone.
+async fn write_repeat(
+    conn: &mut PgConnection,
+    user: UserId,
+    id: Option<RepeatId>,
+    draft: &RepeatDraft,
+    generated_through: NaiveDate,
+) -> Result<RepeatId> {
+    let txn = &draft.transaction;
+    let every = i32::try_from(draft.rule.every)
+        .map_err(|_| ValidationError::from(ScheduleError::BadPeriod))?;
+    let from = account_id(&mut *conn, user, txn.from_account.trim()).await?;
+    let to = account_id(&mut *conn, user, txn.to_account.trim()).await?;
+    let category = category_id(&mut *conn, user, txn.category_name()).await?;
+    let sql = if id.is_some() {
+        "UPDATE repeats SET memo = $2, amount_cents = $3, category_id = $4,
+                from_account_id = $5, to_account_id = $6, start_date = $7, every = $8,
+                unit = $9, until = $10, generated_through = $11
+         WHERE user_id = $1 AND id = $12 RETURNING id"
+    } else {
+        "INSERT INTO repeats
+             (user_id, memo, amount_cents, category_id, from_account_id, to_account_id,
+              start_date, every, unit, until, generated_through)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id"
+    };
+    let query = sqlx::query_scalar(sql)
+        .bind(user)
+        .bind(txn.memo.trim())
+        .bind(txn.amount.cents())
+        .bind(category)
+        .bind(from)
+        .bind(to)
+        .bind(draft.start())
+        .bind(every)
+        .bind(draft.rule.interval.key())
+        .bind(draft.rule.until)
+        .bind(generated_through);
+    let query = match id {
+        Some(id) => query.bind(id),
+        None => query,
+    };
+    let saved: Option<RepeatId> = query.fetch_optional(&mut *conn).await?;
+    saved.ok_or(StoreError::NotFound {
+        kind: "repeat",
+        id: id.map_or(0, |i| i.0),
+    })
+}
+
+/// Inserts one occurrence of repeat `id` on each of `dates`, copying the
+/// repeat's memo, amount, category and accounts, inside the caller's
+/// database transaction. Returns how many were inserted.
+async fn insert_occurrences(
+    conn: &mut PgConnection,
+    user: UserId,
+    id: RepeatId,
+    dates: &[NaiveDate],
+) -> Result<usize> {
+    if dates.is_empty() {
+        return Ok(0);
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO transactions
+             (user_id, date, memo, amount_cents, category_id, from_account_id, to_account_id,
+              repeat_id)
+         SELECT r.user_id, d.date, r.memo, r.amount_cents, r.category_id, r.from_account_id,
+                r.to_account_id, r.id
+         FROM repeats r CROSS JOIN unnest($3::date[]) AS d(date)
+         WHERE r.id = $1 AND r.user_id = $2",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(dates)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(usize::try_from(inserted).unwrap_or(usize::MAX))
+}
+
+/// Deletes repeat `id`'s occurrences after `today` that weren't edited on
+/// their own, inside the caller's database transaction. Returns how many.
+async fn delete_upcoming(
+    conn: &mut PgConnection,
+    user: UserId,
+    id: RepeatId,
+    today: NaiveDate,
+) -> Result<usize> {
+    let deleted = sqlx::query(
+        "DELETE FROM transactions
+         WHERE user_id = $1 AND repeat_id = $2 AND date > $3 AND NOT repeat_edited",
+    )
+    .bind(user)
+    .bind(id)
+    .bind(today)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
 }
 
 /// Returns the id of the user's account called `name` (ignoring case),

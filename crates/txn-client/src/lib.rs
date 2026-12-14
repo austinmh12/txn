@@ -34,14 +34,15 @@ use serde::de::DeserializeOwned;
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
-    AccountUpdate, CreatedResponse, DataReset, DeleteCategoryResponse, ImportResponse,
-    PasswordChange, SessionResponse, TrackedResponse,
+    AccountUpdate, DataReset, DeleteCategoryResponse, ImportResponse, PasswordChange,
+    RepeatDeleted, RepeatSaved, SessionResponse, TrackedResponse,
 };
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, ServerUrl,
-    Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Credentials, Repeat,
+    RepeatDraft, RepeatId, ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId,
+    UserSettings,
 };
 
 pub use error::ClientError;
@@ -377,16 +378,46 @@ impl Client {
         Ok(response.imported)
     }
 
-    /// Saves several transactions at once (a repeating entry). Returns how
-    /// many were saved.
+    /// Saves a repeat and its transactions through 12 months after the
+    /// server's today. Returns the repeat and how many transactions were
+    /// saved.
     ///
     /// # Errors
     ///
     /// [`ClientError::Server`] with 422 (nothing is saved), or see
     /// [`ClientError`].
-    pub async fn create_transactions(&self, drafts: &[TransactionDraft]) -> Result<usize> {
-        let response: CreatedResponse = self.call(ApiRequest::create_transactions(drafts)?).await?;
-        Ok(response.created)
+    pub async fn create_repeat(&self, draft: &RepeatDraft) -> Result<(Repeat, usize)> {
+        let response: RepeatSaved = self.call(ApiRequest::create_repeat(draft)?).await?;
+        Ok((response.repeat, response.created))
+    }
+
+    /// Replaces a repeat; its upcoming transactions that weren't edited on
+    /// their own are generated again. Returns the repeat and how many
+    /// transactions were saved.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 for a missing repeat or 422, or see
+    /// [`ClientError`].
+    pub async fn update_repeat(
+        &self,
+        id: RepeatId,
+        draft: &RepeatDraft,
+    ) -> Result<(Repeat, usize)> {
+        let response: RepeatSaved = self.call(ApiRequest::update_repeat(id, draft)?).await?;
+        Ok((response.repeat, response.created))
+    }
+
+    /// Deletes a repeat and its upcoming transactions that weren't edited
+    /// on their own. Returns how many transactions were deleted.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 for a missing repeat, or see
+    /// [`ClientError`].
+    pub async fn delete_repeat(&self, id: RepeatId) -> Result<usize> {
+        let response: RepeatDeleted = self.call(ApiRequest::delete_repeat(id)).await?;
+        Ok(response.removed)
     }
 
     /// Copies `bulk`'s fields onto its transactions. Returns how many

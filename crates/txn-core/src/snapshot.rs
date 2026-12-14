@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::balances::BalanceSheet;
 use crate::details::{Details, DetailsView};
-use crate::model::{Account, Bill, Category, CategoryId, Transaction};
+use crate::model::{Account, Bill, Category, CategoryId, Repeat, RepeatId, Transaction};
 use crate::money::Money;
 use crate::summary::{Month, MonthSummary};
 
@@ -21,6 +21,9 @@ pub struct Snapshot {
     pub bills: Vec<Bill>,
     /// Transactions, newest first.
     pub transactions: Vec<Transaction>,
+    /// Repeats, alphabetical by memo.
+    #[serde(default)]
+    pub repeats: Vec<Repeat>,
 }
 
 /// How many rows refer to a category, shown when confirming its deletion.
@@ -30,6 +33,9 @@ pub struct CategoryUsage {
     pub transactions: usize,
     /// Bills in the category.
     pub bills: usize,
+    /// Repeats in the category.
+    #[serde(default)]
+    pub repeats: usize,
 }
 
 impl Snapshot {
@@ -47,7 +53,7 @@ impl Snapshot {
             .or_else(|| self.other_category())
     }
 
-    /// How many transactions and bills use the category.
+    /// How many transactions, bills and repeats use the category.
     #[must_use]
     pub fn category_usage(&self, id: CategoryId) -> CategoryUsage {
         CategoryUsage {
@@ -57,7 +63,31 @@ impl Snapshot {
                 .filter(|t| t.category.id == id)
                 .count(),
             bills: self.bills.iter().filter(|b| b.category.id == id).count(),
+            repeats: self.repeats.iter().filter(|r| r.category.id == id).count(),
         }
+    }
+
+    /// The repeat with `id`, if loaded.
+    #[must_use]
+    pub fn repeat(&self, id: RepeatId) -> Option<&Repeat> {
+        self.repeats.iter().find(|r| r.id == id)
+    }
+
+    /// The repeat `txn` is an occurrence of, if any (for the edit dialog's
+    /// note).
+    #[must_use]
+    pub fn repeat_of(&self, txn: &Transaction) -> Option<&Repeat> {
+        self.repeat(txn.repeat?)
+    }
+
+    /// How many of the repeat's transactions deleting it removes: those
+    /// dated after `today` that weren't edited on their own.
+    #[must_use]
+    pub fn repeat_upcoming(&self, id: RepeatId, today: NaiveDate) -> usize {
+        self.transactions
+            .iter()
+            .filter(|t| t.repeat == Some(id) && t.date > today && !t.repeat_edited)
+            .count()
     }
 
     /// Transactions dated `date`, newest entry first (Entry page "Today's Transactions").
@@ -117,7 +147,7 @@ pub fn total(transactions: &[&Transaction]) -> Money {
 mod tests {
     use super::*;
     use crate::model::BillId;
-    use crate::model::fixtures::{account, category, date, transaction};
+    use crate::model::fixtures::{account, category, date, repeat, transaction};
 
     fn snapshot() -> Snapshot {
         let (a, b) = (account(1, "Checking"), account(2, "Grid"));
@@ -147,7 +177,24 @@ mod tests {
             accounts: vec![a.clone(), b.clone()],
             bills: vec![bill],
             transactions,
+            repeats: Vec::new(),
         }
+    }
+
+    /// `snapshot()` where transactions 3 to 5 belong to repeat 1, and 5 was
+    /// edited on its own.
+    fn with_repeat() -> Snapshot {
+        let mut snap = snapshot();
+        let mut rent = repeat(1, "Rent", 100, date(2026, 11, 24));
+        rent.category = category(2, "Utilities");
+        snap.repeats.push(rent);
+        for txn in &mut snap.transactions {
+            if txn.id.0 >= 3 {
+                txn.repeat = Some(RepeatId(1));
+            }
+            txn.repeat_edited = txn.id.0 == 5;
+        }
+        snap
     }
 
     fn ids(rows: &[&Transaction]) -> Vec<i64> {
@@ -204,8 +251,45 @@ mod tests {
             snapshot().category_usage(CategoryId(2)),
             CategoryUsage {
                 transactions: 5,
-                bills: 1
+                bills: 1,
+                repeats: 0
             }
+        );
+    }
+
+    #[test]
+    fn category_usage_counts_repeats() {
+        assert_eq!(with_repeat().category_usage(CategoryId(2)).repeats, 1);
+    }
+
+    #[test]
+    fn repeat_of_finds_the_series() {
+        let snap = with_repeat();
+        let txn = snap.transactions.iter().find(|t| t.id.0 == 3).unwrap();
+        assert_eq!(snap.repeat_of(txn).map(|r| r.memo.as_str()), Some("Rent"));
+    }
+
+    #[test]
+    fn repeat_of_an_unlinked_transaction_is_none() {
+        let snap = with_repeat();
+        let txn = snap.transactions.iter().find(|t| t.id.0 == 1).unwrap();
+        assert_eq!(snap.repeat_of(txn), None);
+    }
+
+    #[test]
+    fn repeat_upcoming_counts_later_unedited_occurrences() {
+        // 3 and 4 are on 11/26, 5 (edited) on 11/28.
+        assert_eq!(
+            with_repeat().repeat_upcoming(RepeatId(1), date(2026, 11, 24)),
+            2
+        );
+    }
+
+    #[test]
+    fn repeat_upcoming_skips_today() {
+        assert_eq!(
+            with_repeat().repeat_upcoming(RepeatId(1), date(2026, 11, 26)),
+            0
         );
     }
 
@@ -256,8 +340,20 @@ mod tests {
 
     #[test]
     fn serializes_round_trip() {
-        let snap = snapshot();
+        let snap = with_repeat();
         let json = serde_json::to_string(&snap).unwrap();
         assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
+    }
+
+    #[test]
+    fn snapshot_without_repeats_reads_as_none() {
+        let json = r#"{"categories":[],"accounts":[],"bills":[],"transactions":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<Snapshot>(json)
+                .unwrap()
+                .repeats
+                .len(),
+            0
+        );
     }
 }

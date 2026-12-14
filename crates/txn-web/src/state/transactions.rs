@@ -136,6 +136,13 @@ fn editing_transaction<'a>(state: &EntryState, data: &'a Snapshot) -> Option<&'a
     data.transactions.iter().find(|t| t.id == id)
 }
 
+/// The "Part of the repeat ..." note for the transaction `state` is editing,
+/// when it belongs to a repeat that is still in `data`.
+pub fn repeat_note(state: &EntryState, data: &Snapshot) -> Option<String> {
+    let repeat = data.repeat_of(editing_transaction(state, data)?)?;
+    Some(txn_core::messages::part_of_repeat(repeat))
+}
+
 /// The displayed row to scroll into view when the Transactions table is
 /// shown, or `None`. `done` is whether the app already scrolled this session.
 ///

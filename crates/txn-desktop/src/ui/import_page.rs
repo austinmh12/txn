@@ -31,10 +31,10 @@ use txn_core::bulk::{DescriptionRename, rows_renamed};
 use txn_core::colors::{ColorRole, Palette};
 use txn_core::export::ExportForm;
 use txn_core::import::{
-    Answer, BadRow, CsvTable, Field, Filled, ImportError, ImportSession, RowForm, Side,
-    import_exported,
+    Answer, BadRow, CsvTable, Field, Filled, FilledCategory, ImportError, ImportSession, RowForm,
+    Side, import_exported,
 };
-use txn_core::messages::{capitalise, plural};
+use txn_core::messages::{self, capitalise, plural};
 use txn_core::{Snapshot, format_date};
 
 use crate::command::Command;
@@ -366,8 +366,13 @@ impl ImportPage {
             Restore::Nothing => None,
             Restore::Failed(message) => Some(PageEvent::Error(message)),
             Restore::Restored(draft) => {
-                let message = draft.restored_message();
-                let flow = ImportFlow::from_draft(*draft);
+                let mut message = draft.restored_message();
+                let flow = ImportFlow::from_draft(*draft, &self.data.transactions);
+                if let Some(filled) = flow.session().and_then(|session| {
+                    messages::filled_from_history(session.history_filled_count())
+                }) {
+                    message = format!("{message}; {filled}");
+                }
                 if let Some(session) = flow.session() {
                     self.default_account
                         .set_text(session.default_account(), window, cx);
@@ -562,7 +567,7 @@ impl ImportPage {
         let Some(flow) = &mut self.flow else {
             return;
         };
-        match flow.apply(change, &default_account) {
+        match flow.apply(change, &default_account, &self.data.transactions) {
             Ok(()) => self.problems.clear(),
             Err(error) => self.problems = problems(&error),
         }
@@ -889,6 +894,10 @@ impl ImportPage {
         self.row_inputs.category.set_items(&data.categories, cx);
         self.row_inputs.from.set_items(&data.accounts, cx);
         self.row_inputs.to.set_items(&data.accounts, cx);
+        // History isn't saved in a draft, so every reload refreshes it.
+        if let Some(flow) = &mut self.flow {
+            flow.set_history(&data.transactions);
+        }
         self.data = data;
         cx.notify();
     }
@@ -1082,11 +1091,17 @@ impl ImportPage {
         let Some(flow) = &mut self.flow else {
             return;
         };
-        match flow.load_rows(&default_account) {
+        match flow.load_rows(&default_account, &self.data.transactions) {
             Ok(()) => self.problems.clear(),
             Err(error) => self.problems = problems(&error),
         }
+        let filled = flow
+            .session()
+            .and_then(|session| messages::filled_from_history(session.history_filled_count()));
         self.save_draft(cx);
+        if let Some(message) = filled {
+            cx.emit(PageEvent::Notice(message));
+        }
         cx.notify();
     }
 
@@ -1546,6 +1561,30 @@ fn account_cell(filled: Filled, asked: bool, colors: CellColors) -> Div {
         Filled::File(name) | Filled::Default(name) | Filled::Typed(name) => {
             text_cell(name, None, Align::Left)
         }
+        Filled::History(name) => with_history_label(text_cell(name, None, Align::Left)),
+    }
+}
+
+/// Adds the small "from history" label after a cell's text.
+fn with_history_label(cell: Div) -> Div {
+    cell.child(
+        div()
+            .ml_2()
+            .text_xs()
+            .italic()
+            .opacity(0.6)
+            .child(messages::FROM_HISTORY),
+    )
+}
+
+/// The Category cell: the file's category, or the one taken from history
+/// with its label, or blank.
+fn category_cell(category: &FilledCategory) -> Div {
+    let cell = text_cell(category.name().to_owned(), Some(130.), Align::Left);
+    if category.from_history() {
+        with_history_label(cell)
+    } else {
+        cell
     }
 }
 
@@ -1574,7 +1613,7 @@ fn preview(session: &ImportSession, cx: &mut Context<ImportPage>) -> Div {
                 .child(text_cell(format_date(row.date), Some(95.), Align::Left))
                 .child(text_cell(row.memo.clone(), None, Align::Left))
                 .child(text_cell(row.amount.to_string(), Some(110.), Align::Right))
-                .child(text_cell(row.category.clone(), Some(130.), Align::Left))
+                .child(category_cell(&session.category(index)))
                 .child(account_cell(
                     session.account(index, Side::From),
                     asked(Side::From),
@@ -2624,6 +2663,70 @@ mod tests {
                     until: "11/30/2026".into(),
                 }
             );
+        }
+    }
+
+    /// Blank accounts are filled from the user's earlier transactions.
+    mod history {
+        use super::*;
+        use crate::fixtures::{account, date, txn};
+
+        fn earlier() -> Rc<Snapshot> {
+            let mut coffee = txn(
+                1,
+                date(2026, 10, 1),
+                400,
+                &account(1, "Card", true),
+                &account(2, "Beans", false),
+            );
+            coffee.memo = "STARBUCKS".into();
+            Rc::new(Snapshot {
+                transactions: vec![coffee],
+                ..Snapshot::default()
+            })
+        }
+
+        fn to_side(page: &Entity<ImportPage>, cx: &mut VisualTestContext) -> Option<Filled> {
+            page.read_with(cx, |page, _| page.session().map(|s| s.account(0, Side::To)))
+        }
+
+        #[gpui_kit::test]
+        fn loading_rows_fills_from_history_and_says_so(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| page.set_data(earlier(), window, cx));
+            load(&page, cx, BANK);
+            cx.run_until_parked();
+            assert_eq!(
+                (to_side(&page, cx), events.borrow().as_slice()),
+                (
+                    Some(Filled::History("Beans".into())),
+                    [PageEvent::Notice(
+                        "Filled 2 accounts from earlier transactions".into()
+                    )]
+                    .as_slice()
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn a_sync_after_loading_refreshes_history(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx);
+            load(&page, cx, BANK);
+            page.update_in(cx, |page, window, cx| page.set_data(earlier(), window, cx));
+            assert_eq!(to_side(&page, cx), Some(Filled::History("Beans".into())));
+        }
+
+        #[gpui_kit::test]
+        fn restoring_a_draft_fills_from_history(cx: &mut TestAppContext) {
+            let (_dir, path) = temp_store();
+            let (page, _, cx) = mount_with(cx, DraftStore::new(Some(path.clone())));
+            load(&page, cx, BANK);
+            let (again, cx) = cx.add_window_view(|window, cx| {
+                ImportPage::with_drafts(DraftStore::new(Some(path.clone())), window, cx)
+            });
+            again.update_in(cx, |page, window, cx| page.set_data(earlier(), window, cx));
+            again.update_in(cx, ImportPage::restore_draft);
+            assert_eq!(to_side(&again, cx), Some(Filled::History("Beans".into())));
         }
     }
 

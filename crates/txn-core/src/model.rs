@@ -4,6 +4,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::Money;
+use crate::schedule::{Schedule, ScheduleError};
 
 /// Name of the built-in category that cannot be edited or deleted.
 ///
@@ -51,6 +52,10 @@ id_type!(
 id_type!(
     /// Database id of a [`User`].
     UserId
+);
+id_type!(
+    /// Database id of a [`Repeat`].
+    RepeatId
 );
 
 /// An app account. Every transaction, bill, account and category belongs to
@@ -125,6 +130,78 @@ pub struct Transaction {
     pub from: Account,
     /// Account the money enters.
     pub to: Account,
+    /// The repeat this transaction is an occurrence of, if any.
+    #[serde(default)]
+    pub repeat: Option<RepeatId>,
+    /// Whether this occurrence of a repeat was edited on its own. Editing or
+    /// deleting the repeat leaves edited occurrences alone.
+    #[serde(default)]
+    pub repeat_edited: bool,
+}
+
+/// A repeating transaction kept as a rule. Its occurrences are ordinary
+/// [`Transaction`]s generated up to [`horizon`](crate::schedule::horizon)
+/// and linked back by [`Transaction::repeat`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repeat {
+    /// Database id.
+    pub id: RepeatId,
+    /// Free-form description copied to every occurrence; may be empty.
+    pub memo: String,
+    /// Always positive.
+    pub amount: Money,
+    /// Category of every occurrence.
+    pub category: Category,
+    /// Account the money leaves.
+    pub from: Account,
+    /// Account the money enters.
+    pub to: Account,
+    /// First occurrence; later ones are counted from it.
+    pub start: NaiveDate,
+    /// How it repeats; `rule.until` is the last day an occurrence may fall
+    /// on, `None` for no end.
+    pub rule: Schedule,
+    /// Occurrences up to this day have been generated (some may since have
+    /// been deleted on their own).
+    pub generated_through: NaiveDate,
+}
+
+impl Repeat {
+    /// The first occurrence on or after `today`; `None` once it has ended.
+    #[must_use]
+    pub fn next_date(&self, today: NaiveDate) -> Option<NaiveDate> {
+        self.rule.next_on_or_after(self.start, today)
+    }
+}
+
+/// Data needed to create or replace a [`Repeat`]: the transaction to
+/// repeat (its date is the first occurrence) and how it repeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepeatDraft {
+    /// The transaction; `transaction.date` is the start.
+    pub transaction: TransactionDraft,
+    /// How it repeats.
+    pub rule: Schedule,
+}
+
+impl RepeatDraft {
+    /// The first occurrence.
+    #[must_use]
+    pub const fn start(&self) -> NaiveDate {
+        self.transaction.date
+    }
+
+    /// Checks the draft can be saved.
+    ///
+    /// # Errors
+    ///
+    /// As [`TransactionDraft::validate`], plus [`ValidationError::Repeat`]
+    /// for a zero period or an end before the start.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.transaction.validate()?;
+        self.rule.validate(self.start())?;
+        Ok(())
+    }
 }
 
 /// A recurring payment template. Typing its memo on the entry page fills in
@@ -195,6 +272,9 @@ pub enum ValidationError {
     /// `from` and `to` name the same account.
     #[error("from and to must be different accounts")]
     SameAccount,
+    /// The repeat options can't be used.
+    #[error(transparent)]
+    Repeat(#[from] ScheduleError),
 }
 
 /// Returns `true` when two names refer to the same entity: equal after
@@ -346,6 +426,28 @@ pub(crate) mod fixtures {
             category: category(1, OTHER_CATEGORY),
             from: from.clone(),
             to: to.clone(),
+            repeat: None,
+            repeat_edited: false,
+        }
+    }
+
+    /// A monthly repeat of `cents` from "Checking" to "Landlord" starting
+    /// on `start`, with no end.
+    pub fn repeat(id: i64, memo: &str, cents: i64, start: NaiveDate) -> Repeat {
+        Repeat {
+            id: RepeatId(id),
+            memo: memo.to_owned(),
+            amount: Money::from_cents(cents),
+            category: category(1, OTHER_CATEGORY),
+            from: account(1, "Checking"),
+            to: account(2, "Landlord"),
+            start,
+            rule: Schedule {
+                every: 1,
+                interval: crate::schedule::Interval::Month,
+                until: None,
+            },
+            generated_through: start,
         }
     }
 }
@@ -519,6 +621,94 @@ mod tests {
             };
             assert_eq!(draft.validate(), Err(ValidationError::SameAccount));
         }
+    }
+
+    mod repeat_draft_validate {
+        use super::*;
+        use crate::schedule::Interval;
+
+        fn draft(every: u32, until: Option<NaiveDate>) -> RepeatDraft {
+            RepeatDraft {
+                transaction: txn_draft(),
+                rule: Schedule {
+                    every,
+                    interval: Interval::Month,
+                    until,
+                },
+            }
+        }
+
+        #[test]
+        fn accepts_a_repeat_with_no_end() {
+            assert_eq!(draft(1, None).validate(), Ok(()));
+        }
+
+        #[test]
+        fn checks_the_transaction() {
+            let mut repeat = draft(1, None);
+            repeat.transaction.amount = Money::ZERO;
+            assert_eq!(repeat.validate(), Err(ValidationError::NonPositiveAmount));
+        }
+
+        #[test]
+        fn rejects_zero_period() {
+            assert_eq!(
+                draft(0, None).validate(),
+                Err(ValidationError::Repeat(ScheduleError::BadPeriod))
+            );
+        }
+
+        #[test]
+        fn rejects_end_before_start() {
+            assert_eq!(
+                draft(1, Some(date(2026, 11, 1))).validate(),
+                Err(ValidationError::Repeat(ScheduleError::EndBeforeStart {
+                    start: date(2026, 11, 24),
+                    end: date(2026, 11, 1)
+                }))
+            );
+        }
+
+        #[test]
+        fn round_trips_through_json() {
+            let repeat = draft(2, Some(date(2027, 1, 1)));
+            let json = serde_json::to_string(&repeat).unwrap();
+            assert_eq!(serde_json::from_str::<RepeatDraft>(&json).unwrap(), repeat);
+        }
+    }
+
+    mod repeat_next_date {
+        use super::super::fixtures::repeat;
+        use super::*;
+
+        #[test]
+        fn is_today_when_it_falls_today() {
+            let rent = repeat(1, "Rent", 100, date(2026, 1, 10));
+            assert_eq!(rent.next_date(date(2026, 12, 10)), Some(date(2026, 12, 10)));
+        }
+
+        #[test]
+        fn is_the_next_occurrence() {
+            let rent = repeat(1, "Rent", 100, date(2026, 1, 10));
+            assert_eq!(rent.next_date(date(2026, 12, 11)), Some(date(2027, 1, 10)));
+        }
+
+        #[test]
+        fn is_none_after_the_end() {
+            let mut rent = repeat(1, "Rent", 100, date(2026, 1, 10));
+            rent.rule.until = Some(date(2026, 6, 30));
+            assert_eq!(rent.next_date(date(2026, 12, 11)), None);
+        }
+    }
+
+    #[test]
+    fn transaction_without_repeat_fields_reads_as_unlinked() {
+        let json = r#"{"id":1,"date":"2026-11-24","memo":"","amount":100,
+            "category":{"id":1,"name":"Other","is_protected":true},
+            "from":{"id":1,"name":"A","tracked":true},
+            "to":{"id":2,"name":"B","tracked":true}}"#;
+        let txn: Transaction = serde_json::from_str(json).unwrap();
+        assert_eq!((txn.repeat, txn.repeat_edited), (None, false));
     }
 
     mod bill_draft_validate {

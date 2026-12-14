@@ -921,3 +921,95 @@ mod closing {
         assert_eq!(ImportState::default().export_copy(), None);
     }
 }
+
+mod history {
+    use txn_core::import::FilledCategory;
+
+    use super::*;
+    use crate::state::tests::fixtures::{card, date, grid, txn};
+
+    fn earlier() -> Vec<txn_core::Transaction> {
+        vec![txn(
+            9,
+            date(2026, 10, 3),
+            "Starbucks",
+            540,
+            &card(),
+            &grid(),
+        )]
+    }
+
+    fn picked_bank() -> ImportState {
+        picked(BANK)
+    }
+
+    #[test]
+    fn load_rows_fills_accounts_from_history() {
+        let mut state = picked_bank();
+        state
+            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .unwrap();
+        let session = state.session.as_ref().unwrap();
+        assert_eq!(
+            session.account(0, Side::From),
+            Filled::History("Chase Credit Card".into())
+        );
+    }
+
+    #[test]
+    fn load_rows_reports_how_many_were_filled() {
+        let mut state = picked_bank();
+        let message = state
+            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .unwrap();
+        assert_eq!(
+            message,
+            Some("Filled 2 accounts from earlier transactions".into())
+        );
+    }
+
+    #[test]
+    fn load_rows_without_a_match_says_nothing() {
+        let mut state = picked_bank();
+        let message = state
+            .apply_with_history(ImportAction::LoadRows, &[])
+            .unwrap();
+        assert_eq!(message, None);
+    }
+
+    #[test]
+    fn other_actions_say_nothing() {
+        let mut state = picked_bank();
+        state
+            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .unwrap();
+        let message = state
+            .apply_with_history(ImportAction::SetDefault("Checking".into()), &earlier())
+            .unwrap();
+        assert_eq!(message, None);
+    }
+
+    #[test]
+    fn restored_draft_needs_history_again() {
+        let mut state = picked_bank();
+        state
+            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .unwrap();
+        let json = state.draft().unwrap().to_json();
+        let (mut restored, _) = ImportState::restore(&json).unwrap();
+        assert_eq!(missing(&restored), Some(4));
+        restored.refresh_history(&earlier());
+        assert_eq!(missing(&restored), Some(2));
+    }
+
+    #[test]
+    fn refresh_without_rows_is_quiet() {
+        assert_eq!(ImportState::default().refresh_history(&earlier()), None);
+    }
+
+    #[test]
+    fn category_defaults_to_blank_without_history() {
+        let state = loaded();
+        assert_eq!(state.session.unwrap().category(0), FilledCategory::Blank);
+    }
+}

@@ -12,8 +12,8 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Window, div, px,
 };
-use txn_core::schedule::{Interval, end_of_year};
-use txn_core::{Bill, EntryForm, EntrySave, Snapshot, TransactionDraft, format_date};
+use txn_core::schedule::Interval;
+use txn_core::{Bill, EntryForm, EntrySave, RepeatDraft, Snapshot, TransactionDraft, messages};
 
 use crate::dates::{PICKER_DATE_FORMAT, from_civil, to_civil, today};
 use crate::ui::choice::{Choice, repeat_choices};
@@ -27,8 +27,8 @@ type RepeatSelect = SelectState<Vec<Choice<Option<Interval>>>>;
 pub enum FormEvent {
     /// Save was pressed and the values form a valid draft.
     Submit(TransactionDraft),
-    /// Save was pressed on a repeating entry: one draft per date.
-    SubmitMany(Vec<TransactionDraft>),
+    /// Save was pressed on a repeating entry.
+    SubmitRepeat(RepeatDraft),
     /// Save was pressed but the values were rejected; the message says why.
     Invalid(String),
 }
@@ -73,7 +73,7 @@ impl TransactionForm {
             )
         });
         let every = cx.new(|cx| InputState::new(window, cx).default_value("1"));
-        let until = cx.new(|cx| InputState::new(window, cx).placeholder("End of year"));
+        let until = cx.new(|cx| InputState::new(window, cx).placeholder("No end"));
 
         let subscriptions = vec![
             cx.subscribe_in(
@@ -203,7 +203,7 @@ impl TransactionForm {
         };
         let event = match saved {
             Ok(EntrySave::One(draft)) => FormEvent::Submit(draft),
-            Ok(EntrySave::Repeating(drafts)) => FormEvent::SubmitMany(drafts),
+            Ok(EntrySave::Repeat(draft)) => FormEvent::SubmitRepeat(draft),
             Err(error) => FormEvent::Invalid(capitalize(&error.to_string())),
         };
         cx.emit(event);
@@ -299,10 +299,9 @@ impl TransactionForm {
             } else {
                 "s"
             };
-            let until_hint = format!(
-                "Until (blank = {})",
-                format_date(end_of_year(self.form.date))
-            );
+            // Bold label with core's hint, like the other fields; the input
+            // itself is blank for "no end".
+            let until_hint = format!("Until ({})", messages::REPEAT_UNTIL_HINT);
             section = section
                 .child(field(
                     "Every",
@@ -323,7 +322,7 @@ impl TransactionForm {
                         .child(Input::new(&self.until).small()),
                 );
         }
-        if let Some(note) = self.form.repeat_note() {
+        if let Some(note) = self.form.repeat_note(today()) {
             let (text, color) = match note {
                 Ok(text) => (text, cx.theme().muted_foreground),
                 Err(text) => (text, cx.theme().danger),
@@ -402,6 +401,7 @@ mod tests {
             ],
             bills: vec![spotify_bill()],
             transactions: Vec::new(),
+            repeats: Vec::new(),
         }
     }
 
@@ -744,7 +744,7 @@ mod tests {
         }
 
         #[gpui_kit::test]
-        fn weekly_submit_emits_a_draft_per_week(cx: &mut TestAppContext) {
+        fn weekly_submit_emits_a_repeat(cx: &mut TestAppContext) {
             let mut h = mount_repeatable(cx);
             weekly(&mut h);
             h.form
@@ -752,7 +752,7 @@ mod tests {
             h.cx.run_until_parked();
             assert!(matches!(
                 h.events.borrow().as_slice(),
-                [FormEvent::SubmitMany(drafts)] if drafts.len() == 4
+                [FormEvent::SubmitRepeat(draft)] if draft.rule.interval == Interval::Week
             ));
         }
 

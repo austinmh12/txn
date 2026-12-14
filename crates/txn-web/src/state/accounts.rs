@@ -87,7 +87,13 @@ impl AccountsState {
         let Some(into) = merge_target(&data.accounts, rename.id, rename.trimmed_text()) else {
             return self.rename_request().map(RenamePlan::Rename);
         };
-        let preview = MergePreview::new(&data.transactions, &data.bills, account.id, into.id);
+        let preview = MergePreview::new(
+            &data.transactions,
+            &data.bills,
+            &data.repeats,
+            account.id,
+            into.id,
+        );
         Some(RenamePlan::Merge {
             request: ApiRequest::merge_account(account.id, into.id).map_err(UiError::from),
             question: confirm_merge(account, into, preview),
@@ -126,7 +132,12 @@ impl AccountsState {
         }
         Some(
             rename
-                .preview(&data.accounts, &data.transactions, &data.bills)
+                .preview(
+                    &data.accounts,
+                    &data.transactions,
+                    &data.bills,
+                    &data.repeats,
+                )
                 .map(|preview| preview.note())
                 .map_err(|error| capitalise(&error.to_string())),
         )
@@ -149,7 +160,12 @@ impl AccountsState {
             .plan(&data.accounts)
             .map_err(|error| capitalise(&error.to_string()))?;
         let preview = rename
-            .preview(&data.accounts, &data.transactions, &data.bills)
+            .preview(
+                &data.accounts,
+                &data.transactions,
+                &data.bills,
+                &data.repeats,
+            )
             .map_err(|error| capitalise(&error.to_string()))?;
         Ok((
             ApiRequest::rename_accounts(&body).map_err(UiError::from),

@@ -16,7 +16,7 @@ use gpui_kit::{
     SharedString, Styled as _, Subscription, Window, div, px,
 };
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
-use txn_core::messages::{capitalise, confirm_delete_transaction};
+use txn_core::messages::{self, capitalise, confirm_delete_transaction};
 use txn_core::{
     AccountId, CategoryId, EntryForm, Snapshot, SortColumn, Transaction, TransactionDraft,
     TransactionFilter, TransactionId, TransactionView, launch_row,
@@ -165,7 +165,7 @@ impl TransactionsPage {
                 }
                 FormEvent::Invalid(message) => cx.emit(PageEvent::Error(message.clone())),
                 // The edit form never repeats.
-                FormEvent::SubmitMany(_) => {}
+                FormEvent::SubmitRepeat(_) => {}
             }),
         ]);
 
@@ -423,12 +423,20 @@ impl TransactionsPage {
         }
     }
 
+    /// The "Part of the repeat …" note for the edit dialog of transaction
+    /// `id`, when it belongs to a repeat.
+    pub fn repeat_note(&self, id: TransactionId) -> Option<String> {
+        let txn = self.data.transactions.iter().find(|t| t.id == id)?;
+        self.data.repeat_of(txn).map(messages::part_of_repeat)
+    }
+
     /// Opens the edit dialog for a transaction.
     pub fn edit(&mut self, id: TransactionId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(txn) = self.data.transactions.iter().find(|t| t.id == id) else {
             return;
         };
         let form = EntryForm::from_transaction(txn);
+        let repeat_note = self.repeat_note(id);
         self.editing = Some(id);
         self.apply_to_matching = false;
         self.edit_form
@@ -445,6 +453,13 @@ impl TransactionsPage {
             dialog
                 .title("Edit Transaction")
                 .w(px(380.))
+                .children(repeat_note.clone().map(|note| {
+                    div()
+                        .px_2()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(note)
+                }))
                 .child(edit_form.clone())
                 .children(option.map(|(label, ticked, page)| {
                     v_flex()
@@ -731,6 +746,30 @@ mod tests {
         cx.run_until_parked();
         page.update_in(cx, super::TransactionsPage::clear_filters);
         assert_eq!(page.read_with(cx, super::TransactionsPage::row_count), 2);
+    }
+
+    #[gpui_kit::test]
+    fn occurrence_of_a_repeat_gets_the_part_of_note(cx: &mut TestAppContext) {
+        let (page, cx) = open(cx);
+        let mut snapshot = (*data()).clone();
+        snapshot.repeats = vec![crate::fixtures::rent_repeat()];
+        snapshot.transactions[0].repeat = Some(snapshot.repeats[0].id);
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(Rc::new(snapshot), window, cx);
+        });
+        let notes = page.read_with(cx, |page, _| {
+            (
+                page.repeat_note(TransactionId(1)),
+                page.repeat_note(TransactionId(2)),
+            )
+        });
+        assert_eq!(
+            notes,
+            (
+                Some("Part of the repeat \"Rent\"; saving changes only this one".to_owned()),
+                None
+            )
+        );
     }
 
     #[gpui_kit::test]

@@ -23,6 +23,7 @@ use txn_core::{Money, Tone, Transaction, format_date};
 
 use crate::app::{App, Page};
 use crate::editor::Field;
+use crate::pages::bills::BillsFocus;
 use crate::pages::import::{ClosePrompt, ImportFocus, ImportPage, RowTarget};
 use crate::pages::rename::{RenameDialog, RenameField};
 use crate::pages::settings::SettingsItem;
@@ -131,7 +132,7 @@ fn hints(app: &App) -> &'static str {
                 "←→/Space Never · Day · Week · Month · Year · Tab next · Ctrl+S save · Ctrl+L clear"
             }
             Field::Until => {
-                "Last date M/D/YYYY, blank = end of year · Tab next · Ctrl+S save · Ctrl+L clear"
+                "Last date M/D/YYYY, blank = no end · Tab next · Ctrl+S save · Ctrl+L clear"
             }
             Field::Save => "Tab/Shift-Tab field · Enter save · Ctrl+L clear · q quit",
             Field::Memo | Field::Amount | Field::Every | Field::CheckAmount => {
@@ -139,8 +140,13 @@ fn hints(app: &App) -> &'static str {
             }
         },
         Page::Lookahead => LOOKAHEAD_HINT,
-        Page::Bills if app.bills.editor.is_some() => FORM,
-        Page::Bills => "↑↓ select · ←→ column · s sort · n new · e edit · d delete · q quit",
+        Page::Bills if app.bills.editor.is_some() || app.bills.repeat_editor.is_some() => FORM,
+        Page::Bills if app.bills.focus == BillsFocus::Repeats => {
+            "↑↓ select · ←→ column · s sort · e edit · d delete · Tab bills · q quit"
+        }
+        Page::Bills => {
+            "↑↓ select · ←→ column · s sort · n new · e edit · d delete · Tab repeats · q quit"
+        }
         Page::Categories if app.categories.prompt.is_some() => PROMPT,
         Page::Categories if app.categories.filter.editing => FILTERING,
         Page::Categories => "↑↓ select · / filter · n new · r rename · d delete · q quit",
@@ -1217,6 +1223,56 @@ mod tests {
         }
 
         #[test]
+        fn history_filled_accounts_carry_the_label() {
+            let mut app = on_page();
+            app.set_data(txn_core::Snapshot {
+                transactions: vec![crate::test_support::transaction(
+                    50,
+                    crate::test_support::date(2026, 10, 1),
+                    "STARBUCKS",
+                    540,
+                    &crate::test_support::account(1, "Empower Checking", true),
+                    &crate::test_support::account(9, "Starbucks", false),
+                )],
+                ..data()
+            });
+            app.import.load_text(
+                "bank.csv",
+                "Date,Description,Amount
+11/3/2026,STARBUCKS,-5.40
+",
+            );
+            app.import.load_rows();
+            let screen = screen(&draw(&app));
+            assert!(screen.contains("Starbucks from history"), "{screen}");
+        }
+
+        #[test]
+        fn history_filled_category_carries_the_label() {
+            let mut app = on_page();
+            app.set_data(txn_core::Snapshot {
+                transactions: vec![crate::test_support::transaction(
+                    50,
+                    crate::test_support::date(2026, 10, 1),
+                    "STARBUCKS",
+                    540,
+                    &crate::test_support::account(1, "Empower Checking", true),
+                    &crate::test_support::account(9, "Starbucks", false),
+                )],
+                ..data()
+            });
+            app.import.load_text(
+                "bank.csv",
+                "Date,Description,Amount
+11/3/2026,STARBUCKS,-5.40
+",
+            );
+            app.import.load_rows();
+            let screen = screen(&draw(&app));
+            assert!(screen.contains("Groceries from history"), "{screen}");
+        }
+
+        #[test]
         fn shows_the_current_question() {
             assert!(
                 screen(&draw(&with_file()))
@@ -1404,8 +1460,8 @@ soon,PAYROLL,1500
             let text = screen(&draw(&app));
             assert!(
                 text.contains("1 week")
-                    && text.contains("end of year (12/31/2026)")
-                    && text.contains("Saves 6 transactions:"),
+                    && text.contains(txn_core::messages::REPEAT_UNTIL_HINT)
+                    && text.contains("Repeats every week from"),
                 "{text}"
             );
         }
@@ -1621,6 +1677,71 @@ soon,PAYROLL,1500
             app.page = Page::Bills;
             app.handle_key(ch('n'));
             assert!(screen(&draw(&app)).contains("New Bill"));
+        }
+
+        fn with_repeat() -> App {
+            let mut app = loaded();
+            let mut snapshot = data();
+            snapshot.repeats = vec![crate::test_support::rent_repeat()];
+            app.set_data(snapshot);
+            app.page = Page::Bills;
+            app
+        }
+
+        #[test]
+        fn lists_repeats_with_every_next_and_until() {
+            let screen = screen(&draw(&with_repeat()));
+            assert!(
+                screen.contains("Repeats (1)")
+                    && screen.contains("every month")
+                    && screen.contains("12/1/2026")
+                    && screen.contains("No end"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn tab_moves_the_focus_to_the_repeats() {
+            let mut app = with_repeat();
+            app.handle_key(key(KeyCode::Tab));
+            let screen = screen(&draw(&app));
+            assert!(screen.contains("e      edit selected repeat"), "{screen}");
+        }
+
+        #[test]
+        fn repeats_footer_names_the_keys() {
+            let mut app = with_repeat();
+            app.handle_key(key(KeyCode::Tab));
+            assert!(screen(&draw(&app)).contains("Tab bills"));
+        }
+
+        #[test]
+        fn editing_a_repeat_opens_its_form() {
+            let mut app = with_repeat();
+            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(ch('e'));
+            let screen = screen(&draw(&app));
+            assert!(
+                screen.contains("Edit Repeat") && screen.contains("Repeats every month"),
+                "{screen}"
+            );
+        }
+
+        #[test]
+        fn deleting_a_repeat_asks_first() {
+            let mut app = with_repeat();
+            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(ch('d'));
+            assert!(screen(&draw(&app)).contains("Delete repeat \"Rent\""));
+        }
+
+        #[test]
+        fn editing_an_occurrence_shows_the_repeat_note() {
+            let mut app = with_repeat();
+            app.data.transactions[0].repeat = Some(txn_core::RepeatId(4));
+            app.page = Page::Transactions;
+            app.handle_key(ch('e'));
+            assert!(screen(&draw(&app)).contains("Part of the repeat \"Rent\""));
         }
 
         #[test]

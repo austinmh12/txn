@@ -271,10 +271,19 @@ impl App {
     /// Replaces the data and recomputes everything derived from it.
     pub fn set_data(&mut self, data: Snapshot) {
         self.data = data;
+        if let Some(filled) = self.import.set_history(&self.data.transactions) {
+            // First data after restoring a draft: add to its status.
+            let restored = self.status.take().map(|status| status.text);
+            self.status = Some(Status::info(match restored {
+                Some(text) => format!("{text}. {filled}"),
+                None => filled,
+            }));
+        }
         self.balances = self.data.balances_on(self.today);
         self.accounts.rebuild(&self.data, self.today);
         self.summary.clamp(&self.data);
-        self.bills.clamp(self.data.bills.len());
+        self.bills
+            .clamp(self.data.bills.len(), self.data.repeats.len());
         self.categories.clamp(&self.data);
         self.transactions.clamp(&self.data);
         let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
@@ -338,7 +347,7 @@ impl App {
                 let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
                 self.lookahead.handle_key(&key, columns)
             }
-            Page::Bills => self.bills.handle_key(&key, &self.data),
+            Page::Bills => self.bills.handle_key(&key, &self.data, self.today),
             Page::Categories => self.categories.handle_key(&key, &self.data),
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
@@ -416,7 +425,7 @@ impl App {
             self.status = Some(Status::info(message));
         }
         match command {
-            Command::CreateTransaction(_) | Command::CreateTransactions(_) => {
+            Command::CreateTransaction(_) | Command::CreateRepeat(_) => {
                 self.entry.reset_after_save();
             }
             Command::RenameDescriptions { .. } => self.transactions.rename = None,
@@ -424,6 +433,7 @@ impl App {
                 self.transactions.editor = None;
             }
             Command::CreateBill(_) | Command::UpdateBill(..) => self.bills.editor = None,
+            Command::UpdateRepeat(..) => self.bills.repeat_editor = None,
             Command::CreateCategory(_) | Command::RenameCategory(..) => {
                 self.categories.prompt = None;
             }
@@ -443,6 +453,7 @@ impl App {
             | Command::Sync
             | Command::DeleteTransaction(_)
             | Command::DeleteBill(_)
+            | Command::DeleteRepeat(_)
             | Command::DeleteCategory(_)
             | Command::SetAccountTracked(..)
             | Command::SetAccountsTracked(_) => {}
@@ -1392,7 +1403,11 @@ mod tests {
         fn keeps_the_import_session() {
             let before = busy();
             let after = synced_with(before.clone(), with_new_transaction());
-            assert!(after.import.session.is_some() && after.import == before.import);
+            assert!(
+                after.import.session.is_some()
+                    && after.import.session == before.import.session
+                    && after.import.file == before.import.file
+            );
         }
 
         #[test]
@@ -2147,6 +2162,59 @@ mod tests {
                         "Restored unfinished import of \"bank.csv\" (1 row)"
                     ))
                 )
+            );
+        }
+
+        #[test]
+        fn data_arriving_after_a_restore_adds_what_history_filled() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut first =
+                loaded().with_import_drafts(Some(DraftStore::new(dir.path().to_path_buf())));
+            first.page = Page::Import;
+            first.import.load_text(
+                "bank.csv",
+                "Date,Description,Amount
+11/3/2026,Rent,-500
+",
+            );
+            first.handle_key(ctrl('l'));
+            let mut app = App::new(today())
+                .with_import_drafts(Some(DraftStore::new(dir.path().to_path_buf())));
+            app.set_data(data());
+            assert_eq!(
+                app.status.map(|s| s.text),
+                Some(
+                    "Restored unfinished import of \"bank.csv\" (1 row). \
+                     Filled 2 accounts from earlier transactions"
+                        .into()
+                )
+            );
+        }
+
+        #[test]
+        fn updated_repeat_closes_its_form() {
+            let mut app = loaded();
+            let mut snapshot = data();
+            snapshot.repeats = vec![crate::test_support::rent_repeat()];
+            app.set_data(snapshot);
+            app.page = Page::Bills;
+            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(ch('e'));
+            let command = app.handle_key(ctrl('s')).unwrap();
+            let repeat = crate::test_support::rent_repeat();
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::RepeatUpdated {
+                        repeat: repeat.clone(),
+                        created: 3,
+                    },
+                }),
+            );
+            assert_eq!(
+                (app.bills.repeat_editor, app.status.map(|s| s.text)),
+                (None, Some(txn_core::messages::repeat_updated(&repeat, 3)))
             );
         }
 

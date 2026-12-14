@@ -10,8 +10,8 @@ use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::messages;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Transaction,
-    TransactionDraft, TransactionId,
+    Account, AccountId, Bill, BillDraft, BillId, Category, CategoryId, Repeat, RepeatDraft,
+    RepeatId, Transaction, TransactionDraft, TransactionId,
 };
 
 /// A change to the database requested by a page.
@@ -22,8 +22,12 @@ use txn_core::{
 pub enum Command {
     /// Save a new transaction.
     CreateTransaction(TransactionDraft),
-    /// Save a repeating transaction: one draft per date.
-    CreateTransactions(Vec<TransactionDraft>),
+    /// Save a repeat; the server generates its transactions.
+    CreateRepeat(RepeatDraft),
+    /// Replace a repeat; its upcoming transactions are generated again.
+    UpdateRepeat(RepeatId, RepeatDraft),
+    /// Delete a repeat and its upcoming transactions.
+    DeleteRepeat(Repeat),
     /// Give every transaction matching a pattern a new description.
     RenameDescriptions {
         /// The pattern and new description, for the status message.
@@ -108,8 +112,27 @@ pub enum Command {
 pub enum Outcome {
     /// A transaction was created.
     TransactionCreated(Transaction),
-    /// A repeating transaction was saved as these drafts.
-    TransactionsCreated(Vec<TransactionDraft>),
+    /// A repeat was saved with `created` transactions.
+    RepeatCreated {
+        /// The repeat as saved.
+        repeat: Repeat,
+        /// Transactions generated for it.
+        created: usize,
+    },
+    /// A repeat was replaced and `created` upcoming transactions saved.
+    RepeatUpdated {
+        /// The repeat as saved.
+        repeat: Repeat,
+        /// Upcoming transactions generated for it.
+        created: usize,
+    },
+    /// A repeat was deleted along with `removed` upcoming transactions.
+    RepeatDeleted {
+        /// The deleted repeat.
+        repeat: Repeat,
+        /// Upcoming transactions deleted with it.
+        removed: usize,
+    },
     /// `changed` transactions got `description`.
     DescriptionsRenamed {
         /// Transactions changed.
@@ -191,7 +214,9 @@ impl Outcome {
     pub fn message(&self) -> String {
         match self {
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
-            Self::TransactionsCreated(drafts) => messages::transactions_created(drafts),
+            Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
+            Self::RepeatUpdated { repeat, created } => messages::repeat_updated(repeat, *created),
+            Self::RepeatDeleted { repeat, removed } => messages::repeat_deleted(repeat, *removed),
             Self::DescriptionsRenamed {
                 changed,
                 description,
@@ -246,10 +271,18 @@ impl Command {
             Self::UpdateTransaction(id, draft) => {
                 Outcome::TransactionUpdated(store.update_transaction(id, &draft).await?)
             }
-            Self::CreateTransactions(drafts) => {
-                store.create_transactions(&drafts).await?;
-                Outcome::TransactionsCreated(drafts)
+            Self::CreateRepeat(draft) => {
+                let (repeat, created) = store.create_repeat(&draft).await?;
+                Outcome::RepeatCreated { repeat, created }
             }
+            Self::UpdateRepeat(id, draft) => {
+                let (repeat, created) = store.update_repeat(id, &draft).await?;
+                Outcome::RepeatUpdated { repeat, created }
+            }
+            Self::DeleteRepeat(repeat) => Outcome::RepeatDeleted {
+                removed: store.delete_repeat(repeat.id).await?,
+                repeat,
+            },
             Self::RenameDescriptions { rename, bulk } => Outcome::DescriptionsRenamed {
                 changed: store.bulk_edit(&bulk).await?,
                 description: rename.description.trim().to_owned(),
@@ -328,7 +361,7 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{account, category, date, spotify_bill, txn};
+    use crate::fixtures::{account, category, date, rent_repeat, spotify_bill, txn};
 
     #[test]
     fn import_message_counts_saved_and_skipped_rows() {
@@ -378,6 +411,30 @@ mod tests {
             assert_eq!(
                 Outcome::TransactionDeleted(nat_grid()).message(),
                 "Deleted transaction \"Nat Grid\" ($200.82)"
+            );
+        }
+
+        #[test]
+        fn repeat_updated_counts_upcoming_transactions() {
+            let outcome = Outcome::RepeatUpdated {
+                repeat: rent_repeat(),
+                created: 12,
+            };
+            assert_eq!(
+                outcome.message(),
+                "Updated repeat \"Rent\" ($1,200.00); 12 upcoming transactions saved"
+            );
+        }
+
+        #[test]
+        fn repeat_deleted_counts_removed_transactions() {
+            let outcome = Outcome::RepeatDeleted {
+                repeat: rent_repeat(),
+                removed: 12,
+            };
+            assert_eq!(
+                outcome.message(),
+                "Deleted repeat \"Rent\" ($1,200.00) and 12 upcoming transactions"
             );
         }
 

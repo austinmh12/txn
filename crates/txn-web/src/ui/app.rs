@@ -235,6 +235,28 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
             },
         );
     }
+    // History fills the import's blank accounts and is not kept in the
+    // draft, so a restored import gets it with the first real load and
+    // every later load refreshes it. The restored import says how many
+    // accounts it filled, once.
+    let announce_history = use_mut_ref(|| props.import.session.is_some());
+    {
+        let import = import.clone();
+        let notify = notify.clone();
+        use_effect_with((*data).clone(), move |data| {
+            let mut next = (*import).clone();
+            let message = next.refresh_history(&data.transactions);
+            if next.session.is_some() {
+                import.set(next);
+            }
+            if !data.transactions.is_empty()
+                && announce_history.replace(false)
+                && let Some(message) = message
+            {
+                notify.emit(Status::success(message));
+            }
+        });
+    }
     let on_sync_minutes = {
         let sync_setting = sync_setting.clone();
         Callback::from(move |text: String| {

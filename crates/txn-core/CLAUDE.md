@@ -20,30 +20,30 @@ crypto crates out of the other modules. Check with
 
 | Module | Purpose |
 |---|---|
-| `model` | `Category`, `Account`, `Bill`, `Transaction`, `User` (`id`, `username`), their `*Id` newtypes (incl. `UserId`), `TransactionDraft`/`BillDraft` (names, not ids), `ValidationError`, `OTHER_CATEGORY`/`START_CATEGORY`, `names_match` |
+| `model` | `Category`, `Account`, `Bill`, `Transaction` (with `repeat: Option<RepeatId>` and `repeat_edited`), `Repeat` (`start`, `rule: Schedule`, `generated_through`, `next_date(today)`), `User` (`id`, `username`), their `*Id` newtypes (incl. `UserId`, `RepeatId`), `TransactionDraft`/`BillDraft`/`RepeatDraft { transaction, rule }` (names, not ids), `ValidationError` (incl. `Repeat(ScheduleError)`), `OTHER_CATEGORY`/`START_CATEGORY`, `names_match` |
 | `money` | `Money` (exact cents, `i64`), parsing of user input with 2-decimal rounding, `Tone` (up/down/flat colouring) |
-| `forms` | `EntryForm`/`BillForm`: editable text state behind the Entry, Bills and edit dialogs; Save rules (`EntrySave`, `FormError`), bill auto-fill on memo, `BalanceCheck` |
-| `schedule` | Repeating entries (every N days/weeks/months/years, until a date; at most 1,000) |
+| `forms` | `EntryForm`/`BillForm`/`RepeatForm`: editable text state behind the Entry, Bills, repeat editor and edit dialogs; Save rules (`EntrySave::{One, Repeat(RepeatDraft)}`, `FormError`), `EntryForm::repeat_note(today)`, `RepeatForm::{from_repeat, to_draft, note(today)}`, bill auto-fill on memo, `BalanceCheck` |
+| `schedule` | Repeats: `Schedule { every, interval, until }` (`until: None` = no end), `Interval` (serde lowercase), `dates_in(start, after, through)` (at most `MAX_OCCURRENCES` = 1,000 at once), `horizon(today)` = today + `HORIZON_MONTHS` (12), `every_text()` ("every 2 weeks") |
 | `matching` | Case-insensitive `find_by_name`, autocomplete (`complete`, `completions`, `suggest`), list filters |
-| `table` | Sorting and regex/text filtering for the transactions and bills tables (`TransactionView`, `BillView`, `TextSearch`); `launch_row(rows, today)`: row index the Transactions table scrolls to at launch |
-| `accounts` | Track/Untrack all (`TrackAll`), merging an account into another (`AccountMerge`), regex bulk rename (`RenameAccounts`) |
+| `table` | Sorting and regex/text filtering for the transactions, bills and repeats tables (`TransactionView`, `BillView`, `RepeatView` + `RepeatColumn` with `cell(repeat, today)` and `NO_END`, `TextSearch`); `launch_row(rows, today)`: row index the Transactions table scrolls to at launch |
+| `accounts` | Track/Untrack all (`TrackAll`), merging an account into another (`AccountMerge`, `MergePreview` also counts repeats that move or are deleted), regex bulk rename (`RenameAccounts`) |
 | `balances` | Per-day running balances (`BalanceSheet`) for the Accounts page |
 | `lookahead` | Lookahead page: `Lookahead::build(accounts, txns, today, days)`, tracked accounts × days from today through today + days; `parse_days`, `DEFAULT_DAYS` (14), `MAX_DAYS` (365) |
 | `summary` | `Month`, start and end balances per tracked account (`MonthSummary`), month picker helpers |
 | `chart` | Summary chart: which accounts are plotted (max `MAX_SERIES` = 8), stable colour slots, y axis and labels |
 | `details` | Details page: money moved per category, or per tracked account (`DetailsView::{Category, Account}`), split into Income, Debit and Transfers for a month, year to date, all time and Jan–Dec. Account view: income under the account it arrived in, debit and transfers under the account the money left (heading "Transfers out", `Details::heading`); untracked-to-untracked rows have no account line. Rows are `Line { name, totals }`. `RowScope::{Active, All}` + `Details::rows(section, scope, categories, accounts)` pick which rows the tables list; `Section::pie(limit)` gives a three-ring `Pie` of the top `limit` lines (ranked by month, YTD, all time; the rest combined into one `rest` slice named `REST_NAME`, coloured `REST_COLOR_LIGHT/DARK`; `Period` Month/YearToDate/AllTime, `Ring`, `Slice`, `legend()` with a trailing rest entry, `slice_at(x, y)` hit test). Pie size setting helpers: `MIN/MAX/DEFAULT_PIE_SLICES` (1/8/5), `parse_pie_slices`, `clamp_pie_slices`, `PieSlicesError`; `format_share` |
-| `snapshot` | `Snapshot`: everything a UI loads at once, plus Entry-page views (today, upcoming, totals) and `CategoryUsage` |
+| `snapshot` | `Snapshot`: everything a UI loads at once (incl. `repeats`, by memo), plus Entry-page views (today, upcoming, totals), `CategoryUsage` (counts repeats too), `repeat(id)`, `repeat_of(txn)`, `repeat_upcoming(id, today)` (what deleting a repeat removes) |
 | `signin` | Sign-in page: `SignInForm` (server, username, password, remember; `credentials()` → `Credentials { username, password }` = `POST /api/session` body; `server_url()` → `ServerUrl`; `to_remember()`), `ServerUrl` (normalised `http(s)://host[:port]`; no scheme → `http` for localhost/127.0.0.1/[::1], else `https`), `SignInError` (`MissingServer`, `InvalidServer`, `MissingUsername`, `MissingPassword`, `.field()`), `SignInFocus` tab order (web skips Server), `Remembered { server, username }` (reads the old `host` key too), `validate_new_password` → `PasswordError` (`TooShort` under `MIN_PASSWORD_LENGTH` = 8 chars, `Mismatch`). Debug never shows passwords |
 | `settings` | `UserSettings { start_page, sync_minutes, pie_slices, theme, colors }`: per-user settings stored on the server, shared by every app. Lenient serde: a missing, unknown or unreadable field falls back to its default; `sync_minutes` and `pie_slices` (default 5, 1–8; message `messages::pie_slices_set`) are clamped (`clamped()`). `StartPage` (`ALL`, `key`, `from_key`, `label`, serde as the key) and `Theme` (System/Light/Dark, lowercase) |
-| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording. Sign-in ones: `signed_in(username)`, `SIGNING_IN`, `SIGNED_OUT`, `NOT_SIGNED_IN`, `BAD_LOGIN`, `PASSWORD_CHANGED`, `SETTINGS_SAVED`, `server_unreachable(server)`, `schema_out_of_date()` |
+| `messages` | **All** user-facing status lines and confirmation prompts. UIs never write their own wording. Repeats: `repeat_note`, `REPEAT_UNTIL_HINT`, `repeat_created`, `repeat_updated`, `repeat_deleted`, `confirm_delete_repeat`, `part_of_repeat`, `describe_repeat`. Sign-in ones: `signed_in(username)`, `SIGNING_IN`, `SIGNED_OUT`, `NOT_SIGNED_IN`, `BAD_LOGIN`, `PASSWORD_CHANGED`, `SETTINGS_SAVED`, `server_unreachable(server)`, `schema_out_of_date()` |
 | `sync` | Sync action + auto-sync interval: `SYNCED` and `interval_set(n)` messages, `parse_minutes` (1–60), `minutes_or_default` (60), `clamp_minutes`, `interval` → `Duration` |
 | `dates` | `parse_date` / `format_date` for user-typed dates |
 | `colors` | User colour `Palette` (accent, good, neutral, bad) as `#rrggbb`; each UI maps it to its own types |
 | `import` | CSV import pipeline (the largest module, see below) |
 | `export` | Import page's Export transactions: `ExportForm` (From/Until text, blank = no limit) → `DateRange` → `Export { csv, count, file_name }` in the import's columns, oldest first; `ExportError` (`BadDate`, `Reversed`, `Empty`) |
-| `bulk` | Matching transactions by description (ignoring case and spaces; "PayPal" also needs the same amount, `MATCH_AMOUNT_TOO`), `BulkEdit`, `UpdateWithMatching`, regex description renames |
+| `bulk` | Matching transactions by description (`description_key`: trimmed, lowercase; "PayPal" also needs the same amount, `MATCH_AMOUNT_TOO`), `BulkEdit`, `UpdateWithMatching`, regex description renames |
 | `api` | JSON request and response bodies shared by `txn-server` and its clients (`SessionResponse { token, username }`, `PasswordChange { current, new }` (Debug hides both), `SESSION_COOKIE`, …). The module docs list every route |
-| `api::request` | Pure request builders, one per route: `ApiRequest { method, path, body }` (`ApiRequest::sign_in(&Credentials)`, `sign_out()`, `settings()`, `save_settings`, `change_password`, `snapshot()`, list reads `categories()`/`accounts()`/`bills()`/`transactions()`, …), `Method`, `ApiError` (`from_response`, `is_unauthorized`). Used by the web app and `txn-client`; tests in `api/request/tests.rs` |
+| `api::request` | Pure request builders, one per route: `ApiRequest { method, path, body }` (`ApiRequest::sign_in(&Credentials)`, `sign_out()`, `settings()`, `save_settings`, `change_password`, `snapshot()`, list reads `categories()`/`accounts()`/`bills()`/`transactions()`, `create_repeat`/`update_repeat`/`delete_repeat`, …), `Method`, `ApiError` (`from_response`, `is_unauthorized`). Used by the web app and `txn-client`; tests in `api/request/tests.rs` |
 | `store` | `Store` (feature `db`) |
 | `testing` | `TestDb` (feature `testing`) |
 
@@ -58,6 +58,14 @@ crypto crates out of the other modules. Check with
    about every other missing account, or the user can skip it and use the description
    instead. One answer applies to every row with a matching description (via `bulk`).
    A row may never end up with the same From and To.
+   Before asking, a still-blank side is filled from history: `ImportSession::set_history(&[Transaction])`
+   indexes the user's transactions by `bulk::description_key` (UIs call it after creating or restoring a
+   session and after every sync or reload; it is `#[serde(skip)]` and ignored by `PartialEq`). Strength
+   File > Typed > Default > `Filled::History` > Memo; the newest match whose account doesn't clash with
+   the other side wins (older ones are tried), and "PayPal" descriptions need the same amount. A blank
+   category is filled the same way (`ImportSession::category(i) -> FilledCategory`, `from_history()`;
+   Start never counts, Other is blank). `history_filled_count()` + `messages::filled_from_history`
+   give the status; `messages::FROM_HISTORY` is the preview label.
 5. `ImportSession::plan` gives an `ImportBatch`, dropping rows that duplicate an existing
    transaction. It refuses while bad rows or missing accounts remain.
 
@@ -86,8 +94,18 @@ Only `txn-server`, `txn-admin` and tests use the store; the apps go through the 
   - `for_user(user_id) -> UserStore`.
 - `data.rs`: `UserStore` holds one user's data, with one async method per operation
   (categories, accounts, bills, transactions, `snapshot`, `import_transactions`,
-  `create_transactions`, `bulk_edit`, `update_transaction_with_matching`, `merge_accounts`,
-  `rename_accounts`, `reset_all`, plus `settings()` / `save_settings` (upsert)). Every
+  `bulk_edit`, `update_transaction_with_matching`, `merge_accounts`,
+  `rename_accounts`, `reset_all`, plus `settings()` / `save_settings` (upsert)).
+- Repeats (all take `today`, so tests fix the date; each runs in one DB transaction):
+  `repeats()`, `create_repeat(draft, today) -> (Repeat, usize)` (occurrences from the start
+  through `min(until, horizon(today))`), `extend_repeats(today) -> usize` (tops up after
+  `generated_through`, in chunks of `MAX_OCCURRENCES`; idempotent; the server runs it before
+  every snapshot), `update_repeat(id, draft, today) -> (Repeat, usize)` (replaces occurrences
+  after today that aren't `repeat_edited`, skipping dates of edited ones; past rows stay),
+  `delete_repeat(id, today) -> usize` (deletes those same upcoming rows; the rest are
+  unlinked by the foreign key). `update_transaction` marks an occurrence `repeat_edited`;
+  bulk edits, description renames and the import don't. Merges, renames, deleting a
+  category and `reset_all` handle repeats too. Every
   query filters on `user_id`, so another user's id behaves like a missing one (`NotFound`,
   or ignored by the bulk and tracking operations). Operations that change several rows run
   in a single DB transaction. `reset_all` clears only that user's data and keeps their
@@ -106,8 +124,9 @@ Only `txn-server`, `txn-admin` and tests use the store; the apps go through the 
 
 ## Schema (`migrations/`)
 
-A single baseline migration, `20261211000000_baseline.sql`. It mentions no roles or
-grants (the Docker init script grants the app role access through default privileges).
+The baseline `20261211000000_baseline.sql`, then `20261214000000_repeats.sql`. They mention
+no roles or grants (the Docker init script grants the app role access through default
+privileges).
 
 - `users(id, username, password_hash, created_at)`: unique `lower(username)`. A trigger
   gives every new user their own protected "Other" and "Start" categories.
@@ -122,6 +141,10 @@ grants (the Docker init script grants the app role access through default privil
   unique `(user_id, lower(memo))`.
 - `transactions(id, user_id, date, memo, amount_cents > 0, category_id, from_account_id,
   to_account_id)`, with a check that from ≠ to.
+- `repeats(id, user_id, memo, amount_cents, category_id, from/to_account_id, start_date,
+  every > 0, unit ('day'|'week'|'month'|'year'), until?, generated_through)`. Transactions
+  gain `repeat_id` (FK `(user_id, repeat_id)` → `repeats`, `ON DELETE SET NULL (repeat_id)`,
+  needs Postgres 15+) and `repeat_edited`.
 - Composite foreign keys (`(user_id, category_id)` → `categories (user_id, id)` and the
   same for accounts) stop a row from pointing at another user's rows.
 

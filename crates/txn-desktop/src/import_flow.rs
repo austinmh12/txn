@@ -3,6 +3,7 @@
 //! [`ImportSession`]. The gpui view in [`crate::ui::import_page`] only draws
 //! this and forwards the user's actions.
 
+use txn_core::Transaction;
 use txn_core::import::{
     ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession, read_csv,
 };
@@ -54,16 +55,21 @@ impl ImportFlow {
         })
     }
 
-    /// Resumes a saved draft exactly as it was.
-    pub fn from_draft(draft: ImportDraft) -> Self {
+    /// Resumes a saved draft exactly as it was, filling blank accounts and
+    /// categories from `history` (drafts don't keep it).
+    pub fn from_draft(draft: ImportDraft, history: &[Transaction]) -> Self {
         let table = draft.table();
+        let mut session = draft.session;
+        if let Some(session) = &mut session {
+            session.set_history(history);
+        }
         Self {
             file_name: draft.file_name,
             source: draft.source,
             options: draft.options,
             columns: draft.columns,
             table,
-            session: draft.session,
+            session,
         }
     }
 
@@ -142,6 +148,7 @@ impl ImportFlow {
         &mut self,
         change: OptionChange,
         default_account: &str,
+        history: &[Transaction],
     ) -> Result<(), ImportError> {
         if !self.changes(change) {
             return Ok(());
@@ -160,7 +167,7 @@ impl ImportFlow {
             self.columns = table.detect_columns();
         }
         if self.session.is_some() {
-            self.load_rows(default_account)
+            self.load_rows(default_account, history)
         } else {
             Ok(())
         }
@@ -173,7 +180,11 @@ impl ImportFlow {
     ///
     /// The file's read error, [`ImportError::MissingColumns`] or
     /// [`ImportError::NoRows`]; any loaded rows are then unloaded.
-    pub fn load_rows(&mut self, default_account: &str) -> Result<(), ImportError> {
+    pub fn load_rows(
+        &mut self,
+        default_account: &str,
+        history: &[Transaction],
+    ) -> Result<(), ImportError> {
         let loaded = self
             .table
             .clone()
@@ -181,6 +192,7 @@ impl ImportFlow {
         match loaded {
             Ok(mut session) => {
                 session.set_default_account(default_account);
+                session.set_history(history);
                 self.session = Some(session);
                 Ok(())
             }
@@ -188,6 +200,14 @@ impl ImportFlow {
                 self.session = None;
                 Err(error)
             }
+        }
+    }
+
+    /// Refreshes the history blank accounts and categories are filled from
+    /// after a sync.
+    pub fn set_history(&mut self, history: &[Transaction]) {
+        if let Some(session) = &mut self.session {
+            session.set_history(history);
         }
     }
 
@@ -242,7 +262,7 @@ mod tests {
 
     fn loaded(text: &str) -> ImportFlow {
         let mut flow = open(text);
-        flow.load_rows("").unwrap();
+        flow.load_rows("", &[]).unwrap();
         flow
     }
 
@@ -282,31 +302,31 @@ mod tests {
         #[test]
         fn header_off_keeps_the_mapping() {
             let mut flow = open(BANK);
-            flow.apply(OptionChange::Header(false), "").unwrap();
+            flow.apply(OptionChange::Header(false), "", &[]).unwrap();
             assert_eq!(flow.columns(), open(BANK).columns());
         }
 
         #[test]
         fn header_off_names_columns_by_number() {
             let mut flow = open(BANK);
-            flow.apply(OptionChange::Header(false), "").unwrap();
+            flow.apply(OptionChange::Header(false), "", &[]).unwrap();
             assert_eq!(flow.column_names()[0], "Column 1");
         }
 
         #[test]
         fn header_on_redetects_the_mapping() {
             let mut flow = open(BANK);
-            flow.apply(OptionChange::Header(false), "").unwrap();
-            flow.apply(OptionChange::Column(Field::Date, None), "")
+            flow.apply(OptionChange::Header(false), "", &[]).unwrap();
+            flow.apply(OptionChange::Column(Field::Date, None), "", &[])
                 .unwrap();
-            flow.apply(OptionChange::Header(true), "").unwrap();
+            flow.apply(OptionChange::Header(true), "", &[]).unwrap();
             assert_eq!(flow.columns().get(Field::Date), Some(0));
         }
 
         #[test]
         fn skip_drops_rows_after_the_header() {
             let mut flow = open(ODD);
-            flow.apply(OptionChange::Skip(1), "").unwrap();
+            flow.apply(OptionChange::Skip(1), "", &[]).unwrap();
             let first = flow.table().map(|t| t.records()[0].cell(1).to_owned());
             assert_eq!(first.as_deref(), Ok("STARBUCKS"));
         }
@@ -314,7 +334,7 @@ mod tests {
         #[test]
         fn column_change_updates_the_mapping() {
             let mut flow = open(ODD);
-            flow.apply(OptionChange::Column(Field::Amount, Some(2)), "")
+            flow.apply(OptionChange::Column(Field::Amount, Some(2)), "", &[])
                 .unwrap();
             assert_eq!(flow.columns().get(Field::Amount), Some(2));
         }
@@ -352,7 +372,7 @@ mod tests {
         #[test]
         fn applying_with_rows_reloads_them() {
             let mut flow = loaded(BANK);
-            flow.apply(OptionChange::Skip(1), "").unwrap();
+            flow.apply(OptionChange::Skip(1), "", &[]).unwrap();
             assert_eq!(flow.session().map(|s| s.rows().len()), Some(1));
         }
 
@@ -362,14 +382,14 @@ mod tests {
             if let Some(session) = flow.session_mut() {
                 session.skip_all();
             }
-            flow.apply(OptionChange::Skip(1), "").unwrap();
+            flow.apply(OptionChange::Skip(1), "", &[]).unwrap();
             assert_eq!(flow.session().map(ImportSession::missing_count), Some(2));
         }
 
         #[test]
         fn reload_keeps_the_default_account() {
             let mut flow = loaded(BANK);
-            flow.apply(OptionChange::Skip(1), "Checking").unwrap();
+            flow.apply(OptionChange::Skip(1), "Checking", &[]).unwrap();
             assert_eq!(
                 flow.session().map(ImportSession::default_account),
                 Some("Checking")
@@ -379,11 +399,54 @@ mod tests {
         #[test]
         fn failed_reload_unloads_the_rows() {
             let mut flow = loaded(BANK);
-            let result = flow.apply(OptionChange::Column(Field::Date, None), "");
+            let result = flow.apply(OptionChange::Column(Field::Date, None), "", &[]);
             assert_eq!(
                 (result, flow.session().is_none()),
                 (Err(ImportError::MissingColumns(vec!["Date"])), true)
             );
+        }
+    }
+
+    /// Earlier transactions that fill blank accounts.
+    mod history {
+        use super::*;
+        use crate::fixtures::{account, date, txn};
+
+        fn earlier() -> Vec<Transaction> {
+            let mut starbucks = txn(
+                1,
+                date(2026, 10, 1),
+                400,
+                &account(1, "Card", true),
+                &account(2, "Beans", false),
+            );
+            starbucks.memo = "STARBUCKS".into();
+            vec![starbucks]
+        }
+
+        fn to_side(flow: &ImportFlow) -> Option<Filled> {
+            flow.session().map(|s| s.account(0, Side::To))
+        }
+
+        #[test]
+        fn loading_rows_fills_from_history() {
+            let mut flow = open(BANK);
+            flow.load_rows("", &earlier()).unwrap();
+            assert_eq!(to_side(&flow), Some(Filled::History("Beans".into())));
+        }
+
+        #[test]
+        fn restoring_a_draft_fills_from_history() {
+            let flow = loaded(BANK);
+            let restored = ImportFlow::from_draft(flow.to_draft(), &earlier());
+            assert_eq!(to_side(&restored), Some(Filled::History("Beans".into())));
+        }
+
+        #[test]
+        fn a_sync_refreshes_history() {
+            let mut flow = loaded(BANK);
+            flow.set_history(&earlier());
+            assert_eq!(to_side(&flow), Some(Filled::History("Beans".into())));
         }
     }
 
@@ -393,7 +456,7 @@ mod tests {
         #[test]
         fn starts_a_session_with_the_default_account() {
             let mut flow = open(BANK);
-            flow.load_rows("Checking").unwrap();
+            flow.load_rows("Checking", &[]).unwrap();
             assert_eq!(
                 flow.session().map(|s| s.account(0, Side::From)),
                 Some(Filled::Default("Checking".into()))
@@ -403,7 +466,7 @@ mod tests {
         #[test]
         fn missing_columns_are_an_error() {
             assert_eq!(
-                open(ODD).load_rows(""),
+                open(ODD).load_rows("", &[]),
                 Err(ImportError::MissingColumns(vec![
                     "Date",
                     "Description",
@@ -415,14 +478,14 @@ mod tests {
         #[test]
         fn no_rows_is_an_error() {
             let mut flow = open(BANK);
-            flow.apply(OptionChange::Skip(5), "").unwrap();
-            assert_eq!(flow.load_rows(""), Err(ImportError::NoRows));
+            flow.apply(OptionChange::Skip(5), "", &[]).unwrap();
+            assert_eq!(flow.load_rows("", &[]), Err(ImportError::NoRows));
         }
 
         #[test]
         fn unreadable_rows_become_bad_rows() {
             let mut flow = open("Date,Description,Amount\nsoon,Coffee,abc\n");
-            flow.load_rows("").unwrap();
+            flow.load_rows("", &[]).unwrap();
             assert_eq!(flow.session().map(|s| s.bad_rows().len()), Some(1));
         }
     }
@@ -433,10 +496,10 @@ mod tests {
         #[test]
         fn round_trip_keeps_options_and_mapping() {
             let mut flow = open(ODD);
-            flow.apply(OptionChange::Skip(1), "").unwrap();
-            flow.apply(OptionChange::Column(Field::Date, Some(0)), "")
+            flow.apply(OptionChange::Skip(1), "", &[]).unwrap();
+            flow.apply(OptionChange::Column(Field::Date, Some(0)), "", &[])
                 .unwrap();
-            let restored = ImportFlow::from_draft(flow.to_draft());
+            let restored = ImportFlow::from_draft(flow.to_draft(), &[]);
             assert_eq!(
                 (restored.options(), restored.columns()),
                 (flow.options(), flow.columns())
@@ -449,13 +512,13 @@ mod tests {
             if let Some(session) = flow.session_mut() {
                 session.set_default_account("Checking");
             }
-            let restored = ImportFlow::from_draft(flow.to_draft());
+            let restored = ImportFlow::from_draft(flow.to_draft(), &[]);
             assert_eq!(restored.session(), flow.session());
         }
 
         #[test]
         fn round_trip_rereads_the_table() {
-            let restored = ImportFlow::from_draft(open(BANK).to_draft());
+            let restored = ImportFlow::from_draft(open(BANK).to_draft(), &[]);
             assert_eq!(restored.table().map(CsvTable::column_count), Ok(4));
         }
 

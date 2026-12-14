@@ -317,17 +317,50 @@ mod new_routes {
             (Method::Put, "/api/transactions/bulk")
         );
     }
+}
+
+mod repeats {
+    use super::*;
+    use crate::schedule::{Interval, Schedule};
+
+    fn draft() -> RepeatDraft {
+        RepeatDraft {
+            transaction: txn_draft(),
+            rule: Schedule {
+                every: 1,
+                interval: Interval::Month,
+                until: None,
+            },
+        }
+    }
 
     #[test]
-    fn create_transactions_posts_a_batch() {
-        let request = ApiRequest::create_transactions(&[]).unwrap();
+    fn create_repeat_posts_the_draft() {
+        let request = ApiRequest::create_repeat(&draft()).unwrap();
+        assert_eq!(route(&request), (Method::Post, "/api/repeats"));
+    }
+
+    #[test]
+    fn create_repeat_body_has_the_transaction_and_rule() {
+        let request = ApiRequest::create_repeat(&draft()).unwrap();
         assert_eq!(
-            (
-                request.method,
-                request.path.as_str(),
-                request.body.as_deref()
-            ),
-            (Method::Post, "/api/transactions/batch", Some("[]"))
+            body_json(request.body.as_deref())["rule"],
+            json!({ "every": 1, "interval": "month", "until": null })
+        );
+    }
+
+    #[test]
+    fn update_repeat_puts_to_its_id() {
+        let request = ApiRequest::update_repeat(RepeatId(4), &draft()).unwrap();
+        assert_eq!(route(&request), (Method::Put, "/api/repeats/4"));
+    }
+
+    #[test]
+    fn delete_repeat_has_no_body() {
+        let request = ApiRequest::delete_repeat(RepeatId(4));
+        assert_eq!(
+            (route(&request), request.body.as_deref()),
+            ((Method::Delete, "/api/repeats/4"), None)
         );
     }
 }

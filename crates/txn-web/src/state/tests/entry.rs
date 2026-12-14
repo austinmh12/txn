@@ -300,17 +300,13 @@ mod repeating {
     }
 
     #[test]
-    fn repeating_save_posts_a_batch() {
-        let Ok(EntrySubmit::Repeating { request, message }) = weekly().submit_request() else {
-            panic!("not a batch");
+    fn repeating_save_posts_a_repeat() {
+        let Ok(EntrySubmit::Repeat(request)) = weekly().submit_request() else {
+            panic!("not a repeat");
         };
         assert_eq!(
-            (request.method, request.path.as_str(), message.as_str()),
-            (
-                Method::Post,
-                "/api/transactions/batch",
-                "Saved 4 transactions \"Nat Grid\" ($200.82) from 12/10/2026 to 12/31/2026"
-            )
+            (request.method, request.path.as_str()),
+            (Method::Post, "/api/repeats")
         );
     }
 
@@ -318,12 +314,12 @@ mod repeating {
     fn until_limits_the_dates() {
         let mut state = weekly();
         state.apply(EntryAction::Until("2026-12-17".into()), &[]);
-        let Ok(EntrySubmit::Repeating { request, .. }) = state.submit_request() else {
-            panic!("not a batch");
+        let Ok(EntrySubmit::Repeat(request)) = state.submit_request() else {
+            panic!("not a repeat");
         };
         assert_eq!(
-            body_json(request.body.as_deref()).as_array().map(Vec::len),
-            Some(2)
+            body_json(request.body.as_deref())["rule"]["until"],
+            serde_json::json!("2026-12-17")
         );
     }
 

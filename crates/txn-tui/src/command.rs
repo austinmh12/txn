@@ -13,8 +13,8 @@ use txn_core::api::{AccountUpdate, DataReset, PasswordChange};
 use txn_core::bulk::{self, BulkEdit, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::{
-    Account, AccountId, Bill, BillDraft, BillId, Category, Snapshot, Transaction, TransactionDraft,
-    TransactionId, UserSettings, messages, sync,
+    Account, AccountId, Bill, BillDraft, BillId, Category, Repeat, RepeatDraft, RepeatId, Snapshot,
+    Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;
@@ -48,8 +48,12 @@ pub enum Command {
     Sync,
     /// Save a new transaction.
     CreateTransaction(TransactionDraft),
-    /// Save a repeating transaction: one draft per date.
-    CreateTransactions(Vec<TransactionDraft>),
+    /// Save a repeat; the server generates its transactions.
+    CreateRepeat(RepeatDraft),
+    /// Replace a repeat; its upcoming transactions are generated again.
+    UpdateRepeat(RepeatId, RepeatDraft),
+    /// Delete a repeat and its upcoming transactions.
+    DeleteRepeat(Repeat),
     /// Give every transaction matching a pattern a new description.
     RenameDescriptions {
         /// The pattern and new description, for the status message.
@@ -124,8 +128,27 @@ pub enum Outcome {
     Synced,
     /// A transaction was created.
     TransactionCreated(Transaction),
-    /// A repeating transaction was saved as these drafts.
-    TransactionsCreated(Vec<TransactionDraft>),
+    /// A repeat was saved with `created` transactions.
+    RepeatCreated {
+        /// The repeat as saved.
+        repeat: Repeat,
+        /// Transactions generated for it.
+        created: usize,
+    },
+    /// A repeat was edited and `created` transactions generated for it.
+    RepeatUpdated {
+        /// The repeat as saved.
+        repeat: Repeat,
+        /// Transactions generated for it.
+        created: usize,
+    },
+    /// A repeat was deleted along with `removed` upcoming transactions.
+    RepeatDeleted {
+        /// The deleted repeat.
+        repeat: Repeat,
+        /// Upcoming transactions removed with it.
+        removed: usize,
+    },
     /// `changed` transactions got `description`.
     DescriptionsRenamed {
         /// Transactions changed.
@@ -213,7 +236,9 @@ impl Outcome {
             Self::Reloaded => return None,
             Self::Synced => sync::SYNCED.to_owned(),
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
-            Self::TransactionsCreated(drafts) => messages::transactions_created(drafts),
+            Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
+            Self::RepeatUpdated { repeat, created } => messages::repeat_updated(repeat, *created),
+            Self::RepeatDeleted { repeat, removed } => messages::repeat_deleted(repeat, *removed),
             Self::DescriptionsRenamed {
                 changed,
                 description,
@@ -307,9 +332,8 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         Command::CreateTransaction(draft) => {
             Outcome::TransactionCreated(client.create_transaction(draft).await?)
         }
-        Command::CreateTransactions(drafts) => {
-            client.create_transactions(drafts).await?;
-            Outcome::TransactionsCreated(drafts.clone())
+        Command::CreateRepeat(_) | Command::UpdateRepeat(..) | Command::DeleteRepeat(_) => {
+            execute_repeat(client, command).await?
         }
         Command::RenameDescriptions { rename, bulk } => Outcome::DescriptionsRenamed {
             changed: client.bulk_edit(bulk).await?,
@@ -392,6 +416,25 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
     })
 }
 
+/// Runs the repeat commands; any other command is a no-op reload.
+async fn execute_repeat(client: &Client, command: &Command) -> Result<Outcome, ClientError> {
+    Ok(match command {
+        Command::CreateRepeat(draft) => {
+            let (repeat, created) = client.create_repeat(draft).await?;
+            Outcome::RepeatCreated { repeat, created }
+        }
+        Command::UpdateRepeat(id, draft) => {
+            let (repeat, created) = client.update_repeat(*id, draft).await?;
+            Outcome::RepeatUpdated { repeat, created }
+        }
+        Command::DeleteRepeat(repeat) => Outcome::RepeatDeleted {
+            removed: client.delete_repeat(repeat.id).await?,
+            repeat: repeat.clone(),
+        },
+        _ => Outcome::Reloaded,
+    })
+}
+
 /// Runs the commands about the user's account (settings, password), which
 /// change no data; `None` for every other command, which [`execute`] runs
 /// (where the account commands are then no-ops).
@@ -436,6 +479,32 @@ mod tests {
         assert_eq!(
             Outcome::TransactionCreated(txn).message(),
             Some("Saved transaction \"Nat Grid\" ($200.82)".into())
+        );
+    }
+
+    #[test]
+    fn updated_repeat_reports_the_new_transactions() {
+        let repeat = crate::test_support::rent_repeat();
+        let outcome = Outcome::RepeatUpdated {
+            repeat: repeat.clone(),
+            created: 12,
+        };
+        assert_eq!(
+            outcome.message(),
+            Some(messages::repeat_updated(&repeat, 12))
+        );
+    }
+
+    #[test]
+    fn deleted_repeat_reports_the_removed_transactions() {
+        let repeat = crate::test_support::rent_repeat();
+        let outcome = Outcome::RepeatDeleted {
+            repeat: repeat.clone(),
+            removed: 12,
+        };
+        assert_eq!(
+            outcome.message(),
+            Some(messages::repeat_deleted(&repeat, 12))
         );
     }
 

@@ -7,13 +7,13 @@
 //! the user's own key ([`draft_storage_key`]) so it survives closing the
 //! page, and each user who signs in on this browser has their own.
 
-use txn_core::Snapshot;
 use txn_core::bulk::{DescriptionRename, rows_renamed};
 use txn_core::import::{
     Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
     RowForm, import_exported, read_csv,
 };
-use txn_core::messages::plural;
+use txn_core::messages::{filled_from_history, plural};
+use txn_core::{Snapshot, Transaction};
 
 use super::api::ApiRequest;
 use super::error::UiError;
@@ -260,7 +260,52 @@ pub struct ImportState {
     pub storage_warned: bool,
 }
 
+impl ImportAction {
+    /// Whether this action may build a new [`ImportSession`] (and so needs
+    /// the user's history given to it again).
+    const fn rebuilds_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Loaded { .. }
+                | Self::SetHeader(_)
+                | Self::SetSkip(_)
+                | Self::SetColumn(..)
+                | Self::LoadRows
+        )
+    }
+}
+
 impl ImportState {
+    /// Like [`ImportState::apply`], then gives a session the action built
+    /// the user's `transactions` as history. Returns the status line message
+    /// for accounts filled from history, if any.
+    ///
+    /// # Errors
+    ///
+    /// As [`ImportState::apply`].
+    pub fn apply_with_history(
+        &mut self,
+        action: ImportAction,
+        transactions: &[Transaction],
+    ) -> Result<Option<String>, String> {
+        let rebuilds = action.rebuilds_session();
+        self.apply(action)?;
+        Ok(if rebuilds {
+            self.refresh_history(transactions)
+        } else {
+            None
+        })
+    }
+
+    /// Gives the loaded session the user's `transactions` as history (after
+    /// restoring a draft and after every sync). Returns the status line
+    /// message for accounts filled from history, if any.
+    pub fn refresh_history(&mut self, transactions: &[Transaction]) -> Option<String> {
+        let session = self.session.as_mut()?;
+        session.set_history(transactions);
+        filled_from_history(session.history_filled_count())
+    }
+
     /// Applies an action.
     ///
     /// # Errors

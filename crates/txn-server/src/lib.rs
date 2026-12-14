@@ -67,7 +67,6 @@ pub fn router_with(state: AppState) -> Router {
             get(routes::list_transactions).post(routes::create_transaction),
         )
         .route("/transactions/import", post(routes::import_transactions))
-        .route("/transactions/batch", post(routes::create_transactions))
         .route("/transactions/bulk", put(routes::bulk_edit_transactions))
         .route(
             "/transactions/{id}/matching",
@@ -76,6 +75,11 @@ pub fn router_with(state: AppState) -> Router {
         .route(
             "/transactions/{id}",
             put(routes::update_transaction).delete(routes::delete_transaction),
+        )
+        .route("/repeats", post(routes::create_repeat))
+        .route(
+            "/repeats/{id}",
+            put(routes::update_repeat).delete(routes::delete_repeat),
         )
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)

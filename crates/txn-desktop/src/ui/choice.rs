@@ -65,6 +65,16 @@ pub fn repeat_choices() -> Vec<Choice<Option<Interval>>> {
     .collect()
 }
 
+/// Each repeat interval, for the repeat editor's unit.
+pub fn interval_choices() -> Vec<Choice<Interval>> {
+    Interval::ALL
+        .map(|interval| Choice {
+            value: interval,
+            title: interval.label().into(),
+        })
+        .to_vec()
+}
+
 /// January to December, valued by month number (1 = January).
 pub fn month_choices() -> Vec<Choice<u32>> {
     (1..)

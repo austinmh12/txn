@@ -84,7 +84,12 @@ impl AccountsPage {
         };
         let checked = rename.plan(&data.accounts).and_then(|body| {
             rename
-                .preview(&data.accounts, &data.transactions, &data.bills)
+                .preview(
+                    &data.accounts,
+                    &data.transactions,
+                    &data.bills,
+                    &data.repeats,
+                )
                 .map(|preview| (body, preview))
         });
         match checked {
@@ -132,7 +137,13 @@ impl AccountsPage {
                             message: confirm_merge(
                                 old,
                                 into,
-                                MergePreview::new(&data.transactions, &data.bills, old.id, into.id),
+                                MergePreview::new(
+                                    &data.transactions,
+                                    &data.bills,
+                                    &data.repeats,
+                                    old.id,
+                                    into.id,
+                                ),
                             ),
                             command: Command::MergeAccounts(old.clone(), into.clone()),
                         }),

@@ -1,7 +1,7 @@
 //! Entry page: New Transaction form | Balances | Today's & Upcoming.
 
-use txn_core::api::CreatedResponse;
-use txn_core::{BalanceCheck, Money, Transaction, format_date, total};
+use txn_core::api::RepeatSaved;
+use txn_core::{BalanceCheck, Money, Transaction, format_date, messages, total};
 use yew::prelude::*;
 
 use super::widgets::{
@@ -50,12 +50,12 @@ pub fn EntryPage(props: &PageProps) -> Html {
                         message
                     });
                 }
-                Ok(EntrySubmit::Repeating { request, message }) => {
-                    ctx.submit(Ok(request), move |_: CreatedResponse| {
+                Ok(EntrySubmit::Repeat(request)) => {
+                    ctx.submit(Ok(request), move |saved: RepeatSaved| {
                         let mut next = (*state).clone();
                         next.saved();
                         state.set(next);
-                        message
+                        messages::repeat_created(&saved.repeat, saved.created)
                     });
                 }
                 Err(error) => ctx.notify.emit(Status::error(&error)),

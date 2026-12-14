@@ -9,7 +9,10 @@ use super::{AccountUpdate, ErrorResponse, MergeRequest, NameRequest, PasswordCha
 use crate::accounts::{RenameAccounts, TrackAll};
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
-use crate::model::{AccountId, BillDraft, BillId, CategoryId, TransactionDraft, TransactionId};
+use crate::model::{
+    AccountId, BillDraft, BillId, CategoryId, RepeatDraft, RepeatId, TransactionDraft,
+    TransactionId,
+};
 use crate::settings::UserSettings;
 use crate::signin::Credentials;
 
@@ -286,13 +289,31 @@ impl ApiRequest {
         Self::with_json(Method::Post, "/transactions", draft)
     }
 
-    /// `POST /api/transactions/batch`: a repeating entry's transactions.
+    /// `POST /api/repeats`: saves a repeat and its transactions, answered
+    /// with [`RepeatSaved`](super::RepeatSaved).
     ///
     /// # Errors
     ///
     /// [`ApiError::Encode`] if the body cannot be serialized.
-    pub fn create_transactions(drafts: &[TransactionDraft]) -> Result<Self, ApiError> {
-        Self::with_json(Method::Post, "/transactions/batch", drafts)
+    pub fn create_repeat(draft: &RepeatDraft) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/repeats", draft)
+    }
+
+    /// `PUT /api/repeats/{id}`: replaces a repeat and its upcoming
+    /// transactions, answered with [`RepeatSaved`](super::RepeatSaved).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn update_repeat(id: RepeatId, draft: &RepeatDraft) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/repeats/{id}"), draft)
+    }
+
+    /// `DELETE /api/repeats/{id}`, answered with
+    /// [`RepeatDeleted`](super::RepeatDeleted).
+    #[must_use]
+    pub fn delete_repeat(id: RepeatId) -> Self {
+        Self::new(Method::Delete, &format!("/repeats/{id}"))
     }
 
     /// `PUT /api/transactions/bulk`: copy `bulk`'s fields onto its transactions.
