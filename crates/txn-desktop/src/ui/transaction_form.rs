@@ -436,6 +436,7 @@ mod tests {
             transactions: Vec::new(),
             repeats: Vec::new(),
             reconciliations: Vec::new(),
+            ..Snapshot::default()
         }
     }
 

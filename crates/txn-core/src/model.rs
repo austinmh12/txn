@@ -58,6 +58,10 @@ id_type!(
     ReconciliationId
 );
 id_type!(
+    /// Database id of a [`Budget`] entry.
+    BudgetId
+);
+id_type!(
     /// Database id of an undo point ([`UndoPoint`](crate::undo::UndoPoint)).
     UndoId
 );
@@ -192,6 +196,21 @@ pub struct Reconciliation {
     pub balance: Money,
 }
 
+/// One entry of a category's monthly budget: `amount` a month from
+/// `start_month` on, until the category's next entry. An amount of zero
+/// means "no budget from this month on". See [`budgets`](crate::budgets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
+    /// Database id.
+    pub id: BudgetId,
+    /// The category it limits (never the built-in "Start").
+    pub category: Category,
+    /// The first day of the first month it applies to.
+    pub start_month: NaiveDate,
+    /// Monthly spending limit, zero or more.
+    pub amount: Money,
+}
+
 /// A repeating transaction kept as a rule. Its occurrences are ordinary
 /// [`Transaction`]s generated up to [`horizon`](crate::schedule::horizon)
 /// and linked back by [`Transaction::repeat`].
@@ -307,6 +326,9 @@ pub enum ValidationError {
     /// A backup can't be restored as it is.
     #[error(transparent)]
     Backup(#[from] crate::backup::BackupError),
+    /// A budget can't be saved.
+    #[error(transparent)]
+    Budget(#[from] crate::budgets::BudgetError),
     /// The cleared balance after reconciling doesn't match the statement.
     #[error("{}", crate::messages::reconcile_mismatch(*.statement, *.cleared))]
     Unbalanced {
@@ -425,6 +447,16 @@ pub(crate) mod fixtures {
             repeat_edited: false,
             from_cleared: false,
             to_cleared: false,
+        }
+    }
+
+    /// A budget entry: `cents` a month for `category` from the month of `start`.
+    pub fn budget(id: i64, category: &Category, start: NaiveDate, cents: i64) -> Budget {
+        Budget {
+            id: BudgetId(id),
+            category: category.clone(),
+            start_month: start,
+            amount: Money::from_cents(cents),
         }
     }
 

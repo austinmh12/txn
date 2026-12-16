@@ -9,10 +9,12 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Points};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
+use txn_core::budgets::BudgetProgress;
+use txn_core::colors::ColorRole;
 use txn_core::details::{
     Details, DetailsView, Pie, REST_COLOR_DARK, RING_KEY, RowScope, Section, Totals,
 };
-use txn_core::{MONTH_NAMES, Money, Snapshot};
+use txn_core::{MONTH_NAMES, Money, Snapshot, messages};
 
 use crate::app::App;
 use crate::pages::details::DetailsTable;
@@ -23,8 +25,13 @@ const CATEGORY_WIDTH: u16 = 18;
 const MONEY_WIDTH: u16 = 13;
 /// Width of the month table: its columns plus the panel border.
 const MONTH_TABLE_WIDTH: u16 = CATEGORY_WIDTH + 3 * MONEY_WIDTH + 1 + 2;
-/// Terminal width from which the pies sit beside the month table.
-const WIDE: u16 = 110;
+/// Width of the Budget and Left columns of the month table.
+const BUDGET_WIDTH: u16 = 10;
+/// Width of the month table with its Budget and Left columns (two pairs)
+/// and the panel border; it drops them when the area is narrower.
+const BUDGET_TABLE_WIDTH: u16 = CATEGORY_WIDTH + 4 * MONEY_WIDTH - 12 + 4 * BUDGET_WIDTH + 7 + 2;
+/// Width the pies need beside the month table.
+const PIES_WIDTH: u16 = 50;
 /// Rows the month table keeps when the pies go below it.
 const MIN_TABLE_HEIGHT: u16 = 14;
 /// Fewest rows worth giving to the pies below the table.
@@ -70,14 +77,27 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
 
     let active = page.picker.prompt.is_none();
     let table = match page.table {
-        DetailsTable::Month => month_table(&details, page.scope, &app.data, active),
+        DetailsTable::Month => {
+            let budgets = details.shows_budgets(&details.debit, &app.data.budgets)
+                && table_area.width >= BUDGET_TABLE_WIDTH;
+            month_table(&details, page.scope, &app.data, active, budgets)
+        }
         DetailsTable::Year => year_table(&details, page.scope, &app.data, active),
     };
     let limit = pie_limit(app);
     let pies = page.table == DetailsTable::Month
         && details.sections().iter().any(|s| !s.pie(limit).is_empty());
+    let budget_columns = details.shows_budgets(&details.debit, &app.data.budgets)
+        && table_area.width >= BUDGET_TABLE_WIDTH;
     let (table_area, pie_area) = if pies {
-        split_for_pies(table_area)
+        split_for_pies(
+            table_area,
+            if budget_columns {
+                BUDGET_TABLE_WIDTH
+            } else {
+                MONTH_TABLE_WIDTH
+            },
+        )
     } else {
         (table_area, None)
     };
@@ -127,55 +147,118 @@ fn view_toggle(active: DetailsView) -> Vec<Span<'static>> {
     spans
 }
 
-/// Category (or Account) | Month | YTD | All Time, per section.
+/// Category (or Account) | Month | YTD | All Time, per section. With
+/// `budgets`, Budget and Left columns follow Month and YTD (blank outside
+/// budgeted Debit rows).
 fn month_table<'a>(
     details: &'a Details,
     scope: RowScope,
     data: &Snapshot,
     active: bool,
+    budgets: bool,
 ) -> Table<'a> {
     let mut rows = Vec::new();
-    let header = column_header(details.view, ["Month", "YTD", "All Time"]);
+    let header = if budgets {
+        column_header(
+            details.view,
+            [
+                "Month",
+                messages::BUDGET_COLUMN,
+                messages::LEFT_COLUMN,
+                "YTD",
+                messages::BUDGET_COLUMN,
+                messages::LEFT_COLUMN,
+                "All Time",
+            ],
+        )
+    } else {
+        column_header(details.view, ["Month", "YTD", "All Time"])
+    };
     for section in details.sections() {
         rows.push(section_header(details, section));
         for line in details.rows(section, scope, &data.categories, &data.accounts) {
-            rows.push(Row::new([
-                Cell::from(line.name),
-                money(line.totals.month),
-                money(line.totals.year_to_date),
-                money(line.totals.all_time),
-            ]));
+            let figures = details.line_budget(section, &line, &data.budgets);
+            rows.push(Row::new(month_cells(
+                line.name,
+                &line.totals,
+                budgets.then(|| figures.map_or((None, None), |f| (f.month, f.year_to_date))),
+            )));
         }
+        let figures = details.total_budget(section, &data.budgets);
         rows.push(
-            Row::new([
-                Cell::from("Total"),
-                money(section.total.month),
-                money(section.total.year_to_date),
-                money(section.total.all_time),
-            ])
+            Row::new(month_cells(
+                "Total".to_owned(),
+                &section.total,
+                budgets.then(|| figures.map_or((None, None), |f| (f.month, f.year_to_date))),
+            ))
             .style(Style::new().add_modifier(Modifier::BOLD)),
         );
     }
-    Table::new(
-        rows,
-        [
-            Constraint::Length(CATEGORY_WIDTH),
-            Constraint::Length(MONEY_WIDTH),
-            Constraint::Length(MONEY_WIDTH),
-            Constraint::Length(MONEY_WIDTH + 1),
+    let mut widths = vec![
+        Constraint::Length(CATEGORY_WIDTH),
+        Constraint::Length(MONEY_WIDTH),
+    ];
+    if budgets {
+        widths.extend([Constraint::Length(BUDGET_WIDTH); 2]);
+    }
+    widths.push(Constraint::Length(MONEY_WIDTH));
+    if budgets {
+        widths.extend([Constraint::Length(BUDGET_WIDTH); 2]);
+    }
+    widths.push(Constraint::Length(MONEY_WIDTH + 1));
+    Table::new(rows, widths)
+        .header(header)
+        .block(panel(&format!("Month to Date · {}", details.month), active))
+}
+
+/// The cells of one month-table row. `budgets` is `None` without the
+/// Budget columns, else the month's and the year to date's progress
+/// (`None` = blank cells).
+fn month_cells(
+    name: String,
+    totals: &Totals,
+    budgets: Option<(Option<BudgetProgress>, Option<BudgetProgress>)>,
+) -> Vec<Cell<'static>> {
+    let mut cells = vec![Cell::from(name), money(totals.month)];
+    if let Some((month, _)) = &budgets {
+        cells.extend(budget_cells(month.as_ref()));
+    }
+    cells.push(money(totals.year_to_date));
+    if let Some((_, year)) = &budgets {
+        cells.extend(budget_cells(year.as_ref()));
+    }
+    cells.push(money(totals.all_time));
+    cells
+}
+
+/// The Budget and Left cells; Left is green within the budget and red over.
+fn budget_cells(progress: Option<&BudgetProgress>) -> [Cell<'static>; 2] {
+    match progress {
+        Some(p) => [
+            Cell::from(Line::from(p.budget.to_string()).right_aligned()),
+            Cell::from(
+                Line::from(Span::styled(p.left.to_string(), role_style(p.role()))).right_aligned(),
+            ),
         ],
-    )
-    .header(header)
-    .block(panel(&format!("Month to Date · {}", details.month), active))
+        None => [Cell::default(), Cell::default()],
+    }
+}
+
+/// Text colour of a budget [`ColorRole`]: green good, red bad.
+fn role_style(role: ColorRole) -> Style {
+    match role {
+        ColorRole::Bad => Style::new().fg(Color::Red),
+        ColorRole::Good => Style::new().fg(Color::Green),
+        ColorRole::Accent | ColorRole::Neutral => Style::new(),
+    }
 }
 
 /// The table and, when there is room, the area for the pies: beside the
 /// table on a wide terminal, below it on a tall one.
-fn split_for_pies(area: Rect) -> (Rect, Option<Rect>) {
-    if area.width >= WIDE {
+fn split_for_pies(area: Rect, table_width: u16) -> (Rect, Option<Rect>) {
+    if area.width >= table_width + PIES_WIDTH {
         let [table, pies] =
-            Layout::horizontal([Constraint::Length(MONTH_TABLE_WIDTH), Constraint::Fill(1)])
-                .areas(area);
+            Layout::horizontal([Constraint::Length(table_width), Constraint::Fill(1)]).areas(area);
         return (table, Some(pies));
     }
     let height = area
@@ -338,8 +421,12 @@ fn year_table<'a>(
         rows.push(section_header(details, section));
         let color = section_color(section);
         for line in details.rows(section, scope, &data.categories, &data.accounts) {
+            let figures = details.line_budget(section, &line, &data.budgets);
             let mut cells = vec![Cell::from(line.name)];
-            cells.extend(line.totals.by_month.iter().map(|amount| {
+            cells.extend(line.totals.by_month.iter().enumerate().map(|(i, amount)| {
+                if let Some(p) = figures.as_ref().and_then(|f| f.by_month[i].as_ref()) {
+                    return plain(*amount).style(role_style(p.role()));
+                }
                 let mut style = Style::new();
                 if amount.is_positive() {
                     style = style.fg(color);
@@ -352,7 +439,11 @@ fn year_table<'a>(
             cells.push(plain(line.totals.year()).style(Style::new().add_modifier(Modifier::BOLD)));
             rows.push(Row::new(cells));
         }
-        rows.push(total_row(&section.total));
+        let figures = details.total_budget(section, &data.budgets);
+        rows.push(total_row(
+            &section.total,
+            figures.as_ref().map(|f| &f.by_month),
+        ));
     }
     let mut widths = vec![Constraint::Length(YEAR_CATEGORY_WIDTH)];
     widths.extend(std::iter::repeat_n(
@@ -365,9 +456,16 @@ fn year_table<'a>(
     ))
 }
 
-fn total_row(total: &Totals) -> Row<'static> {
+/// The Total row; a month with a budget is coloured by it.
+fn total_row(total: &Totals, budgets: Option<&[Option<BudgetProgress>; 12]>) -> Row<'static> {
     let mut cells = vec![Cell::from("Total")];
-    cells.extend(total.by_month.iter().map(|amount| plain(*amount)));
+    cells.extend(total.by_month.iter().enumerate().map(|(i, amount)| {
+        let cell = plain(*amount);
+        match budgets.and_then(|b| b[i].as_ref()) {
+            Some(p) => cell.style(role_style(p.role())),
+            None => cell,
+        }
+    }));
     cells.push(plain(total.year()));
     Row::new(cells).style(Style::new().add_modifier(Modifier::BOLD))
 }

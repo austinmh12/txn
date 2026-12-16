@@ -63,6 +63,7 @@ pub fn router_with(state: AppState) -> Router {
             "/categories/{id}",
             put(routes::rename_category).delete(routes::delete_category),
         )
+        .route("/categories/{id}/budget", put(routes::set_budget))
         .route(
             "/accounts",
             get(routes::list_accounts).patch(routes::track_accounts),

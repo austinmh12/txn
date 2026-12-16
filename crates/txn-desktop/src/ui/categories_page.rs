@@ -1,5 +1,6 @@
-//! Categories page: list, add, rename and delete categories. The protected
-//! "Other" category is shown locked.
+//! Categories page: list, add, rename and delete categories, with each
+//! category's budget for this month and a Budget… dialog. The protected
+//! "Other" category is shown locked (it can still have a budget).
 
 use std::rc::Rc;
 
@@ -13,13 +14,21 @@ use gpui_kit::{
     AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
-use txn_core::messages::confirm_delete_category;
+use txn_core::budgets::{can_budget, current};
+use txn_core::messages::{BUDGET_BUTTON, BUDGET_COLUMN, budget_title, confirm_delete_category};
 use txn_core::{Category, CategoryId, OTHER_CATEGORY, Snapshot, filter_by_name};
 
 use crate::command::Command;
+use crate::dates::today;
 use crate::grid::Align;
+use crate::ui::budget_dialog::{BudgetDialog, BudgetEvent};
 use crate::ui::style::{empty_note, header_cell, panel, sheet_row, text_cell};
 use crate::ui::{PageEvent, row_id};
+
+/// Width of the Budget column.
+const BUDGET_WIDTH: f32 = 110.;
+/// Width of the actions column (Budget…, Rename, Delete).
+const ACTIONS_WIDTH: f32 = 240.;
 
 /// The Categories page view.
 pub struct CategoriesPage {
@@ -29,6 +38,9 @@ pub struct CategoriesPage {
     filter_text: String,
     renaming: Option<CategoryId>,
     rename_input: Entity<InputState>,
+    /// The open Budget dialog and the category it is for.
+    budgeting: Option<(CategoryId, Entity<BudgetDialog>)>,
+    budget_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -73,6 +85,8 @@ impl CategoriesPage {
             filter_text: String::new(),
             renaming: None,
             rename_input,
+            budgeting: None,
+            budget_subscription: None,
             _subscriptions: subscriptions,
         }
     }
@@ -80,6 +94,10 @@ impl CategoriesPage {
     /// Shows freshly loaded data.
     pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
         self.data = data;
+        if let Some((_, dialog)) = &self.budgeting {
+            let data = Rc::clone(&self.data);
+            dialog.update(cx, |dialog, cx| dialog.set_data(&data, cx));
+        }
         cx.notify();
     }
 
@@ -97,6 +115,25 @@ impl CategoriesPage {
             }
             Command::RenameCategory { id, .. } if self.renaming == Some(*id) => {
                 self.renaming = None;
+            }
+            // Saving closes the Budget dialog; removing an entry keeps it open
+            // so the history shows the change.
+            Command::SetBudget { category, change }
+                if change.amount.is_some()
+                    && self
+                        .budgeting
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == category.id) =>
+            {
+                self.close_budget_dialog(window, cx);
+            }
+            Command::DeleteCategory(category)
+                if self
+                    .budgeting
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == category.id) =>
+            {
+                self.close_budget_dialog(window, cx);
             }
             _ => return,
         }
@@ -116,6 +153,80 @@ impl CategoriesPage {
     #[cfg(test)]
     pub fn renaming(&self) -> Option<CategoryId> {
         self.renaming
+    }
+
+    /// The category whose Budget dialog is open.
+    #[cfg(test)]
+    pub fn budgeting(&self) -> Option<CategoryId> {
+        self.budgeting.as_ref().map(|(id, _)| *id)
+    }
+
+    /// The open Budget dialog.
+    #[cfg(test)]
+    pub fn budget_dialog(&self) -> Option<Entity<BudgetDialog>> {
+        self.budgeting.as_ref().map(|(_, dialog)| dialog.clone())
+    }
+
+    /// The Budget column text of the listed category (blank when none).
+    pub fn budget_text(&self, category: &Category) -> String {
+        current(&self.data.budgets, category.id, today())
+            .map(|amount| amount.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Opens the Budget dialog of a category ("Start" can't have one).
+    pub fn open_budget(&mut self, id: CategoryId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(category) = self
+            .data
+            .categories
+            .iter()
+            .find(|c| c.id == id && can_budget(c))
+            .cloned()
+        else {
+            return;
+        };
+        let data = Rc::clone(&self.data);
+        let dialog = cx.new(|cx| BudgetDialog::new(id, &data, window, cx));
+        self.budget_subscription =
+            Some(cx.subscribe(&dialog, move |_, _, event: &BudgetEvent, cx| {
+                let change = match event {
+                    BudgetEvent::Submit(change) | BudgetEvent::Remove(change) => *change,
+                };
+                cx.emit(PageEvent::Run(Command::SetBudget {
+                    category: category.clone(),
+                    change,
+                }));
+            }));
+        let title = self
+            .data
+            .categories
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| budget_title(&c.name))
+            .unwrap_or_default();
+        self.budgeting = Some((id, dialog.clone()));
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog_box, _, _| {
+            let page = page.clone();
+            dialog_box
+                .title(title.clone())
+                .w(px(440.))
+                .child(dialog.clone())
+                .on_close(move |_, _, cx| {
+                    let _ = page.update(cx, |page, _| page.forget_budget_dialog());
+                })
+        });
+        cx.notify();
+    }
+
+    fn forget_budget_dialog(&mut self) {
+        self.budgeting = None;
+        self.budget_subscription = None;
+    }
+
+    fn close_budget_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_budget_dialog();
+        window.close_dialog(cx);
     }
 
     /// Asks the app to add the typed category.
@@ -210,7 +321,7 @@ impl CategoriesPage {
                 )
                 .child(
                     h_flex()
-                        .w(px(170.))
+                        .w(px(ACTIONS_WIDTH))
                         .gap_1()
                         .px_1()
                         .child(
@@ -230,18 +341,34 @@ impl CategoriesPage {
                         ),
                 );
         }
+        let budget_button = can_budget(category).then(|| {
+            Button::new(row_id("budget-category", id))
+                .label(BUDGET_BUTTON)
+                .xsmall()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_budget(id, window, cx);
+                }))
+        });
         let actions = if category.is_protected {
             h_flex()
-                .w(px(170.))
-                .px_2()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("🔒 Locked")
-        } else {
-            h_flex()
-                .w(px(170.))
+                .w(px(ACTIONS_WIDTH))
                 .gap_1()
                 .px_1()
+                .items_center()
+                .children(budget_button)
+                .child(
+                    div()
+                        .px_1()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("🔒 Locked"),
+                )
+        } else {
+            h_flex()
+                .w(px(ACTIONS_WIDTH))
+                .gap_1()
+                .px_1()
+                .children(budget_button)
                 .child(
                     Button::new(row_id("rename-category", id))
                         .label("Rename")
@@ -262,6 +389,11 @@ impl CategoriesPage {
         };
         row.child(text_cell(category.name.clone(), None, Align::Left))
             .child(text_cell(usage.to_string(), Some(110.), Align::Right))
+            .child(text_cell(
+                self.budget_text(category),
+                Some(BUDGET_WIDTH),
+                Align::Right,
+            ))
             .child(actions)
     }
 }
@@ -272,7 +404,13 @@ impl Render for CategoriesPage {
         let header = sheet_row(cx)
             .child(header_cell("Category", None, Align::Left, cx))
             .child(header_cell("Transactions", Some(110.), Align::Right, cx))
-            .child(header_cell("", Some(170.), Align::Left, cx));
+            .child(header_cell(
+                BUDGET_COLUMN,
+                Some(BUDGET_WIDTH),
+                Align::Right,
+                cx,
+            ))
+            .child(header_cell("", Some(ACTIONS_WIDTH), Align::Left, cx));
         let categories = Rc::clone(&self.data);
         let rows: Vec<Div> = filter_by_name(&categories.categories, &self.filter_text)
             .into_iter()
@@ -285,7 +423,7 @@ impl Render for CategoriesPage {
         };
         v_flex().size_full().p_3().items_start().child(
             panel("Categories", cx)
-                .w(px(560.))
+                .w(px(720.))
                 .max_h_full()
                 .child(
                     h_flex()
@@ -332,10 +470,12 @@ impl Render for CategoriesPage {
 mod tests {
     use std::cell::RefCell;
 
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gpui_kit::{TestAppContext, VisualTestContext, WindowOptions};
+    use txn_core::Month;
+    use txn_core::api::BudgetChange;
 
     use super::*;
-    use crate::fixtures::category;
+    use crate::fixtures::{budget, category};
 
     fn mount(
         cx: &mut TestAppContext,
@@ -420,6 +560,156 @@ mod tests {
         assert_eq!(
             events.borrow().as_slice(),
             [PageEvent::Run(Command::DeleteCategory(category(4, "Gas")))]
+        );
+    }
+
+    /// The page in a window (dialogs need one), with budgets for Gas and Other.
+    fn mount_with_budgets(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<CategoriesPage>,
+        Rc<RefCell<Vec<PageEvent>>>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, page) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CategoriesPage::new(window, cx))
+            })
+            .unwrap()
+        });
+        let cx = VisualTestContext::from_window(window, cx).into_mut();
+        let first = Month::containing(today()).first_day();
+        let data = Rc::new(Snapshot {
+            categories: vec![
+                category(4, "Gas"),
+                category(1, "Other"),
+                category(2, "Start"),
+            ],
+            budgets: vec![budget(1, &category(4, "Gas"), first, 25_000)],
+            ..Snapshot::default()
+        });
+        page.update_in(cx, |page, window, cx| page.set_data(data, window, cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&page, move |_, event: &PageEvent, _| {
+                sink.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        (page, events, cx)
+    }
+
+    #[gpui_kit::test]
+    fn budget_column_shows_this_months_budget_or_blank(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_budgets(cx);
+        let texts = page.read_with(cx, |page, _| {
+            [category(4, "Gas"), category(1, "Other")].map(|c| page.budget_text(&c))
+        });
+        assert_eq!(texts, ["$250.00".to_owned(), String::new()]);
+    }
+
+    #[gpui_kit::test]
+    fn budget_opens_a_dialog_for_the_category(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_budgets(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.open_budget(CategoryId(4), window, cx);
+        });
+        assert_eq!(
+            (
+                page.read_with(cx, |page, _| page.budgeting()),
+                cx.update(gpui_kit::component::WindowExt::has_active_dialog),
+            ),
+            (Some(CategoryId(4)), true)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn start_has_no_budget_dialog(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_budgets(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.open_budget(CategoryId(2), window, cx);
+        });
+        assert_eq!(page.read_with(cx, |page, _| page.budgeting()), None);
+    }
+
+    #[gpui_kit::test]
+    fn other_can_have_a_budget(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_budgets(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.open_budget(CategoryId(1), window, cx);
+        });
+        assert_eq!(
+            page.read_with(cx, |page, _| page.budgeting()),
+            Some(CategoryId(1))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn saving_the_dialog_emits_set_budget(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount_with_budgets(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.open_budget(CategoryId(4), window, cx);
+        });
+        let dialog = page.read_with(cx, |page, _| page.budget_dialog().unwrap());
+        dialog.update_in(cx, |dialog, window, cx| {
+            dialog.set_amount("300", window, cx);
+            dialog.submit(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::SetBudget {
+                category: category(4, "Gas"),
+                change: BudgetChange {
+                    from_month: Month::containing(today()).first_day(),
+                    amount: Some(txn_core::Money::from_cents(30_000)),
+                },
+            })]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_saved_budget_closes_the_dialog(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_budgets(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.open_budget(CategoryId(4), window, cx);
+            page.command_succeeded(
+                &Command::SetBudget {
+                    category: category(4, "Gas"),
+                    change: BudgetChange {
+                        from_month: today(),
+                        amount: Some(txn_core::Money::ZERO),
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(page.read_with(cx, |page, _| page.budgeting()), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_removed_entry_keeps_the_dialog_open(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_budgets(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.open_budget(CategoryId(4), window, cx);
+            page.command_succeeded(
+                &Command::SetBudget {
+                    category: category(4, "Gas"),
+                    change: BudgetChange {
+                        from_month: today(),
+                        amount: None,
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            page.read_with(cx, |page, _| page.budgeting()),
+            Some(CategoryId(4))
         );
     }
 }

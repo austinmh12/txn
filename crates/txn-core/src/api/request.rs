@@ -6,7 +6,8 @@
 use serde::Serialize;
 
 use super::{
-    AccountUpdate, ErrorResponse, MergeRequest, NameRequest, PasswordChange, ReconcileRequest,
+    AccountUpdate, BudgetChange, ErrorResponse, MergeRequest, NameRequest, PasswordChange,
+    ReconcileRequest,
 };
 use crate::accounts::{RenameAccounts, TrackAll};
 use crate::backup::Backup;
@@ -248,6 +249,17 @@ impl ApiRequest {
     #[must_use]
     pub fn delete_category(id: CategoryId) -> Self {
         Self::new(Method::Delete, &format!("/categories/{id}"))
+    }
+
+    /// `PUT /api/categories/{id}/budget`: sets (or, with `amount: None`,
+    /// removes) one entry of the category's monthly budget, answered with
+    /// [`BudgetSaved`](super::BudgetSaved).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn set_budget(id: CategoryId, change: &BudgetChange) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/categories/{id}/budget"), change)
     }
 
     /// `PATCH /api/accounts/{id}` sending only the fields set in `update`.

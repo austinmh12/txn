@@ -1,8 +1,10 @@
 //! State of the Categories page: the add box and an in-place rename.
 
+use chrono::NaiveDate;
 use txn_core::{Category, CategoryId, Snapshot, messages};
 
 use super::api::ApiRequest;
+use super::budgets::BudgetDialog;
 use super::error::UiError;
 use super::rename::Rename;
 
@@ -13,6 +15,8 @@ pub struct CategoryEditor {
     pub new_name: String,
     /// Category being renamed, if any.
     pub renaming: Option<Rename<CategoryId>>,
+    /// Open Budget dialog, if any.
+    pub budgeting: Option<BudgetDialog>,
 }
 
 impl CategoryEditor {
@@ -49,6 +53,16 @@ impl CategoryEditor {
         self.renaming.as_ref().map(|rename| {
             ApiRequest::rename_category(rename.id, rename.trimmed_text()).map_err(UiError::from)
         })
+    }
+
+    /// Opens the Budget dialog of `category` ("Start" has none).
+    pub fn start_budget(&mut self, category: &Category, data: &Snapshot, today: NaiveDate) {
+        self.budgeting = BudgetDialog::open(category, data, today);
+    }
+
+    /// Closes the Budget dialog.
+    pub fn close_budget(&mut self) {
+        self.budgeting = None;
     }
 
     /// Abandons the rename.

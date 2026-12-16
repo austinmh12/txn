@@ -174,9 +174,18 @@ pub struct Totals {
     pub all_time: Money,
     /// In each month of the selected year, January first.
     pub by_month: [Money; 12],
+    /// Like `by_month`, but only transactions up to and including today
+    /// (the year-to-date rule), for the budgets' year-to-date comparison.
+    to_date_by_month: [Money; 12],
 }
 
 impl Totals {
+    /// Each month of the selected year, January first, counting only
+    /// transactions up to and including today.
+    pub(crate) const fn by_month_to_date(&self) -> [Money; 12] {
+        self.to_date_by_month
+    }
+
     /// Sum of [`Totals::by_month`]: the whole selected year.
     #[must_use]
     pub fn year(&self) -> Money {
@@ -191,6 +200,9 @@ impl Totals {
             return;
         }
         self.by_month[txn.date.month0() as usize] += txn.amount;
+        if txn.date <= today {
+            self.to_date_by_month[txn.date.month0() as usize] += txn.amount;
+        }
         if txn.date <= month.last_day() && txn.date <= today {
             self.year_to_date += txn.amount;
         }
@@ -209,6 +221,14 @@ pub struct Line {
     pub totals: Totals,
     /// Category or account id, which groups the row.
     id: i64,
+}
+
+impl Line {
+    /// The id that groups the row: a category id in the Category view, an
+    /// account id in the Account view.
+    pub(crate) const fn id(&self) -> i64 {
+        self.id
+    }
 }
 
 /// The Income, Debit or Transfers part of the page.

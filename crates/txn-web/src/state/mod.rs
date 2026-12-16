@@ -4,6 +4,7 @@
 pub mod accounts;
 pub mod api;
 pub mod backup;
+pub mod budgets;
 pub mod categories;
 pub mod chart;
 pub mod colors;

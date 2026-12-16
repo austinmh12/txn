@@ -1,9 +1,12 @@
 //! Categories page: list, add, rename and delete categories.
 
+use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use txn_core::budgets::can_budget;
 use txn_core::{Category, Snapshot, filter_by_name, messages};
 
 use crate::command::Command;
+use crate::pages::budget::BudgetDialog;
 use crate::pages::{ListFilter, move_selection};
 use crate::prompt::{NamePrompt, PromptKey};
 use crate::reaction::{Confirm, Reaction};
@@ -18,6 +21,8 @@ pub struct CategoriesPage {
     pub prompt: Option<NamePrompt<Category>>,
     /// Name filter (`/`).
     pub filter: ListFilter,
+    /// Open Budget dialog (`b`).
+    pub budget: Option<BudgetDialog>,
 }
 
 impl CategoriesPage {
@@ -27,8 +32,17 @@ impl CategoriesPage {
     }
 
     /// Handles a key: arrows move, `/` filters, `n` adds, `r`/Enter renames,
-    /// `d`/Delete deletes. "Other" cannot be renamed or deleted.
-    pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Reaction {
+    /// `d`/Delete deletes, `b` opens the Budget dialog ("Start" has none).
+    /// "Other" cannot be renamed or deleted.
+    pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
+        if let Some(dialog) = &mut self.budget {
+            let reaction = dialog.handle_key(key, data);
+            if reaction == Reaction::Cancel {
+                self.budget = None;
+                return Reaction::Handled;
+            }
+            return reaction;
+        }
         if let Some(prompt) = &mut self.prompt {
             return match prompt.handle_key(key) {
                 PromptKey::Edited => Reaction::Handled,
@@ -69,6 +83,15 @@ impl CategoriesPage {
                 }
                 None => {}
             },
+            KeyCode::Char('b') => match selected {
+                Some(category) if !can_budget(category) => {
+                    return Reaction::Error(messages::START_NO_BUDGET.to_owned());
+                }
+                Some(category) => {
+                    self.budget = Some(BudgetDialog::new(category.clone(), data, today));
+                }
+                None => {}
+            },
             KeyCode::Char('d') | KeyCode::Delete => match selected {
                 Some(category) if category.is_protected => {
                     return Reaction::Error(protected_message());
@@ -102,7 +125,7 @@ fn protected_message() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{category, ch, data, key};
+    use crate::test_support::{category, ch, data, key, today};
 
     /// Page with "Other" (row 1) selected.
     fn on_other() -> CategoriesPage {
@@ -117,9 +140,9 @@ mod tests {
 
         fn filtered(text: &str) -> CategoriesPage {
             let mut page = CategoriesPage::default();
-            page.handle_key(&ch('/'), &data());
+            page.handle_key(&ch('/'), &data(), today());
             for c in text.chars() {
-                page.handle_key(&ch(c), &data());
+                page.handle_key(&ch(c), &data(), today());
             }
             page
         }
@@ -141,8 +164,8 @@ mod tests {
         #[test]
         fn rename_uses_the_filtered_row() {
             let mut page = filtered("sub");
-            page.handle_key(&key(KeyCode::Enter), &data());
-            page.handle_key(&ch('r'), &data());
+            page.handle_key(&key(KeyCode::Enter), &data(), today());
+            page.handle_key(&ch('r'), &data(), today());
             assert_eq!(
                 page.prompt.and_then(|p| p.target).map(|c| c.name),
                 Some("Subscription".into())
@@ -155,9 +178,9 @@ mod tests {
                 selected: 2,
                 ..CategoriesPage::default()
             };
-            page.handle_key(&ch('/'), &data());
-            page.handle_key(&ch('s'), &data());
-            page.handle_key(&ch('u'), &data());
+            page.handle_key(&ch('/'), &data(), today());
+            page.handle_key(&ch('s'), &data(), today());
+            page.handle_key(&ch('u'), &data(), today());
             assert_eq!(page.selected, 0);
         }
     }
@@ -165,17 +188,17 @@ mod tests {
     #[test]
     fn n_opens_empty_prompt() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&ch('n'), &data());
+        page.handle_key(&ch('n'), &data(), today());
         assert_eq!(page.prompt, Some(NamePrompt::add()));
     }
 
     #[test]
     fn enter_in_add_prompt_creates_category() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&ch('n'), &data());
-        page.handle_key(&ch('G'), &data());
+        page.handle_key(&ch('n'), &data(), today());
+        page.handle_key(&ch('G'), &data(), today());
         assert_eq!(
-            page.handle_key(&key(KeyCode::Enter), &data()),
+            page.handle_key(&key(KeyCode::Enter), &data(), today()),
             Reaction::Run(Command::CreateCategory("G".into()))
         );
     }
@@ -183,9 +206,9 @@ mod tests {
     #[test]
     fn enter_in_blank_prompt_reports_error() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&ch('n'), &data());
+        page.handle_key(&ch('n'), &data(), today());
         assert_eq!(
-            page.handle_key(&key(KeyCode::Enter), &data()),
+            page.handle_key(&key(KeyCode::Enter), &data(), today()),
             Reaction::Error("Name is required".into())
         );
     }
@@ -193,7 +216,7 @@ mod tests {
     #[test]
     fn r_opens_prompt_with_current_name() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&ch('r'), &data());
+        page.handle_key(&ch('r'), &data(), today());
         assert_eq!(
             page.prompt,
             Some(NamePrompt::rename(category(2, "Groceries"), "Groceries"))
@@ -203,10 +226,10 @@ mod tests {
     #[test]
     fn enter_in_rename_prompt_renames_category() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&ch('r'), &data());
-        page.handle_key(&ch('!'), &data());
+        page.handle_key(&ch('r'), &data(), today());
+        page.handle_key(&ch('!'), &data(), today());
         assert_eq!(
-            page.handle_key(&key(KeyCode::Enter), &data()),
+            page.handle_key(&key(KeyCode::Enter), &data(), today()),
             Reaction::Run(Command::RenameCategory(
                 category(2, "Groceries"),
                 "Groceries!".into()
@@ -217,28 +240,34 @@ mod tests {
     #[test]
     fn esc_closes_prompt() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&ch('n'), &data());
-        page.handle_key(&key(KeyCode::Esc), &data());
+        page.handle_key(&ch('n'), &data(), today());
+        page.handle_key(&key(KeyCode::Esc), &data(), today());
         assert_eq!(page.prompt, None);
     }
 
     #[test]
     fn q_in_prompt_is_typed() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&ch('n'), &data());
-        assert_eq!(page.handle_key(&ch('q'), &data()), Reaction::Handled);
+        page.handle_key(&ch('n'), &data(), today());
+        assert_eq!(
+            page.handle_key(&ch('q'), &data(), today()),
+            Reaction::Handled
+        );
     }
 
     #[test]
     fn q_in_list_is_ignored() {
         let mut page = CategoriesPage::default();
-        assert_eq!(page.handle_key(&ch('q'), &data()), Reaction::Ignored);
+        assert_eq!(
+            page.handle_key(&ch('q'), &data(), today()),
+            Reaction::Ignored
+        );
     }
 
     #[test]
     fn down_selects_next_category() {
         let mut page = CategoriesPage::default();
-        page.handle_key(&key(KeyCode::Down), &data());
+        page.handle_key(&key(KeyCode::Down), &data(), today());
         assert_eq!(page.selected, 1);
     }
 
@@ -246,7 +275,7 @@ mod tests {
     fn rename_other_is_refused() {
         let mut page = on_other();
         assert_eq!(
-            page.handle_key(&ch('r'), &data()),
+            page.handle_key(&ch('r'), &data(), today()),
             Reaction::Error(protected_message())
         );
     }
@@ -255,7 +284,7 @@ mod tests {
     fn delete_other_is_refused() {
         let mut page = on_other();
         assert_eq!(
-            page.handle_key(&ch('d'), &data()),
+            page.handle_key(&ch('d'), &data(), today()),
             Reaction::Error(protected_message())
         );
     }
@@ -264,12 +293,49 @@ mod tests {
     fn d_asks_to_confirm_moving_to_other() {
         let mut page = CategoriesPage::default();
         assert_eq!(
-            page.handle_key(&ch('d'), &data()),
+            page.handle_key(&ch('d'), &data(), today()),
             Reaction::Confirm(Confirm {
                 message: "Delete category \"Groceries\"? 3 transactions will move to \"Other\"."
                     .into(),
                 command: Command::DeleteCategory(category(2, "Groceries")),
             })
         );
+    }
+
+    #[test]
+    fn b_opens_the_budget_dialog_for_the_selected_category() {
+        let mut page = CategoriesPage::default();
+        page.handle_key(&ch('b'), &data(), today());
+        assert_eq!(
+            page.budget.map(|d| d.category),
+            Some(category(2, "Groceries"))
+        );
+    }
+
+    #[test]
+    fn b_on_start_is_refused() {
+        let mut snap = data();
+        snap.categories = vec![category(9, txn_core::START_CATEGORY)];
+        let mut page = CategoriesPage::default();
+        assert_eq!(
+            page.handle_key(&ch('b'), &snap, today()),
+            Reaction::Error(messages::START_NO_BUDGET.into())
+        );
+    }
+
+    #[test]
+    fn esc_closes_the_budget_dialog() {
+        let mut page = CategoriesPage::default();
+        page.handle_key(&ch('b'), &data(), today());
+        page.handle_key(&key(KeyCode::Esc), &data(), today());
+        assert_eq!(page.budget, None);
+    }
+
+    #[test]
+    fn keys_in_the_budget_dialog_do_not_start_a_rename() {
+        let mut page = CategoriesPage::default();
+        page.handle_key(&ch('b'), &data(), today());
+        page.handle_key(&ch('r'), &data(), today());
+        assert_eq!(page.prompt, None);
     }
 }

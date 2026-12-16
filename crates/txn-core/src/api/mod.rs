@@ -12,6 +12,7 @@
 //! | `GET /snapshot` | | [`Snapshot`](crate::Snapshot) |
 //! | `GET/POST /categories`, `PUT /categories/{id}` | [`NameRequest`] | `Category` |
 //! | `DELETE /categories/{id}` | | [`DeleteCategoryResponse`] |
+//! | `PUT /categories/{id}/budget` | [`BudgetChange`] | [`BudgetSaved`] (`budget` is `null` after a removal) |
 //! | `GET /accounts`, `PATCH /accounts/{id}` | [`AccountUpdate`] | `Account` |
 //! | `PATCH /accounts` | [`TrackAll`](crate::accounts::TrackAll) | [`TrackedResponse`] |
 //! | `POST /accounts/rename` | [`RenameAccounts`](crate::accounts::RenameAccounts) | [`AccountsRenamed`](crate::accounts::AccountsRenamed) |
@@ -70,6 +71,14 @@
 //! newest 10 points are kept; `POST /restore` and `POST /data/reset` delete
 //! them all.
 //!
+//! `PUT /categories/{id}/budget` sets or removes one entry of the
+//! category's monthly budget ([`budgets`](crate::budgets)): an `amount`
+//! (zero or more; 0 = no budget from that month on) saves the entry for
+//! `from_month` (any day of it counts as the month), replacing one for the
+//! same month; `amount: null` deletes the entry for exactly that month (404
+//! when there is none). Another user's category answers 404; "Start", or
+//! a negative amount, answers 422. It is not an undoable bulk change.
+//!
 //! `PUT /transactions/{id}/matching` with scope `this_and_later` copies only
 //! to listed transactions dated on or after the edited one's date as saved,
 //! amount included; with `all` (or no scope) it never copies the amount.
@@ -95,7 +104,7 @@ use serde::{Deserialize, Serialize};
 use chrono::NaiveDate;
 
 use crate::backup::{Backup, BackupCounts};
-use crate::model::{AccountId, Reconciliation, Repeat, TransactionId};
+use crate::model::{AccountId, Budget, Reconciliation, Repeat, TransactionId};
 use crate::money::Money;
 
 /// Name of the `HttpOnly` cookie that carries the web session token.
@@ -212,6 +221,25 @@ pub struct ReconcileResponse {
     pub reconciliation: Reconciliation,
     /// Transactions marked cleared.
     pub cleared: usize,
+}
+
+/// Body of `PUT /categories/{id}/budget`: one change to the category's
+/// monthly budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetChange {
+    /// The month the entry starts (any day of it; saved as the 1st).
+    pub from_month: NaiveDate,
+    /// The monthly amount from that month on (0 = no budget from then on),
+    /// or `None` to delete the entry for exactly that month.
+    #[serde(default)]
+    pub amount: Option<Money>,
+}
+
+/// Response to `PUT /categories/{id}/budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetSaved {
+    /// The entry as saved, or `None` when the change removed one.
+    pub budget: Option<Budget>,
 }
 
 /// Response to importing transactions.

@@ -4,8 +4,8 @@ use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use txn_core::schedule::{Interval, Schedule};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat, RepeatId,
-    START_CATEGORY, Snapshot, Transaction, TransactionId,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat,
+    RepeatId, START_CATEGORY, Snapshot, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -134,5 +134,17 @@ pub fn data() -> Snapshot {
             ),
         ],
         reconciliations: Vec::new(),
+        budgets: Vec::new(),
+    }
+}
+
+/// A budget entry: `cents` a month for `category` from the first of
+/// `year`-`month`.
+pub fn budget(id: i64, category: &Category, year: i32, month: u32, cents: i64) -> Budget {
+    Budget {
+        id: BudgetId(id),
+        category: category.clone(),
+        start_month: date(year, month, 1),
+        amount: Money::from_cents(cents),
     }
 }

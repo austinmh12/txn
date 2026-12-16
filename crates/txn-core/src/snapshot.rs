@@ -5,9 +5,10 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::balances::BalanceSheet;
+use crate::budgets::BudgetsPanel;
 use crate::details::{Details, DetailsView};
 use crate::model::{
-    Account, AccountId, Category, CategoryId, Reconciliation, Repeat, RepeatId, Transaction,
+    Account, AccountId, Budget, Category, CategoryId, Reconciliation, Repeat, RepeatId, Transaction,
 };
 use crate::money::Money;
 use crate::summary::{Month, MonthSummary};
@@ -30,6 +31,10 @@ pub struct Snapshot {
     /// Finished reconciliations, newest statement first.
     #[serde(default)]
     pub reconciliations: Vec<Reconciliation>,
+    /// Budget entries, by category name ignoring case, then oldest month
+    /// first (see [`budgets`](crate::budgets)).
+    #[serde(default)]
+    pub budgets: Vec<Budget>,
 }
 
 /// How many rows refer to a category, shown when confirming its deletion.
@@ -148,6 +153,13 @@ impl Snapshot {
     pub fn details(&self, month: Month, today: NaiveDate, view: DetailsView) -> Details {
         Details::build(&self.transactions, month, today, view)
     }
+
+    /// The Summary page's Budgets panel for `month`; `None` (hidden) when
+    /// no category has a budget that month.
+    #[must_use]
+    pub fn budgets_panel(&self, month: Month, today: NaiveDate) -> Option<BudgetsPanel> {
+        BudgetsPanel::build(&self.budgets, &self.transactions, month, today)
+    }
 }
 
 /// Sum of the amounts of `transactions` (panel header totals).
@@ -182,6 +194,7 @@ mod tests {
             transactions,
             repeats: Vec::new(),
             reconciliations: Vec::new(),
+            budgets: Vec::new(),
         }
     }
 

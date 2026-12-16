@@ -3,15 +3,16 @@
 //! date and all time (with a tiered pie per section), and month by month
 //! across its year.
 
+use txn_core::budgets::{BudgetProgress, LineBudget};
 use txn_core::details::{Details, Line, Pie, RING_KEY, Section, Totals};
-use txn_core::{MONTH_NAMES, Money};
+use txn_core::{Budget, MONTH_NAMES, Money, messages};
 use yew::prelude::*;
 
 use super::Ctx;
 use super::input_checked;
 use super::month_picker::MonthPicker;
 use crate::state::details::{DetailsAction, DetailsState, shade_style};
-use crate::state::format::slice_color;
+use crate::state::format::{role_class, slice_color};
 use crate::state::pie;
 
 /// Props of the Details page.
@@ -65,7 +66,7 @@ pub fn DetailsPage(props: &DetailsProps) -> Html {
                     html! {
                         <div class="month-block">
                             <div class="table-scroll"><table class="sheet">
-                                { month_section(&details, section, &rows) }
+                                { month_section(&details, section, &rows, &ctx.data.budgets) }
                             </table></div>
                             { pie_view(&details, section, limit) }
                         </div>
@@ -77,7 +78,12 @@ pub fn DetailsPage(props: &DetailsProps) -> Html {
                 <div class="year-grid">
                     <div class="table-scroll"><table class="sheet">
                         { for details.sections().into_iter().map(|section| {
-                            year_section(&details, section, &state.rows(&details, section, &ctx.data))
+                            year_section(
+                                &details,
+                                section,
+                                &state.rows(&details, section, &ctx.data),
+                                &ctx.data.budgets,
+                            )
                         }) }
                     </table></div>
                 </div>
@@ -89,26 +95,65 @@ pub fn DetailsPage(props: &DetailsProps) -> Html {
     }
 }
 
-/// A section's rows of the month table: header, rows, total.
-fn month_section(details: &Details, section: &Section, rows: &[Line]) -> Html {
+/// A section's rows of the month table: header, rows, total. A Debit section
+/// with budgets also gets Budget and Left columns after Month and YTD.
+fn month_section(details: &Details, section: &Section, rows: &[Line], budgets: &[Budget]) -> Html {
+    let show = details.shows_budgets(section, budgets);
+    let heading = |show: bool| {
+        show.then(|| {
+            html! {
+                <>
+                    <th class="money">{ messages::BUDGET_COLUMN }</th>
+                    <th class="money">{ messages::LEFT_COLUMN }</th>
+                </>
+            }
+        })
+    };
+    let cells = |totals: &Totals, budget: Option<LineBudget>| {
+        html! {
+            <>
+                { amount(totals.month) }
+                { for show.then(|| budget_cells(budget.and_then(|b| b.month))) }
+                { amount(totals.year_to_date) }
+                { for show.then(|| budget_cells(budget.and_then(|b| b.year_to_date))) }
+                { amount(totals.all_time) }
+            </>
+        }
+    };
     html! {
         <>
             <tr class="section">
                 <th>{ details.first_column_heading(section) }</th>
                 <th class="money">{ "Month" }</th>
+                { for heading(show) }
                 <th class="money">{ "YTD" }</th>
+                { for heading(show) }
                 <th class="money">{ "All Time" }</th>
             </tr>
             { for rows.iter().map(|line| html! {
                 <tr>
                     <td>{ line.name.clone() }</td>
-                    { period_cells(&line.totals) }
+                    { cells(&line.totals, details.line_budget(section, line, budgets)) }
                 </tr>
             }) }
             <tr class="total">
                 <td>{ "Total" }</td>
-                { period_cells(&section.total) }
+                { cells(&section.total, details.total_budget(section, budgets)) }
             </tr>
+        </>
+    }
+}
+
+/// Budget and Left cells: blank without a budget; Left coloured by whether
+/// the spending is within it.
+fn budget_cells(progress: Option<BudgetProgress>) -> Html {
+    let Some(p) = progress else {
+        return html! { <><td></td><td></td></> };
+    };
+    html! {
+        <>
+            <td class="money">{ p.budget.to_string() }</td>
+            <td class={classes!("money", role_class(p.role()))}>{ p.left.to_string() }</td>
         </>
     }
 }
@@ -216,18 +261,18 @@ fn PieFigure(props: &PieFigureProps) -> Html {
     }
 }
 
-fn period_cells(totals: &Totals) -> Html {
-    html! {
-        <>
-            { amount(totals.month) }
-            { amount(totals.year_to_date) }
-            { amount(totals.all_time) }
-        </>
-    }
-}
-
-/// A section's rows of the year grid: header, rows, total.
-fn year_section(details: &Details, section: &Section, rows: &[Line]) -> Html {
+/// A section's rows of the year grid: header, rows, total. A month with a
+/// budget is coloured by whether spending was within it, instead of shaded.
+fn year_section(details: &Details, section: &Section, rows: &[Line], budgets: &[Budget]) -> Html {
+    let cell = |value: Money, progress: Option<BudgetProgress>| match progress {
+        Some(p) => html! {
+            <td class={classes!("money", role_class(p.role()))}>{ text(value) }</td>
+        },
+        None => html! {
+            <td class="money" style={shade_style(section, value)}>{ text(value) }</td>
+        },
+    };
+    let total = details.total_budget(section, budgets);
     html! {
         <>
             <tr class="section">
@@ -235,20 +280,26 @@ fn year_section(details: &Details, section: &Section, rows: &[Line]) -> Html {
                 { for MONTH_NAMES.iter().map(|name| html! { <th class="money">{ *name }</th> }) }
                 <th class="money">{ "Total" }</th>
             </tr>
-            { for rows.iter().map(|line| html! {
-                <tr>
-                    <td>{ line.name.clone() }</td>
-                    { for line.totals.by_month.iter().map(|value| {
-                        html! {
-                            <td class="money" style={shade_style(section, *value)}>{ text(*value) }</td>
-                        }
-                    }) }
-                    <td class="money year-total">{ text(line.totals.year()) }</td>
-                </tr>
+            { for rows.iter().map(|line| {
+                let budget = details.line_budget(section, line, budgets);
+                html! {
+                    <tr>
+                        <td>{ line.name.clone() }</td>
+                        { for line.totals.by_month.iter().enumerate().map(|(i, value)| {
+                            cell(*value, budget.and_then(|b| b.by_month[i]))
+                        }) }
+                        <td class="money year-total">{ text(line.totals.year()) }</td>
+                    </tr>
+                }
             }) }
             <tr class="total">
                 <td>{ "Total" }</td>
-                { for section.total.by_month.iter().map(|value| amount(*value)) }
+                { for section.total.by_month.iter().enumerate().map(|(i, value)| {
+                    match total.and_then(|b| b.by_month[i]) {
+                        Some(p) => cell(*value, Some(p)),
+                        None => amount(*value),
+                    }
+                }) }
                 <td class="money year-total">{ text(section.total.year()) }</td>
             </tr>
         </>

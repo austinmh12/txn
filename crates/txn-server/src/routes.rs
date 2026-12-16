@@ -8,9 +8,9 @@ use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, DataReset, DeleteCategoryResponse, ImportResponse, MergeRequest, NameRequest,
-    PasswordChange, RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest, RestoreSummary,
-    SessionResponse, TrackedResponse,
+    AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
+    MergeRequest, NameRequest, PasswordChange, RepeatDeleted, RepeatSaved, ResetRequest,
+    RestoreRequest, RestoreSummary, SessionResponse, TrackedResponse,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
@@ -297,6 +297,17 @@ pub async fn delete_category(
 ) -> ApiResult<Json<DeleteCategoryResponse>> {
     let moved = store.delete_category(id).await?;
     Ok(Json(DeleteCategoryResponse { moved }))
+}
+
+/// Sets or removes one entry of the category's monthly budget; `budget` is
+/// `None` after a removal.
+pub async fn set_budget(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<CategoryId>,
+    ApiJson(change): ApiJson<BudgetChange>,
+) -> ApiResult<Json<BudgetSaved>> {
+    let budget = store.set_budget(id, &change).await?;
+    Ok(Json(BudgetSaved { budget }))
 }
 
 // ---- accounts -------------------------------------------------------------

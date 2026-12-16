@@ -285,6 +285,9 @@ impl App {
         self.summary.clamp(&self.data);
         self.repeats.clamp(self.data.repeats.len());
         self.categories.clamp(&self.data);
+        if let Some(dialog) = &mut self.categories.budget {
+            dialog.clamp(&self.data);
+        }
         self.transactions.clamp(&self.data);
         let columns = self.data.accounts.iter().filter(|a| a.tracked).count();
         self.lookahead.column = self.lookahead.column.min(columns.saturating_sub(1));
@@ -348,7 +351,7 @@ impl App {
                 self.lookahead.handle_key(&key, columns)
             }
             Page::Repeats => self.repeats.handle_key(&key, &self.data, self.today),
-            Page::Categories => self.categories.handle_key(&key, &self.data),
+            Page::Categories => self.categories.handle_key(&key, &self.data, self.today),
             Page::Accounts => self.accounts.handle_key(&key, &self.data, self.today),
             Page::Transactions => self.transactions.handle_key(&key, &self.data),
             Page::Import => self.import.handle_key(&key, &self.data),
@@ -439,6 +442,10 @@ impl App {
             Command::CreateCategory(_) | Command::RenameCategory(..) => {
                 self.categories.prompt = None;
             }
+            // A removal keeps the dialog open to show the shorter history.
+            Command::SetBudget { change, .. } if change.amount.is_some() => {
+                self.categories.budget = None;
+            }
             Command::RenameAccount(..) | Command::MergeAccounts(..) => self.accounts.prompt = None,
             Command::RenameAccounts(_) => self.accounts.rename = None,
             Command::Reconcile { .. } => self.accounts.reconcile = None,
@@ -466,6 +473,7 @@ impl App {
             | Command::DeleteTransaction(_)
             | Command::DeleteRepeat(_)
             | Command::DeleteCategory(_)
+            | Command::SetBudget { .. }
             | Command::SetAccountTracked(..)
             | Command::SetAccountsTracked(_) => {}
         }

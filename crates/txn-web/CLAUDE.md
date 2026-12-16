@@ -30,6 +30,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   `PieSlicesSetting` (typed text + error of the "Pie charts show the top [N]" input) and
   `pie_slices_commit` (`Save`/`Unchanged`/`Invalid`), `appearance_cache`,
   `PasswordForm` for Change password with `PasswordOutcome`, `LEGACY_STORAGE_KEYS`),
+  `budgets` (`BudgetDialog` over core's `BudgetForm` for the Categories page's Budget… dialog: `open` (None for "Start"), `set_amount`, `pick_month(MonthAction)`, `save()`/`call(change)` -> `BudgetCall { request, message }` (`ApiRequest::set_budget`, `messages::budget_saved`), `refuse`, `history(&Snapshot) -> HistoryRow { label, removal }`; `bar_style` for the Summary bars; `CategoryEditor::budgeting` holds it; `format::role_class` maps a `ColorRole` to the `pos`/`neg`/`flat` cell class),
   `backup` (Settings' Back up / Restore / Delete all data: `backup_file(&Backup, today)` -> `BackupFile { file_name, json, message }`, `read_backup(text)` (core's `BackupError` text), `restored_status`, and `PasswordDialog { kind: DialogKind::{Restore(Rc<Backup>), DeleteAll}, prompt, password, error, busy }` with `can_confirm`, `begin() -> Option<ApiRequest>`, `failed(&ApiError) -> session_lost`: a 401 `BAD_LOGIN` keeps the dialog with `WRONG_PASSWORD` and clears the password, 429 and other errors show their text, any other 401 is a lost session),
   `undo` (Settings' Undo… dialog: `UndoDialog { points, chosen, busy, error }` with `loading`, `loaded`, `rows(now) -> UndoRow { id, label, time, since }`, `empty_note` (`NO_UNDO`), `choose`, `back`, `confirm_text(now)` (`confirm_undo`), `begin() -> Option<ApiRequest>` (`POST /api/undo/{id}`), `failed(&ApiError) -> session_lost` (404 drops the point); `list_request`, `undone_status`),
   `signin` (`SignInState` over core's `SignInForm` with no Server field: `server` stays
@@ -86,6 +87,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     `Modal` is the dialog every edit opens in (focuses the first field, Esc calls
     `on_close` unless something inside used the key, page behind stops scrolling);
     `rename_modal` is the Categories/Accounts Rename dialog. New-item forms stay on the page.
+  - Budgets: `ui/categories.rs` has the Budget column, Budget… button (also on "Other") and its `Modal` (Amount, `MonthPicker` for From month, history with Remove; Save closes it, Remove keeps it open). `ui/details.rs` adds Budget/Left columns after Month and YTD of a Debit section when `Details::shows_budgets`, and colours Jan-Dec cells with a budget `pos`/`neg` instead of the shading. `ui/summary.rs` `budgets_panel` draws CSS bars (`.budget-track`/`.budget-fill`, no SVG, so they fit phones).
   - `ui/repeats.rs`: `RepeatsPage`, the Repeats page (sortable headers via
     `RepeatView`/`RepeatColumn`, in a `.table-scroll`), Edit in a `Modal` (status
     `repeat_updated`) and Delete (browser confirm, status `repeat_deleted` with the server's

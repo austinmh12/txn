@@ -103,3 +103,19 @@ mod rgb_hex {
         assert_eq!(rgb_hex(0x0000_8300), "#008300");
     }
 }
+
+mod role_class {
+    use txn_core::colors::ColorRole;
+
+    use super::*;
+
+    #[test]
+    fn good_is_pos() {
+        assert_eq!(role_class(ColorRole::Good), "pos");
+    }
+
+    #[test]
+    fn bad_is_neg() {
+        assert_eq!(role_class(ColorRole::Bad), "neg");
+    }
+}

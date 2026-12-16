@@ -6,7 +6,7 @@
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, DataReset, ReconcileRequest};
+use txn_core::api::{AccountUpdate, BudgetChange, DataReset, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::messages::{self, with_undo_hint};
@@ -65,6 +65,13 @@ pub enum Command {
     },
     /// Delete a category, moving its transactions to "Other".
     DeleteCategory(Category),
+    /// Set, zero or remove one entry of a category's monthly budget.
+    SetBudget {
+        /// The category (its name is used for the status message).
+        category: Category,
+        /// The change to send.
+        change: BudgetChange,
+    },
     /// Include or exclude an account from balance totals.
     SetAccountTracked {
         /// Account to change.
@@ -168,6 +175,13 @@ pub enum Outcome {
         /// Transactions moved to "Other".
         moved: u64,
     },
+    /// A budget entry of a category was saved or removed.
+    BudgetSaved {
+        /// Name of the category.
+        category: String,
+        /// What was sent.
+        change: BudgetChange,
+    },
     /// An account was renamed from `old_name`.
     AccountRenamed {
         /// Name before the rename.
@@ -248,6 +262,7 @@ impl Outcome {
             Self::CategoryDeleted { category, moved } => {
                 with_undo_hint(&messages::category_deleted(category, *moved))
             }
+            Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
             }
@@ -360,6 +375,13 @@ impl Command {
                 moved: store.delete_category(category.id).await?,
                 category,
             },
+            Self::SetBudget { category, change } => {
+                store.set_budget(category.id, &change).await?;
+                Outcome::BudgetSaved {
+                    category: category.name,
+                    change,
+                }
+            }
             Self::SetAccountTracked { id, tracked } => {
                 let update = AccountUpdate {
                     tracked: Some(tracked),
@@ -401,6 +423,8 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
+    use txn_core::Money;
+
     use super::*;
     use crate::fixtures::{account, category, date, rent_repeat, txn};
 
@@ -498,6 +522,34 @@ mod tests {
                 outcome.message(),
                 "Deleted category \"Gas\"; 3 transactions moved to \"Other\" (Settings → Undo to reverse)"
             );
+        }
+
+        #[test]
+        fn budget_saved_uses_the_core_wording() {
+            let change = BudgetChange {
+                from_month: date(2026, 6, 1),
+                amount: Some(Money::from_cents(60_000)),
+            };
+            let outcome = Outcome::BudgetSaved {
+                category: "Groceries".into(),
+                change,
+            };
+            assert_eq!(
+                outcome.message(),
+                messages::budget_saved("Groceries", &change)
+            );
+        }
+
+        #[test]
+        fn budget_removed_says_removed() {
+            let outcome = Outcome::BudgetSaved {
+                category: "Groceries".into(),
+                change: BudgetChange {
+                    from_month: date(2026, 6, 1),
+                    amount: None,
+                },
+            };
+            assert!(outcome.message().contains("removed"));
         }
 
         #[test]

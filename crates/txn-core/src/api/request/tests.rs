@@ -154,6 +154,41 @@ mod categories {
             (Method::Delete, "/api/categories/4")
         );
     }
+
+    #[test]
+    fn set_budget_puts_month_and_cents() {
+        let request = ApiRequest::set_budget(
+            CategoryId(4),
+            &BudgetChange {
+                from_month: date(2026, 6, 1),
+                amount: Some(Money::from_cents(60_000)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/categories/4/budget"),
+                json!({ "from_month": "2026-06-01", "amount": 60_000 })
+            )
+        );
+    }
+
+    #[test]
+    fn set_budget_sends_null_to_remove() {
+        let request = ApiRequest::set_budget(
+            CategoryId(4),
+            &BudgetChange {
+                from_month: date(2026, 6, 1),
+                amount: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref()),
+            json!({ "from_month": "2026-06-01", "amount": null })
+        );
+    }
 }
 
 mod accounts {

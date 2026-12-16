@@ -18,6 +18,8 @@
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
 //! - [`details`]: income and debit per category by month, year and all time (Details page).
+//! - [`budgets`]: monthly spending budgets per category (Categories, Details and
+//!   Summary pages).
 //! - [`reconcile`]: the Reconcile dialog: ticking an account's uncleared
 //!   transactions until they match a statement.
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
@@ -45,6 +47,7 @@ pub mod accounts;
 pub mod api;
 pub mod backup;
 pub mod balances;
+pub mod budgets;
 pub mod bulk;
 pub mod chart;
 pub mod colors;
@@ -80,9 +83,9 @@ pub use forms::{
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Category, CategoryId, OTHER_CATEGORY, Reconciliation, ReconciliationId,
-    Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId,
-    UndoId, User, UserId, ValidationError, names_match, require_name,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, OTHER_CATEGORY, Reconciliation,
+    ReconciliationId, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft,
+    TransactionId, UndoId, User, UserId, ValidationError, names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};

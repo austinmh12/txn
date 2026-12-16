@@ -1,7 +1,8 @@
 //! Full backups of one user's data (Settings → Back up… / Restore…).
 //!
 //! A [`Backup`] is one JSON file holding the user's settings, categories,
-//! accounts, repeats, transactions and reconciliations. It never contains
+//! accounts, repeats, transactions, reconciliations and budgets (files
+//! made before budgets existed have none: the key is optional). It never contains
 //! database ids: accounts and categories are referred to by **name** (unique
 //! per user ignoring case) and repeats by a **file-local id** (1, 2, 3…), so
 //! a backup can be restored into any user. Money is whole cents and dates
@@ -24,7 +25,8 @@
 //!                      "repeat": 1, "repeat_edited": false,
 //!                      "from_cleared": true, "to_cleared": false }],
 //!   "reconciliations": [{ "account": "Checking", "statement_date": "2026-01-31",
-//!                         "balance": 123456, "created_at": "2026-02-02T10:00:00Z" }]
+//!                         "balance": 123456, "created_at": "2026-02-02T10:00:00Z" }],
+//!   "budgets": [{ "category": "Groceries", "start_month": "2026-06-01", "amount": 60000 }]
 //! }
 //! ```
 //!
@@ -34,7 +36,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::messages;
@@ -77,6 +79,10 @@ pub struct Backup {
     /// Every finished reconciliation, oldest statement first.
     #[serde(default)]
     pub reconciliations: Vec<BackupReconciliation>,
+    /// Every budget entry, by category name ignoring case, then oldest
+    /// month first.
+    #[serde(default)]
+    pub budgets: Vec<BackupBudget>,
 }
 
 /// A category in a backup.
@@ -184,6 +190,17 @@ pub struct BackupReconciliation {
     pub created_at: DateTime<Utc>,
 }
 
+/// A budget entry in a backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupBudget {
+    /// Category name (not "Start").
+    pub category: String,
+    /// First day of the first month it applies to.
+    pub start_month: NaiveDate,
+    /// Monthly amount in cents, zero or more (0 = no budget from then on).
+    pub amount: Money,
+}
+
 /// How many rows of each kind a backup (or the user's current data) has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupCounts {
@@ -197,6 +214,9 @@ pub struct BackupCounts {
     pub categories: usize,
     /// Reconciliations.
     pub reconciliations: usize,
+    /// Budget entries.
+    #[serde(default)]
+    pub budgets: usize,
 }
 
 impl BackupCounts {
@@ -210,6 +230,7 @@ impl BackupCounts {
             accounts: snapshot.accounts.len(),
             categories: snapshot.categories.len(),
             reconciliations: snapshot.reconciliations.len(),
+            budgets: snapshot.budgets.len(),
         }
     }
 }
@@ -227,6 +248,8 @@ pub enum BackupItem {
     Transaction,
     /// An entry of `reconciliations`.
     Reconciliation,
+    /// An entry of `budgets`.
+    Budget,
 }
 
 impl BackupItem {
@@ -239,6 +262,7 @@ impl BackupItem {
             Self::Repeat => "Repeat",
             Self::Transaction => "Transaction",
             Self::Reconciliation => "Reconciliation",
+            Self::Budget => "Budget",
         }
     }
 
@@ -251,6 +275,7 @@ impl BackupItem {
             Self::Repeat => "repeat",
             Self::Transaction => "transaction",
             Self::Reconciliation => "reconciliation",
+            Self::Budget => "budget",
         }
     }
 }
@@ -324,6 +349,23 @@ pub enum BackupError {
         /// Its position (from 1).
         index: usize,
     },
+    /// A budget of the built-in "Start" category.
+    #[error("{}", messages::backup_start_budget(*.0))]
+    StartBudget(usize),
+    /// A budget whose `start_month` isn't the 1st of a month.
+    #[error("{}", messages::backup_budget_month(*.0))]
+    BudgetMonth(usize),
+    /// A budget below zero.
+    #[error("{}", messages::backup_negative_budget(*.0))]
+    NegativeBudget(usize),
+    /// Two budgets of one category (ignoring case) from the same month.
+    #[error("{}", messages::backup_duplicate_budget(.category, crate::summary::Month::containing(*.start_month)))]
+    DuplicateBudget {
+        /// The category (as written the second time).
+        category: String,
+        /// The month.
+        start_month: NaiveDate,
+    },
     /// A repeat whose schedule can't be used (`every` of 0 or too large,
     /// or an end before its start).
     #[error("{}", messages::backup_bad_schedule(*.index, .error))]
@@ -359,6 +401,7 @@ impl Backup {
             repeats: Vec::new(),
             transactions: Vec::new(),
             reconciliations: Vec::new(),
+            budgets: Vec::new(),
         }
     }
 
@@ -401,6 +444,7 @@ impl Backup {
             accounts: self.accounts.len(),
             categories: self.categories.len(),
             reconciliations: self.reconciliations.len(),
+            budgets: self.budgets.len(),
         }
     }
 
@@ -420,7 +464,8 @@ impl Backup {
     /// used twice; an amount of zero or less; the same From and To; a
     /// reference to an account, category or repeat that isn't listed
     /// ("Other" and "Start" always exist); a repeat with `every` of 0 or an
-    /// end before its start.
+    /// end before its start; a budget of "Start", not on the 1st of a
+    /// month, below zero, or a second one of a category for the same month.
     pub fn validate(&self) -> Result<(), BackupError> {
         check_header(Some(&self.format), Some(self.version))?;
         let categories = unique_names(
@@ -474,6 +519,34 @@ impl Backup {
         }
         for (i, reconciliation) in self.reconciliations.iter().enumerate() {
             refs.account(BackupItem::Reconciliation, i + 1, &reconciliation.account)?;
+        }
+        let mut budget_months = HashSet::new();
+        for (i, budget) in self.budgets.iter().enumerate() {
+            let index = i + 1;
+            if !refs.category_known(&budget.category) {
+                return Err(BackupError::MissingName {
+                    item: BackupItem::Budget,
+                    index,
+                    kind: BackupItem::Category,
+                    name: budget.category.clone(),
+                });
+            }
+            if names_match(category_or_other(&budget.category), START_CATEGORY) {
+                return Err(BackupError::StartBudget(index));
+            }
+            if budget.start_month.day() != 1 {
+                return Err(BackupError::BudgetMonth(index));
+            }
+            if budget.amount.is_negative() {
+                return Err(BackupError::NegativeBudget(index));
+            }
+            if !budget_months.insert((key(category_or_other(&budget.category)), budget.start_month))
+            {
+                return Err(BackupError::DuplicateBudget {
+                    category: budget.category.trim().to_owned(),
+                    start_month: budget.start_month,
+                });
+            }
         }
         Ok(())
     }
@@ -660,6 +733,18 @@ mod tests {
                 balance: Money::from_cents(-150_000),
                 created_at: created(),
             }],
+            budgets: vec![
+                BackupBudget {
+                    category: "Housing".into(),
+                    start_month: date(2026, 1, 1),
+                    amount: Money::from_cents(160_000),
+                },
+                BackupBudget {
+                    category: "Housing".into(),
+                    start_month: date(2026, 6, 1),
+                    amount: Money::ZERO,
+                },
+            ],
             ..Backup::new(created(), UserSettings::default())
         }
     }
@@ -709,6 +794,14 @@ mod tests {
                 v["transactions"][0]["note"] = serde_json::json!("x");
             });
             assert_eq!(Backup::from_json(&text), Ok(sample()));
+        }
+
+        #[test]
+        fn file_without_budgets_reads() {
+            let text = json_with(|v| {
+                v.as_object_mut().unwrap().remove("budgets");
+            });
+            assert_eq!(Backup::from_json(&text).map(|b| b.budgets.len()), Ok(0));
         }
 
         #[test]
@@ -846,6 +939,8 @@ mod tests {
             assert_eq!(
                 check(|b| {
                     b.categories.clear();
+                    b.budgets[0].category = "other".into();
+                    b.budgets.truncate(1);
                     b.repeats[0].category = "start".into();
                     b.transactions[0].category = String::new();
                 }),
@@ -941,6 +1036,62 @@ mod tests {
         }
 
         #[test]
+        fn budgets_may_use_other() {
+            assert_eq!(check(|b| b.budgets[0].category = "other".into()), Ok(()));
+        }
+
+        #[test]
+        fn refuses_a_budget_of_an_unknown_category() {
+            assert_eq!(
+                check(|b| b.budgets[1].category = "Food".into()),
+                Err(BackupError::MissingName {
+                    item: BackupItem::Budget,
+                    index: 2,
+                    kind: BackupItem::Category,
+                    name: "Food".into()
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_a_budget_of_start() {
+            let error = check(|b| b.budgets[0].category = "Start".into()).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Budget 1 in the backup is for \"Start\", which can't have a budget"
+            );
+        }
+
+        #[test]
+        fn refuses_a_budget_not_on_the_first() {
+            assert_eq!(
+                check(|b| b.budgets[1].start_month = date(2026, 6, 2)),
+                Err(BackupError::BudgetMonth(2))
+            );
+        }
+
+        #[test]
+        fn refuses_a_negative_budget() {
+            assert_eq!(
+                check(|b| b.budgets[0].amount = Money::from_cents(-1)),
+                Err(BackupError::NegativeBudget(1))
+            );
+        }
+
+        #[test]
+        fn refuses_two_budgets_of_a_category_for_one_month() {
+            let error = check(|b| {
+                b.budgets[1].start_month = date(2026, 1, 1);
+                b.budgets[1].category = "HOUSING".into();
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "The backup lists the budget for \"HOUSING\" from January 2026 more than once"
+            );
+        }
+
+        #[test]
         fn accepts_an_end_on_the_start() {
             assert_eq!(
                 check(|b| b.repeats[0].until = Some(date(2026, 1, 1))),
@@ -958,7 +1109,8 @@ mod tests {
                 repeats: 1,
                 accounts: 2,
                 categories: 3,
-                reconciliations: 1
+                reconciliations: 1,
+                budgets: 2,
             }
         );
     }

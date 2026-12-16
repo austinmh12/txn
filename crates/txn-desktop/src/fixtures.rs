@@ -3,8 +3,8 @@
 use chrono::NaiveDate;
 use txn_core::schedule::{Interval, Schedule};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat, RepeatId,
-    START_CATEGORY, Transaction, TransactionId,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, Money, OTHER_CATEGORY, Repeat,
+    RepeatId, START_CATEGORY, Transaction, TransactionId,
 };
 
 pub fn date(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -16,6 +16,16 @@ pub fn category(id: i64, name: &str) -> Category {
         id: CategoryId(id),
         name: name.to_owned(),
         is_protected: name == OTHER_CATEGORY || name == START_CATEGORY,
+    }
+}
+
+/// A budget entry of `cents` a month for `category` from `start` (a 1st).
+pub fn budget(id: i64, category: &Category, start: NaiveDate, cents: i64) -> Budget {
+    Budget {
+        id: BudgetId(id),
+        category: category.clone(),
+        start_month: start,
+        amount: Money::from_cents(cents),
     }
 }
 
@@ -85,5 +95,6 @@ pub fn sample_backup() -> txn_core::Backup {
         repeats: Vec::new(),
         transactions: Vec::new(),
         reconciliations: Vec::new(),
+        budgets: Vec::new(),
     }
 }

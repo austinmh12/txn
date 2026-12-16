@@ -6,7 +6,7 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
 
 ## Add
 
-- [ ] **1. Monthly budgets per category.** The Details page shows what was spent but nothing to
+- [x] **1. Monthly budgets per category.** The Details page shows what was spent but nothing to
   compare it with. A monthly target per category, with budget, actual and remaining on Details
   (and maybe a bar on Summary), reusing the per-category totals Details already calculates.
 - [x] **2. Repeating entries that keep going.** A repeat is saved today as up to 1,000 separate
@@ -29,8 +29,6 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
   per-user JSON backup and restore.
 - [x] **7. Undo for bulk changes.** Account merges, rename by pattern, bulk edit and deletes have
   no undo. Keep a server-side change log per bulk operation, or at least "Undo last bulk change".
-- [ ] **8. Split transactions** (one receipt, several categories). Needs a schema change; most
-  useful once budgets exist.
 - [x] **9. Bulk edits for future transactions.** Bulk edits to transactions could include a option
   to only update current and future transactions, leaving all past transactions alone. Useful for
   if a repeating entry value has changed moving forward, such as rent increasing after a lease

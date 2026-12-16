@@ -4,7 +4,7 @@ use txn_core::CategoryId;
 use super::*;
 use crate::state::api::Method;
 use crate::state::rename::Rename;
-use crate::state::tests::fixtures::{body_json, category, data};
+use crate::state::tests::fixtures::{body_json, category, data, date};
 
 mod create {
     use super::*;
@@ -122,5 +122,34 @@ mod delete_prompt {
             delete_prompt(&data(), &category(9, "Gifts")),
             "Delete category \"Gifts\"? Nothing uses it."
         );
+    }
+}
+
+mod budget {
+    use super::*;
+
+    #[test]
+    fn start_budget_opens_dialog_for_category() {
+        let mut editor = CategoryEditor::default();
+        editor.start_budget(&category(4, "Food"), &data(), date(2026, 11, 20));
+        assert_eq!(
+            editor.budgeting.map(|dialog| dialog.form.category),
+            Some(CategoryId(4))
+        );
+    }
+
+    #[test]
+    fn start_category_gets_no_dialog() {
+        let mut editor = CategoryEditor::default();
+        editor.start_budget(&category(2, "Start"), &data(), date(2026, 11, 20));
+        assert_eq!(editor.budgeting, None);
+    }
+
+    #[test]
+    fn close_budget_closes_dialog() {
+        let mut editor = CategoryEditor::default();
+        editor.start_budget(&category(4, "Food"), &data(), date(2026, 11, 20));
+        editor.close_budget();
+        assert_eq!(editor.budgeting, None);
     }
 }

@@ -3,8 +3,8 @@
 use chrono::NaiveDate;
 
 use crate::model::{
-    Account, AccountId, Category, CategoryId, Reconciliation, ReconciliationId, Repeat, RepeatId,
-    Transaction, TransactionId,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, Reconciliation, ReconciliationId,
+    Repeat, RepeatId, Transaction, TransactionId,
 };
 use crate::money::Money;
 use crate::schedule::{Interval, Schedule};
@@ -42,6 +42,18 @@ macro_rules! repeat_select {
     };
 }
 pub(super) use repeat_select;
+
+/// Base `SELECT` for [`BudgetRow`]; extend with `concat!` to keep SQL literal.
+macro_rules! budget_select {
+    () => {
+        "
+    SELECT b.id, b.start_month, b.amount_cents,
+           c.id AS category_id, c.name AS category_name, c.is_protected AS category_protected
+    FROM budgets b
+    JOIN categories c ON c.id = b.category_id"
+    };
+}
+pub(super) use budget_select;
 
 #[derive(sqlx::FromRow)]
 #[expect(
@@ -167,6 +179,31 @@ impl From<ReconciliationRow> for Reconciliation {
             account: AccountId(row.account_id),
             statement_date: row.statement_date,
             balance: Money::from_cents(row.balance_cents),
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct BudgetRow {
+    id: i64,
+    start_month: NaiveDate,
+    amount_cents: i64,
+    category_id: i64,
+    category_name: String,
+    category_protected: bool,
+}
+
+impl From<BudgetRow> for Budget {
+    fn from(row: BudgetRow) -> Self {
+        Self {
+            id: BudgetId(row.id),
+            category: Category {
+                id: CategoryId(row.category_id),
+                name: row.category_name,
+                is_protected: row.category_protected,
+            },
+            start_month: row.start_month,
+            amount: Money::from_cents(row.amount_cents),
         }
     }
 }

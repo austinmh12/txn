@@ -34,15 +34,15 @@ use serde::de::DeserializeOwned;
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
-    AccountUpdate, DataReset, DeleteCategoryResponse, ImportResponse, PasswordChange,
-    RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse, TrackedResponse,
+    AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
+    PasswordChange, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse, TrackedResponse,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, Credentials, Repeat, RepeatDraft, RepeatId,
+    Account, AccountId, Budget, Category, CategoryId, Credentials, Repeat, RepeatDraft, RepeatId,
     ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
@@ -256,6 +256,22 @@ impl Client {
     pub async fn delete_category(&self, id: CategoryId) -> Result<u64> {
         let response: DeleteCategoryResponse = self.call(ApiRequest::delete_category(id)).await?;
         Ok(response.moved)
+    }
+
+    /// Sets (or, with `amount: None`, removes) one entry of the category's
+    /// monthly budget. Returns the saved entry, or `None` after a removal.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 (missing category or entry) or 422
+    /// ("Start", negative amount), or see [`ClientError`].
+    pub async fn set_budget(
+        &self,
+        id: CategoryId,
+        change: &BudgetChange,
+    ) -> Result<Option<Budget>> {
+        let response: BudgetSaved = self.call(ApiRequest::set_budget(id, change)?).await?;
+        Ok(response.budget)
     }
 
     // ---- accounts -----------------------------------------------------------

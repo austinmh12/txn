@@ -273,6 +273,48 @@ mod categories {
     }
 }
 
+mod budgets {
+    use super::*;
+    use txn_core::api::BudgetChange;
+
+    fn change(cents: Option<i64>) -> BudgetChange {
+        BudgetChange {
+            from_month: date(1),
+            amount: cents.map(Money::from_cents),
+        }
+    }
+
+    #[tokio::test]
+    async fn set_shows_in_the_snapshot_then_remove() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let food = client.create_category("Food").await.unwrap();
+        let saved = client
+            .set_budget(food.id, &change(Some(60_000)))
+            .await
+            .unwrap()
+            .unwrap();
+        let listed = client.snapshot().await.unwrap().budgets;
+        let removed = client.set_budget(food.id, &change(None)).await.unwrap();
+        assert_eq!(
+            (listed, removed, saved.amount),
+            (vec![saved.clone()], None, Money::from_cents(60_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_missing_entry_is_404() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let food = client.create_category("Food").await.unwrap();
+        let error = client.set_budget(food.id, &change(None)).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::Server { status: 404, .. }),
+            "{error:?}"
+        );
+    }
+}
+
 mod accounts {
     use super::*;
 

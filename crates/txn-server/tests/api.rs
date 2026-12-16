@@ -874,6 +874,170 @@ mod categories {
     }
 }
 
+mod budgets {
+    use super::*;
+
+    async fn put_budget(app: &Router, id: i64, body: Value) -> (StatusCode, Value) {
+        send(
+            app,
+            Method::PUT,
+            &format!("/api/categories/{id}/budget"),
+            Some(body),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn set_answers_the_saved_entry() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        let (status, body) = put_budget(
+            &app,
+            id,
+            json!({ "from_month": "2026-06-15", "amount": 60000 }),
+        )
+        .await;
+        assert_eq!(
+            (
+                status,
+                &body["budget"]["category"]["name"],
+                &body["budget"]["start_month"],
+                &body["budget"]["amount"]
+            ),
+            (
+                StatusCode::OK,
+                &json!("Groceries"),
+                &json!("2026-06-01"),
+                &json!(60000)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_lists_budgets() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        put_budget(
+            &app,
+            id,
+            json!({ "from_month": "2026-06-01", "amount": 100 }),
+        )
+        .await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(snapshot["budgets"][0]["amount"], json!(100));
+    }
+
+    #[tokio::test]
+    async fn null_amount_removes_and_answers_null() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        put_budget(
+            &app,
+            id,
+            json!({ "from_month": "2026-06-01", "amount": 100 }),
+        )
+        .await;
+        let (status, body) = put_budget(
+            &app,
+            id,
+            json!({ "from_month": "2026-06-01", "amount": null }),
+        )
+        .await;
+        assert_eq!((status, body), (StatusCode::OK, json!({ "budget": null })));
+    }
+
+    #[tokio::test]
+    async fn removing_a_missing_entry_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        let (status, _) = put_budget(&app, id, json!({ "from_month": "2026-06-01" })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn start_is_refused_with_the_message() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let categories = get(&app, "/api/categories").await;
+        let start = categories
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == json!("Start"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let (status, body) = put_budget(
+            &app,
+            start,
+            json!({ "from_month": "2026-06-01", "amount": 1 }),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "error": txn_core::messages::START_NO_BUDGET })
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_is_refused() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        let (status, _) = put_budget(
+            &app,
+            id,
+            json!({ "from_month": "2026-06-01", "amount": -1 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn another_users_category_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        db.user("bob").await;
+        let bob_app = with_token(
+            router(db.store()),
+            &sign_in(&router(db.store()), "bob").await,
+        );
+        let (status, _) = put_budget(
+            &bob_app,
+            id,
+            json!({ "from_month": "2026-06-01", "amount": 1 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn backup_includes_budgets() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        put_budget(
+            &app,
+            id,
+            json!({ "from_month": "2026-06-01", "amount": 100 }),
+        )
+        .await;
+        let backup = get(&app, "/api/backup").await;
+        assert_eq!(
+            backup["budgets"],
+            json!([{ "category": "Groceries", "start_month": "2026-06-01", "amount": 100 }])
+        );
+    }
+}
+
 mod accounts {
     use super::*;
 
@@ -1271,6 +1435,7 @@ mod snapshot {
                 "transactions": get(&app, "/api/transactions").await,
                 "repeats": [],
                 "reconciliations": [],
+                "budgets": [],
             })
         );
     }

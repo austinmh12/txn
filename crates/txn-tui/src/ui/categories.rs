@@ -2,12 +2,18 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState};
+use txn_core::budgets;
+use txn_core::messages;
 
 use crate::app::App;
-use crate::ui::{SELECTED, panel, render_filter, render_prompt};
+use crate::pages::budget::{BudgetDialog, BudgetFocus};
+use crate::ui::{SELECTED, header_row, panel, popup, render_filter, render_prompt};
+
+/// Width of the Budget column.
+const BUDGET_WIDTH: u16 = 12;
 
 /// Draws the Categories page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -24,14 +30,24 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         if category.is_protected {
             spans.push(Span::styled(" [locked]", Style::new().fg(Color::DarkGray)));
         }
-        Row::new([Cell::from(Line::from(spans))])
+        let budget = budgets::current(&app.data.budgets, category.id, app.today)
+            .map(|amount| amount.to_string())
+            .unwrap_or_default();
+        Row::new([
+            Cell::from(Line::from(spans)),
+            Cell::from(Line::from(budget).right_aligned()),
+        ])
     });
-    let table = Table::new(rows, [Constraint::Fill(1)])
-        .row_highlight_style(SELECTED)
-        .block(panel(
-            &format!("Categories ({})", categories.len()),
-            !page.filter.editing,
-        ));
+    let table = Table::new(
+        rows,
+        [Constraint::Fill(1), Constraint::Length(BUDGET_WIDTH)],
+    )
+    .header(header_row(["Name", messages::BUDGET_COLUMN]))
+    .row_highlight_style(SELECTED)
+    .block(panel(
+        &format!("Categories ({})", categories.len()),
+        !page.filter.editing,
+    ));
     let mut state =
         TableState::default().with_selected((!categories.is_empty()).then_some(page.selected));
     frame.render_stateful_widget(table, list_area, &mut state);
@@ -40,6 +56,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Line::from("/      filter by name (Enter/Esc to stop)"),
         Line::from("n      add a category"),
         Line::from("r      rename selected category"),
+        Line::from("b      set the budget of the selected category"),
         Line::from("d      delete selected category"),
         Line::default(),
         Line::from("Deleting a category moves its transactions"),
@@ -57,5 +74,81 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             "New Category"
         };
         render_prompt(frame, area, title, &prompt.text);
+    }
+    if let Some(dialog) = &page.budget {
+        render_budget(app, dialog, frame, area);
+    }
+}
+
+/// Marker and style of a dialog control: reversed when focused.
+fn control(text: String, focused: bool) -> Span<'static> {
+    if focused {
+        Span::styled(text, SELECTED)
+    } else {
+        Span::raw(text)
+    }
+}
+
+/// The Budget dialog: Amount, From month, Save and the history below.
+fn render_budget(app: &App, dialog: &BudgetDialog, frame: &mut Frame, area: Rect) {
+    let history = dialog.history(&app.data);
+    let height = u16::try_from(history.len().max(1) + 8).unwrap_or(u16::MAX);
+    let rect = popup(area, 56, height);
+    frame.render_widget(Clear, rect);
+    let block = panel(&messages::budget_title(&dialog.category.name), true);
+    let inner = block.inner(rect);
+    let hint = Style::new().fg(Color::DarkGray);
+    let label = |text: &str| format!("{text:<12}");
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(label(messages::BUDGET_AMOUNT_LABEL)),
+            control(
+                format!("{:<12}", dialog.form.amount),
+                dialog.focus == BudgetFocus::Amount,
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!("{}{}", label(""), messages::BUDGET_AMOUNT_HINT),
+            hint,
+        )),
+        Line::from(vec![
+            Span::raw(label(messages::BUDGET_FROM_LABEL)),
+            control(
+                format!("◀ {} ▶", dialog.form.month),
+                dialog.focus == BudgetFocus::Month,
+            ),
+        ]),
+        Line::from(vec![
+            Span::raw(label("")),
+            control("[ Save ]".to_owned(), dialog.focus == BudgetFocus::Save),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(
+            messages::BUDGET_HISTORY_LABEL,
+            Style::new().add_modifier(Modifier::BOLD),
+        )),
+    ];
+    if history.is_empty() {
+        lines.push(Line::from(Span::styled(messages::NO_BUDGET_HISTORY, hint)));
+    }
+    for (i, entry) in history.iter().enumerate() {
+        lines.push(Line::from(vec![
+            Span::raw(format!("{:<34}", messages::budget_entry(entry))),
+            control(
+                format!("[ {} ]", messages::BUDGET_REMOVE),
+                dialog.focus == BudgetFocus::Entry(i),
+            ),
+        ]));
+    }
+    lines.push(Line::from(Span::styled(
+        "Tab field · ←→ [ ] month · Enter/Ctrl+S save · Esc close",
+        hint,
+    )));
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+    if dialog.focus == BudgetFocus::Amount {
+        let x = u16::try_from(dialog.form.amount.chars().count() + 12).unwrap_or(u16::MAX);
+        if x < inner.width {
+            frame.set_cursor_position((inner.x + x, inner.y));
+        }
     }
 }

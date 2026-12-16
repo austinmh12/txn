@@ -5,16 +5,17 @@ use std::fmt::Write as _;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 
-use crate::api::DataReset;
+use crate::api::{BudgetChange, DataReset};
 use crate::backup::BackupCounts;
 use crate::dates::format_date;
 use crate::model::{
-    Account, Category, OTHER_CATEGORY, Reconciliation, Repeat, START_CATEGORY, Transaction,
+    Account, Budget, Category, OTHER_CATEGORY, Reconciliation, Repeat, START_CATEGORY, Transaction,
     TransactionId,
 };
 use crate::money::Money;
 use crate::schedule::{Schedule, ScheduleError};
 use crate::snapshot::{CategoryUsage, Snapshot};
+use crate::summary::Month;
 use crate::undo::UndoPoint;
 
 /// Label beside an import account or category that was filled in from the
@@ -374,15 +375,34 @@ pub const WRONG_PASSWORD: &str = "Wrong password";
 /// Error when a backup file isn't one (another JSON file, or no `format`).
 pub const NOT_A_BACKUP: &str = "This file isn't a backup made by this app";
 
-/// `"1,234 transactions, 3 repeats, 12 accounts and 20 categories"`.
+/// `"1,234 transactions, 3 repeats, 12 accounts and 20 categories"`, with
+/// `", 20 categories and 6 budgets"` at the end when there are budgets.
 fn backup_contents(counts: &BackupCounts) -> String {
-    format!(
-        "{}, {}, {} and {}",
+    list_and(&[
         plural(counts.transactions, "transaction"),
         plural(counts.repeats, "repeat"),
         plural(counts.accounts, "account"),
         categories(counts.categories),
-    )
+        if counts.budgets > 0 {
+            plural(counts.budgets, "budget")
+        } else {
+            String::new()
+        },
+    ])
+}
+
+/// `"a, b and c"`, skipping empty parts.
+fn list_and(parts: &[String]) -> String {
+    let parts: Vec<&str> = parts
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.is_empty())
+        .collect();
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// Status after backing up: `Backed up 1,234 transactions, 3 repeats, 12
@@ -427,14 +447,21 @@ pub fn restored(created_on: NaiveDate, counts: &BackupCounts) -> String {
 #[must_use]
 pub fn confirm_delete_all_data(data: &Snapshot) -> String {
     let user_categories = data.categories.iter().filter(|c| !c.is_protected).count();
-    format!(
-        "Permanently delete all data? This removes {}, {}, {} and {}, and cannot be undone. \
-         The built-in \"{OTHER_CATEGORY}\" and \"{START_CATEGORY}\" categories are kept. \
-         Enter your password to confirm.",
+    let what = list_and(&[
         plural(data.transactions.len(), "transaction"),
         plural(data.repeats.len(), "repeat"),
         plural(data.accounts.len(), "account"),
         categories(user_categories),
+        if data.budgets.is_empty() {
+            String::new()
+        } else {
+            plural(data.budgets.len(), "budget")
+        },
+    ]);
+    format!(
+        "Permanently delete all data? This removes {what}, and cannot be undone. \
+         The built-in \"{OTHER_CATEGORY}\" and \"{START_CATEGORY}\" categories are kept. \
+         Enter your password to confirm."
     )
 }
 
@@ -508,6 +535,34 @@ pub fn backup_same_account(item: &str, index: usize) -> String {
 #[must_use]
 pub fn backup_bad_schedule(index: usize, error: &ScheduleError) -> String {
     format!("Repeat {index} in the backup: {error}")
+}
+
+/// Error for a budget of the "Start" category: `Budget 2 in the backup is
+/// for "Start", which can't have a budget`.
+#[must_use]
+pub fn backup_start_budget(index: usize) -> String {
+    format!("Budget {index} in the backup is for \"{START_CATEGORY}\", which can't have a budget")
+}
+
+/// Error for a budget whose month doesn't start on the 1st: `Budget 2 in
+/// the backup doesn't start on the 1st of a month`.
+#[must_use]
+pub fn backup_budget_month(index: usize) -> String {
+    format!("Budget {index} in the backup doesn't start on the 1st of a month")
+}
+
+/// Error for a budget below zero: `Budget 2 in the backup has a negative
+/// amount`.
+#[must_use]
+pub fn backup_negative_budget(index: usize) -> String {
+    format!("Budget {index} in the backup has a negative amount")
+}
+
+/// Error for two budgets of a category from the same month: `The backup
+/// lists the budget for "Groceries" from June 2026 more than once`.
+#[must_use]
+pub fn backup_duplicate_budget(category: &str, month: Month) -> String {
+    format!("The backup lists the budget for \"{category}\" from {month} more than once")
 }
 
 /// Status after exporting transactions: `Exported 42 transactions to
@@ -858,6 +913,110 @@ pub fn undo_label_import(count: usize, file_name: Option<&str>) -> String {
     }
 }
 
+// ---- budgets --------------------------------------------------------------
+
+/// Heading of the Budget column (Categories page; Details Debit tables).
+pub const BUDGET_COLUMN: &str = "Budget";
+
+/// Heading of the Left column (Details Debit tables): budget − spent,
+/// negative (red) when over.
+pub const LEFT_COLUMN: &str = "Left";
+
+/// Title of the Summary page's Budgets panel.
+pub const BUDGETS_TITLE: &str = "Budgets";
+
+/// Categories page action that opens the Budget dialog (not for "Start").
+pub const BUDGET_BUTTON: &str = "Budget…";
+
+/// Label of the Budget dialog's amount field.
+pub const BUDGET_AMOUNT_LABEL: &str = "Amount";
+
+/// Label of the Budget dialog's month picker.
+pub const BUDGET_FROM_LABEL: &str = "From month";
+
+/// Hint beside the Budget dialog's amount field.
+pub const BUDGET_AMOUNT_HINT: &str = "blank = no budget from this month";
+
+/// Heading of the Budget dialog's list of entries.
+pub const BUDGET_HISTORY_LABEL: &str = "History";
+
+/// Button beside each entry of the Budget dialog's history.
+pub const BUDGET_REMOVE: &str = "Remove";
+
+/// The Budget dialog's history when the category has no entries.
+pub const NO_BUDGET_HISTORY: &str = "No budget yet";
+
+/// Error for a budget of the built-in "Start" category.
+pub const START_NO_BUDGET: &str = "The \"Start\" category can't have a budget";
+
+/// Error for a budget below zero.
+pub const BUDGET_NEGATIVE: &str = "A budget can't be negative";
+
+/// Error for a budget amount that isn't a number.
+pub const BUDGET_BAD_AMOUNT: &str = "Enter the budget as an amount, e.g. 600 or 600.00";
+
+/// `"Jun 2026"`: a month as the Budget dialog's history shows it.
+fn short_month(month: Month) -> String {
+    format!(
+        "{} {}",
+        month.name().get(..3).unwrap_or_default(),
+        month.year()
+    )
+}
+
+/// Title of the Budget dialog: `Budget for "Groceries"`.
+#[must_use]
+pub fn budget_title(category: &str) -> String {
+    format!("Budget for \"{category}\"")
+}
+
+/// One line of the Budget dialog's history: `$600.00 from Jun 2026`, or
+/// `No budget from Oct 2026` for a zero entry.
+#[must_use]
+pub fn budget_entry(entry: &Budget) -> String {
+    let month = short_month(Month::containing(entry.start_month));
+    if entry.amount.is_positive() {
+        format!("{} from {month}", entry.amount)
+    } else {
+        format!("No budget from {month}")
+    }
+}
+
+/// Status after a budget change of `category` was saved: `Budget for
+/// "Groceries" set to $600.00 from June 2026`, `No budget for "Groceries"
+/// from June 2026` (amount 0), or `Budget for "Groceries" removed from June
+/// 2026` (the entry deleted).
+#[must_use]
+pub fn budget_saved(category: &str, change: &BudgetChange) -> String {
+    let month = Month::containing(change.from_month);
+    match change.amount {
+        Some(amount) if amount.is_positive() => {
+            format!("Budget for \"{category}\" set to {amount} from {month}")
+        }
+        Some(_) => format!("No budget for \"{category}\" from {month}"),
+        None => format!("Budget for \"{category}\" removed from {month}"),
+    }
+}
+
+/// A Summary bar's label: `$123.45 / $600.00` (spent / budget).
+#[must_use]
+pub fn budget_amounts(spent: Money, budget: Money) -> String {
+    format!("{spent} / {budget}")
+}
+
+/// The Summary Budgets panel's total line: `Spent $1,234.56 of $2,000.00 ·
+/// $765.44 left`, or `… · $120.00 over`.
+#[must_use]
+pub fn budget_total(spent: Money, budget: Money) -> String {
+    let left = budget - spent;
+    let rest = if left.is_negative() {
+        format!("{} over", -left)
+    } else {
+        format!("{left} left")
+    };
+    format!("Spent {spent} of {budget} · {rest}")
+}
+
 // ---- bulk edit ------------------------------------------------------------
 
 /// Checkbox under "Also apply to N other transactions": apply only to
@@ -1146,6 +1305,7 @@ mod tests {
                 accounts: 12,
                 categories: 20,
                 reconciliations: 4,
+                budgets: 0,
             }
         }
 
@@ -1166,6 +1326,7 @@ mod tests {
                 accounts: 1,
                 categories: 1,
                 reconciliations: 1,
+                budgets: 0,
             };
             assert_eq!(
                 backed_up(&one, "b.json"),
@@ -1181,6 +1342,7 @@ mod tests {
                 accounts: 2,
                 categories: 3,
                 reconciliations: 0,
+                budgets: 0,
             };
             assert_eq!(
                 confirm_restore(date(2026, 12, 14), &counts(), &current),
@@ -1217,6 +1379,7 @@ mod tests {
                 ],
                 repeats: vec![repeat(1, "Rent", 100, date(2026, 1, 1))],
                 reconciliations: Vec::new(),
+                budgets: Vec::new(),
             };
             assert_eq!(
                 confirm_delete_all_data(&data),
@@ -1671,6 +1834,109 @@ mod tests {
             assert_eq!(
                 also_apply(1, true, false),
                 "Also apply to 1 other transaction with this description and amount"
+            );
+        }
+    }
+
+    mod budgets {
+        use super::*;
+        use crate::backup::BackupCounts;
+        use crate::model::fixtures::budget;
+
+        fn change(cents: Option<i64>) -> BudgetChange {
+            BudgetChange {
+                from_month: date(2026, 6, 1),
+                amount: cents.map(Money::from_cents),
+            }
+        }
+
+        #[test]
+        fn saved_with_an_amount() {
+            assert_eq!(
+                budget_saved("Groceries", &change(Some(60_000))),
+                "Budget for \"Groceries\" set to $600.00 from June 2026"
+            );
+        }
+
+        #[test]
+        fn saved_with_zero() {
+            assert_eq!(
+                budget_saved("Groceries", &change(Some(0))),
+                "No budget for \"Groceries\" from June 2026"
+            );
+        }
+
+        #[test]
+        fn removed() {
+            assert_eq!(
+                budget_saved("Groceries", &change(None)),
+                "Budget for \"Groceries\" removed from June 2026"
+            );
+        }
+
+        #[test]
+        fn entry_with_an_amount() {
+            let entry = budget(1, &category(3, "Food"), date(2026, 1, 1), 50_000);
+            assert_eq!(budget_entry(&entry), "$500.00 from Jan 2026");
+        }
+
+        #[test]
+        fn entry_of_zero() {
+            let entry = budget(1, &category(3, "Food"), date(2026, 6, 1), 0);
+            assert_eq!(budget_entry(&entry), "No budget from Jun 2026");
+        }
+
+        #[test]
+        fn title_quotes_the_category() {
+            assert_eq!(budget_title("Food"), "Budget for \"Food\"");
+        }
+
+        #[test]
+        fn total_left() {
+            assert_eq!(
+                budget_total(Money::from_cents(123_456), Money::from_cents(200_000)),
+                "Spent $1,234.56 of $2,000.00 · $765.44 left"
+            );
+        }
+
+        #[test]
+        fn total_over() {
+            assert_eq!(
+                budget_total(Money::from_cents(212_000), Money::from_cents(200_000)),
+                "Spent $2,120.00 of $2,000.00 · $120.00 over"
+            );
+        }
+
+        #[test]
+        fn backup_counts_list_budgets_when_there_are_some() {
+            let counts = BackupCounts {
+                transactions: 2,
+                repeats: 1,
+                accounts: 3,
+                categories: 4,
+                reconciliations: 0,
+                budgets: 6,
+            };
+            assert_eq!(
+                backed_up(&counts, "b.json"),
+                "Backed up 2 transactions, 1 repeat, 3 accounts, 4 categories and 6 budgets \
+                 to \"b.json\""
+            );
+        }
+
+        #[test]
+        fn delete_all_data_lists_budgets_when_there_are_some() {
+            let food = category(3, "Food");
+            let data = Snapshot {
+                categories: vec![food.clone()],
+                budgets: vec![budget(1, &food, date(2026, 1, 1), 100)],
+                ..Snapshot::default()
+            };
+            assert_eq!(
+                confirm_delete_all_data(&data),
+                "Permanently delete all data? This removes 0 transactions, 0 repeats, \
+                 0 accounts, 1 category and 1 budget, and cannot be undone. The built-in \
+                 \"Other\" and \"Start\" categories are kept. Enter your password to confirm."
             );
         }
     }

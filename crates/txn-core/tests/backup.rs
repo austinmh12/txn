@@ -6,7 +6,7 @@
 #![expect(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 
 use chrono::NaiveDate;
-use txn_core::api::{AccountUpdate, DataReset, ReconcileRequest, RestoreSummary};
+use txn_core::api::{AccountUpdate, BudgetChange, DataReset, ReconcileRequest, RestoreSummary};
 use txn_core::backup::{Backup, BackupCounts, BackupError, BackupItem};
 use txn_core::colors::{Palette, Rgb};
 use txn_core::schedule::{Interval, Schedule};
@@ -104,6 +104,28 @@ async fn fill(store: &UserStore) {
         .await
         .unwrap();
     add_repeats(store).await;
+    add_budgets(store).await;
+}
+
+/// Budgets on "Food" (an amount, then none from a later month) and on the
+/// built-in "Other".
+async fn add_budgets(store: &UserStore) {
+    let categories = store.categories().await.unwrap();
+    let id = |name: &str| categories.iter().find(|c| c.name == name).unwrap().id;
+    let change = |month: u32, cents: i64| BudgetChange {
+        from_month: date(month, 1),
+        amount: Some(Money::from_cents(cents)),
+    };
+    for (category, month, cents) in [
+        ("Food", 1, 60_000),
+        ("Food", 9, 0),
+        (OTHER_CATEGORY, 3, 5_000),
+    ] {
+        store
+            .set_budget(id(category), &change(month, cents))
+            .await
+            .unwrap();
+    }
 }
 
 /// Adds a monthly rent repeat with an edited and a deleted occurrence, and

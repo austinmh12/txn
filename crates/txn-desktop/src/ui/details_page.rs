@@ -19,21 +19,26 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, point,
     prelude::FluentBuilder as _, px, rgb,
 };
+use txn_core::budgets::{BudgetProgress, LineBudget};
 use txn_core::details::{
     DEFAULT_PIE_SLICES, Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope, Section, Slice,
 };
-use txn_core::{MONTH_NAMES, Money, Month, Snapshot};
+use txn_core::messages::{BUDGET_COLUMN, LEFT_COLUMN};
+use txn_core::{Budget, MONTH_NAMES, Money, Month, Snapshot};
 
 use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
+use crate::ui::palette::{active_palette, cell_colors};
 use crate::ui::row_id;
 use crate::ui::style::{
-    SHEET_TEXT, header_cell, panel, pie_color, sheet_row, swatch_of, text_cell, tint,
+    SHEET_TEXT, header_cell, paint_cell, panel, pie_color, sheet_row, swatch_of, text_cell, tint,
 };
 
 const CATEGORY_WIDTH: f32 = 170.;
 const MONEY_WIDTH: f32 = 115.;
+/// Width of a Budget or Left column.
+const BUDGET_WIDTH: f32 = 100.;
 const YEAR_CATEGORY_WIDTH: f32 = 150.;
 const YEAR_MONEY_WIDTH: f32 = 92.;
 /// Width and height of a section's pie.
@@ -427,51 +432,128 @@ fn pie_block(
         )
 }
 
-/// Category | Month | YTD | All Time for one section, with its total.
-fn month_table(details: &Details, section: &Section, rows: &[Line], cx: &App) -> Div {
-    let mut table = v_flex()
-        .w(px(CATEGORY_WIDTH + 3. * MONEY_WIDTH))
-        .flex_shrink_0()
-        .child(
-            sheet_row(cx)
-                .child(header_cell(
-                    details.first_column_heading(section),
-                    Some(CATEGORY_WIDTH),
-                    Align::Left,
-                    cx,
-                ))
-                .child(header_cell("Month", Some(MONEY_WIDTH), Align::Right, cx))
-                .child(header_cell("YTD", Some(MONEY_WIDTH), Align::Right, cx))
-                .child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right, cx)),
-        );
-    for line in rows {
-        let totals = &line.totals;
-        table = table.child(
-            sheet_row(cx)
-                .child(text_cell(
-                    line.name.clone(),
-                    Some(CATEGORY_WIDTH),
-                    Align::Left,
-                ))
-                .child(amount_cell(totals.month, Some(MONEY_WIDTH)))
-                .child(amount_cell(totals.year_to_date, Some(MONEY_WIDTH)))
-                .child(amount_cell(totals.all_time, Some(MONEY_WIDTH))),
-        );
+/// The Budget and Left cells of one period: blank without a budget, Left
+/// coloured Good within the budget and Bad over it (the user's colours).
+fn budget_cells(progress: Option<BudgetProgress>, cx: &App) -> [Div; 2] {
+    let (budget, left) = budget_texts(progress);
+    let left = text_cell(left, Some(BUDGET_WIDTH), Align::Right);
+    let left = match progress {
+        Some(progress) => paint_cell(left, cell_colors(&active_palette(cx), progress.role())),
+        None => left,
+    };
+    [text_cell(budget, Some(BUDGET_WIDTH), Align::Right), left]
+}
+
+/// The Budget and Left texts of a period (both blank without a budget).
+fn budget_texts(progress: Option<BudgetProgress>) -> (String, String) {
+    progress.map_or_else(Default::default, |p| {
+        (p.budget.to_string(), p.left.to_string())
+    })
+}
+
+/// The Budget and Left headings, shown after Month and after YTD.
+fn budget_headers(cx: &App) -> [Div; 2] {
+    [
+        header_cell(BUDGET_COLUMN, Some(BUDGET_WIDTH), Align::Right, cx),
+        header_cell(LEFT_COLUMN, Some(BUDGET_WIDTH), Align::Right, cx),
+    ]
+}
+
+/// One month-table row: Month, [Budget, Left], YTD, [Budget, Left], All Time.
+/// The budget cells appear when `show`; they are blank without a `budget`.
+fn month_row(
+    row: Div,
+    totals: &txn_core::details::Totals,
+    show: bool,
+    budget: Option<&LineBudget>,
+    cx: &App,
+) -> Div {
+    let cells = |progress: fn(&LineBudget) -> Option<BudgetProgress>| {
+        show.then(|| budget_cells(budget.and_then(progress), cx))
+            .into_iter()
+            .flatten()
+    };
+    row.child(amount_cell(totals.month, Some(MONEY_WIDTH)))
+        .children(cells(|l| l.month))
+        .child(amount_cell(totals.year_to_date, Some(MONEY_WIDTH)))
+        .children(cells(|l| l.year_to_date))
+        .child(amount_cell(totals.all_time, Some(MONEY_WIDTH)))
+}
+
+/// Category | Month | YTD | All Time for one section, with its total. A
+/// section with budgets also has Budget and Left after Month and after YTD
+/// (never after All Time).
+fn month_table(
+    details: &Details,
+    section: &Section,
+    rows: &[Line],
+    budgets: &[Budget],
+    cx: &App,
+) -> Div {
+    let show = details.shows_budgets(section, budgets);
+    let extra = if show { 4. * BUDGET_WIDTH } else { 0. };
+    let mut header = sheet_row(cx)
+        .child(header_cell(
+            details.first_column_heading(section),
+            Some(CATEGORY_WIDTH),
+            Align::Left,
+            cx,
+        ))
+        .child(header_cell("Month", Some(MONEY_WIDTH), Align::Right, cx));
+    if show {
+        header = header.children(budget_headers(cx));
     }
-    let total = &section.total;
-    table.child(
-        sheet_row(cx)
-            .font_weight(FontWeight::BOLD)
-            .child(text_cell("Total", Some(CATEGORY_WIDTH), Align::Left))
-            .child(amount_cell(total.month, Some(MONEY_WIDTH)))
-            .child(amount_cell(total.year_to_date, Some(MONEY_WIDTH)))
-            .child(amount_cell(total.all_time, Some(MONEY_WIDTH))),
-    )
+    header = header.child(header_cell("YTD", Some(MONEY_WIDTH), Align::Right, cx));
+    if show {
+        header = header.children(budget_headers(cx));
+    }
+    let mut table = v_flex()
+        .w(px(CATEGORY_WIDTH + 3. * MONEY_WIDTH + extra))
+        .flex_shrink_0()
+        .child(header.child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right, cx)));
+    for line in rows {
+        let budget = details.line_budget(section, line, budgets);
+        let row = sheet_row(cx).child(text_cell(
+            line.name.clone(),
+            Some(CATEGORY_WIDTH),
+            Align::Left,
+        ));
+        table = table.child(month_row(row, &line.totals, show, budget.as_ref(), cx));
+    }
+    let budget = details.total_budget(section, budgets);
+    let row = sheet_row(cx).font_weight(FontWeight::BOLD).child(text_cell(
+        "Total",
+        Some(CATEGORY_WIDTH),
+        Align::Left,
+    ));
+    table.child(month_row(row, &section.total, show, budget.as_ref(), cx))
+}
+
+/// A Jan–Dec cell of a budgeted month: the user's Good colour within the
+/// month's budget, Bad over it.
+fn budgeted_cell(amount: Money, progress: BudgetProgress, cx: &App) -> Div {
+    let colors = cell_colors(&active_palette(cx), progress.role());
+    paint_cell(amount_cell(amount, Some(YEAR_MONEY_WIDTH)), colors)
+}
+
+/// A Jan–Dec cell shaded by size relative to the section's largest month.
+fn shaded_cell(section: &Section, amount: Money) -> Div {
+    let shade = section.intensity(amount);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a fraction between 0 and 1"
+    )]
+    let alpha = 0.12 + 0.68 * shade as f32;
+    amount_cell(amount, Some(YEAR_MONEY_WIDTH)).when(amount.is_positive(), |cell| {
+        cell.bg(section_color(section, alpha))
+            .text_color(rgb(SHEET_TEXT))
+    })
 }
 
 /// Category | January … December | Total, for each section; month cells
-/// shaded by size relative to the section's largest month.
-fn year_table(details: &Details, rows: &[Vec<Line>; 3], cx: &App) -> Div {
+/// shaded by size relative to the section's largest month. A month with a
+/// budget is coloured Good or Bad (within or over) instead.
+fn year_table(details: &Details, rows: &[Vec<Line>; 3], budgets: &[Budget], cx: &App) -> Div {
     let mut table = v_flex()
         .w_full()
         .min_w(px(YEAR_CATEGORY_WIDTH + 13. * YEAR_MONEY_WIDTH));
@@ -492,6 +574,7 @@ fn year_table(details: &Details, rows: &[Vec<Line>; 3], cx: &App) -> Div {
                 .child(header_cell("Total", None, Align::Right, cx)),
         );
         for line in rows {
+            let line_budget = details.line_budget(section, line, budgets);
             table = table.child(
                 sheet_row(cx)
                     .child(text_cell(
@@ -499,35 +582,27 @@ fn year_table(details: &Details, rows: &[Vec<Line>; 3], cx: &App) -> Div {
                         Some(YEAR_CATEGORY_WIDTH),
                         Align::Left,
                     ))
-                    .children(line.totals.by_month.iter().map(|amount| {
-                        let shade = section.intensity(*amount);
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "a fraction between 0 and 1"
-                        )]
-                        let alpha = 0.12 + 0.68 * shade as f32;
-                        amount_cell(*amount, Some(YEAR_MONEY_WIDTH)).when(
-                            amount.is_positive(),
-                            |cell| {
-                                cell.bg(section_color(section, alpha))
-                                    .text_color(rgb(SHEET_TEXT))
-                            },
-                        )
+                    .children(line.totals.by_month.iter().enumerate().map(|(i, amount)| {
+                        match line_budget.and_then(|b| b.by_month[i]) {
+                            Some(progress) => budgeted_cell(*amount, progress, cx),
+                            None => shaded_cell(section, *amount),
+                        }
                     }))
                     .child(amount_cell(line.totals.year(), None).font_weight(FontWeight::BOLD)),
             );
         }
         let total = &section.total;
+        let total_budget = details.total_budget(section, budgets);
         table = table.child(
             sheet_row(cx)
                 .font_weight(FontWeight::BOLD)
                 .child(text_cell("Total", Some(YEAR_CATEGORY_WIDTH), Align::Left))
-                .children(
-                    total
-                        .by_month
-                        .iter()
-                        .map(|amount| amount_cell(*amount, Some(YEAR_MONEY_WIDTH))),
-                )
+                .children(total.by_month.iter().enumerate().map(|(i, amount)| {
+                    match total_budget.and_then(|b| b.by_month[i]) {
+                        Some(progress) => budgeted_cell(*amount, progress, cx),
+                        None => amount_cell(*amount, Some(YEAR_MONEY_WIDTH)),
+                    }
+                }))
                 .child(amount_cell(total.year(), None)),
         );
     }
@@ -550,7 +625,7 @@ impl Render for DetailsPage {
                     .flex_wrap()
                     .items_start()
                     .gap_4()
-                    .child(month_table(&details, section, rows, cx))
+                    .child(month_table(&details, section, rows, &self.data.budgets, cx))
                     .when_some(self.pie(section), |row, pie| {
                         row.child(pie_block(section, pie, self.hover_in(section.flow), cx))
                     })
@@ -591,7 +666,7 @@ impl Render for DetailsPage {
                                 .id("year-grid")
                                 .w_full()
                                 .overflow_x_scrollbar()
-                                .child(year_table(&details, &rows, cx)),
+                                .child(year_table(&details, &rows, &self.data.budgets, cx)),
                         ),
                     ),
             )
@@ -1209,5 +1284,55 @@ mod tests {
             picker.read_with(cx, |picker, _| picker.month()),
         );
         assert_eq!(state, (month(2020, 3), month(2020, 3)));
+    }
+
+    mod budgets {
+        use super::*;
+        use crate::fixtures::budget;
+
+        #[test]
+        fn no_budget_gives_blank_cells() {
+            assert_eq!(budget_texts(None), (String::new(), String::new()));
+        }
+
+        #[test]
+        fn budget_and_left_show_the_amounts() {
+            let progress =
+                BudgetProgress::new(Money::from_cents(50_000), Money::from_cents(12_345));
+            assert_eq!(
+                budget_texts(Some(progress)),
+                ("$500.00".to_owned(), "$376.55".to_owned())
+            );
+        }
+
+        #[test]
+        fn left_is_negative_when_over() {
+            let progress =
+                BudgetProgress::new(Money::from_cents(10_000), Money::from_cents(12_000));
+            assert_eq!(budget_texts(Some(progress)).1, "-$20.00");
+        }
+
+        #[gpui_kit::test]
+        fn the_debit_table_gets_budget_columns_only_with_a_budget(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let shown = |cx: &mut VisualTestContext| {
+                page.read_with(cx, |page, _| {
+                    let details = page.details();
+                    details.shows_budgets(&details.debit, &page.data.budgets)
+                })
+            };
+            let before = shown(cx);
+            let mut data = Snapshot::clone(&page.read_with(cx, |page, _| Rc::clone(&page.data)));
+            data.budgets = vec![budget(
+                1,
+                &category(3, "Groceries"),
+                date(Month::containing(today()).year(), 1, 1),
+                20_000,
+            )];
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(data), window, cx);
+            });
+            assert_eq!((before, shown(cx)), (false, true));
+        }
     }
 }

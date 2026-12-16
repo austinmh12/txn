@@ -125,9 +125,14 @@ fn hints(app: &App) -> &'static str {
         Page::Lookahead => LOOKAHEAD_HINT,
         Page::Repeats if app.repeats.editor.is_some() => FORM,
         Page::Repeats => "↑↓ select · ←→ column · s sort · e edit · d delete · q quit",
+        Page::Categories if app.categories.budget.is_some() => {
+            "Tab/Shift-Tab field · ←→ [ ] month · Enter/Ctrl+S save · Esc close"
+        }
         Page::Categories if app.categories.prompt.is_some() => PROMPT,
         Page::Categories if app.categories.filter.editing => FILTERING,
-        Page::Categories => "↑↓ select · / filter · n new · r rename · d delete · q quit",
+        Page::Categories => {
+            "↑↓ select · / filter · n new · r rename · b budget · d delete · q quit"
+        }
         Page::Accounts if app.accounts.prompt.is_some() => PROMPT,
         Page::Accounts if app.accounts.filter.editing => FILTERING,
         Page::Accounts if app.accounts.reconcile.is_some() => reconcile_hint(&app.accounts),
@@ -691,6 +696,134 @@ mod tests {
             app.page = Page::Repeats;
             app.handle_key(ch('d'));
             assert!(screen(&draw(&app)).contains("Delete repeat \"Rent\""));
+        }
+    }
+
+    mod budgets {
+        use super::*;
+        use crate::test_support::{budget, category};
+
+        /// Groceries budgeted $300 from January: November's $200.82 is
+        /// within it.
+        fn budgeted(cents: i64) -> App {
+            let mut app = loaded();
+            app.data.budgets = vec![budget(1, &category(2, "Groceries"), 2026, 1, cents)];
+            app
+        }
+
+        fn on(app: &mut App, page: Page) {
+            app.page = page;
+        }
+
+        #[test]
+        fn categories_show_this_months_budget() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Categories);
+            assert!(screen(&draw(&app)).contains("$300.00"));
+        }
+
+        #[test]
+        fn categories_without_a_budget_have_a_budget_heading_only() {
+            let mut app = loaded();
+            on(&mut app, Page::Categories);
+            let text = screen(&draw(&app));
+            assert!(text.contains("Budget") && !text.contains("$300.00"));
+        }
+
+        #[test]
+        fn budget_dialog_shows_title_and_history() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Categories);
+            app.handle_key(ch('b'));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Budget for \"Groceries\"") && text.contains("$300.00 from Jan 2026")
+            );
+        }
+
+        #[test]
+        fn details_month_table_has_budget_and_left_columns() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Details);
+            let text = screen(&draw(&app));
+            assert!(text.contains("Left") && text.contains("$99.18"), "{text}");
+        }
+
+        #[test]
+        fn left_is_green_within_the_budget() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Details);
+            assert_eq!(fg_at(&draw(&app), "$99.18"), Some(Color::Green));
+        }
+
+        #[test]
+        fn left_is_red_over_the_budget() {
+            let mut app = budgeted(10_000);
+            on(&mut app, Page::Details);
+            assert_eq!(fg_at(&draw(&app), "-$100.82"), Some(Color::Red));
+        }
+
+        #[test]
+        fn no_budgets_means_no_left_column() {
+            let mut app = loaded();
+            on(&mut app, Page::Details);
+            assert!(!screen(&draw(&app)).contains("Left"));
+        }
+
+        #[test]
+        fn a_narrow_terminal_drops_the_budget_columns() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Details);
+            assert!(!screen(&draw_sized(&app, 90, 32)).contains("Left"));
+        }
+
+        #[test]
+        fn year_cells_are_coloured_by_the_budget() {
+            let mut app = budgeted(10_000);
+            on(&mut app, Page::Details);
+            app.handle_key(key(KeyCode::Tab));
+            assert_eq!(fg_at(&draw(&app), "200.82"), Some(Color::Red));
+        }
+
+        #[test]
+        fn summary_shows_the_budgets_panel() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Summary);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Budgets")
+                    && text.contains("$200.82 / $300.00")
+                    && text.contains("█"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn summary_panel_total_line_is_shown() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Summary);
+            assert!(screen(&draw(&app)).contains("Spent $200.82 of $300.00"));
+        }
+
+        #[test]
+        fn summary_without_budgets_has_no_panel() {
+            let mut app = loaded();
+            on(&mut app, Page::Summary);
+            assert!(!screen(&draw(&app)).contains("Budgets"));
+        }
+
+        #[test]
+        fn summary_panel_is_left_off_when_there_is_no_room() {
+            let mut app = budgeted(30_000);
+            on(&mut app, Page::Summary);
+            assert!(!screen(&draw_sized(&app, 100, 12)).contains("Budgets"));
+        }
+
+        #[test]
+        fn over_budget_bar_is_red() {
+            let mut app = budgeted(10_000);
+            on(&mut app, Page::Summary);
+            assert_eq!(fg_at(&draw(&app), "█"), Some(Color::Red));
         }
     }
 

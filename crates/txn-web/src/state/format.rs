@@ -2,6 +2,7 @@
 
 use chrono::NaiveDate;
 use txn_core::chart::MAX_SERIES;
+use txn_core::colors::ColorRole;
 use txn_core::{Money, Tone};
 
 /// CSS class colouring an amount by its [`Tone`]: `"neg"` (red), `"pos"`
@@ -21,6 +22,17 @@ pub fn change_class(tone: Tone) -> &'static str {
         Tone::Positive => "pos",
         Tone::Negative => "neg",
         Tone::Zero => "flat",
+    }
+}
+
+/// CSS class colouring a cell with a theme `role` (the user's colour):
+/// `"pos"` for good, `"neg"` for bad, `"flat"` for neutral, `"accent"`.
+pub const fn role_class(role: ColorRole) -> &'static str {
+    match role {
+        ColorRole::Good => "pos",
+        ColorRole::Bad => "neg",
+        ColorRole::Neutral => "flat",
+        ColorRole::Accent => "accent",
     }
 }
 

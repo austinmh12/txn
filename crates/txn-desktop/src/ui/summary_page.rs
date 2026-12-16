@@ -1,6 +1,7 @@
 //! Summary page: a month and year picker above each tracked account's
 //! balance at the start and end of that month, beside a chart of the
-//! ticked accounts' daily balances.
+//! ticked accounts' daily balances. Below the balances, a Budgets panel
+//! shows each budgeted category's spending for the month as a bar.
 
 use std::rc::Rc;
 
@@ -10,14 +11,18 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px, relative,
     transparent_black,
 };
+use txn_core::budgets::{BudgetBar, BudgetsPanel};
 use txn_core::chart::{Axis, ChartSelection, ChartSeries, compact_dollars};
+use txn_core::messages::BUDGETS_TITLE;
 use txn_core::{AccountId, Money, Month, MonthSummary, Movement, Snapshot};
 
+use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
+use crate::ui::palette::{active_palette, cell_colors, to_hsla};
 use crate::ui::style::{
     change_cell, empty_note, header_cell, panel, series_color, sheet_row, swatch, text_cell,
 };
@@ -81,6 +86,11 @@ impl SummaryPage {
     /// The balances shown for the selected month.
     pub fn summary(&self) -> MonthSummary {
         self.data.month_summary(self.month)
+    }
+
+    /// The Budgets panel of the selected month; `None` hides it.
+    pub fn budgets_panel(&self) -> Option<BudgetsPanel> {
+        self.data.budgets_panel(self.month, today())
     }
 
     /// Ids of the charted accounts, in table order.
@@ -204,10 +214,93 @@ fn movement_cells(name: String, movement: Movement, cx: &App) -> [Div; 3] {
     ]
 }
 
+/// Height of a budget bar.
+const BAR_HEIGHT: f32 = 14.;
+/// Width of a budget bar's name and of its "spent / budget" text.
+const BAR_NAME_WIDTH: f32 = 150.;
+const BAR_AMOUNTS_WIDTH: f32 = 170.;
+
+/// One Budgets panel row: name, a bar filled to the spent fraction (Good
+/// within the budget, Bad over it, in the user's colours) and "spent / budget".
+fn budget_bar(bar: &BudgetBar, cx: &App) -> Div {
+    let colors = cell_colors(&active_palette(cx), bar.progress.role());
+    let theme = cx.theme();
+    let track = div()
+        .flex_1()
+        .min_w(px(80.))
+        .h(px(BAR_HEIGHT))
+        .rounded_sm()
+        .bg(theme.secondary)
+        .child(
+            div()
+                .h_full()
+                .rounded_sm()
+                .w(relative(bar_fill(&bar.progress)))
+                .bg(to_hsla(colors.background)),
+        );
+    h_flex()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .items_center()
+        .text_sm()
+        .child(
+            div()
+                .w(px(BAR_NAME_WIDTH))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(bar.name.clone()),
+        )
+        .child(track)
+        .child(
+            div()
+                .w(px(BAR_AMOUNTS_WIDTH))
+                .flex_shrink_0()
+                .text_right()
+                .child(bar.progress.amounts()),
+        )
+}
+
+/// How much of the track a bar fills, as gpui's `f32` (0 to 1).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a fraction between 0 and 1 needs no f64 precision"
+)]
+fn bar_fill(progress: &txn_core::budgets::BudgetProgress) -> f32 {
+    progress.fill() as f32
+}
+
+/// The Budgets panel: a bar per budgeted category and the total line.
+fn budgets_panel_view(panel_data: &BudgetsPanel, cx: &App) -> Div {
+    let total = panel_data.total;
+    let colors = cell_colors(&active_palette(cx), total.role());
+    panel(format!("{BUDGETS_TITLE} · {}", panel_data.month), cx)
+        .child(
+            v_flex()
+                .py_1()
+                .children(panel_data.bars.iter().map(|bar| budget_bar(bar, cx))),
+        )
+        .child(
+            div()
+                .mx_2()
+                .mb_2()
+                .px_2()
+                .py_1()
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .rounded_sm()
+                .bg(to_hsla(colors.background))
+                .text_color(to_hsla(colors.text))
+                .child(panel_data.total_line()),
+        )
+}
+
 impl Render for SummaryPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let summary = self.summary();
         let series = self.chart.series(&summary);
+        let budgets = self.budgets_panel();
         let mut table = v_flex()
             .child(
                 sheet_row(cx)
@@ -263,10 +356,12 @@ impl Render for SummaryPage {
                     .items_start()
                     .gap_3()
                     .child(
-                        panel(format!("Accounts · {}", summary.month), cx)
+                        v_flex()
                             .w(px(560.))
                             .flex_shrink_0()
-                            .child(table),
+                            .gap_3()
+                            .child(panel(format!("Accounts · {}", summary.month), cx).child(table))
+                            .children(budgets.as_ref().map(|panel| budgets_panel_view(panel, cx))),
                     )
                     .child(
                         panel(format!("Balances · {}", summary.month), cx)
@@ -286,7 +381,7 @@ mod tests {
 
     use super::*;
     use crate::dates::today;
-    use crate::fixtures::{account, date, txn};
+    use crate::fixtures::{account, budget, category, date, txn};
 
     fn month(year: i32, number: u32) -> Month {
         Month::new(year, number).unwrap()
@@ -439,5 +534,75 @@ mod tests {
             charted(&page, cx),
         );
         assert_eq!(state, (month(2020, 4), month(2020, 4), before));
+    }
+
+    mod budgets_panel {
+        use super::*;
+
+        fn with_budget(cx: &mut TestAppContext) -> (Entity<SummaryPage>, &mut VisualTestContext) {
+            let (page, cx) = mount(cx);
+            let mut data = Snapshot::clone(&page.read_with(cx, |page, _| Rc::clone(&page.data)));
+            // The fixture's transactions are all "Other"; April 2020 has $25.00.
+            data.budgets = vec![budget(
+                1,
+                &category(1, txn_core::OTHER_CATEGORY),
+                date(2020, 1, 1),
+                10_000,
+            )];
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(data), window, cx);
+            });
+            (page, cx)
+        }
+
+        #[gpui_kit::test]
+        fn is_hidden_without_budgets(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            assert_eq!(page.read_with(cx, |page, _| page.budgets_panel()), None);
+        }
+
+        #[gpui_kit::test]
+        fn shows_a_bar_per_budgeted_category_for_the_month(cx: &mut TestAppContext) {
+            let (page, cx) = with_budget(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.set_month(month(2020, 4), window, cx);
+            });
+            let panel = page
+                .read_with(cx, |page, _| page.budgets_panel())
+                .expect("a budget applies in April 2020");
+            assert_eq!(
+                (
+                    panel.bars.len(),
+                    panel.bars[0].progress.amounts(),
+                    panel.total_line()
+                ),
+                (
+                    1,
+                    "$25.00 / $100.00".to_owned(),
+                    "Spent $25.00 of $100.00 · $75.00 left".to_owned()
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn is_hidden_before_the_first_entry(cx: &mut TestAppContext) {
+            let (page, cx) = with_budget(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.set_month(month(2019, 12), window, cx);
+            });
+            assert_eq!(page.read_with(cx, |page, _| page.budgets_panel()), None);
+        }
+
+        #[gpui_kit::test]
+        fn bar_fill_is_the_spent_fraction(cx: &mut TestAppContext) {
+            let (page, cx) = with_budget(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.set_month(month(2020, 4), window, cx);
+            });
+            let fill = page.read_with(cx, |page, _| {
+                bar_fill(&page.budgets_panel().unwrap().bars[0].progress)
+            });
+            assert!((fill - 0.25).abs() < 1e-6);
+        }
     }
 }

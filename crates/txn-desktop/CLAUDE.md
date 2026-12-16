@@ -105,6 +105,7 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `ui/repeat_editor.rs` | `RepeatEditor`: the Edit Repeat dialog's content, mirroring `txn_core::RepeatForm` (Description, Amount, Category, From, To, read-only start date, Every + unit `Select`, Until with the `REPEAT_UNTIL_HINT`, `form.note(today)`); emits `RepeatEvent::Submit(RepeatDraft)` or `Invalid` |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs. `.editing()` (edit dialog only) adds the "Cleared on <From>" / "Cleared on <To>" checkboxes bound to `EntryForm::from_cleared`/`to_cleared` (`messages::cleared_on`; a side shows once its account is filled in) |
 | `ui/reconcile_dialog.rs` | `ReconcileDialog`: the Reconcile dialog's content, mirroring `txn_core::reconcile`. Step 1 is a `ReconcileForm` (account `AccountInput` over tracked accounts, statement date and balance text inputs, last-reconciled line, `RECONCILE_SIGN_HINT`, `ReconcileFormError` text, Continue); step 2 is a `Reconcile` (scrollable rows with a `Checkbox` each, Tick all / Untick all, live `footer()`, Finish enabled only at `can_finish()` with `finish_hint()` beside it, Back, Cancel). Emits `ReconcileEvent::Finish(Command::Reconcile{..})` or `Cancel`; `set_data` calls `Reconcile::refresh` so a sync keeps the ticks |
+| `ui/budget_dialog.rs` | `BudgetDialog`: content of the Budget… dialog (Categories page). Mirrors `txn_core::budgets::BudgetForm`: Amount box (`BUDGET_AMOUNT_HINT`), From month (`MonthPicker`), Save, inline `BudgetFormError` text, then the history (`messages::budget_entry` lines, `BUDGET_REMOVE` each, or `NO_BUDGET_HISTORY`). Emits `BudgetEvent::Submit/Remove(BudgetChange)`; `set_data` refreshes only the history |
 | `ui/table.rs` | `DataTable` delegate that draws a `Grid` (sheet styling, sortable headers, Edit/Delete) |
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark; `series_color`/`swatch` map a `txn_core::chart` colour slot to the light or dark series palette (Summary chart, Details pies) |
 | `ui/palette.rs` | User `Palette` as gpui colours, stored in a gpui `Global`. Pure functions plus thin `App` helpers |
@@ -171,6 +172,22 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   month and view changes reset it. The tooltip (debug selector `details-pie-tooltip`) is an
   absolute popover-styled box 12 px from the cursor, opening towards the pie's centre; the
   slice's legend row gets `list_hover` as background.
+
+### Budgets (`ui/categories_page.rs`, `ui/budget_dialog.rs`, `ui/details_page.rs`, `ui/summary_page.rs`)
+
+- **Categories:** a Budget column (`budgets::current(.., today())`, blank when none) and a
+  **Budget…** button per row (not for Start, `can_budget`; "Other" has it beside "Locked"). It opens
+  a dialog titled `budget_title(name)` around a `BudgetDialog`; its events become
+  `Command::SetBudget { category, change }` (`Client::set_budget`, status `messages::budget_saved`).
+  A saved entry (amount `Some`) closes the dialog in `command_succeeded`; a removal keeps it open
+  so the reloaded history shows it. Deleting the category closes it.
+- **Details:** when `details.shows_budgets(section, budgets)` the Debit month table gets Budget and
+  Left after Month and after YTD (never All Time), from `line_budget(..)` / `total_budget(..)`;
+  Left is painted with the user's Good/Bad colours (`cell_colors(palette, p.role())`). In the
+  Jan–Dec grid a month with a budget (`by_month[i]`) is painted Good/Bad instead of the intensity
+  shading, total row included.
+- **Summary:** `Snapshot::budgets_panel(month, today())` (None hides it) draws a Budgets panel under
+  Accounts: name, bar (width `fill()`, colour `role()`), `amounts()`, and a coloured `total_line()`.
 
 ### Repeats page (`ui/repeats_page.rs`)
 

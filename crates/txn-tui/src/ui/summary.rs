@@ -8,8 +8,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Axis, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, TableState};
+use txn_core::budgets::{BudgetBar, BudgetProgress, BudgetsPanel};
 use txn_core::chart::{self, ChartSeries};
-use txn_core::{Money, MonthSummary, Movement};
+use txn_core::colors::ColorRole;
+use txn_core::{Money, MonthSummary, Movement, messages};
 
 use crate::app::App;
 use crate::pages::month_picker;
@@ -18,6 +20,12 @@ use crate::ui::{SELECTED, change_style, header_row, panel, render_prompt, series
 const SWATCH_WIDTH: u16 = 1;
 const NAME_WIDTH: u16 = 22;
 const MONEY_WIDTH: u16 = 14;
+/// Characters in a Budgets bar.
+const BAR_WIDTH: usize = 10;
+/// Characters of a category name in the Budgets panel; longer ones are cut.
+const BAR_NAME_WIDTH: usize = 14;
+/// Rows the panel needs besides its bars: two borders and the total line.
+const PANEL_CHROME: u16 = 3;
 
 /// Draws the Summary page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -44,14 +52,86 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let height = u16::try_from(summary.lines.len())
         .unwrap_or(u16::MAX)
         .saturating_add(4);
-    let [table_area] = Layout::vertical([Constraint::Max(height)]).areas(table_area);
+    let [table_area, budgets_area] =
+        Layout::vertical([Constraint::Max(height), Constraint::Fill(1)]).areas(table_area);
 
     render_table(app, &summary, &series, frame, table_area);
+    if let Some(panel) = app.data.budgets_panel(summary.month, app.today) {
+        render_budgets(&panel, frame, budgets_area);
+    }
     render_chart(&summary, &series, frame, chart_area);
 
     if let Some(prompt) = &page.picker.prompt {
         render_prompt(frame, area, month_picker::PROMPT_TITLE, &prompt.text);
     }
+}
+
+/// The Budgets panel under the accounts table: a bar per budgeted category
+/// and the total line. Hidden when `area` can't hold the borders, one bar
+/// and the total; bars that don't fit are left off (the total stays).
+fn render_budgets(panel_data: &BudgetsPanel, frame: &mut Frame, area: Rect) {
+    if area.height < PANEL_CHROME + 1 || area.width < 20 {
+        return;
+    }
+    let room = usize::from(area.height - PANEL_CHROME);
+    let block = panel(
+        &format!("{} · {}", messages::BUDGETS_TITLE, panel_data.month),
+        false,
+    );
+    let inner = block.inner(area);
+    let mut lines: Vec<Line<'static>> = panel_data
+        .bars
+        .iter()
+        .take(room)
+        .map(|bar| bar_line(bar, usize::from(inner.width)))
+        .collect();
+    lines.push(Line::from(Span::styled(
+        panel_data.total_line(),
+        Style::new().add_modifier(Modifier::BOLD),
+    )));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The text colour of a bar: green within the budget, red over.
+fn role_color(role: ColorRole) -> Color {
+    match role {
+        ColorRole::Bad => Color::Red,
+        ColorRole::Good => Color::Green,
+        ColorRole::Accent | ColorRole::Neutral => Color::Reset,
+    }
+}
+
+/// `█` for the filled part of a bar of `width` characters, `░` for the rest.
+fn bar_text(progress: &BudgetProgress, width: usize) -> String {
+    let filled = filled_cells(progress.fill(), width);
+    "█".repeat(filled) + &"░".repeat(width - filled)
+}
+
+/// How many of `width` cells a `fill` (0..=1) covers, rounded.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "fill is clamped to 0..=1 and width is a few dozen"
+)]
+fn filled_cells(fill: f64, width: usize) -> usize {
+    ((fill.clamp(0.0, 1.0) * width as f64).round() as usize).min(width)
+}
+
+/// `name  ████░░░░░░  $123.45 / $600.00` for a panel `width` characters
+/// wide: the name is cut to fit and the bar shrinks on a narrow panel.
+fn bar_line(bar: &BudgetBar, width: usize) -> Line<'static> {
+    let amounts = bar.progress.amounts();
+    let name_width = BAR_NAME_WIDTH.min(width.saturating_sub(amounts.chars().count() + 2) / 2);
+    let name: String = bar.name.chars().take(name_width).collect();
+    let used = name_width + amounts.chars().count() + 2;
+    let bar_width = width.saturating_sub(used + 1).min(BAR_WIDTH);
+    let color = role_color(bar.progress.role());
+    Line::from(vec![
+        Span::raw(format!("{name:<name_width$} ")),
+        Span::styled(bar_text(&bar.progress, bar_width), Style::new().fg(color)),
+        Span::raw(format!(" {amounts}")),
+    ])
 }
 
 fn render_table(

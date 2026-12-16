@@ -122,6 +122,15 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   launch and for auto sync. A reload only calls `set_data`, which must never close forms
   or dialogs, only clamp selections.
 
+- Budgets: Categories page `b` opens `pages/budget.rs` `BudgetDialog` (Amount, From month with ←→ and `[ ]`,
+  Save, then the category's history with Remove; Tab/↑↓ move, Enter or Ctrl+S saves, Enter/Delete on a history line
+  removes it, Esc closes) over `txn_core::budgets::BudgetForm`; `Command::SetBudget` (`Outcome::BudgetSaved`,
+  `messages::budget_saved`) closes the dialog on a save but not on a removal. The Categories table has a Budget
+  column (`budgets::current`). Details month table adds Budget/Left after Month and YTD when
+  `Details::shows_budgets`, dropped below `BUDGET_TABLE_WIDTH` columns; the Jan-Dec grid colours a budgeted month's
+  text green/red by `BudgetProgress::role` (also the Total row). Summary draws the Budgets panel (block bars) under
+  the Accounts table only when it has room for a bar and the total line.
+
 ## Tests
 
 `cargo test -p txn-tui` (also part of the root `cargo test`). These are unit tests only,

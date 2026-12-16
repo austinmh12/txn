@@ -14,27 +14,30 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgExecutor, PgPool};
 
 use super::rows::{
-    ReconciliationRow, RepeatRow, TransactionRow, repeat_select, transaction_select,
+    BudgetRow, ReconciliationRow, RepeatRow, TransactionRow, budget_select, repeat_select,
+    transaction_select,
 };
 use super::{Result, StoreError, duplicate_or};
 use crate::accounts::{AccountMerge, AccountsRenamed};
-use crate::api::{AccountUpdate, DataReset, ReconcileRequest, RestoreSummary};
+use crate::api::{AccountUpdate, BudgetChange, DataReset, ReconcileRequest, RestoreSummary};
 use crate::backup::{
-    Backup, BackupAccount, BackupCategory, BackupReconciliation, BackupRepeat, BackupTransaction,
-    category_or_other,
+    Backup, BackupAccount, BackupBudget, BackupCategory, BackupReconciliation, BackupRepeat,
+    BackupTransaction, category_or_other,
 };
+use crate::budgets::BudgetError;
 use crate::bulk::{BulkEdit, BulkScope};
 use crate::import::ImportBatch;
 use crate::messages;
 use crate::model::{
-    Account, AccountId, Category, CategoryId, OTHER_CATEGORY, Reconciliation, Repeat, RepeatDraft,
-    RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId, UserId,
-    ValidationError, names_match, require_name,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, OTHER_CATEGORY, Reconciliation,
+    Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId,
+    UserId, ValidationError, names_match, require_name,
 };
 use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
 use crate::settings::UserSettings;
 use crate::snapshot::Snapshot;
+use crate::summary::Month;
 use crate::undo::{UNDO_POINTS_KEPT, UndoId, UndoKind, UndoPoint, UndoSummary};
 
 /// The data of one user. Cheap to clone; made by
@@ -390,6 +393,106 @@ impl UserStore {
         }
     }
 
+    // ---- budgets ----------------------------------------------------------
+
+    /// Every budget entry, by category name ignoring case, then oldest
+    /// month first.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn budgets(&self) -> Result<Vec<Budget>> {
+        let rows: Vec<BudgetRow> = sqlx::query_as(concat!(
+            budget_select!(),
+            " WHERE b.user_id = $1 ORDER BY lower(c.name), c.id, b.start_month"
+        ))
+        .bind(self.user)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Budget::from).collect())
+    }
+
+    /// Changes one entry of the category's monthly budget
+    /// (`PUT /categories/{id}/budget`). `from_month` may be any day of the
+    /// month; the entry starts on its 1st. `Some(amount)` saves the entry for
+    /// that month (replacing one already there; 0 means no budget from that
+    /// month on) and returns it; `None` deletes the entry for exactly that
+    /// month and returns `None`. Bumps the data version; takes no restore
+    /// point.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for a missing category (or another user's),
+    /// or when removing an entry that doesn't exist;
+    /// [`StoreError::Validation`] with [`BudgetError::StartCategory`] for
+    /// "Start" or [`BudgetError::Negative`] for an amount below zero.
+    pub async fn set_budget(
+        &self,
+        category: CategoryId,
+        change: &BudgetChange,
+    ) -> Result<Option<Budget>> {
+        if change.amount.is_some_and(Money::is_negative) {
+            return Err(ValidationError::Budget(BudgetError::Negative).into());
+        }
+        let month = Month::containing(change.from_month).first_day();
+        let mut tx = self.begin_write().await?;
+        let found: Option<Category> = sqlx::query_as(
+            "SELECT id, name, is_protected FROM categories WHERE id = $1 AND user_id = $2",
+        )
+        .bind(category)
+        .bind(self.user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let found = found.ok_or(StoreError::NotFound {
+            kind: "category",
+            id: category.0,
+        })?;
+        if found.is_start() {
+            return Err(ValidationError::Budget(BudgetError::StartCategory).into());
+        }
+        let saved = if let Some(amount) = change.amount {
+            let (id, cents): (i64, i64) = sqlx::query_as(
+                "INSERT INTO budgets (user_id, category_id, start_month, amount_cents)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (user_id, category_id, start_month)
+                     DO UPDATE SET amount_cents = EXCLUDED.amount_cents
+                 RETURNING id, amount_cents",
+            )
+            .bind(self.user)
+            .bind(category)
+            .bind(month)
+            .bind(amount.cents())
+            .fetch_one(&mut *tx)
+            .await?;
+            Some(Budget {
+                id: BudgetId(id),
+                category: found,
+                start_month: month,
+                amount: Money::from_cents(cents),
+            })
+        } else {
+            let deleted = sqlx::query(
+                "DELETE FROM budgets WHERE user_id = $1 AND category_id = $2 AND start_month = $3",
+            )
+            .bind(self.user)
+            .bind(category)
+            .bind(month)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if deleted == 0 {
+                return Err(StoreError::NotFound {
+                    kind: "budget",
+                    id: category.0,
+                });
+            }
+            None
+        };
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(saved)
+    }
+
     // ---- accounts ---------------------------------------------------------
 
     /// All accounts, alphabetical ignoring case.
@@ -584,12 +687,13 @@ impl UserStore {
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let (categories, accounts, transactions, repeats, reconciliations) = tokio::try_join!(
+        let (categories, accounts, transactions, repeats, reconciliations, budgets) = tokio::try_join!(
             self.categories(),
             self.accounts(),
             self.transactions(),
             self.repeats(),
-            self.reconciliations()
+            self.reconciliations(),
+            self.budgets()
         )?;
         Ok(Snapshot {
             categories,
@@ -597,6 +701,7 @@ impl UserStore {
             transactions,
             repeats,
             reconciliations,
+            budgets,
         })
     }
 
@@ -1289,6 +1394,14 @@ async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result<Backup> {
     .bind(user)
     .fetch_all(&mut *conn)
     .await?;
+    let budgets: Vec<(String, NaiveDate, i64)> = sqlx::query_as(
+        "SELECT c.name, b.start_month, b.amount_cents
+         FROM budgets b JOIN categories c ON c.id = b.category_id
+         WHERE b.user_id = $1 ORDER BY lower(c.name), c.id, b.start_month",
+    )
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
     let reconciliations: Vec<(String, NaiveDate, i64, DateTime<Utc>)> = sqlx::query_as(
         "SELECT a.name, r.statement_date, r.balance_cents, r.created_at
          FROM reconciliations r JOIN accounts a ON a.id = r.account_id
@@ -1337,13 +1450,21 @@ async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result<Backup> {
             },
         )
         .collect();
+    backup.budgets = budgets
+        .into_iter()
+        .map(|(category, start_month, amount)| BackupBudget {
+            category,
+            start_month,
+            amount: Money::from_cents(amount),
+        })
+        .collect();
     Ok(backup)
 }
 
 /// Replaces `user`'s data (not their settings) with a validated `backup`
 /// inside the caller's database transaction: deletes everything
 /// [`delete_all`] deletes, then inserts the categories, accounts, repeats,
-/// transactions and reconciliations. Returns what was deleted.
+/// transactions, reconciliations and budgets. Returns what was deleted.
 async fn restore_data(conn: &mut PgConnection, user: UserId, backup: &Backup) -> Result<DataReset> {
     let deleted = delete_all(conn, user).await?;
     let categories = restore_categories(conn, user, backup).await?;
@@ -1351,6 +1472,7 @@ async fn restore_data(conn: &mut PgConnection, user: UserId, backup: &Backup) ->
     let repeats = restore_repeats(conn, user, backup, &categories, &accounts).await?;
     restore_transactions(conn, user, backup, &categories, &accounts, &repeats).await?;
     restore_reconciliations(conn, user, backup, &accounts).await?;
+    restore_budgets(conn, user, backup, &categories).await?;
     Ok(deleted)
 }
 
@@ -1384,9 +1506,9 @@ async fn write_settings<'e>(
     Ok(())
 }
 
-/// Deletes every transaction, repeat, reconciliation, account and user
-/// category of `user` inside the caller's database transaction, keeping the
-/// built-in categories. Returns what was removed.
+/// Deletes every transaction, repeat, reconciliation, budget, account and
+/// user category of `user` inside the caller's database transaction,
+/// keeping the built-in categories. Returns what was removed.
 async fn delete_all(conn: &mut PgConnection, user: UserId) -> Result<DataReset> {
     let mut delete = async |sql: &'static str| -> Result<u64> {
         Ok(sqlx::query(sql)
@@ -1401,6 +1523,8 @@ async fn delete_all(conn: &mut PgConnection, user: UserId) -> Result<DataReset> 
     delete("DELETE FROM repeats WHERE user_id = $1").await?;
     // Deleting the accounts would cascade to these too.
     delete("DELETE FROM reconciliations WHERE user_id = $1").await?;
+    // Budgets of the built-ins would survive deleting the categories.
+    delete("DELETE FROM budgets WHERE user_id = $1").await?;
     let accounts = delete("DELETE FROM accounts WHERE user_id = $1").await?;
     // The protect trigger would reject the built-ins, so skip them.
     let categories =
@@ -1612,6 +1736,37 @@ async fn restore_reconciliations(
     .bind(&dates)
     .bind(&balances)
     .bind(&created)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Inserts the backup's budgets (validated: categories resolve, never
+/// "Start", months on the 1st, amounts ≥ 0, no repeats).
+async fn restore_budgets(
+    conn: &mut PgConnection,
+    user: UserId,
+    backup: &Backup,
+    categories: &IdsByName,
+) -> Result<()> {
+    let rows = &backup.budgets;
+    let category_ids = rows
+        .iter()
+        .map(|b| lookup(categories, category_or_other(&b.category)))
+        .collect::<Result<Vec<_>>>()?;
+    let months: Vec<NaiveDate> = rows.iter().map(|b| b.start_month).collect();
+    let amounts: Vec<i64> = rows.iter().map(|b| b.amount.cents()).collect();
+    sqlx::query(
+        "INSERT INTO budgets (user_id, category_id, start_month, amount_cents)
+         SELECT $1, b.category_id, b.start_month, b.amount_cents
+         FROM unnest($2::int8[], $3::date[], $4::int8[])
+             WITH ORDINALITY AS b(category_id, start_month, amount_cents, n)
+         ORDER BY b.n",
+    )
+    .bind(user)
+    .bind(&category_ids)
+    .bind(&months)
+    .bind(&amounts)
     .execute(&mut *conn)
     .await?;
     Ok(())

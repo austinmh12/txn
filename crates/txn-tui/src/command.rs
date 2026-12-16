@@ -10,7 +10,7 @@
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, DataReset, PasswordChange, ReconcileRequest};
+use txn_core::api::{AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoPoint, UndoSummary};
@@ -86,6 +86,13 @@ pub enum Command {
     RenameCategory(Category, String),
     /// Delete a category, moving its transactions to "Other".
     DeleteCategory(Category),
+    /// Set (or remove) a budget entry of a category.
+    SetBudget {
+        /// The category, for the status message.
+        category: Category,
+        /// The entry to set or remove.
+        change: BudgetChange,
+    },
     /// Mark an account tracked (`true`) or untracked.
     SetAccountTracked(AccountId, bool),
     /// Rename an account to the given name.
@@ -214,6 +221,13 @@ pub enum Outcome {
         /// Transactions moved to "Other".
         moved: u64,
     },
+    /// A budget entry of `category` was set or removed.
+    BudgetSaved {
+        /// Name of the category.
+        category: String,
+        /// What was saved.
+        change: BudgetChange,
+    },
     /// An account was renamed from `old_name`.
     AccountRenamed {
         /// Name before the rename.
@@ -318,6 +332,7 @@ impl Outcome {
             Self::CategoryDeleted { category, moved } => {
                 messages::with_undo_hint(&messages::category_deleted(category, *moved))
             }
+            Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
             }
@@ -455,6 +470,13 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
             moved: client.delete_category(category.id).await?,
             category: category.clone(),
         },
+        Command::SetBudget { category, change } => {
+            client.set_budget(category.id, change).await?;
+            Outcome::BudgetSaved {
+                category: category.name.clone(),
+                change: *change,
+            }
+        }
         Command::SetAccountTracked(id, tracked) => {
             let update = AccountUpdate {
                 name: None,

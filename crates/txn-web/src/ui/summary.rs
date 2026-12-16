@@ -1,14 +1,16 @@
 //! Summary page: month picker, each tracked account's start and end balance
 //! for that month, and a chart of the charted accounts' daily balances.
 
+use txn_core::budgets::BudgetsPanel;
 use txn_core::chart::{Axis, ChartSeries};
-use txn_core::{MonthSummary, Movement};
+use txn_core::{MonthSummary, Movement, messages};
 use yew::prelude::*;
 
 use super::PageProps;
 use super::month_picker::MonthPicker;
+use crate::state::budgets::bar_style;
 use crate::state::chart::{BOTTOM, ChartGeometry, HEIGHT, LEFT, RIGHT, TOP, WIDTH};
-use crate::state::format::{change_class, series_color};
+use crate::state::format::{change_class, role_class, series_color};
 use crate::state::status::Status;
 use crate::state::summary::{SummaryAction, SummaryState};
 
@@ -91,7 +93,34 @@ pub fn SummaryPage(props: &PageProps) -> Html {
                     <BalanceChart summary={summary.clone()} series={owned(&series)} />
                 </section>
             </div>
+            { for ctx.data.budgets_panel(state.month, ctx.today).map(|panel| budgets_panel(&panel)) }
         </div>
+    }
+}
+
+/// The Budgets panel: a bar per budgeted category and the total line. The
+/// bars are plain CSS, so they shrink to a phone's width.
+fn budgets_panel(panel: &BudgetsPanel) -> Html {
+    html! {
+        <section class="panel budgets-panel">
+            <h2>{ format!("{} · {}", messages::BUDGETS_TITLE, panel.month) }</h2>
+            <ul class="budget-bars">
+                { for panel.bars.iter().map(|bar| html! {
+                    <li>
+                        <div class="budget-line">
+                            <span class="budget-name">{ bar.name.clone() }</span>
+                            <span class="budget-amounts">{ bar.progress.amounts() }</span>
+                        </div>
+                        <div class="budget-track" role="img"
+                            aria-label={format!("{}: {}", bar.name, bar.progress.amounts())}>
+                            <div class={classes!("budget-fill", role_class(bar.progress.role()))}
+                                style={bar_style(&bar.progress)}></div>
+                        </div>
+                    </li>
+                }) }
+            </ul>
+            <p class="budget-total">{ panel.total_line() }</p>
+        </section>
     }
 }
 
