@@ -1,4 +1,4 @@
-//! The month and year picker shared by the Summary and Details pages.
+//! The month and year picker shared by the Summary page.
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};

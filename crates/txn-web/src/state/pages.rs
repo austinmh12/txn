@@ -6,12 +6,11 @@ use txn_core::settings::StartPage;
 /// A top-level page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
-    /// Start and end balances of a chosen month; shown on load unless
-    /// another start page is chosen.
+    /// Balances, chart and budgets of a chosen month, then its income and
+    /// debit per category or account; shown on load unless another start
+    /// page is chosen.
     #[default]
     Summary,
-    /// Income and debit per category for a month, its year and all time.
-    Details,
     /// New-transaction form with balances and today's/upcoming transactions.
     Entry,
     /// Tracked accounts' end-of-day balances for today and the days ahead.
@@ -32,9 +31,8 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Summary,
-        Self::Details,
         Self::Entry,
         Self::Lookahead,
         Self::Repeats,
@@ -49,7 +47,6 @@ impl Page {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
-            Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
             Self::Repeats => "Repeats",
@@ -67,7 +64,6 @@ impl Page {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Summary => "summary",
-            Self::Details => "details",
             Self::Entry => "entry",
             Self::Lookahead => "lookahead",
             Self::Repeats => "repeats",
@@ -80,7 +76,7 @@ impl Page {
     }
 
     /// The page whose [`Page::key`] is `key`; [`Page::Summary`] when there
-    /// is none (or it is unrecognised).
+    /// is none (or it is unrecognised, like the retired `details`).
     pub fn from_key(key: Option<&str>) -> Self {
         Self::ALL
             .into_iter()
@@ -93,7 +89,6 @@ impl From<StartPage> for Page {
     fn from(start: StartPage) -> Self {
         match start {
             StartPage::Summary => Self::Summary,
-            StartPage::Details => Self::Details,
             StartPage::Entry => Self::Entry,
             StartPage::Lookahead => Self::Lookahead,
             StartPage::Repeats => Self::Repeats,
@@ -110,7 +105,6 @@ impl From<Page> for StartPage {
     fn from(page: Page) -> Self {
         match page {
             Page::Summary => Self::Summary,
-            Page::Details => Self::Details,
             Page::Entry => Self::Entry,
             Page::Lookahead => Self::Lookahead,
             Page::Repeats => Self::Repeats,

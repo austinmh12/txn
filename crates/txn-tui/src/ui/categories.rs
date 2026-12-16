@@ -62,7 +62,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Line::from("Deleting a category moves its transactions"),
         Line::from("to \"Other\". \"Other\" and \"Start\""),
         Line::from("are locked; \"Start\" is for starting balances"),
-        Line::from("and is left off the Details page."),
+        Line::from("and is left off the Summary tables."),
     ])
     .block(panel("Help", false));
     frame.render_widget(help, help_area);

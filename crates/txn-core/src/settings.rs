@@ -20,7 +20,7 @@ pub struct UserSettings {
     /// The page each app opens on after signing in.
     #[serde(deserialize_with = "or_default")]
     pub start_page: StartPage,
-    /// How many categories or accounts each Details pie shows before combining
+    /// How many categories or accounts each Details pie (Summary page) shows before combining
     /// the rest, kept from [`details::MIN_PIE_SLICES`] to [`details::MAX_PIE_SLICES`].
     #[serde(deserialize_with = "pie_slices")]
     pub pie_slices: u32,
@@ -81,11 +81,11 @@ fn default_amount_words() -> Vec<String> {
 /// page type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum StartPage {
-    /// Summary (the default).
+    /// Summary (the default): balances, chart and budgets, then the per-category
+    /// (or per-account) tables that the separate Details page used to show
+    /// (stored as `"details"` before the two pages became one).
     #[default]
     Summary,
-    /// Details.
-    Details,
     /// Entry.
     Entry,
     /// Lookahead.
@@ -106,9 +106,8 @@ pub enum StartPage {
 
 impl StartPage {
     /// Every page, in navigation order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Summary,
-        Self::Details,
         Self::Entry,
         Self::Lookahead,
         Self::Repeats,
@@ -124,7 +123,6 @@ impl StartPage {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Summary => "summary",
-            Self::Details => "details",
             Self::Entry => "entry",
             Self::Lookahead => "lookahead",
             Self::Repeats => "repeats",
@@ -138,13 +136,15 @@ impl StartPage {
 
     /// The page stored as `key` (exact, as written by [`StartPage::key`]).
     /// The old `"bills"` key reads as [`StartPage::Repeats`], which replaced
-    /// the Bills page.
+    /// the Bills page, and the old `"details"` key as [`StartPage::Summary`],
+    /// which now holds the Details tables.
     #[must_use]
     pub fn from_key(key: &str) -> Option<Self> {
-        if key == "bills" {
-            return Some(Self::Repeats);
+        match key {
+            "bills" => Some(Self::Repeats),
+            "details" => Some(Self::Summary),
+            _ => Self::ALL.into_iter().find(|page| page.key() == key),
         }
-        Self::ALL.into_iter().find(|page| page.key() == key)
     }
 
     /// The name shown to the user, e.g. `"Lookahead"`.
@@ -152,7 +152,6 @@ impl StartPage {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
-            Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
             Self::Repeats => "Repeats",
@@ -462,7 +461,51 @@ mod tests {
 
         #[test]
         fn repeats_takes_the_old_bills_position() {
-            assert_eq!(StartPage::ALL[4], StartPage::Repeats);
+            assert_eq!(StartPage::ALL[3], StartPage::Repeats);
+        }
+
+        #[test]
+        fn from_key_reads_old_details_as_summary() {
+            assert_eq!(StartPage::from_key("details"), Some(StartPage::Summary));
+        }
+
+        #[test]
+        fn all_has_nine_pages_without_details() {
+            assert_eq!(
+                StartPage::ALL.map(StartPage::key),
+                [
+                    "summary",
+                    "entry",
+                    "lookahead",
+                    "repeats",
+                    "categories",
+                    "accounts",
+                    "transactions",
+                    "import",
+                    "settings"
+                ]
+            );
+        }
+
+        #[test]
+        fn stored_details_start_page_loads_as_summary() {
+            assert_eq!(
+                read(json!({ "start_page": "details", "theme": "dark" })),
+                UserSettings {
+                    start_page: StartPage::Summary,
+                    theme: Theme::Dark,
+                    ..UserSettings::default()
+                }
+            );
+        }
+
+        #[test]
+        fn old_details_start_page_saves_as_summary() {
+            let settings = read(json!({ "start_page": "details" }));
+            assert_eq!(
+                serde_json::to_value(&settings).unwrap()["start_page"],
+                json!("summary")
+            );
         }
 
         #[test]

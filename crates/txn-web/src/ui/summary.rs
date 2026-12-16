@@ -1,12 +1,14 @@
-//! Summary page: month picker, each tracked account's start and end balance
-//! for that month, and a chart of the charted accounts' daily balances.
+//! Summary page: one month picker, each tracked account's start and end balance
+//! for that month, a chart of the charted accounts' daily balances, the
+//! Budgets panel, then the Details part ([`DetailsSection`]) for the same month.
 
 use txn_core::budgets::BudgetsPanel;
 use txn_core::chart::{Axis, ChartSeries};
 use txn_core::{MonthSummary, Movement, messages};
 use yew::prelude::*;
 
-use super::PageProps;
+use super::Ctx;
+use super::details::DetailsSection;
 use super::month_picker::MonthPicker;
 use crate::state::budgets::bar_style;
 use crate::state::chart::{BOTTOM, ChartGeometry, HEIGHT, LEFT, RIGHT, TOP, WIDTH};
@@ -14,9 +16,18 @@ use crate::state::format::{change_class, role_class, series_color};
 use crate::state::status::Status;
 use crate::state::summary::{SummaryAction, SummaryState};
 
+/// Props of the Summary page.
+#[derive(Properties, Clone, PartialEq)]
+pub struct SummaryProps {
+    /// Shared app context.
+    pub ctx: Ctx,
+    /// How many categories or accounts each Details pie shows (the user's setting).
+    pub pie_slices: u32,
+}
+
 /// The Summary page.
 #[component]
-pub fn SummaryPage(props: &PageProps) -> Html {
+pub fn SummaryPage(props: &SummaryProps) -> Html {
     let ctx = &props.ctx;
     let state = use_state(|| SummaryState::new(ctx.today));
     let send = {
@@ -94,6 +105,8 @@ pub fn SummaryPage(props: &PageProps) -> Html {
                 </section>
             </div>
             { for ctx.data.budgets_panel(state.month, ctx.today).map(|panel| budgets_panel(&panel)) }
+            <DetailsSection ctx={ctx.clone()} pie_slices={props.pie_slices} month={state.month}
+                state={state.details} on_action={send.reform(SummaryAction::Details)} />
         </div>
     }
 }

@@ -191,9 +191,10 @@ impl SettingsPage {
             }
         });
         let start = Page::from(settings.start_page);
-        let selected = Page::ALL.iter().position(|p| *p == start);
+        let choices = page_choices();
+        let selected = choices.iter().position(|c| c.value == start);
         let start_page =
-            cx.new(|cx| SelectState::new(page_choices(), selected.map(IndexPath::new), window, cx));
+            cx.new(|cx| SelectState::new(choices, selected.map(IndexPath::new), window, cx));
         let mut subscriptions = vec![
             appearance,
             cx.subscribe_in(

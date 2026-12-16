@@ -35,7 +35,6 @@ use yew::prelude::*;
 use super::Ctx;
 use super::accounts::AccountsPage;
 use super::categories::CategoriesPage;
-use super::details::DetailsPage;
 use super::entry::EntryPage;
 use super::import::{ImportPage, load_draft};
 use super::lookahead::LookaheadPage;
@@ -472,8 +471,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         None => html! { <div class="status">{ "\u{a0}" }</div> },
     };
     let body = match *page {
-        Page::Summary => html! { <SummaryPage ctx={ctx} /> },
-        Page::Details => html! { <DetailsPage ctx={ctx} pie_slices={settings.pie_slices} /> },
+        Page::Summary => html! { <SummaryPage ctx={ctx} pie_slices={settings.pie_slices} /> },
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
         Page::Lookahead => html! { <LookaheadPage ctx={ctx} /> },
         Page::Repeats => html! { <RepeatsPage ctx={ctx} /> },

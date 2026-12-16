@@ -11,7 +11,6 @@ use crate::draft::DraftStore;
 use crate::editor::{EntryEditor, FormEditor};
 use crate::pages::accounts::AccountsPage;
 use crate::pages::categories::CategoriesPage;
-use crate::pages::details::DetailsPage;
 use crate::pages::import::ImportPage;
 use crate::pages::lookahead::LookaheadPage;
 use crate::pages::repeats::RepeatsPage;
@@ -23,11 +22,10 @@ use crate::reaction::{Confirm, Reaction};
 /// A page of the top navigation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
-    /// Start and end balances of a chosen month; shown on launch by default.
+    /// A chosen month's balances, budgets, income and debit per category and year; shown on
+    /// launch by default.
     #[default]
     Summary,
-    /// Income and debit per category for a month, its year and all time.
-    Details,
     /// New transaction form, balances and today's/upcoming transactions.
     Entry,
     /// Tracked accounts' end-of-day balances for today and the days ahead.
@@ -48,9 +46,8 @@ pub enum Page {
 
 impl Page {
     /// Every page in navigation order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Summary,
-        Self::Details,
         Self::Entry,
         Self::Lookahead,
         Self::Repeats,
@@ -65,7 +62,6 @@ impl Page {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
-            Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
             Self::Repeats => "Repeats",
@@ -96,7 +92,6 @@ impl From<StartPage> for Page {
     fn from(page: StartPage) -> Self {
         match page {
             StartPage::Summary => Self::Summary,
-            StartPage::Details => Self::Details,
             StartPage::Entry => Self::Entry,
             StartPage::Lookahead => Self::Lookahead,
             StartPage::Repeats => Self::Repeats,
@@ -113,7 +108,6 @@ impl From<Page> for StartPage {
     fn from(page: Page) -> Self {
         match page {
             Page::Summary => Self::Summary,
-            Page::Details => Self::Details,
             Page::Entry => Self::Entry,
             Page::Lookahead => Self::Lookahead,
             Page::Repeats => Self::Repeats,
@@ -168,8 +162,6 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// Summary page.
     pub summary: SummaryPage,
-    /// Details page.
-    pub details: DetailsPage,
     /// Entry page form.
     pub entry: EntryEditor,
     /// Tracked-account balances at the end of today, for the Entry page.
@@ -217,7 +209,6 @@ impl App {
             status: None,
             confirm: None,
             summary: SummaryPage::new(today),
-            details: DetailsPage::new(today),
             entry: EntryEditor::new(today),
             balances: Snapshot::default().balances_on(today),
             lookahead: LookaheadPage::default(),
@@ -383,8 +374,8 @@ impl App {
     /// Handles a key press and returns a command for the event loop, if any.
     ///
     /// Ctrl+C always quits; F12 syncs with the database from anywhere (even
-    /// with a question or dialog open, which the sync leaves open); F1–F10 /
-    /// Alt+1–9, Alt+0 switch pages; Ctrl+L clears the Entry page form; `q`
+    /// with a question or dialog open, which the sync leaves open); F1–F9 /
+    /// Alt+1–9 switch pages; Ctrl+L clears the Entry page form; `q`
     /// quits when the key is not used by the page (e.g. not typing in a
     /// field).
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
@@ -407,7 +398,6 @@ impl App {
         }
         let reaction = match self.page {
             Page::Summary => self.summary.handle_key(&key, &self.data, self.today),
-            Page::Details => self.details.handle_key(&key, &self.data, self.today),
             Page::Entry if is_clear_key(&key) => {
                 self.entry.clear(self.today);
                 Reaction::Handled
@@ -601,15 +591,13 @@ fn is_clear_key(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l')
 }
 
-/// The page selected by F1–F10, or Alt+1–9 and Alt+0 (the tenth page, as
-/// on a keyboard's number row).
+/// The page selected by F1–F9 or Alt+1–9.
 fn page_shortcut(key: &KeyEvent) -> Option<Page> {
     let index = match key.code {
         KeyCode::F(n) => usize::from(n).checked_sub(1)?,
-        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => match c.to_digit(10)? {
-            0 => 9,
-            digit => usize::try_from(digit - 1).ok()?,
-        },
+        KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::ALT) => {
+            usize::try_from(c.to_digit(10)?.checked_sub(1)?).ok()?
+        }
         _ => return None,
     };
     Page::ALL.get(index).copied()
@@ -661,59 +649,74 @@ mod tests {
         }
 
         #[test]
-        fn f2_opens_details() {
+        fn f2_opens_entry() {
             let mut app = loaded();
+            app.page = Page::Summary;
             app.handle_key(key(KeyCode::F(2)));
-            assert_eq!(app.page, Page::Details);
+            assert_eq!(app.page, Page::Entry);
         }
 
         #[test]
-        fn f4_opens_lookahead() {
+        fn f3_opens_lookahead() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(3)));
+            assert_eq!(app.page, Page::Lookahead);
+        }
+
+        #[test]
+        fn alt_3_opens_lookahead() {
+            let mut app = loaded();
+            app.handle_key(alt('3'));
+            assert_eq!(app.page, Page::Lookahead);
+        }
+
+        #[test]
+        fn f4_opens_repeats() {
             let mut app = loaded();
             app.handle_key(key(KeyCode::F(4)));
-            assert_eq!(app.page, Page::Lookahead);
-        }
-
-        #[test]
-        fn alt_4_opens_lookahead() {
-            let mut app = loaded();
-            app.handle_key(alt('4'));
-            assert_eq!(app.page, Page::Lookahead);
-        }
-
-        #[test]
-        fn f5_opens_repeats() {
-            let mut app = loaded();
-            app.handle_key(key(KeyCode::F(5)));
             assert_eq!(app.page, Page::Repeats);
         }
 
         #[test]
-        fn alt_8_opens_transactions() {
+        fn alt_7_opens_transactions() {
             let mut app = loaded();
-            app.handle_key(alt('8'));
+            app.handle_key(alt('7'));
             assert_eq!(app.page, Page::Transactions);
         }
 
         #[test]
-        fn f9_opens_import() {
+        fn f8_opens_import() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(9)));
+            app.handle_key(key(KeyCode::F(8)));
             assert_eq!(app.page, Page::Import);
         }
 
         #[test]
-        fn f10_opens_settings() {
+        fn f9_opens_settings() {
             let mut app = loaded();
-            app.handle_key(key(KeyCode::F(10)));
+            app.handle_key(key(KeyCode::F(9)));
             assert_eq!(app.page, Page::Settings);
         }
 
         #[test]
-        fn alt_0_opens_settings() {
+        fn alt_9_opens_settings() {
+            let mut app = loaded();
+            app.handle_key(alt('9'));
+            assert_eq!(app.page, Page::Settings);
+        }
+
+        #[test]
+        fn alt_0_does_nothing() {
             let mut app = loaded();
             app.handle_key(alt('0'));
-            assert_eq!(app.page, Page::Settings);
+            assert_eq!(app.page, Page::Entry);
+        }
+
+        #[test]
+        fn f10_does_nothing() {
+            let mut app = loaded();
+            app.handle_key(key(KeyCode::F(10)));
+            assert_eq!(app.page, Page::Entry);
         }
 
         #[test]
@@ -754,23 +757,19 @@ mod tests {
         }
 
         #[test]
-        fn details_has_its_own_month() {
+        fn month_keys_in_a_table_part_change_the_one_month() {
             let mut app = loaded();
-            app.page = Page::Details;
+            app.page = Page::Summary;
+            app.handle_key(key(KeyCode::Tab));
             app.handle_key(key(KeyCode::Left));
-            assert_eq!(
-                (
-                    app.details.picker.month.number(),
-                    app.summary.picker.month.number()
-                ),
-                (10, 11)
-            );
+            assert_eq!(app.summary.picker.month.number(), 10);
         }
 
         #[test]
-        fn q_quits_from_details_page() {
+        fn q_quits_from_a_table_part() {
             let mut app = loaded();
-            app.page = Page::Details;
+            app.page = Page::Summary;
+            app.handle_key(key(KeyCode::Tab));
             assert_eq!(app.handle_key(ch('q')), Some(Command::Quit));
         }
 
@@ -788,7 +787,7 @@ mod tests {
         fn key_release_is_ignored() {
             let mut app = loaded();
             app.handle_key(KeyEvent::new_with_kind(
-                KeyCode::F(2),
+                KeyCode::F(3),
                 KeyModifiers::NONE,
                 KeyEventKind::Release,
             ));
@@ -806,7 +805,7 @@ mod tests {
 
         #[test]
         fn cycling_forward_moves_to_the_next_page() {
-            assert_eq!(Page::Summary.cycled(true), Page::Details);
+            assert_eq!(Page::Summary.cycled(true), Page::Entry);
         }
 
         #[test]
@@ -898,7 +897,7 @@ mod tests {
         #[test]
         fn opening_the_page_the_first_time_selects_today() {
             let mut app = loaded_on(Page::Summary);
-            app.handle_key(key(KeyCode::F(8)));
+            app.handle_key(key(KeyCode::F(7)));
             assert_eq!(app.page, Page::Transactions);
             assert_eq!(app.transactions.selected, expected_row());
         }
@@ -923,10 +922,10 @@ mod tests {
         #[test]
         fn a_later_show_keeps_the_position() {
             let mut app = loaded_on(Page::Summary);
-            app.handle_key(key(KeyCode::F(8)));
+            app.handle_key(key(KeyCode::F(7)));
             app.handle_key(key(KeyCode::Up));
             app.handle_key(key(KeyCode::F(1)));
-            app.handle_key(key(KeyCode::F(8)));
+            app.handle_key(key(KeyCode::F(7)));
             assert_eq!(app.transactions.selected, expected_row() - 1);
         }
 
@@ -982,9 +981,9 @@ mod tests {
         }
 
         #[test]
-        fn every_page_maps_to_a_start_page_and_back() {
-            for page in Page::ALL {
-                assert_eq!(Page::from(StartPage::from(page)), page);
+        fn every_start_page_maps_to_a_page_and_back() {
+            for start in StartPage::ALL {
+                assert_eq!(StartPage::from(Page::from(start)), start);
             }
         }
 
@@ -1016,8 +1015,8 @@ mod tests {
             assert_eq!(
                 app.handle_key(key(KeyCode::Right)),
                 Some(Command::SaveSettings {
-                    settings: saved(Page::Details),
-                    change: SettingChange::StartPage(Page::Details),
+                    settings: saved(Page::Entry),
+                    change: SettingChange::StartPage(Page::Entry),
                 })
             );
         }
@@ -1058,9 +1057,9 @@ mod tests {
             let command = app.handle_key(key(KeyCode::Right)).unwrap();
             app.complete(
                 &command,
-                Ok(saved_ok(SettingChange::StartPage(Page::Details))),
+                Ok(saved_ok(SettingChange::StartPage(Page::Entry))),
             );
-            assert_eq!(app.preferences.start_page, StartPage::Details);
+            assert_eq!(app.preferences.start_page, StartPage::Entry);
         }
 
         #[test]
@@ -1069,9 +1068,9 @@ mod tests {
             let command = app.handle_key(key(KeyCode::Right)).unwrap();
             app.complete(
                 &command,
-                Ok(saved_ok(SettingChange::StartPage(Page::Details))),
+                Ok(saved_ok(SettingChange::StartPage(Page::Entry))),
             );
-            assert_eq!(app.status, Some(Status::info("Startup tab set to Details")));
+            assert_eq!(app.status, Some(Status::info("Startup tab set to Entry")));
         }
 
         #[test]
@@ -1080,7 +1079,7 @@ mod tests {
             let command = app.handle_key(key(KeyCode::Right)).unwrap();
             app.complete(
                 &command,
-                Ok(saved_ok(SettingChange::StartPage(Page::Details))),
+                Ok(saved_ok(SettingChange::StartPage(Page::Entry))),
             );
             assert_eq!(app.data, data());
         }
@@ -1390,10 +1389,10 @@ mod tests {
             }
             app.page = Page::Summary;
             app.handle_key(key(KeyCode::Left));
-            app.page = Page::Details;
-            app.handle_key(key(KeyCode::Left));
+            app.handle_key(key(KeyCode::Tab));
             app.handle_key(ch('a'));
             app.handle_key(ch('s'));
+            app.handle_key(key(KeyCode::Down));
             app.page = Page::Lookahead;
             app.handle_key(ctrl('u'));
             app.handle_key(ch('4'));
@@ -1511,26 +1510,48 @@ mod tests {
         }
 
         #[test]
-        fn keeps_the_summary_and_details_months() {
+        fn keeps_the_summary_month() {
             let before = busy();
             let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.summary.picker.month, before.summary.picker.month);
+        }
+
+        #[test]
+        fn keeps_the_summary_part() {
+            // `busy` pressed Tab on the Summary page.
+            let after = synced_with(busy(), with_new_transaction());
             assert_eq!(
-                (after.summary.picker.month, after.details.picker.month),
-                (before.summary.picker.month, before.details.picker.month)
+                after.summary.part,
+                crate::pages::summary::SummaryPart::Month
             );
         }
 
         #[test]
         fn keeps_the_details_view() {
-            // `busy` pressed `a` on the Details page.
             let after = synced_with(busy(), with_new_transaction());
-            assert_eq!(after.details.view, txn_core::details::DetailsView::Account);
+            assert_eq!(after.summary.view, txn_core::details::DetailsView::Account);
         }
 
         #[test]
         fn keeps_the_details_row_scope() {
             let after = synced_with(busy(), with_new_transaction());
-            assert_eq!(after.details.scope, txn_core::details::RowScope::All);
+            assert_eq!(after.summary.scope, txn_core::details::RowScope::All);
+        }
+
+        #[test]
+        fn keeps_the_table_scroll() {
+            let before = busy();
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.summary.scroll, before.summary.scroll);
+        }
+
+        #[test]
+        fn keeps_the_chart_selection() {
+            let mut before = busy();
+            before.summary.part = crate::pages::summary::SummaryPart::Balances;
+            before.handle_key(ch(' '));
+            let after = synced_with(before.clone(), with_new_transaction());
+            assert_eq!(after.summary.chart, before.summary.chart);
         }
 
         #[test]

@@ -1,12 +1,14 @@
-//! Details page: money moved per category (or per tracked account), split
-//! into income, debit and transfers, for a month, its year to date, all
-//! time, and each month of its year.
+//! The Details part of the Summary page: money moved per category (or per
+//! tracked account), split into income, debit and transfers, for a month,
+//! its year to date, all time, and each month of its year, with the change
+//! against the previous month and the same month last year ([`Compare`]).
 
 use chrono::{Datelike, NaiveDate};
 
 use thiserror::Error;
 
 use crate::chart::MAX_SERIES;
+use crate::colors::ColorRole;
 use crate::model::{Account, Category, Transaction};
 use crate::money::Money;
 use crate::summary::Month;
@@ -164,8 +166,13 @@ impl DetailsView {
 /// Amounts moved over the periods the Details page shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
-    /// In the selected month.
+    /// In the selected month (future-dated ones included).
     pub month: Money,
+    /// In the month before the selected one (future-dated ones included),
+    /// which for January is December of the year before.
+    pub previous_month: Money,
+    /// In the selected month one year earlier (future-dated ones included).
+    pub same_month_last_year: Money,
     /// From January 1 of the selected year to the end of the selected month
     /// or today, whichever is earlier (future-dated ones are left out).
     pub year_to_date: Money,
@@ -196,6 +203,12 @@ impl Totals {
         if txn.date <= today {
             self.all_time += txn.amount;
         }
+        if Compare::PreviousMonth.compared(month).contains(txn.date) {
+            self.previous_month += txn.amount;
+        }
+        if Compare::LastYear.compared(month).contains(txn.date) {
+            self.same_month_last_year += txn.amount;
+        }
         if txn.date.year() != month.year() {
             return;
         }
@@ -206,8 +219,89 @@ impl Totals {
         if txn.date <= month.last_day() && txn.date <= today {
             self.year_to_date += txn.amount;
         }
-        if txn.date >= month.first_day() && txn.date <= month.last_day() {
+        if month.contains(txn.date) {
             self.month += txn.amount;
+        }
+    }
+}
+
+/// A change column of the month table: the selected month against the
+/// previous month, or against the same month last year.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Compare {
+    /// Against the month before (December of the year before, for January).
+    PreviousMonth,
+    /// Against the same month one year earlier.
+    LastYear,
+}
+
+impl Compare {
+    /// Both columns, in table order (right after Month).
+    pub const ALL: [Self; 2] = [Self::PreviousMonth, Self::LastYear];
+
+    /// The month compared with the selected `month`.
+    #[must_use]
+    pub fn compared(self, month: Month) -> Month {
+        match self {
+            Self::PreviousMonth => month.previous(),
+            Self::LastYear => month.add_years(-1),
+        }
+    }
+
+    /// Column heading for the selected `month`: `"vs Oct"` for the previous
+    /// month, with the year when it is in another year (`"vs Dec 2025"` in
+    /// January); last year always has the year (`"vs Nov 2025"`).
+    #[must_use]
+    pub fn heading(self, month: Month) -> String {
+        let compared = self.compared(month);
+        let name = compared.name().get(..3).unwrap_or_default();
+        if compared.year() == month.year() {
+            format!("vs {name}")
+        } else {
+            format!("vs {name} {}", compared.year())
+        }
+    }
+
+    /// The compared month's amount in `totals`.
+    #[must_use]
+    pub const fn amount(self, totals: &Totals) -> Money {
+        match self {
+            Self::PreviousMonth => totals.previous_month,
+            Self::LastYear => totals.same_month_last_year,
+        }
+    }
+
+    /// The selected month minus the compared one (negative when it fell).
+    #[must_use]
+    pub fn change(self, totals: &Totals) -> Money {
+        totals.month - self.amount(totals)
+    }
+
+    /// Cell text: `"+$120.00"` for a rise, `"-$45.00"` for a fall, `"$0.00"`
+    /// when both months moved the same non-zero amount, and `"—"` when both
+    /// are zero (like the empty cells of Show all).
+    #[must_use]
+    pub fn text(self, totals: &Totals) -> String {
+        let change = self.change(totals);
+        if change.cents() > 0 {
+            format!("+{change}")
+        } else if change == Money::ZERO && totals.month == Money::ZERO {
+            "—".to_owned()
+        } else {
+            change.to_string()
+        }
+    }
+
+    /// Colour of the cell in a `flow` section: more spending is
+    /// [`ColorRole::Bad`] and less [`ColorRole::Good`]; more income is good and
+    /// less bad; transfers and no change are [`ColorRole::Neutral`].
+    #[must_use]
+    pub fn role(self, flow: Flow, totals: &Totals) -> ColorRole {
+        let change = self.change(totals).cents();
+        match (flow, change.signum()) {
+            (Flow::Debit, 1) | (Flow::Income, -1) => ColorRole::Bad,
+            (Flow::Debit, -1) | (Flow::Income, 1) => ColorRole::Good,
+            _ => ColorRole::Neutral,
         }
     }
 }
@@ -1799,6 +1893,280 @@ mod tests {
             assert_eq!(
                 (cents(income.year_to_date), cents(income.all_time)),
                 (700_000, 800_000)
+            );
+        }
+    }
+
+    mod compare {
+        use super::*;
+        use crate::colors::ColorRole;
+
+        /// Groceries: Nov 2025 60.00, Oct 2026 90.00, Nov 2 2026 50.00 and a
+        /// future Nov 30 2026 30.00. Gas: Dec 2025 20.00, Jan 2025 5.00,
+        /// Jan 2026 7.00. Paycheck: Oct 2026 and Nov 2026. A "Start" row in
+        /// Oct 2026. Today is Nov 25 2026.
+        fn rows() -> Vec<Transaction> {
+            let checking = account(1, "Checking");
+            let card = account(7, "Credit Card");
+            let employer = untracked(3, "Employer");
+            let shop = untracked(4, "Shop");
+            let mut start = transaction(
+                30,
+                date(2026, 10, 1),
+                "x",
+                100_000,
+                &untracked(5, "Opening Balance"),
+                &checking,
+            );
+            start.category = category(2, crate::model::START_CATEGORY);
+            vec![
+                txn(1, (2025, 11, 10), 6_000, &checking, &shop, "Groceries"),
+                txn(2, (2026, 10, 15), 9_000, &checking, &shop, "Groceries"),
+                txn(3, (2026, 11, 2), 5_000, &checking, &shop, "Groceries"),
+                txn(4, (2026, 11, 30), 3_000, &checking, &shop, "Groceries"),
+                txn(5, (2025, 12, 20), 2_000, &card, &shop, "Gas"),
+                txn(6, (2025, 1, 20), 500, &checking, &shop, "Gas"),
+                txn(7, (2026, 1, 20), 700, &checking, &shop, "Gas"),
+                txn(8, (2026, 10, 14), 400_000, &employer, &checking, "Paycheck"),
+                txn(9, (2026, 11, 14), 450_000, &employer, &checking, "Paycheck"),
+                start,
+            ]
+        }
+
+        fn build(year: i32, month: u32, view: DetailsView) -> Details {
+            Details::build(&rows(), Month::new(year, month).unwrap(), today(), view)
+        }
+
+        fn nov() -> Details {
+            build(2026, 11, DetailsView::Category)
+        }
+
+        fn jan() -> Details {
+            build(2026, 1, DetailsView::Category)
+        }
+
+        fn totals(month: i64, previous: i64, last_year: i64) -> Totals {
+            Totals {
+                month: Money::from_cents(month),
+                previous_month: Money::from_cents(previous),
+                same_month_last_year: Money::from_cents(last_year),
+                ..Totals::default()
+            }
+        }
+
+        #[test]
+        fn previous_month_sums_the_month_before() {
+            assert_eq!(cents(line(&nov().debit, "Groceries").previous_month), 9_000);
+        }
+
+        #[test]
+        fn same_month_last_year_sums_that_month_a_year_earlier() {
+            assert_eq!(
+                cents(line(&nov().debit, "Groceries").same_month_last_year),
+                6_000
+            );
+        }
+
+        #[test]
+        fn previous_month_counts_future_dated_rows() {
+            let december = build(2026, 12, DetailsView::Category);
+            assert_eq!(
+                cents(line(&december.debit, "Groceries").previous_month),
+                8_000
+            );
+        }
+
+        #[test]
+        fn same_month_last_year_counts_future_dated_rows() {
+            let next_november = build(2027, 11, DetailsView::Category);
+            assert_eq!(
+                cents(line(&next_november.debit, "Groceries").same_month_last_year),
+                8_000
+            );
+        }
+
+        #[test]
+        fn january_compares_with_december_of_the_year_before() {
+            assert_eq!(cents(line(&jan().debit, "Gas").previous_month), 2_000);
+        }
+
+        #[test]
+        fn january_compares_with_january_of_the_year_before() {
+            assert_eq!(cents(line(&jan().debit, "Gas").same_month_last_year), 500);
+        }
+
+        #[test]
+        fn rows_of_earlier_years_do_not_count_toward_this_years_figures() {
+            let gas = *line(&jan().debit, "Gas");
+            assert_eq!(
+                (cents(gas.month), cents(gas.year()), cents(gas.all_time)),
+                (700, 700, 3_200)
+            );
+        }
+
+        #[test]
+        fn start_rows_are_left_out() {
+            assert!(nov().sections().iter().all(|s| {
+                s.lines
+                    .iter()
+                    .all(|l| l.name != crate::model::START_CATEGORY)
+            }));
+            assert_eq!(cents(nov().income.total.previous_month), 400_000);
+        }
+
+        #[test]
+        fn section_totals_carry_both_comparisons() {
+            let total = nov().debit.total;
+            assert_eq!(
+                (
+                    cents(total.previous_month),
+                    cents(total.same_month_last_year)
+                ),
+                (9_000, 6_000)
+            );
+        }
+
+        #[test]
+        fn account_view_compares_per_account() {
+            let d = build(2026, 1, DetailsView::Account);
+            let card = line(&d.debit, "Credit Card");
+            assert_eq!((cents(card.month), cents(card.previous_month)), (0, 2_000));
+        }
+
+        #[test]
+        fn account_view_section_totals_match_the_category_view() {
+            let (category, account) = (nov(), build(2026, 11, DetailsView::Account));
+            assert_eq!(account.debit.total, category.debit.total);
+        }
+
+        #[test]
+        fn all_is_previous_month_then_last_year() {
+            assert_eq!(Compare::ALL, [Compare::PreviousMonth, Compare::LastYear]);
+        }
+
+        #[test]
+        fn headings_in_november() {
+            let month = Month::new(2026, 11).unwrap();
+            assert_eq!(
+                Compare::ALL.map(|c| c.heading(month)),
+                ["vs Oct".to_owned(), "vs Nov 2025".to_owned()]
+            );
+        }
+
+        #[test]
+        fn headings_in_january_name_the_year() {
+            let month = Month::new(2026, 1).unwrap();
+            assert_eq!(
+                Compare::ALL.map(|c| c.heading(month)),
+                ["vs Dec 2025".to_owned(), "vs Jan 2025".to_owned()]
+            );
+        }
+
+        #[test]
+        fn compared_month_of_each() {
+            let month = Month::new(2026, 1).unwrap();
+            assert_eq!(
+                Compare::ALL.map(|c| c.compared(month)),
+                [Month::new(2025, 12).unwrap(), Month::new(2025, 1).unwrap()]
+            );
+        }
+
+        #[test]
+        fn amount_picks_the_compared_total() {
+            let t = totals(100, 200, 300);
+            assert_eq!(Compare::ALL.map(|c| cents(c.amount(&t))), [200, 300]);
+        }
+
+        #[test]
+        fn change_is_month_minus_compared() {
+            let groceries = *line(&nov().debit, "Groceries");
+            assert_eq!(
+                Compare::ALL.map(|c| cents(c.change(&groceries))),
+                [-1_000, 2_000]
+            );
+        }
+
+        #[test]
+        fn text_signs_a_rise() {
+            assert_eq!(Compare::LastYear.text(&totals(8_000, 0, 6_000)), "+$20.00");
+        }
+
+        #[test]
+        fn text_signs_a_fall() {
+            assert_eq!(
+                Compare::PreviousMonth.text(&totals(8_000, 9_000, 0)),
+                "-$10.00"
+            );
+        }
+
+        #[test]
+        fn text_groups_thousands() {
+            assert_eq!(
+                Compare::PreviousMonth.text(&totals(150_000, 0, 0)),
+                "+$1,500.00"
+            );
+        }
+
+        #[test]
+        fn text_is_zero_when_equal_and_not_zero() {
+            assert_eq!(Compare::PreviousMonth.text(&totals(500, 500, 0)), "$0.00");
+        }
+
+        #[test]
+        fn text_is_a_dash_when_both_months_are_zero() {
+            assert_eq!(Compare::PreviousMonth.text(&totals(0, 0, 900)), "—");
+        }
+
+        #[test]
+        fn text_of_a_zero_row_is_a_dash() {
+            assert_eq!(
+                Compare::ALL.map(|c| c.text(&Totals::default())),
+                ["—".to_owned(), "—".to_owned()]
+            );
+        }
+
+        #[test]
+        fn more_spending_is_bad_and_less_is_good() {
+            let compare = Compare::PreviousMonth;
+            assert_eq!(
+                (
+                    compare.role(Flow::Debit, &totals(200, 100, 0)),
+                    compare.role(Flow::Debit, &totals(100, 200, 0)),
+                ),
+                (ColorRole::Bad, ColorRole::Good)
+            );
+        }
+
+        #[test]
+        fn more_income_is_good_and_less_is_bad() {
+            let compare = Compare::LastYear;
+            assert_eq!(
+                (
+                    compare.role(Flow::Income, &totals(200, 0, 100)),
+                    compare.role(Flow::Income, &totals(100, 0, 200)),
+                ),
+                (ColorRole::Good, ColorRole::Bad)
+            );
+        }
+
+        #[test]
+        fn transfers_are_neutral() {
+            let compare = Compare::PreviousMonth;
+            assert_eq!(
+                (
+                    compare.role(Flow::Transfer, &totals(200, 100, 0)),
+                    compare.role(Flow::Transfer, &totals(100, 200, 0)),
+                ),
+                (ColorRole::Neutral, ColorRole::Neutral)
+            );
+        }
+
+        #[test]
+        fn no_change_is_neutral() {
+            assert_eq!(
+                [Flow::Income, Flow::Debit]
+                    .map(|flow| Compare::PreviousMonth.role(flow, &totals(100, 100, 0))),
+                [ColorRole::Neutral, ColorRole::Neutral]
             );
         }
     }

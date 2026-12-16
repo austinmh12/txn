@@ -1,29 +1,24 @@
-//! State of the Details page (month, Category | Account view and row scope)
-//! and the inline style of its shaded year cells.
+//! State of the Details part of the Summary page (Category | Account view and
+//! row scope; the month is the page's) and the inline style of its shaded
+//! year cells.
 
 use chrono::NaiveDate;
 use txn_core::details::{Details, DetailsView, Line, RowScope, Section};
 use txn_core::{Money, Month, Snapshot};
 
-use super::month::MonthAction;
-
-/// Something the user did on the Details page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Something the user did in the Details part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailsAction {
-    /// The month picker.
-    Month(MonthAction),
     /// A button of the Category | Account toggle.
     View(DetailsView),
     /// The "Show all ..." checkbox (`true` = every row).
     ShowAll(bool),
 }
 
-/// Details page state. It is kept apart from the snapshot, so a sync keeps
-/// the chosen month and view.
+/// Details part state. It is kept apart from the snapshot, so a sync keeps
+/// the chosen view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetailsState {
-    /// The month shown.
-    pub month: Month,
     /// Whether rows are categories or tracked accounts.
     pub view: DetailsView,
     /// Whether the tables list only active rows or all of them.
@@ -31,10 +26,9 @@ pub struct DetailsState {
 }
 
 impl DetailsState {
-    /// Shows the month containing `today` in the category view.
-    pub fn new(today: NaiveDate) -> Self {
+    /// The category view with active rows.
+    pub fn new() -> Self {
         Self {
-            month: Month::containing(today),
             view: DetailsView::default(),
             scope: RowScope::default(),
         }
@@ -43,7 +37,6 @@ impl DetailsState {
     /// Applies an action.
     pub fn apply(&mut self, action: DetailsAction) {
         match action {
-            DetailsAction::Month(action) => self.month = action.apply(self.month),
             DetailsAction::View(view) => self.view = view,
             DetailsAction::ShowAll(all) => {
                 self.scope = if all { RowScope::All } else { RowScope::Active };
@@ -51,14 +44,20 @@ impl DetailsState {
         }
     }
 
-    /// The page's figures from `data` for the chosen month and view.
-    pub fn details(self, data: &Snapshot, today: NaiveDate) -> Details {
-        data.details(self.month, today, self.view)
+    /// The figures from `data` for `month` and the chosen view.
+    pub fn details(self, data: &Snapshot, today: NaiveDate, month: Month) -> Details {
+        data.details(month, today, self.view)
     }
 
     /// The toggle's buttons in order, as `(label, view, pressed)`.
     pub fn view_buttons(self) -> [(&'static str, DetailsView, bool); 2] {
         DetailsView::ALL.map(|view| (view.label(), view, view == self.view))
+    }
+}
+
+impl Default for DetailsState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

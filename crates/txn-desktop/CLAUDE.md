@@ -101,9 +101,9 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `fixtures.rs` | Test builders |
 | `ui/shell.rs` | `Shell`: sign-in page or `TxnApp`; runs `Client::sign_in` + `settings()`, saves remembered values and the appearance cache, handles sign out / lost session |
 | `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
-| `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
+| `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 9 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-repeat-7`) |
-| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' pie-count box works the same; grid from `grid::lookahead_grid`), transactions (see below), repeats (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, and a "Your data" panel with Back up…, Restore… and Delete all data; see below) |
+| `ui/*_page.rs` | One view per page: summary (also hosts the details section, see below), entry, lookahead (Days applies on Enter/blur; Settings' pie-count box works the same; grid from `grid::lookahead_grid`), transactions (see below), repeats (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, and a "Your data" panel with Back up…, Restore… and Delete all data; see below) |
 | `ui/password_dialog.rs` | `PasswordDialog`: content of the Restore… and Delete all data dialogs: confirmation text, masked Password box, error line, confirm (disabled until a password is typed and while a request is out), Cancel and optionally "Back up first". Emits `PasswordEvent::Submit(password)` / `BackUpFirst`; `rejected(message)` shows the error and allows another try |
 | `ui/repeat_editor.rs` | `RepeatEditor`: the Edit Repeat dialog's content, mirroring `txn_core::RepeatForm` (Description, Amount, Category, From, To, read-only start date, Every + unit `Select`, Until with the `REPEAT_UNTIL_HINT`, `form.note(today)`); emits `RepeatEvent::Submit(RepeatDraft)` or `Invalid` |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs. `.editing()` (edit dialog only) adds the "Cleared on <From>" / "Cleared on <To>" checkboxes bound to `EntryForm::from_cleared`/`to_cleared` (`messages::cleared_on`; a side shows once its account is filled in) |
@@ -114,7 +114,7 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `ui/palette.rs` | User `Palette` as gpui colours, stored in a gpui `Global`. Pure functions plus thin `App` helpers |
 | `ui/name_input.rs` | Text input with autocomplete for account and category names |
 | `ui/countdown.rs` | `repeat_every(period, …) -> Task`: the 30-second poll timer; replacing the stored `Task` restarts it |
-| `ui/month_picker.rs` | ◀ Month Year ▶ / "This month", shared by Summary and Details |
+| `ui/month_picker.rs` | ◀ Month Year ▶ / "This month", one picker on the Summary page for both its parts |
 | `ui/choice.rs` | Item types for `Select` dropdowns |
 
 ### Sync (`ui/app.rs`, `sync_state.rs`)
@@ -178,9 +178,19 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   `UserSettings` is no longer `Copy`.
 - Import sets `ImportBatch::with_file_name` so the undo label names the file.
 
-### Details page (`ui/details_page.rs`)
+### Details section of the Summary page (`ui/details_page.rs`)
 
-- Month picker, a Category | Account `ButtonGroup` and a "Show all categories/accounts"
+- There is no Details tab: `SummaryPage` owns the one `MonthPicker` and a child `Entity<DetailsPage>`
+  rendered below the balances table, chart and Budgets panel. The page scrolls as a whole
+  (`overflow_y_scrollbar` on `summary-page`). A picker change calls `DetailsPage::set_month`; syncs
+  call `set_data` (no window needed), so the Category | Account view, row scope and chart selection
+  survive. `TxnApp` sets the pie count through `SummaryPage::set_pie_slices`.
+- Month table columns: Name, Month, vs prev, vs last year, YTD, All Time, [Budget, Left,
+  YTD Budget, YTD Left] (`budget_heading_texts`; the headings are `messages::BUDGET_COLUMN`,
+  `LEFT_COLUMN`, `YTD_BUDGET_COLUMN`, `YTD_LEFT_COLUMN`, each `BUDGET_WIDTH` wide). The two comparison columns use `Compare::ALL` (`heading(month)`, `text(&totals)`) and are
+  coloured by `Compare::role(flow, &totals)` through `cell_colors` (like Left cells); the Total row has
+  them too.
+- A "Details" label, then a Category | Account `ButtonGroup` and a "Show all categories/accounts"
   `Checkbox` (`RowScope::toggle_label`, checked = `RowScope::All`). The page holds a
   `DetailsView` and a `RowScope` that month changes and `set_data` keep and that aren't
   saved. First column heading is `"{Details::heading} · {view.label()}"`.
@@ -213,7 +223,7 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   A saved entry (amount `Some`) closes the dialog in `command_succeeded`; a removal keeps it open
   so the reloaded history shows it. Deleting the category closes it.
 - **Details:** when `details.shows_budgets(section, budgets)` the Debit month table gets Budget and
-  Left after Month and after YTD (never All Time), from `line_budget(..)` / `total_budget(..)`;
+  Left (month) and YTD Budget and YTD Left (year to date) after All Time, from `line_budget(..)` / `total_budget(..)`;
   Left is painted with the user's Good/Bad colours (`cell_colors(palette, p.role())`). In the
   Jan–Dec grid a month with a budget (`by_month[i]`) is painted Good/Bad instead of the intensity
   shading, total row included.

@@ -1,6 +1,7 @@
-//! Summary page: a month picker, each tracked account's start and end
-//! balance for that month, and a chart of the charted accounts' daily
-//! balances.
+//! Summary page: a month picker, then the focused part: each tracked
+//! account's start and end balance for that month with a chart of the
+//! charted accounts' daily balances and the Budgets panel, or one of the
+//! details tables (see [`details`]).
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -15,7 +16,8 @@ use txn_core::{Money, MonthSummary, Movement, messages};
 
 use crate::app::App;
 use crate::pages::month_picker;
-use crate::ui::{SELECTED, change_style, header_row, panel, render_prompt, series_color};
+use crate::pages::summary::SummaryPart;
+use crate::ui::{SELECTED, change_style, details, header_row, panel, render_prompt, series_color};
 
 const SWATCH_WIDTH: u16 = 1;
 const NAME_WIDTH: u16 = 22;
@@ -26,24 +28,75 @@ const BAR_WIDTH: usize = 10;
 const BAR_NAME_WIDTH: usize = 14;
 /// Rows the panel needs besides its bars: two borders and the total line.
 const PANEL_CHROME: u16 = 3;
+/// Rows the balances part gets above a focused table.
+const BALANCES_HEIGHT: u16 = 12;
+/// Body rows (below the month line and controls) from which the balances
+/// show above a focused table: [`BALANCES_HEIGHT`] plus 24 for the table
+/// (14 rows) and its pies below (10); a terminal of 41 rows or more.
+const BALANCES_ABOVE_HEIGHT: u16 = 36;
+/// The parts in Tab order, with their labels in the parts line.
+const PARTS: [(SummaryPart, &str); 3] = [
+    (SummaryPart::Balances, "Balances"),
+    (SummaryPart::Month, "Month"),
+    (SummaryPart::Year, "Year"),
+];
 
-/// Draws the Summary page.
+/// Draws the Summary page: the month and the parts line, then the focused
+/// part. With room (`BALANCES_ABOVE_HEIGHT` rows) a focused table has the
+/// balances above it; otherwise only the focused part shows.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let page = &app.summary;
-    let summary = app.data.month_summary(page.picker.month);
-    let series = page.chart.series(&summary);
-
-    let [picker_area, body] =
-        Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
-    let picker = Line::from(vec![
+    let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
+    let hint = Style::new().fg(Color::DarkGray);
+    let mut first = vec![
         Span::raw(" "),
         Span::styled(
             format!("◀ {} ▶", page.picker.month),
             Style::new().add_modifier(Modifier::BOLD),
         ),
-    ]);
-    frame.render_widget(Paragraph::new(picker), picker_area);
+        Span::raw("    "),
+    ];
+    for (i, (part, label)) in PARTS.into_iter().enumerate() {
+        if i > 0 {
+            first.push(Span::styled(" | ", hint));
+        }
+        let style = if part == page.part {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            hint
+        };
+        first.push(Span::styled(label, style));
+    }
+    first.push(Span::styled(" (Tab)", hint));
+    let second = if page.part.is_table() {
+        details::controls(app)
+    } else {
+        Line::default()
+    };
+    frame.render_widget(Paragraph::new(vec![Line::from(first), second]), head);
 
+    if !page.part.is_table() {
+        render_balances(app, frame, body);
+    } else if body.height >= BALANCES_ABOVE_HEIGHT {
+        let [top, table] =
+            Layout::vertical([Constraint::Length(BALANCES_HEIGHT), Constraint::Fill(1)])
+                .areas(body);
+        render_balances(app, frame, top);
+        details::render(app, frame, table);
+    } else {
+        details::render(app, frame, body);
+    }
+
+    if let Some(prompt) = &page.picker.prompt {
+        render_prompt(frame, area, month_picker::PROMPT_TITLE, &prompt.text);
+    }
+}
+
+/// The balances part: accounts table, Budgets panel and chart.
+fn render_balances(app: &App, frame: &mut Frame, body: Rect) {
+    let page = &app.summary;
+    let summary = app.data.month_summary(page.picker.month);
+    let series = page.chart.series(&summary);
     let table_width = SWATCH_WIDTH + NAME_WIDTH + 2 * MONEY_WIDTH + 5;
     let [table_area, chart_area] =
         Layout::horizontal([Constraint::Length(table_width), Constraint::Fill(1)])
@@ -60,10 +113,6 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         render_budgets(&panel, frame, budgets_area);
     }
     render_chart(&summary, &series, frame, chart_area);
-
-    if let Some(prompt) = &page.picker.prompt {
-        render_prompt(frame, area, month_picker::PROMPT_TITLE, &prompt.text);
-    }
 }
 
 /// The Budgets panel under the accounts table: a bar per budgeted category
@@ -166,7 +215,10 @@ fn render_table(
     )
     .header(header_row(["", "Account", "Start", "End"]))
     .row_highlight_style(SELECTED)
-    .block(panel("Accounts", page.picker.prompt.is_none()));
+    .block(panel(
+        "Accounts",
+        page.part == SummaryPart::Balances && page.picker.prompt.is_none(),
+    ));
     // Row 0 is Total; the highlighted account is one below its line index.
     let selected = (!summary.lines.is_empty()).then_some(page.row + 1);
     let mut state = TableState::default().with_selected(selected);

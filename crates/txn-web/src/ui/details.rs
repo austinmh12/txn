@@ -1,50 +1,46 @@
-//! Details page: income, debit and transfers per category or per tracked
+//! Details part of the Summary page: income, debit and transfers per category or per tracked
 //! account (the Category | Account toggle) for the chosen month, its year to
 //! date and all time (with a tiered pie per section), and month by month
 //! across its year.
 
 use txn_core::budgets::{BudgetProgress, LineBudget};
-use txn_core::details::{Details, Line, Pie, RING_KEY, Section, Totals};
-use txn_core::{Budget, MONTH_NAMES, Money, messages};
+use txn_core::details::{Compare, Details, Flow, Line, Pie, RING_KEY, Section, Totals};
+use txn_core::{Budget, MONTH_NAMES, Money, Month, messages};
 use yew::prelude::*;
 
 use super::Ctx;
 use super::input_checked;
-use super::month_picker::MonthPicker;
 use crate::state::details::{DetailsAction, DetailsState, shade_style};
 use crate::state::format::{role_class, slice_color};
 use crate::state::pie;
 
-/// Props of the Details page.
+/// Props of the Details part.
 #[derive(Properties, Clone, PartialEq)]
 pub struct DetailsProps {
     /// Shared app context.
     pub ctx: Ctx,
     /// How many categories or accounts each pie shows (the user's setting).
     pub pie_slices: u32,
+    /// The month shown (the Summary page's one month picker).
+    pub month: Month,
+    /// The toggle and scope, held by the Summary page so a sync keeps them.
+    pub state: DetailsState,
+    /// Receives the toggle and checkbox actions.
+    pub on_action: Callback<DetailsAction>,
 }
 
-/// The Details page.
+/// The Details part of the Summary page, for the page's month.
 #[component]
-pub fn DetailsPage(props: &DetailsProps) -> Html {
+pub fn DetailsSection(props: &DetailsProps) -> Html {
     let limit = usize::try_from(props.pie_slices).unwrap_or(usize::MAX);
     let ctx = &props.ctx;
-    let state = use_state(|| DetailsState::new(ctx.today));
-    let on_action = {
-        let state = state.clone();
-        Callback::from(move |action: DetailsAction| {
-            let mut next = *state;
-            next.apply(action);
-            state.set(next);
-        })
-    };
-    let details = state.details(&ctx.data, ctx.today);
+    let state = props.state;
+    let on_action = &props.on_action;
+    let details = state.details(&ctx.data, ctx.today, props.month);
 
     html! {
         <div class="details">
             <div class="details-controls">
-                <MonthPicker month={state.month} today={ctx.today}
-                    on_action={on_action.reform(DetailsAction::Month)} />
                 <div class="segmented" role="group" aria-label="Rows">
                     { for state.view_buttons().into_iter().map(|(label, view, pressed)| html! {
                         <button aria-pressed={pressed.to_string()}
@@ -95,28 +91,30 @@ pub fn DetailsPage(props: &DetailsProps) -> Html {
     }
 }
 
-/// A section's rows of the month table: header, rows, total. A Debit section
-/// with budgets also gets Budget and Left columns after Month and YTD.
+/// A section's rows of the month table: header, rows, total. After Month come
+/// the two comparison columns; a Debit section with budgets also gets Budget,
+/// Left, YTD Budget and YTD Left at the end.
 fn month_section(details: &Details, section: &Section, rows: &[Line], budgets: &[Budget]) -> Html {
     let show = details.shows_budgets(section, budgets);
-    let heading = |show: bool| {
-        show.then(|| {
-            html! {
-                <>
-                    <th class="money">{ messages::BUDGET_COLUMN }</th>
-                    <th class="money">{ messages::LEFT_COLUMN }</th>
-                </>
-            }
-        })
-    };
+    let budget_headings = show.then(|| {
+        html! {
+            <>
+                <th class="money">{ messages::BUDGET_COLUMN }</th>
+                <th class="money">{ messages::LEFT_COLUMN }</th>
+                <th class="money">{ messages::YTD_BUDGET_COLUMN }</th>
+                <th class="money">{ messages::YTD_LEFT_COLUMN }</th>
+            </>
+        }
+    });
     let cells = |totals: &Totals, budget: Option<LineBudget>| {
         html! {
             <>
                 { amount(totals.month) }
-                { for show.then(|| budget_cells(budget.and_then(|b| b.month))) }
+                { for Compare::ALL.map(|compare| compare_cell(compare, section.flow, totals)) }
                 { amount(totals.year_to_date) }
-                { for show.then(|| budget_cells(budget.and_then(|b| b.year_to_date))) }
                 { amount(totals.all_time) }
+                { for show.then(|| budget_cells(budget.and_then(|b| b.month))) }
+                { for show.then(|| budget_cells(budget.and_then(|b| b.year_to_date))) }
             </>
         }
     };
@@ -125,10 +123,12 @@ fn month_section(details: &Details, section: &Section, rows: &[Line], budgets: &
             <tr class="section">
                 <th>{ details.first_column_heading(section) }</th>
                 <th class="money">{ "Month" }</th>
-                { for heading(show) }
+                { for Compare::ALL.map(|compare| html! {
+                    <th class="money">{ compare.heading(details.month) }</th>
+                }) }
                 <th class="money">{ "YTD" }</th>
-                { for heading(show) }
                 <th class="money">{ "All Time" }</th>
+                { for budget_headings }
             </tr>
             { for rows.iter().map(|line| html! {
                 <tr>
@@ -141,6 +141,16 @@ fn month_section(details: &Details, section: &Section, rows: &[Line], budgets: &
                 { cells(&section.total, details.total_budget(section, budgets)) }
             </tr>
         </>
+    }
+}
+
+/// A change cell: the signed difference to the compared month, coloured like
+/// a budget's Left (more spending is bad, less income is bad).
+fn compare_cell(compare: Compare, flow: Flow, totals: &Totals) -> Html {
+    html! {
+        <td class={classes!("money", role_class(compare.role(flow, totals)))}>
+            { compare.text(totals) }
+        </td>
     }
 }
 

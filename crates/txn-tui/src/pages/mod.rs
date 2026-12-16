@@ -4,7 +4,6 @@ pub mod accounts;
 pub mod backup;
 pub mod budget;
 pub mod categories;
-pub mod details;
 pub mod export;
 pub mod import;
 pub mod lookahead;

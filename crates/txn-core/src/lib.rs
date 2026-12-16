@@ -17,7 +17,8 @@
 //! - [`lookahead`]: tracked accounts' balances for today and the next N days.
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
-//! - [`details`]: income and debit per category by month, year and all time (Details page).
+//! - [`details`]: income and debit per category by month, year and all time, with changes
+//!   against the previous month and last year (the Details part of the Summary page).
 //! - [`budgets`]: monthly spending budgets per category (Categories, Details and
 //!   Summary pages).
 //! - [`reconcile`]: the Reconcile dialog: ticking an account's uncleared

@@ -1,4 +1,4 @@
-//! The month picker shared by the Summary and Details pages.
+//! The month picker shared by the Summary page.
 
 use chrono::NaiveDate;
 use txn_core::Month;

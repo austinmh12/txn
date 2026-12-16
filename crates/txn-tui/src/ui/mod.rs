@@ -2,7 +2,7 @@
 
 mod accounts;
 mod categories;
-mod details;
+pub(crate) mod details;
 mod entry;
 mod form;
 mod import;
@@ -56,7 +56,6 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     match app.page {
         Page::Summary => summary::render(app, frame, body),
-        Page::Details => details::render(app, frame, body),
         Page::Entry => entry::render(app, frame, body),
         Page::Lookahead => lookahead::render(app, frame, body),
         Page::Repeats => repeats::render(app, frame, body),
@@ -80,7 +79,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     frame.render_widget(Paragraph::new(status_line), status);
 
-    let hints = format!("F1-F10/Alt+1-0 pages · F12 sync · {}", hints(app));
+    let hints = format!("F1-F9/Alt+1-9 pages · F12 sync · {}", hints(app));
     frame.render_widget(
         Paragraph::new(Span::styled(hints, Style::new().fg(Color::DarkGray))),
         footer,
@@ -91,16 +90,16 @@ pub fn render(app: &App, frame: &mut Frame) {
     }
 }
 
-/// Footer hint of the Summary page.
+/// Footer hint of the Summary page's balances part.
 const SUMMARY_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
-    " · ↑↓ account · Space chart · a largest · q quit"
+    " · Tab next part · ↑↓ account · Space chart · a largest · q quit"
 );
 
-/// Footer hint of the Details page.
+/// Footer hint of the Summary page's month and year tables.
 const DETAILS_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
-    " · Tab month/year · a category/account · s all rows · ↑↓ scroll · q quit"
+    " · Tab next part · a category/account · s all rows · ↑↓ scroll · q quit"
 );
 
 /// Footer hint of the Lookahead page.
@@ -118,9 +117,8 @@ fn hints(app: &App) -> &'static str {
     }
     match app.page {
         Page::Summary if app.summary.picker.prompt.is_some() => month_picker::PROMPT_HINT,
+        Page::Summary if app.summary.part.is_table() => DETAILS_HINT,
         Page::Summary => SUMMARY_HINT,
-        Page::Details if app.details.picker.prompt.is_some() => month_picker::PROMPT_HINT,
-        Page::Details => DETAILS_HINT,
         Page::Entry => entry_hint(app.entry.focus),
         Page::Lookahead => LOOKAHEAD_HINT,
         Page::Repeats if app.repeats.editor.is_some() => FORM,
@@ -660,7 +658,7 @@ mod tests {
 
         #[test]
         fn footer_shows_page_shortcuts() {
-            assert!(screen(&draw(&loaded())).contains("F1-F10/Alt+1-0"));
+            assert!(screen(&draw(&loaded())).contains("F1-F9/Alt+1-9"));
         }
 
         #[test]
@@ -715,6 +713,12 @@ mod tests {
             app.page = page;
         }
 
+        /// The Summary page focused on its month table.
+        fn on_details(app: &mut App) {
+            app.page = Page::Summary;
+            app.handle_key(key(KeyCode::Tab));
+        }
+
         #[test]
         fn categories_show_this_months_budget() {
             let mut app = budgeted(30_000);
@@ -744,7 +748,7 @@ mod tests {
         #[test]
         fn details_month_table_has_budget_and_left_columns() {
             let mut app = budgeted(30_000);
-            on(&mut app, Page::Details);
+            on_details(&mut app);
             let text = screen(&draw(&app));
             assert!(text.contains("Left") && text.contains("$99.18"), "{text}");
         }
@@ -752,35 +756,35 @@ mod tests {
         #[test]
         fn left_is_green_within_the_budget() {
             let mut app = budgeted(30_000);
-            on(&mut app, Page::Details);
+            on_details(&mut app);
             assert_eq!(fg_at(&draw(&app), "$99.18"), Some(Color::Green));
         }
 
         #[test]
         fn left_is_red_over_the_budget() {
             let mut app = budgeted(10_000);
-            on(&mut app, Page::Details);
+            on_details(&mut app);
             assert_eq!(fg_at(&draw(&app), "-$100.82"), Some(Color::Red));
         }
 
         #[test]
         fn no_budgets_means_no_left_column() {
             let mut app = loaded();
-            on(&mut app, Page::Details);
+            on_details(&mut app);
             assert!(!screen(&draw(&app)).contains("Left"));
         }
 
         #[test]
         fn a_narrow_terminal_drops_the_budget_columns() {
             let mut app = budgeted(30_000);
-            on(&mut app, Page::Details);
+            on_details(&mut app);
             assert!(!screen(&draw_sized(&app, 90, 32)).contains("Left"));
         }
 
         #[test]
         fn year_cells_are_coloured_by_the_budget() {
             let mut app = budgeted(10_000);
-            on(&mut app, Page::Details);
+            on_details(&mut app);
             app.handle_key(key(KeyCode::Tab));
             assert_eq!(fg_at(&draw(&app), "200.82"), Some(Color::Red));
         }
@@ -942,6 +946,227 @@ mod tests {
         }
     }
 
+    mod summary_parts {
+        use txn_core::details::Compare;
+
+        use super::*;
+
+        fn on_part(tabs: usize) -> App {
+            let mut app = loaded();
+            app.page = Page::Summary;
+            for _ in 0..tabs {
+                app.handle_key(key(KeyCode::Tab));
+            }
+            app
+        }
+
+        fn budgeted() -> App {
+            let mut app = on_part(1);
+            app.data.budgets = vec![crate::test_support::budget(
+                1,
+                &crate::test_support::category(2, "Groceries"),
+                2026,
+                1,
+                30_000,
+            )];
+            app
+        }
+
+        fn month() -> txn_core::Month {
+            txn_core::Month::new(2026, 11).unwrap()
+        }
+
+        #[test]
+        fn there_is_no_details_tab() {
+            assert!(!lines(&draw(&loaded()))[0].contains("Details"));
+        }
+
+        #[test]
+        fn a_small_terminal_shows_only_the_balances() {
+            let text = screen(&draw_sized(&on_part(0), 80, 24));
+            assert!(
+                text.contains("┌ Accounts") && !text.contains("Month to Date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_small_terminal_shows_only_the_focused_table() {
+            let text = screen(&draw_sized(&on_part(1), 80, 24));
+            assert!(
+                !text.contains("┌ Accounts") && text.contains("Month to Date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_tall_terminal_shows_the_balances_above_the_month_table() {
+            let buffer = draw_sized(&on_part(1), 160, 41);
+            assert!(find(&buffer, "┌ Accounts").1 < find(&buffer, "Month to Date").1);
+        }
+
+        #[test]
+        fn a_tall_terminal_shows_the_balances_above_the_year_table() {
+            let buffer = draw_sized(&on_part(2), 160, 41);
+            assert!(find(&buffer, "┌ Accounts").1 < find(&buffer, "Year to Date").1);
+        }
+
+        #[test]
+        fn one_row_short_of_tall_shows_only_the_table() {
+            let text = screen(&draw_sized(&on_part(1), 160, 40));
+            assert!(!text.contains("┌ Accounts"), "{text}");
+        }
+
+        #[test]
+        fn the_balances_have_a_highlighted_border_when_focused() {
+            let buffer = draw_sized(&on_part(0), 160, 41);
+            assert_eq!(fg_at(&buffer, "┌ Accounts"), Some(Color::Cyan));
+        }
+
+        #[test]
+        fn the_balances_border_is_dim_when_a_table_is_focused() {
+            let buffer = draw_sized(&on_part(1), 160, 41);
+            assert_eq!(fg_at(&buffer, "┌ Accounts"), Some(Color::DarkGray));
+        }
+
+        #[test]
+        fn the_focused_table_border_is_highlighted() {
+            let buffer = draw_sized(&on_part(1), 160, 41);
+            assert_eq!(fg_at(&buffer, "┌ Month to Date"), Some(Color::Cyan));
+        }
+
+        #[test]
+        fn the_parts_line_names_the_parts() {
+            let text = screen(&draw(&on_part(0)));
+            assert!(text.contains("Balances | Month | Year (Tab)"), "{text}");
+        }
+
+        #[test]
+        fn the_balances_footer_lists_chart_keys_and_tab() {
+            let text = screen(&draw(&on_part(0)));
+            assert!(text.contains("Space chart") && text.contains("Tab next part"));
+        }
+
+        #[test]
+        fn the_table_footer_lists_table_keys_not_chart_keys() {
+            let text = screen(&draw(&on_part(1)));
+            assert!(text.contains("s all rows") && !text.contains("Space chart"));
+        }
+
+        #[test]
+        fn the_controls_show_only_above_a_table() {
+            assert!(!screen(&draw(&on_part(0))).contains("Show all"));
+        }
+
+        #[test]
+        fn month_table_has_the_comparison_headings_after_month() {
+            let text = screen(&draw(&on_part(1)));
+            let heading = |c: Compare| text.find(&c.heading(month())).unwrap();
+            let all = Compare::ALL.map(heading);
+            assert!(
+                text.find("Month ").unwrap() < all[0] && all[0] < all[1],
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn comparison_cells_use_the_core_text_and_colour() {
+            let mut app = on_part(1);
+            // November's $200.82 of groceries against nothing before.
+            let details = app.data.details(month(), app.today, app.summary.view);
+            let totals = &details.debit.total;
+            let compare = Compare::PreviousMonth;
+            let (text, role) = (
+                compare.text(totals),
+                compare.role(details.debit.flow, totals),
+            );
+            let expected = match role {
+                txn_core::colors::ColorRole::Bad => Some(Color::Red),
+                txn_core::colors::ColorRole::Good => Some(Color::Green),
+                _ => Some(Color::Reset),
+            };
+            app.summary.part = crate::pages::summary::SummaryPart::Month;
+            let buffer = draw(&app);
+            assert_eq!(fg_at(&buffer, &text), expected, "{text}");
+        }
+
+        #[test]
+        fn more_spending_than_the_month_before_is_red() {
+            let app = on_part(1);
+            let buffer = draw(&app);
+            assert_eq!(fg_at(&buffer, "+$200.82"), Some(Color::Red));
+        }
+
+        #[test]
+        fn the_line_and_total_rows_have_comparison_cells() {
+            let text = screen(&draw(&on_part(1)));
+            assert_eq!(text.matches("+$200.82").count(), 4, "{text}");
+        }
+
+        #[test]
+        fn comparison_columns_are_dropped_on_a_narrow_terminal() {
+            let text = screen(&draw_sized(&on_part(1), 80, 24));
+            assert!(!text.contains("vs Oct") && text.contains("YTD"), "{text}");
+        }
+
+        #[test]
+        fn comparison_columns_fit_from_87_columns() {
+            let text = screen(&draw_sized(&on_part(1), 87, 24));
+            assert!(text.contains("vs Oct"), "{text}");
+        }
+
+        #[test]
+        fn comparison_columns_go_before_the_budget_columns() {
+            let text = screen(&draw_sized(&budgeted(), 110, 24));
+            assert!(text.contains("Left") && !text.contains("vs Oct"), "{text}");
+        }
+
+        #[test]
+        fn wide_terminals_show_comparisons_and_budgets_together() {
+            let text = screen(&draw_sized(&budgeted(), 160, 32));
+            assert!(text.contains("Left") && text.contains("vs Oct"), "{text}");
+        }
+
+        #[test]
+        fn headings_run_ytd_all_time_then_the_budget_pairs() {
+            let text = screen(&draw_sized(&budgeted(), 160, 32));
+            let header = text
+                .lines()
+                .find(|line| line.contains("All Time"))
+                .unwrap_or_default();
+            let at = |heading: &str| header.find(heading).unwrap_or(usize::MAX);
+            let order = [
+                "Month",
+                "vs Oct",
+                "YTD  ",
+                "All Time",
+                "Budget",
+                "Left",
+                "YTD Budget",
+                "YTD Left",
+            ]
+            .map(at);
+            assert!(order.windows(2).all(|w| w[0] < w[1]), "{header}");
+        }
+
+        #[test]
+        fn the_year_table_has_no_comparison_columns() {
+            assert!(!screen(&draw(&on_part(2))).contains("vs Oct"));
+        }
+
+        #[test]
+        fn the_month_stays_the_same_in_every_part() {
+            let mut app = on_part(0);
+            app.handle_key(key(KeyCode::Right));
+            app.handle_key(key(KeyCode::Tab));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("◀ December 2026 ▶")
+                    && text.contains("Month to Date · December 2026")
+            );
+        }
+    }
+
     mod details {
         use txn_core::chart::SERIES_COLORS_DARK;
 
@@ -949,7 +1174,8 @@ mod tests {
 
         fn on_page() -> App {
             let mut app = loaded();
-            app.page = Page::Details;
+            app.page = Page::Summary;
+            app.handle_key(key(KeyCode::Tab));
             app
         }
 
@@ -1032,7 +1258,7 @@ mod tests {
         #[test]
         fn no_data_has_no_pie() {
             let mut app = App::new(today());
-            app.page = Page::Details;
+            app.handle_key(key(KeyCode::Tab));
             assert!(!screen(&draw(&app)).contains("Outer: Month"));
         }
 
@@ -1131,12 +1357,12 @@ mod tests {
 
         #[test]
         fn footer_explains_view_switch() {
-            assert!(screen(&draw(&on_page())).contains("Tab month/year"));
+            assert!(screen(&draw(&on_page())).contains("Tab next part"));
         }
 
         #[test]
         fn footer_shows_every_page_shortcut() {
-            assert!(screen(&draw(&on_page())).contains("F1-F10"));
+            assert!(screen(&draw(&on_page())).contains("F1-F9"));
         }
 
         #[test]
@@ -1232,7 +1458,7 @@ mod tests {
 
         #[test]
         fn tab_bar_names_the_page() {
-            assert!(lines(&draw(&loaded()))[0].contains("F4 Lookahead"));
+            assert!(lines(&draw(&loaded()))[0].contains("F3 Lookahead"));
         }
 
         #[test]
@@ -1518,7 +1744,7 @@ mod tests {
 
         #[test]
         fn footer_shows_every_page_shortcut() {
-            assert!(screen(&draw(&on_page())).contains("F1-F10"));
+            assert!(screen(&draw(&on_page())).contains("F1-F9"));
         }
 
         const ONE_BAD: &str = "Date,Description,Amount
@@ -1921,7 +2147,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn tab_bar_names_the_page() {
-            assert!(lines(&draw(&loaded()))[0].contains("F10 Settings"));
+            assert!(lines(&draw(&loaded()))[0].contains("F9 Settings"));
         }
 
         #[test]

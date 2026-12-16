@@ -44,7 +44,7 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
   per-user list in settings (Venmo, Amazon, Square…).
 - [x] **Delete all data** should ask for the password, like Change password, and offer a backup
   download first (item 6).
-- [ ] **Details** could compare with the previous month and the same month last year.
+- [x] **Details** could compare with the previous month and the same month last year. (Done together with merging Details into the Summary page.)
 
 ## Remove or clean up
 

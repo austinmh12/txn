@@ -48,7 +48,6 @@ use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
 use crate::ui::categories_page::CategoriesPage;
 use crate::ui::countdown::repeat_every;
-use crate::ui::details_page::DetailsPage;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
@@ -67,8 +66,6 @@ pub enum Page {
     /// Start and end balances of a chosen month; the default start page.
     #[default]
     Summary,
-    /// Income and debit per category for a month, its year and all time.
-    Details,
     /// New transaction form, balances, today's and upcoming transactions.
     Entry,
     /// Tracked accounts' balances for today and the next few days.
@@ -89,9 +86,8 @@ pub enum Page {
 
 impl Page {
     /// Every page in tab order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Summary,
-        Self::Details,
         Self::Entry,
         Self::Lookahead,
         Self::Repeats,
@@ -106,7 +102,6 @@ impl Page {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
-            Self::Details => "Details",
             Self::Entry => "Entry",
             Self::Lookahead => "Lookahead",
             Self::Repeats => "Repeats",
@@ -123,7 +118,6 @@ impl From<StartPage> for Page {
     fn from(page: StartPage) -> Self {
         match page {
             StartPage::Summary => Self::Summary,
-            StartPage::Details => Self::Details,
             StartPage::Entry => Self::Entry,
             StartPage::Lookahead => Self::Lookahead,
             StartPage::Repeats => Self::Repeats,
@@ -140,7 +134,6 @@ impl From<Page> for StartPage {
     fn from(page: Page) -> Self {
         match page {
             Page::Summary => Self::Summary,
-            Page::Details => Self::Details,
             Page::Entry => Self::Entry,
             Page::Lookahead => Self::Lookahead,
             Page::Repeats => Self::Repeats,
@@ -196,7 +189,6 @@ pub struct TxnApp {
     page: Page,
     status: Status,
     summary: Entity<SummaryPage>,
-    details: Entity<DetailsPage>,
     entry: Entity<EntryPage>,
     lookahead: Entity<LookaheadPage>,
     repeats: Entity<RepeatsPage>,
@@ -241,9 +233,8 @@ impl TxnApp {
         let pie_slices = settings.pie_slices;
         let amount_rule = settings.amount_rule();
         let settings = cx.new(|cx| SettingsPage::new(settings, window, cx));
-        let summary = cx.new(|cx| SummaryPage::new(window, cx));
-        let details = cx.new(|cx| {
-            let mut page = DetailsPage::new(window, cx);
+        let summary = cx.new(|cx| {
+            let mut page = SummaryPage::new(window, cx);
             page.set_pie_slices(pie_slices, cx);
             page
         });
@@ -313,7 +304,6 @@ impl TxnApp {
             page: start_page,
             status,
             summary,
-            details,
             entry,
             lookahead,
             repeats,
@@ -654,7 +644,7 @@ impl TxnApp {
 
     /// Gives the pages that use them the pie count and the amount words.
     fn apply_derived_settings(&mut self, settings: &UserSettings, cx: &mut Context<Self>) {
-        self.details
+        self.summary
             .update(cx, |page, cx| page.set_pie_slices(settings.pie_slices, cx));
         let rule = settings.amount_rule();
         self.transactions
@@ -834,8 +824,6 @@ impl TxnApp {
     fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
         self.summary
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
-        self.details
-            .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.entry
             .update(cx, |page, cx| page.set_data(Rc::clone(&data), window, cx));
         self.lookahead
@@ -913,7 +901,6 @@ impl TxnApp {
     fn active_page(&self) -> AnyElement {
         match self.page {
             Page::Summary => self.summary.clone().into_any_element(),
-            Page::Details => self.details.clone().into_any_element(),
             Page::Entry => self.entry.clone().into_any_element(),
             Page::Lookahead => self.lookahead.clone().into_any_element(),
             Page::Repeats => self.repeats.clone().into_any_element(),
@@ -1023,7 +1010,6 @@ mod tests {
                 labels,
                 [
                     "Summary",
-                    "Details",
                     "Entry",
                     "Lookahead",
                     "Repeats",
@@ -1046,9 +1032,9 @@ mod tests {
         #[test]
         fn start_pages_round_trip() {
             assert!(
-                Page::ALL
+                StartPage::ALL
                     .into_iter()
-                    .all(|page| Page::from(StartPage::from(page)) == page)
+                    .all(|start| StartPage::from(Page::from(start)) == start)
             );
         }
 
@@ -1061,9 +1047,9 @@ mod tests {
         #[test]
         fn labels_match_the_shared_start_page_labels() {
             assert!(
-                Page::ALL
+                StartPage::ALL
                     .into_iter()
-                    .all(|page| page.label() == StartPage::from(page).label())
+                    .all(|start| Page::from(start).label() == start.label())
             );
         }
 

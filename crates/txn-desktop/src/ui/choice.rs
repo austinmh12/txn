@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use gpui_kit::SharedString;
 use gpui_kit::component::select::SelectItem;
 use txn_core::schedule::Interval;
-use txn_core::{Account, AccountId, Category, CategoryId, MONTH_NAMES};
+use txn_core::{Account, AccountId, Category, CategoryId, MONTH_NAMES, StartPage};
 
 use crate::ui::app::Page;
 
@@ -86,10 +86,12 @@ pub fn month_choices() -> Vec<Choice<u32>> {
         .collect()
 }
 
-/// Every page in tab order, for the Settings page's start page.
+/// Every page a window can open on ([`StartPage::ALL`]), in tab order, for the
+/// Settings page's start page.
 pub fn page_choices() -> Vec<Choice<Page>> {
-    Page::ALL
+    StartPage::ALL
         .into_iter()
+        .map(Page::from)
         .map(|page| Choice {
             value: page,
             title: page.label().into(),
@@ -154,15 +156,15 @@ mod tests {
     }
 
     #[test]
-    fn page_choices_list_every_page_in_tab_order() {
+    fn page_choices_list_every_start_page_in_tab_order() {
         let values: Vec<Page> = page_choices().iter().map(|c| c.value).collect();
-        assert_eq!(values, Page::ALL);
+        assert_eq!(values, StartPage::ALL.map(Page::from));
     }
 
     #[test]
     fn page_choices_show_tab_labels() {
         let titles: Vec<String> = page_choices().iter().map(|c| c.title.to_string()).collect();
-        assert_eq!(titles, Page::ALL.map(|p| p.label().to_owned()));
+        assert_eq!(titles, StartPage::ALL.map(|p| p.label().to_owned()));
     }
 
     #[test]

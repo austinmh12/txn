@@ -1,9 +1,11 @@
-//! Details page: income and debit per category (or per tracked account,
+//! Details part of the Summary page: income and debit per category (or per tracked account,
 //! with the Category | Account toggle) for the chosen month, its year to
 //! date and all time, each section beside a three-ring pie (month, year to
 //! date, all time), and month by month across its year. "Show all
 //! categories/accounts" also lists rows with nothing in the month.
 //! Hovering a pie slice shows its `Slice::tooltip` beside the cursor.
+//! The Summary page owns the month picker and tells this view the month;
+//! this view keeps the Category | Account toggle and the row scope.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,21 +16,21 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Point, Render, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, point,
+    App, Bounds, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
     prelude::FluentBuilder as _, px, rgb,
 };
 use txn_core::budgets::{BudgetProgress, LineBudget};
 use txn_core::details::{
-    DEFAULT_PIE_SLICES, Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope, Section, Slice,
+    Compare, DEFAULT_PIE_SLICES, Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope,
+    Section, Slice, Totals,
 };
-use txn_core::messages::{BUDGET_COLUMN, LEFT_COLUMN};
+use txn_core::messages::{BUDGET_COLUMN, LEFT_COLUMN, YTD_BUDGET_COLUMN, YTD_LEFT_COLUMN};
 use txn_core::{Budget, MONTH_NAMES, Money, Month, Snapshot};
 
 use crate::dates::today;
 use crate::grid::Align;
-use crate::ui::month_picker::{MonthChanged, MonthPicker};
 use crate::ui::palette::{active_palette, cell_colors};
 use crate::ui::row_id;
 use crate::ui::style::{
@@ -39,6 +41,8 @@ const CATEGORY_WIDTH: f32 = 170.;
 const MONEY_WIDTH: f32 = 115.;
 /// Width of a Budget or Left column.
 const BUDGET_WIDTH: f32 = 100.;
+/// Width of a vs prev or vs last year column.
+const COMPARE_WIDTH: f32 = 110.;
 const YEAR_CATEGORY_WIDTH: f32 = 150.;
 const YEAR_MONEY_WIDTH: f32 = 92.;
 /// Width and height of a section's pie.
@@ -46,7 +50,7 @@ const PIE_SIZE: f32 = 200.;
 /// Width of the pie with its legend underneath.
 const PIE_BLOCK_WIDTH: f32 = 320.;
 
-/// The Details page view.
+/// The Details view inside the Summary page.
 pub struct DetailsPage {
     data: Rc<Snapshot>,
     month: Month,
@@ -54,33 +58,23 @@ pub struct DetailsPage {
     view: DetailsView,
     /// Rows with money this month, or every category/account; kept like `view`.
     scope: RowScope,
-    picker: Entity<MonthPicker>,
     /// The pie slice under the mouse, if any (one across all pies).
     hovered: Option<PieHover>,
     /// How many lines each pie shows before "Everything else" (the user's
     /// `pie_slices` setting).
     pie_slices: usize,
-    _subscriptions: Vec<Subscription>,
 }
 
 impl DetailsPage {
-    /// Creates the page showing the current month.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let picker = cx.new(|cx| MonthPicker::new(window, cx));
-        let subscriptions = vec![cx.subscribe(&picker, |this, _, event: &MonthChanged, cx| {
-            this.month = event.0;
-            this.hovered = None;
-            cx.notify();
-        })];
+    /// Creates the view showing the current month.
+    pub fn new(_: &mut Context<Self>) -> Self {
         Self {
             data: Rc::default(),
-            month: picker.read(cx).month(),
+            month: Month::containing(today()),
             view: DetailsView::default(),
             scope: RowScope::default(),
-            picker,
             hovered: None,
             pie_slices: DEFAULT_PIE_SLICES as usize,
-            _subscriptions: subscriptions,
         }
     }
 
@@ -96,21 +90,16 @@ impl DetailsPage {
     }
 
     /// Shows freshly loaded data.
-    pub fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
-        self.picker
-            .update(cx, |picker, cx| picker.set_data(&data, window, cx));
+    pub fn set_data(&mut self, data: Rc<Snapshot>, cx: &mut Context<Self>) {
         self.data = data;
         self.hovered = None;
         cx.notify();
     }
 
-    /// Shows `month`, updating the picker to match.
-    #[cfg(test)]
-    pub fn set_month(&mut self, month: Month, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows `month` (the Summary page's picker changed).
+    pub fn set_month(&mut self, month: Month, cx: &mut Context<Self>) {
         self.month = month;
         self.hovered = None;
-        self.picker
-            .update(cx, |picker, cx| picker.show(month, window, cx));
         cx.notify();
     }
 
@@ -451,19 +440,53 @@ fn budget_texts(progress: Option<BudgetProgress>) -> (String, String) {
     })
 }
 
-/// The Budget and Left headings, shown after Month and after YTD.
-fn budget_headers(cx: &App) -> [Div; 2] {
-    [
-        header_cell(BUDGET_COLUMN, Some(BUDGET_WIDTH), Align::Right, cx),
-        header_cell(LEFT_COLUMN, Some(BUDGET_WIDTH), Align::Right, cx),
-    ]
+/// The texts of a budget pair's headings: Budget/Left for the month pair,
+/// YTD Budget/YTD Left for the year-to-date pair.
+const fn budget_heading_texts(year_to_date: bool) -> [&'static str; 2] {
+    if year_to_date {
+        [YTD_BUDGET_COLUMN, YTD_LEFT_COLUMN]
+    } else {
+        [BUDGET_COLUMN, LEFT_COLUMN]
+    }
 }
 
-/// One month-table row: Month, [Budget, Left], YTD, [Budget, Left], All Time.
-/// The budget cells appear when `show`; they are blank without a `budget`.
+/// The headings of a budget pair, after All Time.
+fn budget_headers(year_to_date: bool, cx: &App) -> [Div; 2] {
+    budget_heading_texts(year_to_date)
+        .map(|text| header_cell(text, Some(BUDGET_WIDTH), Align::Right, cx))
+}
+
+/// The "vs prev" and "vs last year" cells of a row: the signed change
+/// coloured by `Compare::role` with the user's colours (like Left cells).
+fn compare_cells(flow: Flow, totals: &Totals, cx: &App) -> [Div; 2] {
+    Compare::ALL.map(|compare| {
+        let cell = text_cell(compare.text(totals), Some(COMPARE_WIDTH), Align::Right);
+        paint_cell(
+            cell,
+            cell_colors(&active_palette(cx), compare.role(flow, totals)),
+        )
+    })
+}
+
+/// The comparison headings for `month`.
+fn compare_headers(month: Month, cx: &App) -> [Div; 2] {
+    Compare::ALL.map(|compare| {
+        header_cell(
+            compare.heading(month),
+            Some(COMPARE_WIDTH),
+            Align::Right,
+            cx,
+        )
+    })
+}
+
+/// One month-table row: Month, vs prev, vs last year, YTD, All Time,
+/// [Budget, Left, YTD Budget, YTD Left]. The budget cells appear when `show`;
+/// they are blank without a `budget`.
 fn month_row(
     row: Div,
-    totals: &txn_core::details::Totals,
+    flow: Flow,
+    totals: &Totals,
     show: bool,
     budget: Option<&LineBudget>,
     cx: &App,
@@ -474,15 +497,16 @@ fn month_row(
             .flatten()
     };
     row.child(amount_cell(totals.month, Some(MONEY_WIDTH)))
-        .children(cells(|l| l.month))
+        .children(compare_cells(flow, totals, cx))
         .child(amount_cell(totals.year_to_date, Some(MONEY_WIDTH)))
-        .children(cells(|l| l.year_to_date))
         .child(amount_cell(totals.all_time, Some(MONEY_WIDTH)))
+        .children(cells(|l| l.month))
+        .children(cells(|l| l.year_to_date))
 }
 
-/// Category | Month | YTD | All Time for one section, with its total. A
-/// section with budgets also has Budget and Left after Month and after YTD
-/// (never after All Time).
+/// Category | Month | vs prev | vs last year | YTD | All Time for one
+/// section, with its total. A section with budgets also has Budget, Left,
+/// YTD Budget and YTD Left after All Time.
 fn month_table(
     details: &Details,
     section: &Section,
@@ -499,18 +523,22 @@ fn month_table(
             Align::Left,
             cx,
         ))
-        .child(header_cell("Month", Some(MONEY_WIDTH), Align::Right, cx));
+        .child(header_cell("Month", Some(MONEY_WIDTH), Align::Right, cx))
+        .children(compare_headers(details.month, cx))
+        .child(header_cell("YTD", Some(MONEY_WIDTH), Align::Right, cx))
+        .child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right, cx));
     if show {
-        header = header.children(budget_headers(cx));
-    }
-    header = header.child(header_cell("YTD", Some(MONEY_WIDTH), Align::Right, cx));
-    if show {
-        header = header.children(budget_headers(cx));
+        header = header
+            .children(budget_headers(false, cx))
+            .children(budget_headers(true, cx));
     }
     let mut table = v_flex()
-        .w(px(CATEGORY_WIDTH + 3. * MONEY_WIDTH + extra))
+        .w(px(CATEGORY_WIDTH
+            + 3. * MONEY_WIDTH
+            + 2. * COMPARE_WIDTH
+            + extra))
         .flex_shrink_0()
-        .child(header.child(header_cell("All Time", Some(MONEY_WIDTH), Align::Right, cx)));
+        .child(header);
     for line in rows {
         let budget = details.line_budget(section, line, budgets);
         let row = sheet_row(cx).child(text_cell(
@@ -518,7 +546,14 @@ fn month_table(
             Some(CATEGORY_WIDTH),
             Align::Left,
         ));
-        table = table.child(month_row(row, &line.totals, show, budget.as_ref(), cx));
+        table = table.child(month_row(
+            row,
+            section.flow,
+            &line.totals,
+            show,
+            budget.as_ref(),
+            cx,
+        ));
     }
     let budget = details.total_budget(section, budgets);
     let row = sheet_row(cx).font_weight(FontWeight::BOLD).child(text_cell(
@@ -526,7 +561,14 @@ fn month_table(
         Some(CATEGORY_WIDTH),
         Align::Left,
     ));
-    table.child(month_row(row, &section.total, show, budget.as_ref(), cx))
+    table.child(month_row(
+        row,
+        section.flow,
+        &section.total,
+        show,
+        budget.as_ref(),
+        cx,
+    ))
 }
 
 /// A Jan–Dec cell of a budgeted month: the user's Good colour within the
@@ -631,51 +673,46 @@ impl Render for DetailsPage {
                     })
             });
         let month_sections: Vec<Div> = month_sections.collect();
-        div()
-            .id("details-page")
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(
-                v_flex()
-                    .gap_3()
-                    .p_3()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .flex_wrap()
-                            .child(self.picker.clone())
-                            .child(
-                                div()
-                                    .debug_selector(|| "details-view-toggle".into())
-                                    .child(self.view_toggle(cx)),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "details-scope-toggle".into())
-                                    .child(self.scope_toggle(cx)),
-                            ),
-                    )
-                    .child(
-                        panel(format!("Month to Date · {}", details.month), cx)
-                            .child(v_flex().gap_4().children(month_sections)),
-                    )
-                    .child(
-                        panel(format!("Year to Date · {}", details.month.year()), cx).child(
+        div().id("details-section").w_full().child(
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .flex_wrap()
+                        .child(div().font_weight(FontWeight::BOLD).child("Details"))
+                        .child(
                             div()
-                                .id("year-grid")
-                                .w_full()
-                                .overflow_x_scrollbar()
-                                .child(year_table(&details, &rows, &self.data.budgets, cx)),
+                                .debug_selector(|| "details-view-toggle".into())
+                                .child(self.view_toggle(cx)),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "details-scope-toggle".into())
+                                .child(self.scope_toggle(cx)),
                         ),
+                )
+                .child(
+                    panel(format!("Month to Date · {}", details.month), cx)
+                        .child(v_flex().gap_4().children(month_sections)),
+                )
+                .child(
+                    panel(format!("Year to Date · {}", details.month.year()), cx).child(
+                        div()
+                            .id("year-grid")
+                            .w_full()
+                            .overflow_x_scrollbar()
+                            .child(year_table(&details, &rows, &self.data.budgets, cx)),
                     ),
-            )
+                ),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use txn_core::details::Flow;
 
     use super::*;
@@ -687,7 +724,7 @@ mod tests {
 
     fn mount(cx: &mut TestAppContext) -> (Entity<DetailsPage>, &mut VisualTestContext) {
         cx.update(gpui_kit::init);
-        let (page, cx) = cx.add_window_view(DetailsPage::new);
+        let (page, cx) = cx.add_window_view(|_, cx| DetailsPage::new(cx));
         let checking = account(1, "Checking", true);
         let employer = account(2, "Employer", false);
         let shop = account(3, "Shop", false);
@@ -706,7 +743,7 @@ mod tests {
             ],
             ..Snapshot::default()
         });
-        page.update_in(cx, |page, window, cx| page.set_data(data, window, cx));
+        page.update_in(cx, |page, _, cx| page.set_data(data, cx));
         (page, cx)
     }
 
@@ -720,8 +757,8 @@ mod tests {
     #[gpui_kit::test]
     fn splits_income_debit_and_transfers_for_the_month(cx: &mut TestAppContext) {
         let (page, cx) = mount(cx);
-        page.update_in(cx, |page, window, cx| {
-            page.set_month(month(2020, 4), window, cx);
+        page.update_in(cx, |page, _, cx| {
+            page.set_month(month(2020, 4), cx);
         });
         let totals = page.read_with(cx, |page, _| {
             let details = page.details();
@@ -733,18 +770,6 @@ mod tests {
             )
         });
         assert_eq!(totals, (0, 10_000, 2_500, 3_000));
-    }
-
-    #[gpui_kit::test]
-    fn picking_a_month_in_the_picker_shows_it(cx: &mut TestAppContext) {
-        let (page, cx) = mount(cx);
-        let picker = page.read_with(cx, |page, _| page.picker.clone());
-        picker.update_in(cx, |picker, window, cx| {
-            picker.choose(month(2020, 3), window, cx);
-        });
-        cx.run_until_parked();
-        let income = page.read_with(cx, |page, _| page.details().income.total.month.cents());
-        assert_eq!(income, 10_000);
     }
 
     #[gpui_kit::test]
@@ -778,8 +803,8 @@ mod tests {
 
     /// April 2020 with "Show all" ticked.
     fn show_all_in_april(page: &Entity<DetailsPage>, cx: &mut VisualTestContext) {
-        page.update_in(cx, |page, window, cx| {
-            page.set_month(month(2020, 4), window, cx);
+        page.update_in(cx, |page, _, cx| {
+            page.set_month(month(2020, 4), cx);
             page.choose_scope(RowScope::All, cx);
         });
     }
@@ -796,8 +821,8 @@ mod tests {
         #[gpui_kit::test]
         fn active_rows_need_money_in_the_month(cx: &mut TestAppContext) {
             let (page, cx) = mount(cx);
-            page.update_in(cx, |page, window, cx| {
-                page.set_month(month(2020, 4), window, cx);
+            page.update_in(cx, |page, _, cx| {
+                page.set_month(month(2020, 4), cx);
             });
             // Income has year-to-date money in April but none in the month.
             assert_eq!(
@@ -858,15 +883,11 @@ mod tests {
             let (page, cx) = mount(cx);
             page.update_in(cx, |page, _, cx| page.choose_scope(RowScope::All, cx));
             let fresh = page.read_with(cx, |page, _| (*page.data).clone());
-            page.update_in(cx, |page, window, cx| {
-                page.set_data(Rc::new(fresh), window, cx);
+            page.update_in(cx, |page, _, cx| {
+                page.set_data(Rc::new(fresh), cx);
                 page.choose_view(DetailsView::Account, cx);
             });
-            let picker = page.read_with(cx, |page, _| page.picker.clone());
-            picker.update_in(cx, |picker, window, cx| {
-                picker.choose(month(2020, 3), window, cx);
-            });
-            cx.run_until_parked();
+            page.update_in(cx, |page, _, cx| page.set_month(month(2020, 3), cx));
             assert_eq!(scope(&page, cx), RowScope::All);
         }
     }
@@ -889,7 +910,7 @@ mod tests {
             cx: &mut TestAppContext,
         ) -> (Entity<DetailsPage>, &mut VisualTestContext) {
             cx.update(gpui_kit::init);
-            let (page, cx) = cx.add_window_view(DetailsPage::new);
+            let (page, cx) = cx.add_window_view(|_, cx| DetailsPage::new(cx));
             let checking = account(1, "Checking", true);
             let shop = account(2, "Shop", false);
             let transactions = [("Rent", 30_000), ("Food", 20_000), ("Fun", 10_000)]
@@ -906,9 +927,9 @@ mod tests {
                 accounts: vec![checking, shop],
                 ..Snapshot::default()
             });
-            page.update_in(cx, |page, window, cx| {
-                page.set_data(data, window, cx);
-                page.set_month(month(2020, 4), window, cx);
+            page.update_in(cx, |page, _, cx| {
+                page.set_data(data, cx);
+                page.set_month(month(2020, 4), cx);
             });
             (page, cx)
         }
@@ -960,7 +981,7 @@ mod tests {
         #[gpui_kit::test]
         fn no_pie_without_money(cx: &mut TestAppContext) {
             cx.update(gpui_kit::init);
-            let (page, cx) = cx.add_window_view(DetailsPage::new);
+            let (page, cx) = cx.add_window_view(|_, cx| DetailsPage::new(cx));
             let shown = page.read_with(cx, |page, _| {
                 let details = page.details();
                 details.sections().map(|s| page.pie(s).is_some())
@@ -971,8 +992,8 @@ mod tests {
         #[gpui_kit::test]
         fn page_draws_with_pies(cx: &mut TestAppContext) {
             let (page, cx) = mount(cx);
-            page.update_in(cx, |page, window, cx| {
-                page.set_month(month(2020, 4), window, cx);
+            page.update_in(cx, |page, _, cx| {
+                page.set_month(month(2020, 4), cx);
                 page.choose_scope(RowScope::All, cx);
             });
             cx.run_until_parked();
@@ -1172,8 +1193,8 @@ mod tests {
             cx.simulate_mouse_move(centre, None, Modifiers::default());
             cx.run_until_parked();
             let fresh = page.read_with(cx, |page, _| (*page.data).clone());
-            page.update_in(cx, |page, window, cx| {
-                page.set_data(Rc::new(fresh), window, cx);
+            page.update_in(cx, |page, _, cx| {
+                page.set_data(Rc::new(fresh), cx);
             });
             assert_eq!(hovered(&page, cx), None);
         }
@@ -1189,8 +1210,8 @@ mod tests {
     #[gpui_kit::test]
     fn account_toggle_switches_rows_to_accounts(cx: &mut TestAppContext) {
         let (page, cx) = mount(cx);
-        page.update_in(cx, |page, window, cx| {
-            page.set_month(month(2020, 4), window, cx);
+        page.update_in(cx, |page, _, cx| {
+            page.set_month(month(2020, 4), cx);
             page.choose_view(DetailsView::Account, cx);
         });
         assert_eq!(debit_rows(&page, cx), ["Checking"]);
@@ -1212,8 +1233,8 @@ mod tests {
     #[gpui_kit::test]
     fn category_toggle_switches_rows_back(cx: &mut TestAppContext) {
         let (page, cx) = mount(cx);
-        page.update_in(cx, |page, window, cx| {
-            page.set_month(month(2020, 4), window, cx);
+        page.update_in(cx, |page, _, cx| {
+            page.set_month(month(2020, 4), cx);
             page.choose_view(DetailsView::Account, cx);
             page.choose_view(DetailsView::Category, cx);
         });
@@ -1224,11 +1245,7 @@ mod tests {
     fn changing_month_keeps_the_view(cx: &mut TestAppContext) {
         let (page, cx) = mount(cx);
         page.update_in(cx, |page, _, cx| page.choose_view(DetailsView::Account, cx));
-        let picker = page.read_with(cx, |page, _| page.picker.clone());
-        picker.update_in(cx, |picker, window, cx| {
-            picker.choose(month(2020, 3), window, cx);
-        });
-        cx.run_until_parked();
+        page.update_in(cx, |page, _, cx| page.set_month(month(2020, 3), cx));
         let view = page.read_with(cx, |page, _| page.details().view);
         assert_eq!(view, DetailsView::Account);
     }
@@ -1238,8 +1255,8 @@ mod tests {
         let (page, cx) = mount(cx);
         page.update_in(cx, |page, _, cx| page.choose_view(DetailsView::Account, cx));
         let fresh = page.read_with(cx, |page, _| (*page.data).clone());
-        page.update_in(cx, |page, window, cx| {
-            page.set_data(Rc::new(fresh), window, cx);
+        page.update_in(cx, |page, _, cx| {
+            page.set_data(Rc::new(fresh), cx);
         });
         cx.run_until_parked();
         let view = page.read_with(cx, |page, _| page.details().view);
@@ -1267,23 +1284,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn sync_keeps_the_picked_month(cx: &mut TestAppContext) {
+    fn sync_keeps_the_month(cx: &mut TestAppContext) {
         let (page, cx) = mount(cx);
-        let picker = page.read_with(cx, |page, _| page.picker.clone());
-        picker.update_in(cx, |picker, window, cx| {
-            picker.choose(month(2020, 3), window, cx);
-        });
-        cx.run_until_parked();
+        page.update_in(cx, |page, _, cx| page.set_month(month(2020, 3), cx));
         let fresh = page.read_with(cx, |page, _| (*page.data).clone());
-        page.update_in(cx, |page, window, cx| {
-            page.set_data(Rc::new(fresh), window, cx);
-        });
-        cx.run_until_parked();
-        let state = (
-            page.read_with(cx, |page, _| page.details().month),
-            picker.read_with(cx, |picker, _| picker.month()),
-        );
-        assert_eq!(state, (month(2020, 3), month(2020, 3)));
+        page.update_in(cx, |page, _, cx| page.set_data(Rc::new(fresh), cx));
+        let shown = page.read_with(cx, |page, _| page.details().month);
+        assert_eq!(shown, month(2020, 3));
     }
 
     mod budgets {
@@ -1303,6 +1310,16 @@ mod tests {
                 budget_texts(Some(progress)),
                 ("$500.00".to_owned(), "$376.55".to_owned())
             );
+        }
+
+        #[test]
+        fn the_month_pair_is_budget_and_left() {
+            assert_eq!(budget_heading_texts(false), ["Budget", "Left"]);
+        }
+
+        #[test]
+        fn the_year_to_date_pair_is_ytd_budget_and_ytd_left() {
+            assert_eq!(budget_heading_texts(true), ["YTD Budget", "YTD Left"]);
         }
 
         #[test]
@@ -1329,8 +1346,8 @@ mod tests {
                 date(Month::containing(today()).year(), 1, 1),
                 20_000,
             )];
-            page.update_in(cx, |page, window, cx| {
-                page.set_data(Rc::new(data), window, cx);
+            page.update_in(cx, |page, _, cx| {
+                page.set_data(Rc::new(data), cx);
             });
             assert_eq!((before, shown(cx)), (false, true));
         }

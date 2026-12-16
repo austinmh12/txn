@@ -12,7 +12,7 @@
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::messages::{AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL};
-use txn_core::settings::UserSettings;
+use txn_core::settings::{StartPage, UserSettings};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
@@ -149,7 +149,7 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
         }
     });
     let start_page = Page::from(props.settings.start_page);
-    let start_options = Page::ALL.iter().map(|&page| {
+    let start_options = StartPage::ALL.into_iter().map(Page::from).map(|page| {
         html! {
             <option value={page.key()} selected={start_page == page}>{ page.label() }</option>
         }

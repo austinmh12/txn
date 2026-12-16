@@ -276,7 +276,15 @@ table.sheet th {
   top: var(--nav-height);
 }
 
-.scroll table.sheet th {
+/* Every box that scrolls (even only sideways, which makes it a scroll
+   container for sticky cells too) pins its headers to its own top. Add any
+   new scrolling box that holds a table here. */
+.scroll table.sheet th,
+.year-grid table.sheet th,
+.mapping-preview table.sheet th,
+.modal-backdrop table.sheet th,
+.reconcile-list table.sheet th,
+.undo-list table.sheet th {
   top: 0;
 }
 
@@ -769,8 +777,9 @@ label.toggle {
   gap: 12px;
 }
 
-.details .month-picker {
-  margin-bottom: 0;
+/* The Details part follows the Summary panels on the same page. */
+.summary > .details {
+  margin-top: 12px;
 }
 
 .details-controls {

@@ -7,7 +7,6 @@ fn navigation_order_matches_shared_layout() {
         labels,
         [
             "Summary",
-            "Details",
             "Entry",
             "Lookahead",
             "Repeats",
@@ -35,7 +34,6 @@ mod start_page {
             keys,
             [
                 "summary",
-                "details",
                 "entry",
                 "lookahead",
                 "repeats",
@@ -78,6 +76,11 @@ mod start_page {
     }
 
     #[test]
+    fn from_key_reads_a_stored_details_start_page_as_summary() {
+        assert_eq!(Page::from_key(Some("details")), Page::Summary);
+    }
+
+    #[test]
     fn from_key_of_nothing_is_summary() {
         assert_eq!(Page::from_key(None), Page::Summary);
     }
@@ -109,11 +112,11 @@ mod user_setting {
     }
 
     #[test]
-    fn each_page_round_trips_through_the_start_page() {
-        let back: Vec<Page> = Page::ALL
+    fn each_start_page_round_trips_through_its_page() {
+        let back: Vec<StartPage> = StartPage::ALL
             .iter()
-            .map(|&page| Page::from(StartPage::from(page)))
+            .map(|&start| StartPage::from(Page::from(start)))
             .collect();
-        assert_eq!(back, Page::ALL);
+        assert_eq!(back, StartPage::ALL);
     }
 }

@@ -85,3 +85,40 @@ mod reload {
         assert_eq!(state.month, month(2026, 10));
     }
 }
+
+mod details_part {
+    use txn_core::details::{DetailsView, RowScope};
+
+    use super::*;
+    use crate::state::details::DetailsAction;
+
+    #[test]
+    fn one_month_drives_the_details_figures() {
+        let mut state = SummaryState::new(date(2026, 11, 25));
+        let _ = state.apply(SummaryAction::Month(MonthAction::Previous), &data());
+        let details = state
+            .details
+            .details(&data(), date(2026, 11, 25), state.month);
+        assert_eq!(details.month, month(2026, 10));
+    }
+
+    #[test]
+    fn toggle_and_scope_are_kept_across_month_changes_and_new_snapshots() {
+        let mut state = SummaryState::new(date(2026, 11, 25));
+        let _ = state.apply(
+            SummaryAction::Details(DetailsAction::View(DetailsView::Account)),
+            &data(),
+        );
+        let _ = state.apply(
+            SummaryAction::Details(DetailsAction::ShowAll(true)),
+            &data(),
+        );
+        let mut reloaded = data();
+        reloaded.transactions.clear();
+        let _ = state.apply(SummaryAction::Month(MonthAction::Next), &reloaded);
+        assert_eq!(
+            (state.details.view, state.details.scope),
+            (DetailsView::Account, RowScope::All)
+        );
+    }
+}

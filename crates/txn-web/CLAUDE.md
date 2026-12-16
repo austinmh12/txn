@@ -19,10 +19,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   runs in ordinary host tests. Each page has a state module (`entry`,
   `categories`, `accounts`, `transactions`, `import`, `export` (Import page's Export
   transactions: `ExportState` over core's `ExportForm`, keeps the last `ExportError` to
-  highlight its date box), `summary`, `details` (`DetailsState { month, view, scope }` with
-  `DetailsAction::{Month, View, ShowAll}`: the month picker, the Category | Account toggle
+  highlight its date box), `summary` (`SummaryState { month, chart, details }`: the page's ONE month, shared by the balances, chart, Budgets panel and the Details part; `SummaryAction::Details(DetailsAction)`), `details` (`DetailsState { view, scope }`, no month, with `DetailsAction::{View, ShowAll}`: the Category | Account toggle
   (`aria-pressed` buttons from `view_buttons()`) and the "Show all categories/accounts"
-  checkbox (`RowScope`; both tables list `DetailsState::rows`); held in the page's `use_state`, so it
+  checkbox (`RowScope`; both tables list `DetailsState::rows`; `details(data, today, month)`); held in the Summary page's `use_state`, so it
   survives syncs but resets on leaving the page, like the month; section header cells use core's
   `Details::first_column_heading`, e.g. "Debit · Category"), `lookahead`,
   `settings` (`SettingsEdit` (`Theme`, `StartPage`, `PieSlices`, colours) + `edited` on the user's `UserSettings`,
@@ -45,7 +44,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   suggestion list), `pie` (SVG geometry of the Details pies: `slice_path` annular sectors in a
   200x200 viewBox, clockwise from 12 o'clock, full ring = two circles with `evenodd`;
   `pie_point` maps a pointer in the drawn svg to `Pie::slice_at` coordinates; the hover tooltip
-  is core's `Slice::tooltip`; `DetailsPage` gets the user's `pie_slices` as a prop (not in
+  is core's `Slice::tooltip`; `DetailsSection` gets the user's `pie_slices` as a prop (not in
   `Ctx`) and calls `Section::pie(limit)`; the combined "Everything else" slice/legend swatch
   (`rest`) is coloured `format::slice_color` = `var(--pie-rest)` (grey, set in both dark
   blocks of `style.css`), shown by `ui/details.rs` `PieFigure` on pointer move or tap.
@@ -90,7 +89,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     `Modal` is the dialog every edit opens in (focuses the first field, Esc calls
     `on_close` unless something inside used the key, page behind stops scrolling);
     `rename_modal` is the Categories/Accounts Rename dialog. New-item forms stay on the page.
-  - Budgets: `ui/categories.rs` has the Budget column, Budget… button (also on "Other") and its `Modal` (Amount, `MonthPicker` for From month, history with Remove; Save closes it, Remove keeps it open). `ui/details.rs` adds Budget/Left columns after Month and YTD of a Debit section when `Details::shows_budgets`, and colours Jan-Dec cells with a budget `pos`/`neg` instead of the shading. `ui/summary.rs` `budgets_panel` draws CSS bars (`.budget-track`/`.budget-fill`, no SVG, so they fit phones).
+  - Budgets: `ui/categories.rs` has the Budget column, Budget… button (also on "Other") and its `Modal` (Amount, `MonthPicker` for From month, history with Remove; Save closes it, Remove keeps it open). `ui/details.rs` (`DetailsSection`, rendered by `SummaryPage` below the Budgets panel with the page's month, `DetailsState` and an action callback as props; there is no Details tab, `Page::Details` is gone and a stored `details` start page reads as Summary) adds two comparison columns right after Month (headings `Compare::heading(month)`, cells `Compare::text`, class from `Compare::role(flow, &totals)` via `role_class`, also on the Total row) and, at the end of a Debit section's row when `Details::shows_budgets`, Budget · Left · YTD Budget · YTD Left (`messages::YTD_BUDGET_COLUMN`/`YTD_LEFT_COLUMN`), and colours Jan-Dec cells with a budget `pos`/`neg` instead of the shading. `ui/summary.rs` `budgets_panel` draws CSS bars (`.budget-track`/`.budget-fill`, no SVG, so they fit phones).
   - `ui/repeats.rs`: `RepeatsPage`, the Repeats page (sortable headers via
     `RepeatView`/`RepeatColumn`, in a `.table-scroll`), Edit in a `Modal` (status
     `repeat_updated`) and Delete (browser confirm, status `repeat_deleted` with the server's
@@ -179,7 +178,10 @@ access must fall back quietly to the default.
 - The tab bar (`nav`) is sticky with a fixed height `--nav-height` (36px; 0 on phones, where the
   tabs wrap). Anything else that sticks to the page must use `top: var(--nav-height)`, and the bar
   sits at `z-index: 5`, under modals (10) and popups (20). `table.sheet th` sticks under it; inside
-  a `.scroll` panel it sticks at `top: 0`.
+  a scrolling box it must stick at `top: 0` instead: any `overflow` (even `overflow-x` alone) makes the
+  box the sticky container, so add every new scrolling box that holds a table to the `top: 0` list in
+  `style.css` (`.scroll`, `.year-grid`, `.mapping-preview`, `.modal-backdrop`, `.reconcile-list`,
+  `.undo-list`), or its header slides down 36px over the rows.
 - chrono needs the `wasmbind` feature so `Local::now()` reads the browser clock. Use
   `Ctx::today` in components rather than calling the clock directly.
 - Add any new `web-sys` API to the feature list in `Cargo.toml`.

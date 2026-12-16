@@ -1,18 +1,22 @@
 //! Summary page: a month and year picker above each tracked account's
 //! balance at the start and end of that month, beside a chart of the
 //! ticked accounts' daily balances. Below the balances, a Budgets panel
-//! shows each budgeted category's spending for the month as a bar.
+//! shows each budgeted category's spending for the month as a bar. Below
+//! that, the same month's Details (`DetailsPage`): income, debit and
+//! transfers per category or account with comparisons, pies and the
+//! Jan-Dec grid. The whole page scrolls.
 
 use std::rc::Rc;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px, relative,
-    transparent_black,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
+    px, relative, transparent_black,
 };
 use txn_core::budgets::{BudgetBar, BudgetsPanel};
 use txn_core::chart::{Axis, ChartSelection, ChartSeries, compact_dollars};
@@ -21,6 +25,7 @@ use txn_core::{AccountId, Money, Month, MonthSummary, Movement, Snapshot};
 
 use crate::dates::today;
 use crate::grid::Align;
+use crate::ui::details_page::DetailsPage;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
 use crate::ui::palette::{active_palette, cell_colors, to_hsla};
 use crate::ui::style::{
@@ -38,6 +43,8 @@ pub struct SummaryPage {
     month: Month,
     chart: ChartSelection,
     picker: Entity<MonthPicker>,
+    /// The Details section below the balances; follows `month`.
+    details: Entity<DetailsPage>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -47,15 +54,21 @@ impl SummaryPage {
     /// Creates the page showing the current month.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let picker = cx.new(|cx| MonthPicker::new(window, cx));
+        let details = cx.new(DetailsPage::new);
+        let month = picker.read(cx).month();
+        details.update(cx, |details, cx| details.set_month(month, cx));
         let subscriptions = vec![cx.subscribe(&picker, |this, _, event: &MonthChanged, cx| {
             this.month = event.0;
+            this.details
+                .update(cx, |details, cx| details.set_month(event.0, cx));
             cx.notify();
         })];
         Self {
             data: Rc::default(),
-            month: picker.read(cx).month(),
+            month,
             chart: ChartSelection::default(),
             picker,
+            details,
             _subscriptions: subscriptions,
         }
     }
@@ -64,8 +77,16 @@ impl SummaryPage {
     pub fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
         self.picker
             .update(cx, |picker, cx| picker.set_data(&data, window, cx));
+        self.details
+            .update(cx, |details, cx| details.set_data(Rc::clone(&data), cx));
         self.data = data;
         cx.notify();
+    }
+
+    /// Shows the top `slices` lines in each Details pie (the user's setting).
+    pub fn set_pie_slices(&mut self, slices: u32, cx: &mut Context<Self>) {
+        self.details
+            .update(cx, |details, cx| details.set_pie_slices(slices, cx));
     }
 
     /// The month shown.
@@ -80,6 +101,8 @@ impl SummaryPage {
         self.month = month;
         self.picker
             .update(cx, |picker, cx| picker.show(month, window, cx));
+        self.details
+            .update(cx, |details, cx| details.set_month(month, cx));
         cx.notify();
     }
 
@@ -346,29 +369,40 @@ impl Render for SummaryPage {
                 .xsmall()
                 .on_click(cx.listener(|this, _, _, cx| this.reset_chart(cx)))
         });
-        v_flex()
+        div()
+            .id("summary-page")
             .size_full()
-            .gap_3()
-            .p_3()
-            .child(self.picker.clone())
+            .overflow_y_scrollbar()
             .child(
-                h_flex()
-                    .items_start()
+                v_flex()
                     .gap_3()
+                    .p_3()
+                    .child(self.picker.clone())
                     .child(
-                        v_flex()
-                            .w(px(560.))
-                            .flex_shrink_0()
+                        h_flex()
+                            .items_start()
                             .gap_3()
-                            .child(panel(format!("Accounts · {}", summary.month), cx).child(table))
-                            .children(budgets.as_ref().map(|panel| budgets_panel_view(panel, cx))),
+                            .child(
+                                v_flex()
+                                    .w(px(560.))
+                                    .flex_shrink_0()
+                                    .gap_3()
+                                    .child(
+                                        panel(format!("Accounts · {}", summary.month), cx)
+                                            .child(table),
+                                    )
+                                    .children(
+                                        budgets.as_ref().map(|panel| budgets_panel_view(panel, cx)),
+                                    ),
+                            )
+                            .child(
+                                panel(format!("Balances · {}", summary.month), cx)
+                                    .flex_1()
+                                    .min_w(px(360.))
+                                    .child(balance_chart(&summary, &series, cx).children(reset)),
+                            ),
                     )
-                    .child(
-                        panel(format!("Balances · {}", summary.month), cx)
-                            .flex_1()
-                            .min_w(px(360.))
-                            .child(balance_chart(&summary, &series, cx).children(reset)),
-                    ),
+                    .child(self.details.clone()),
             )
     }
 }
@@ -382,6 +416,7 @@ mod tests {
     use super::*;
     use crate::dates::today;
     use crate::fixtures::{account, budget, category, date, txn};
+    use txn_core::details::DetailsView;
 
     fn month(year: i32, number: u32) -> Month {
         Month::new(year, number).unwrap()
@@ -534,6 +569,57 @@ mod tests {
             charted(&page, cx),
         );
         assert_eq!(state, (month(2020, 4), month(2020, 4), before));
+    }
+
+    fn details_month(page: &Entity<SummaryPage>, cx: &mut VisualTestContext) -> Month {
+        let details = page.read_with(cx, |page, _| page.details.clone());
+        details.read_with(cx, |details, _| details.details().month)
+    }
+
+    #[gpui_kit::test]
+    fn the_details_section_follows_the_one_month_picker(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        let picker = page.read_with(cx, |page, _| page.picker.clone());
+        picker.update_in(cx, |picker, window, cx| {
+            picker.choose(month(2020, 4), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(details_month(&page, cx), month(2020, 4));
+    }
+
+    #[gpui_kit::test]
+    fn set_month_moves_the_details_section_too(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        show(&page, cx, month(2020, 3));
+        assert_eq!(details_month(&page, cx), month(2020, 3));
+    }
+
+    #[gpui_kit::test]
+    fn sync_keeps_the_details_view_and_month(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        show(&page, cx, month(2020, 4));
+        let details = page.read_with(cx, |page, _| page.details.clone());
+        details.update_in(cx, |details, _, cx| {
+            details.choose_view(DetailsView::Account, cx);
+        });
+        let fresh = page.read_with(cx, |page, _| (*page.data).clone());
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(Rc::new(fresh), window, cx);
+        });
+        let state = details.read_with(cx, |details, _| {
+            let shown = details.details();
+            (shown.month, shown.view)
+        });
+        assert_eq!(state, (month(2020, 4), DetailsView::Account));
+    }
+
+    #[gpui_kit::test]
+    fn the_page_draws_the_details_section_with_compare_columns(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        show(&page, cx, month(2020, 4));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("details-scope-toggle").is_some());
+        drop(page);
     }
 
     mod budgets_panel {

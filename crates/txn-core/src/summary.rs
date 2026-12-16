@@ -83,6 +83,12 @@ impl Month {
             .unwrap_or(NaiveDate::MAX)
     }
 
+    /// Whether `date` falls in this month.
+    #[must_use]
+    pub fn contains(self, date: NaiveDate) -> bool {
+        date >= self.first && date <= self.last_day()
+    }
+
     /// The following month (unchanged at the end of the supported range).
     #[must_use]
     pub fn next(self) -> Self {
@@ -288,6 +294,21 @@ mod tests {
         #[test]
         fn containing_finds_month_of_date() {
             assert_eq!(Month::containing(date(2026, 11, 25)), month(2026, 11));
+        }
+
+        #[test]
+        fn contains_its_first_and_last_day_only() {
+            let november = month(2026, 11);
+            assert_eq!(
+                [
+                    date(2026, 10, 31),
+                    date(2026, 11, 1),
+                    date(2026, 11, 30),
+                    date(2026, 12, 1)
+                ]
+                .map(|d| november.contains(d)),
+                [false, true, true, false]
+            );
         }
 
         #[test]

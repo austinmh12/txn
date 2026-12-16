@@ -977,6 +977,14 @@ pub const BUDGET_COLUMN: &str = "Budget";
 /// negative (red) when over.
 pub const LEFT_COLUMN: &str = "Left";
 
+/// Heading of the year-to-date Budget column (Summary page's Debit month
+/// table): the budgets of the months so far that have one.
+pub const YTD_BUDGET_COLUMN: &str = "YTD Budget";
+
+/// Heading of the year-to-date Left column (Summary page's Debit month
+/// table): YTD Budget − spending in those same months.
+pub const YTD_LEFT_COLUMN: &str = "YTD Left";
+
 /// Title of the Summary page's Budgets panel.
 pub const BUDGETS_TITLE: &str = "Budgets";
 

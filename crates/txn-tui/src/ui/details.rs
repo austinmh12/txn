@@ -1,6 +1,6 @@
-//! Details page: income and debit per category or per tracked account for
-//! the chosen month (with a tiered pie per section) or across its year, one
-//! table at a time.
+//! The Summary page's table parts: income and debit per category or per
+//! tracked account for the chosen month (with a tiered pie per section) or
+//! across its year, one table at a time.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -12,24 +12,20 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 use txn_core::budgets::BudgetProgress;
 use txn_core::colors::ColorRole;
 use txn_core::details::{
-    Details, DetailsView, Pie, REST_COLOR_DARK, RING_KEY, RowScope, Section, Totals,
+    Compare, Details, DetailsView, Flow, Pie, REST_COLOR_DARK, RING_KEY, RowScope, Section, Totals,
 };
 use txn_core::{MONTH_NAMES, Money, Snapshot, messages};
 
 use crate::app::App;
-use crate::pages::details::DetailsTable;
-use crate::pages::month_picker;
-use crate::ui::{panel, render_prompt, rgb_bytes, series_color};
+use crate::pages::summary::SummaryPart;
+use crate::ui::{panel, rgb_bytes, series_color};
 
 const CATEGORY_WIDTH: u16 = 18;
 const MONEY_WIDTH: u16 = 13;
-/// Width of the month table: its columns plus the panel border.
-const MONTH_TABLE_WIDTH: u16 = CATEGORY_WIDTH + 3 * MONEY_WIDTH + 1 + 2;
 /// Width of the Budget and Left columns of the month table.
 const BUDGET_WIDTH: u16 = 10;
-/// Width of the month table with its Budget and Left columns (two pairs)
-/// and the panel border; it drops them when the area is narrower.
-const BUDGET_TABLE_WIDTH: u16 = CATEGORY_WIDTH + 4 * MONEY_WIDTH - 12 + 4 * BUDGET_WIDTH + 7 + 2;
+/// Width of the comparison columns ("+$1,200.00", "vs Dec 2025").
+const COMPARE_WIDTH: u16 = 11;
 /// Width the pies need beside the month table.
 const PIES_WIDTH: u16 = 50;
 /// Rows the month table keeps when the pies go below it.
@@ -40,76 +36,118 @@ const MIN_PIES_HEIGHT: u16 = 10;
 const YEAR_CATEGORY_WIDTH: u16 = 14;
 const YEAR_MONEY_WIDTH: u16 = 10;
 
-/// Draws the Details page.
+/// Draws the focused table part of the Summary page (month or year) in
+/// `area`; the month, part line and controls are drawn by the page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
-    let page = &app.details;
+    let page = &app.summary;
     let details = app.data.details(page.picker.month, app.today, page.view);
-
-    let [picker_area, table_area] =
-        Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
-    let table = match page.table {
-        DetailsTable::Month => "[Month] Year",
-        DetailsTable::Year => "Month [Year]",
-    };
-    let hint = Style::new().fg(Color::DarkGray);
-    let mut picker = vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("◀ {} ▶", page.picker.month),
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!("    {table} (Tab)    "), hint),
-    ];
-    picker.extend(view_toggle(page.view));
-    let checkbox = if page.scope == RowScope::All {
-        "[x]"
-    } else {
-        "[ ]"
-    };
-    let scope = Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("s: {} {checkbox}", RowScope::toggle_label(page.view)),
-            hint,
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(vec![Line::from(picker), scope]), picker_area);
-
     let active = page.picker.prompt.is_none();
-    let table = match page.table {
-        DetailsTable::Month => {
-            let budgets = details.shows_budgets(&details.debit, &app.data.budgets)
-                && table_area.width >= BUDGET_TABLE_WIDTH;
-            month_table(&details, page.scope, &app.data, active, budgets)
-        }
-        DetailsTable::Year => year_table(&details, page.scope, &app.data, active),
-    };
     let limit = pie_limit(app);
-    let pies = page.table == DetailsTable::Month
-        && details.sections().iter().any(|s| !s.pie(limit).is_empty());
-    let budget_columns = details.shows_budgets(&details.debit, &app.data.budgets)
-        && table_area.width >= BUDGET_TABLE_WIDTH;
-    let (table_area, pie_area) = if pies {
-        split_for_pies(
-            table_area,
-            if budget_columns {
-                BUDGET_TABLE_WIDTH
+    let (table, table_area, pie_area) = match page.part {
+        SummaryPart::Year => (
+            year_table(&details, page.scope, &app.data, active),
+            area,
+            None,
+        ),
+        SummaryPart::Balances | SummaryPart::Month => {
+            let budgets = details.shows_budgets(&details.debit, &app.data.budgets);
+            let columns = Columns::fit(area.width, budgets);
+            let pies = details.sections().iter().any(|s| !s.pie(limit).is_empty());
+            let (table_area, pie_area) = if pies {
+                split_for_pies(area, columns.width())
             } else {
-                MONTH_TABLE_WIDTH
-            },
-        )
-    } else {
-        (table_area, None)
+                (area, None)
+            };
+            (
+                month_table(&details, page.scope, &app.data, active, columns),
+                table_area,
+                pie_area,
+            )
+        }
     };
     let mut state = TableState::default().with_offset(page.scroll);
     frame.render_stateful_widget(table, table_area, &mut state);
     if let Some(pie_area) = pie_area {
         render_pies(frame, pie_area, &details, limit);
     }
+}
 
-    if let Some(prompt) = &page.picker.prompt {
-        render_prompt(frame, area, month_picker::PROMPT_TITLE, &prompt.text);
+/// Which optional columns the month table shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Columns {
+    /// The two comparison columns after Month.
+    compare: bool,
+    /// Budget, Left, YTD Budget and YTD Left after All Time.
+    budgets: bool,
+}
+
+impl Columns {
+    /// The most columns that fit in `width`: the comparison columns are
+    /// dropped before the Budget and Left ones (which only show when the
+    /// user has budgets, `has_budgets`).
+    fn fit(width: u16, has_budgets: bool) -> Self {
+        [
+            Self {
+                compare: true,
+                budgets: has_budgets,
+            },
+            Self {
+                compare: false,
+                budgets: has_budgets,
+            },
+            Self {
+                compare: false,
+                budgets: false,
+            },
+        ]
+        .into_iter()
+        .find(|columns| columns.width() <= width)
+        .unwrap_or(Self {
+            compare: false,
+            budgets: false,
+        })
     }
+
+    /// Width of the table with these columns: the column widths, one
+    /// space between each pair and the panel border.
+    fn width(self) -> u16 {
+        let widths = self.widths();
+        let sum: u16 = widths.iter().sum();
+        let gaps = u16::try_from(widths.len() - 1).unwrap_or(0);
+        sum + gaps + 2
+    }
+
+    /// Name · Month · [vs prev · vs last year] · YTD · All Time ·
+    /// [Budget · Left · YTD Budget · YTD Left].
+    fn widths(self) -> Vec<u16> {
+        let mut widths = vec![CATEGORY_WIDTH, MONEY_WIDTH];
+        if self.compare {
+            widths.extend([COMPARE_WIDTH; 2]);
+        }
+        widths.extend([MONEY_WIDTH, MONEY_WIDTH + 1]);
+        if self.budgets {
+            widths.extend([BUDGET_WIDTH; 4]);
+        }
+        widths
+    }
+}
+
+/// The "a: Category | Account  s: Show all [ ]" controls above the tables.
+pub fn controls(app: &App) -> Line<'static> {
+    let page = &app.summary;
+    let hint = Style::new().fg(Color::DarkGray);
+    let checkbox = if page.scope == RowScope::All {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(view_toggle(page.view));
+    spans.push(Span::styled(
+        format!("    s: {} {checkbox}", RowScope::toggle_label(page.view)),
+        hint,
+    ));
+    Line::from(spans)
 }
 
 /// How many lines each pie shows: the user's `pie_slices` setting.
@@ -147,87 +185,86 @@ fn view_toggle(active: DetailsView) -> Vec<Span<'static>> {
     spans
 }
 
-/// Category (or Account) | Month | YTD | All Time, per section. With
-/// `budgets`, Budget and Left columns follow Month and YTD (blank outside
-/// budgeted Debit rows).
+/// Category (or Account) | Month | vs prev | vs last year | YTD | All Time,
+/// per section. With `columns.budgets`, Budget, Left, YTD Budget and YTD Left
+/// columns follow All Time (blank outside budgeted Debit rows).
 fn month_table<'a>(
     details: &'a Details,
     scope: RowScope,
     data: &Snapshot,
     active: bool,
-    budgets: bool,
+    columns: Columns,
 ) -> Table<'a> {
-    let mut rows = Vec::new();
-    let header = if budgets {
-        column_header(
-            details.view,
+    let mut labels = vec!["Month".to_owned()];
+    if columns.compare {
+        labels.extend(Compare::ALL.map(|compare| compare.heading(details.month)));
+    }
+    labels.extend(["YTD".to_owned(), "All Time".to_owned()]);
+    if columns.budgets {
+        labels.extend(
             [
-                "Month",
                 messages::BUDGET_COLUMN,
                 messages::LEFT_COLUMN,
-                "YTD",
-                messages::BUDGET_COLUMN,
-                messages::LEFT_COLUMN,
-                "All Time",
-            ],
-        )
-    } else {
-        column_header(details.view, ["Month", "YTD", "All Time"])
-    };
+                messages::YTD_BUDGET_COLUMN,
+                messages::YTD_LEFT_COLUMN,
+            ]
+            .map(str::to_owned),
+        );
+    }
+    let header = column_header(details.view, labels);
+    let mut rows = Vec::new();
     for section in details.sections() {
         rows.push(section_header(details, section));
         for line in details.rows(section, scope, &data.categories, &data.accounts) {
             let figures = details.line_budget(section, &line, &data.budgets);
             rows.push(Row::new(month_cells(
                 line.name,
+                section.flow,
                 &line.totals,
-                budgets.then(|| figures.map_or((None, None), |f| (f.month, f.year_to_date))),
+                columns,
+                figures.map_or((None, None), |f| (f.month, f.year_to_date)),
             )));
         }
         let figures = details.total_budget(section, &data.budgets);
         rows.push(
             Row::new(month_cells(
                 "Total".to_owned(),
+                section.flow,
                 &section.total,
-                budgets.then(|| figures.map_or((None, None), |f| (f.month, f.year_to_date))),
+                columns,
+                figures.map_or((None, None), |f| (f.month, f.year_to_date)),
             ))
             .style(Style::new().add_modifier(Modifier::BOLD)),
         );
     }
-    let mut widths = vec![
-        Constraint::Length(CATEGORY_WIDTH),
-        Constraint::Length(MONEY_WIDTH),
-    ];
-    if budgets {
-        widths.extend([Constraint::Length(BUDGET_WIDTH); 2]);
-    }
-    widths.push(Constraint::Length(MONEY_WIDTH));
-    if budgets {
-        widths.extend([Constraint::Length(BUDGET_WIDTH); 2]);
-    }
-    widths.push(Constraint::Length(MONEY_WIDTH + 1));
+    let widths = columns.widths().into_iter().map(Constraint::Length);
     Table::new(rows, widths)
         .header(header)
         .block(panel(&format!("Month to Date · {}", details.month), active))
 }
 
-/// The cells of one month-table row. `budgets` is `None` without the
-/// Budget columns, else the month's and the year to date's progress
-/// (`None` = blank cells).
+/// The cells of one month-table row. `budgets` is the month's and the year
+/// to date's progress (`None` = blank cells), used with `columns.budgets`.
 fn month_cells(
     name: String,
+    flow: Flow,
     totals: &Totals,
-    budgets: Option<(Option<BudgetProgress>, Option<BudgetProgress>)>,
+    columns: Columns,
+    budgets: (Option<BudgetProgress>, Option<BudgetProgress>),
 ) -> Vec<Cell<'static>> {
     let mut cells = vec![Cell::from(name), money(totals.month)];
-    if let Some((month, _)) = &budgets {
-        cells.extend(budget_cells(month.as_ref()));
+    if columns.compare {
+        cells.extend(Compare::ALL.map(|compare| {
+            let style = role_style(compare.role(flow, totals));
+            Cell::from(Line::from(Span::styled(compare.text(totals), style)).right_aligned())
+        }));
     }
     cells.push(money(totals.year_to_date));
-    if let Some((_, year)) = &budgets {
-        cells.extend(budget_cells(year.as_ref()));
-    }
     cells.push(money(totals.all_time));
+    if columns.budgets {
+        cells.extend(budget_cells(budgets.0.as_ref()));
+        cells.extend(budget_cells(budgets.1.as_ref()));
+    }
     cells
 }
 
@@ -413,8 +450,8 @@ fn year_table<'a>(
 ) -> Table<'a> {
     let labels = MONTH_NAMES
         .iter()
-        .map(|name| &name[..3])
-        .chain(std::iter::once("Total"));
+        .map(|name| name[..3].to_owned())
+        .chain(std::iter::once("Total".to_owned()));
     let header = column_header(details.view, labels);
     let mut rows = Vec::new();
     for section in details.sections() {
@@ -472,7 +509,7 @@ fn total_row(total: &Totals, budgets: Option<&[Option<BudgetProgress>; 12]>) -> 
 
 /// The view's name ("Category" or "Account") over the first column and
 /// `labels` over the others, fixed above the scrolling rows.
-fn column_header<'a>(view: DetailsView, labels: impl IntoIterator<Item = &'a str>) -> Row<'a> {
+fn column_header(view: DetailsView, labels: impl IntoIterator<Item = String>) -> Row<'static> {
     let mut cells = vec![Cell::from(view.label())];
     cells.extend(
         labels

@@ -1,5 +1,5 @@
-//! The ◀ / month input / ▶ / "This month" picker shared by the Summary and
-//! Details pages.
+//! The ◀ / month input / ▶ / "This month" picker at the top of the
+//! Summary page.
 
 use chrono::NaiveDate;
 use txn_core::Month;

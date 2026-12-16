@@ -2,7 +2,6 @@ use txn_core::Month;
 use txn_core::details::{Details, DetailsView, RowScope};
 
 use super::*;
-use crate::state::month::MonthAction;
 use crate::state::tests::fixtures::{data, date};
 
 /// November 2026 of the fixture data: every transaction is Debit.
@@ -44,7 +43,7 @@ mod state {
     }
 
     fn state() -> DetailsState {
-        DetailsState::new(date(2026, 11, 25))
+        DetailsState::new()
     }
 
     fn after(actions: Vec<DetailsAction>) -> DetailsState {
@@ -53,11 +52,6 @@ mod state {
             state.apply(action);
         }
         state
-    }
-
-    #[test]
-    fn starts_on_this_month() {
-        assert_eq!(state().month, november());
     }
 
     #[test]
@@ -88,10 +82,9 @@ mod state {
     }
 
     #[test]
-    fn scope_survives_month_and_view_changes() {
+    fn scope_survives_view_changes() {
         let state = after(vec![
             DetailsAction::ShowAll(true),
-            DetailsAction::Month(MonthAction::Previous),
             DetailsAction::View(DetailsView::Account),
         ]);
         assert_eq!(state.scope, RowScope::All);
@@ -120,7 +113,7 @@ mod state {
         let mut state = state();
         state.apply(DetailsAction::ShowAll(true));
         let data = data();
-        let details = state.details(&data, date(2026, 11, 25));
+        let details = state.details(&data, date(2026, 11, 25), november());
         let names: Vec<String> = state
             .rows(&details, &details.debit, &data)
             .into_iter()
@@ -133,7 +126,7 @@ mod state {
     fn active_scope_hides_categories_without_money() {
         let state = state();
         let data = data();
-        let details = state.details(&data, date(2026, 11, 25));
+        let details = state.details(&data, date(2026, 11, 25), november());
         let names: Vec<String> = state
             .rows(&details, &details.debit, &data)
             .into_iter()
@@ -149,35 +142,10 @@ mod state {
     }
 
     #[test]
-    fn view_action_keeps_month() {
-        let state = after(vec![
-            DetailsAction::Month(MonthAction::Previous),
-            DetailsAction::View(DetailsView::Account),
-        ]);
-        assert_eq!(state.month, november().previous());
-    }
-
-    #[test]
-    fn month_action_keeps_view() {
-        let state = after(vec![
-            DetailsAction::View(DetailsView::Account),
-            DetailsAction::Month(MonthAction::Next),
-        ]);
-        assert_eq!(state.view, DetailsView::Account);
-    }
-
-    #[test]
     fn details_use_chosen_view() {
         let state = after(vec![DetailsAction::View(DetailsView::Account)]);
-        let details = state.details(&data(), date(2026, 11, 25));
+        let details = state.details(&data(), date(2026, 11, 25), november());
         assert_eq!(details.view, DetailsView::Account);
-    }
-
-    #[test]
-    fn details_use_chosen_month() {
-        let state = after(vec![DetailsAction::Month(MonthAction::Previous)]);
-        let details = state.details(&data(), date(2026, 11, 25));
-        assert_eq!(details.month, november().previous());
     }
 
     #[test]
@@ -187,7 +155,9 @@ mod state {
         let mut reloaded = data();
         reloaded.transactions.clear();
         assert_eq!(
-            state.details(&reloaded, date(2026, 11, 25)).view,
+            state
+                .details(&reloaded, date(2026, 11, 25), november())
+                .view,
             DetailsView::Account
         );
     }

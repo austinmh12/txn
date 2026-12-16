@@ -14,7 +14,7 @@ use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::details::{self, parse_pie_slices};
 use txn_core::signin::{PasswordError, validate_new_password};
 use txn_core::undo::UndoPoint;
-use txn_core::{Backup, BackupCounts, Snapshot, UserSettings, messages};
+use txn_core::{Backup, BackupCounts, Snapshot, StartPage, UserSettings, messages};
 
 use crate::app::Page;
 use crate::command::Command;
@@ -70,6 +70,15 @@ impl SettingsItem {
         let last = Self::ALL.len() - 1;
         Self::ALL[index.saturating_add_signed(step).min(last)]
     }
+}
+
+/// The start page after (`forward`) or before `start` in [`StartPage::ALL`],
+/// wrapping around, as the page to show.
+fn cycled_start_page(start: StartPage, forward: bool) -> Page {
+    let all = StartPage::ALL;
+    let index = all.iter().position(|p| *p == start).unwrap_or(0);
+    let step = if forward { 1 } else { all.len() - 1 };
+    Page::from(all[(index + step) % all.len()])
 }
 
 /// A box of the Change password dialog, in tab order.
@@ -263,7 +272,7 @@ impl SettingsPage {
         if let Some(reaction) = self.handle_dialog_key(key, data, today) {
             return reaction;
         }
-        let start_page = Page::from(preferences.start_page);
+        let start_page = preferences.start_page;
         if self.selected == SettingsItem::PieSlices
             && let Some(reaction) = self.handle_pie_key(key, preferences.pie_slices)
         {
@@ -310,10 +319,10 @@ impl SettingsPage {
                 Reaction::Handled
             }
             (KeyCode::Right | KeyCode::Char(' '), SettingsItem::StartPage) => {
-                Reaction::SetStartPage(start_page.cycled(true))
+                Reaction::SetStartPage(cycled_start_page(start_page, true))
             }
             (KeyCode::Left, SettingsItem::StartPage) => {
-                Reaction::SetStartPage(start_page.cycled(false))
+                Reaction::SetStartPage(cycled_start_page(start_page, false))
             }
             _ => Reaction::Ignored,
         }
@@ -656,7 +665,7 @@ mod tests {
                     &data(),
                     today()
                 ),
-                Reaction::SetStartPage(Page::Details)
+                Reaction::SetStartPage(Page::Summary)
             );
         }
 
