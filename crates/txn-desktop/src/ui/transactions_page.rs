@@ -16,6 +16,7 @@ use gpui_kit::{
     SharedString, Styled as _, Subscription, Window, div, px,
 };
 use txn_core::bulk::{self, AmountRule, BulkEdit, BulkScope, DescriptionRename};
+use txn_core::empty;
 use txn_core::messages::{self, ONLY_THIS_AND_LATER, capitalise, confirm_delete_transaction};
 use txn_core::{
     AccountId, CategoryId, EntryForm, Snapshot, SortColumn, Transaction, TransactionDraft,
@@ -27,7 +28,7 @@ use crate::dates::{PICKER_DATE_FORMAT, from_civil, today};
 use crate::grid::transaction_grid;
 use crate::ui::PageEvent;
 use crate::ui::choice::{Choice, account_choices, category_choices};
-use crate::ui::style::{field, panel};
+use crate::ui::style::{empty_state, field, panel};
 use crate::ui::table::{GridDelegate, RowAction};
 use crate::ui::transaction_form::{FormEvent, TransactionForm};
 
@@ -708,12 +709,19 @@ impl Render for TransactionsPage {
             panel(format!("Transactions ({shown} of {total})"), cx)
                 .flex_1()
                 .min_h_0()
-                .child(
+                .child(if shown == 0 {
+                    // The filter row above keeps its "Clear filters" button.
+                    div().child(empty_state(
+                        empty::transactions(&self.data),
+                        "empty-transactions",
+                        cx,
+                    ))
+                } else {
                     div()
                         .flex_1()
                         .min_h_0()
-                        .child(DataTable::new(&self.table).stripe(true).bordered(false)),
-                )
+                        .child(DataTable::new(&self.table).stripe(true).bordered(false))
+                })
                 .child(
                     div()
                         .px_2()

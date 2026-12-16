@@ -1,16 +1,16 @@
 //! Entry page: form, balances, today's and upcoming transactions.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
-use txn_core::{Money, format_date, total};
+use txn_core::{Money, empty, format_date, total};
 
 use crate::app::App;
 use crate::editor::{Field, FormEditor};
 use crate::ui::form::{render_form, wrap_words};
-use crate::ui::{money_cell, money_style, panel, transaction_table};
+use crate::ui::{money_cell, money_style, panel, render_empty, transaction_table};
 
 /// Rows of the balance check panel.
 const CHECK_ROWS: u16 = 13;
@@ -44,6 +44,14 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     };
     let title = format!("{heading} · {}", total(&on_day));
     frame.render_widget(transaction_table(&on_day, None, &title, false), day_area);
+    if on_day.is_empty() {
+        render_empty(
+            frame,
+            day_area.inner(Margin::new(2, 2)),
+            empty::on_date(),
+            None,
+        );
+    }
 
     let later = app.data.upcoming(app.today);
     let title = format!("Upcoming Transactions · {}", total(&later));
@@ -51,6 +59,14 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         transaction_table(&later, None, &title, false),
         upcoming_area,
     );
+    if later.is_empty() {
+        render_empty(
+            frame,
+            upcoming_area.inner(Margin::new(2, 2)),
+            empty::upcoming(),
+            None,
+        );
+    }
 }
 
 /// The balance check: an account and expected amount, compared with the
@@ -159,8 +175,14 @@ fn signed(amount: Money) -> String {
 /// Tracked-account balances at the end of today, then their total.
 fn render_balances(app: &App, frame: &mut Frame, area: Rect) {
     let sheet = &app.balances;
-    let Some(today) = sheet.rows.first() else {
+    let Some(today) = sheet.rows.first().filter(|_| !sheet.accounts.is_empty()) else {
         frame.render_widget(panel("Balances", false), area);
+        render_empty(
+            frame,
+            area.inner(Margin::new(2, 1)),
+            empty::tracked_accounts(&app.data),
+            None,
+        );
         return;
     };
     let bold = Style::new().add_modifier(Modifier::BOLD);

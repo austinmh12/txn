@@ -13,21 +13,24 @@ pub mod signin;
 mod summary;
 mod transactions;
 
+use std::borrow::Cow;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, Tabs, Wrap};
 use txn_core::chart::SERIES_COLORS_DARK;
-use txn_core::{Money, Tone, Transaction, account_cell, format_date};
+use txn_core::empty::EmptyState;
+use txn_core::{Money, StartPage, Tone, Transaction, account_cell, format_date, messages};
 
 use crate::app::{App, Page};
 use crate::editor::Field;
+use crate::help;
 use crate::pages::accounts::AccountsPage;
 use crate::pages::import::{ClosePrompt, ImportFocus, ImportPage, RowTarget};
 use crate::pages::rename::{RenameDialog, RenameField};
 use crate::pages::settings::SettingsItem;
-use crate::pages::summary::SummaryPart;
 use crate::pages::transactions::TxnFocus;
 use crate::pages::{ListFilter, month_picker};
 
@@ -89,36 +92,66 @@ pub fn render(app: &App, frame: &mut Frame) {
     if let Some(confirm) = &app.confirm {
         render_confirm(frame, body, &confirm.message);
     }
+    if let Some(overlay) = &app.help {
+        render_help(app, overlay, frame, body);
+    }
 }
 
-/// Footer hint of the Summary page's balances part.
-const SUMMARY_HINT: &str = concat!(
-    "←→ month · [ ] year · t this month · g go to month",
-    " · Tab next part · ↑↓ account · Space chart · a largest · f fold · u unfold all · q quit"
-);
+/// Columns of the help overlay's key column.
+const HELP_KEY_WIDTH: usize = 26;
 
-/// Footer hint of the Summary page's month table.
-const MONTH_HINT: &str = concat!(
-    "←→ month · [ ] year · t this month · g go to month",
-    " · Tab next part · a category/account · s all rows · ↑↓ select row · f fold · u unfold all · q quit"
-);
+/// The `?` help: the page's keys, then the ones that work everywhere,
+/// scrolled by `overlay`.
+fn render_help(app: &App, overlay: &help::HelpOverlay, frame: &mut Frame, area: Rect) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (title, keys) in help::sections(app) {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.push(Line::from(Span::styled(
+            title,
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
+        lines.extend(keys.into_iter().map(|key| {
+            Line::from(vec![
+                Span::styled(
+                    format!("  {:<width$}", key.keys, width = HELP_KEY_WIDTH),
+                    Style::new().fg(Color::Yellow),
+                ),
+                Span::raw(key.does),
+            ])
+        }));
+    }
+    let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let dialog = popup(area, 86, total.saturating_add(2));
+    frame.render_widget(Clear, dialog);
+    let block = panel(&format!("Keys · {}", help::OVERLAY_HINT), true);
+    let inner = block.inner(dialog);
+    overlay.max_scroll.set(total.saturating_sub(inner.height));
+    let scroll = overlay.scroll.min(overlay.max_scroll.get());
+    frame.render_widget(block, dialog);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+}
 
-/// Footer hint of the Summary page's year table.
-const YEAR_HINT: &str = concat!(
-    "←→ month · [ ] year · t this month · g go to month",
-    " · Tab next part · a category/account · s all rows · ↑↓ scroll · f fold · u unfold all · q quit"
-);
+/// Context-sensitive key hints for the footer: the keys of the page's
+/// [`help`] list plus `? help` where `?` opens the help, else the hint of the
+/// open dialog, question or focused box.
+fn hints(app: &App) -> Cow<'static, str> {
+    if app.help.is_some() {
+        return help::OVERLAY_HINT.into();
+    }
+    if help::can_open(app) {
+        return match help::page_keys(app) {
+            Some(keys) => help::footer(&keys).into(),
+            None => format!("{} · {}", dialog_hint(app), help::HELP_HINT).into(),
+        };
+    }
+    dialog_hint(app).into()
+}
 
-/// Footer hint of the Summary page when every part is folded.
-const FOLDED_HINT: &str =
-    "←→ month · [ ] year · t this month · g go to month · u unfold all · q quit";
-
-/// Footer hint of the Lookahead page.
-const LOOKAHEAD_HINT: &str =
-    "Type digits for days · Enter apply · Esc undo typing · ↑↓ PgUp/PgDn day · ←→ account · q quit";
-
-/// Context-sensitive key hints for the footer.
-fn hints(app: &App) -> &'static str {
+/// The hint of the open dialog, question or focused box, or of the focused
+/// field or item on the pages without a key list for the footer.
+fn dialog_hint(app: &App) -> &'static str {
     const FORM: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Esc cancel";
     const FORM_WITH_MATCHING: &str = "Tab/Shift-Tab field · Enter accept/next · Ctrl+S save · Ctrl+B apply to matching · Ctrl+L only this and later · Esc cancel";
     const PROMPT: &str = "Enter save · Esc cancel";
@@ -128,32 +161,18 @@ fn hints(app: &App) -> &'static str {
     }
     match app.page {
         Page::Summary if app.summary.picker.prompt.is_some() => month_picker::PROMPT_HINT,
-        Page::Summary => match app.summary.focused(&app.preferences) {
-            None => FOLDED_HINT,
-            Some(SummaryPart::Month) => MONTH_HINT,
-            Some(SummaryPart::Year) => YEAR_HINT,
-            Some(SummaryPart::Balances) => SUMMARY_HINT,
-        },
         Page::Entry => entry_hint(app.entry.focus),
-        Page::Lookahead => LOOKAHEAD_HINT,
         Page::Repeats if app.repeats.editor.is_some() => FORM,
-        Page::Repeats => "↑↓ select · ←→ column · s sort · e edit · d delete · q quit",
         Page::Categories if app.categories.budget.is_some() => {
             "Tab/Shift-Tab field · ←→ [ ] month · Enter/Ctrl+S save · Esc close"
         }
         Page::Categories if app.categories.prompt.is_some() => PROMPT,
         Page::Categories if app.categories.filter.editing => FILTERING,
-        Page::Categories => {
-            "↑↓ select · / filter · n new · r rename · b budget · d delete · q quit"
-        }
         Page::Accounts if app.accounts.prompt.is_some() => PROMPT,
         Page::Accounts if app.accounts.filter.editing => FILTERING,
         Page::Accounts if app.accounts.reconcile.is_some() => reconcile_hint(&app.accounts),
         Page::Accounts if app.accounts.rename.is_some() => {
             "Tab switch field · Enter next/rename · Esc cancel"
-        }
-        Page::Accounts => {
-            "↑↓ day · ←→ account · / filter · c reconcile · t track · T track all · r rename · R rename by pattern · u untracked · q quit"
         }
         Page::Transactions if app.transactions.rename.is_some() => {
             "Tab switch field · Enter next/confirm · Esc cancel"
@@ -177,9 +196,6 @@ fn hints(app: &App) -> &'static str {
         Page::Transactions if app.transactions.focus != TxnFocus::Table => {
             "Tab/Shift-Tab filter · ←→ choose · type to filter · Esc/Enter back to table"
         }
-        Page::Transactions => {
-            "↑↓ row · ←→ column · s sort · / filter (regex) · e edit · R rename by pattern · d delete · q quit"
-        }
         Page::Settings if app.settings.password.is_some() => {
             "Type passwords · Tab/Shift-Tab or ↑↓ box · Enter change password · Esc cancel"
         }
@@ -201,6 +217,13 @@ fn hints(app: &App) -> &'static str {
         }
         Page::Settings => settings_hint(app.settings.selected),
         Page::Import => import_hint(&app.import),
+        // Their normal footer is built from the page's key list.
+        Page::Summary
+        | Page::Lookahead
+        | Page::Repeats
+        | Page::Categories
+        | Page::Accounts
+        | Page::Transactions => "",
     }
 }
 
@@ -208,7 +231,7 @@ fn hints(app: &App) -> &'static str {
 fn settings_hint(selected: SettingsItem) -> &'static str {
     match selected {
         SettingsItem::StartPage => {
-            "↑↓ select · ←→ change startup tab · p password · b back up · r restore · u undo · d delete all data · s sign out · q quit"
+            "↑↓ select · ←→ change startup tab · p password · b back up · r restore · u undo · d delete all data · s sign out"
         }
         SettingsItem::PieSlices => {
             "Type a number (1-8) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
@@ -337,6 +360,45 @@ fn import_hint(page: &ImportPage) -> &'static str {
             "Enter/Ctrl+S import · Ctrl+R rename descriptions · Ctrl+E export transactions · ↑↓ scroll preview · Tab back · Esc close import"
         }
     }
+}
+
+/// "Go to Entry (F2) · Go to Import (F8)": where an empty list's next step
+/// is done, with the app's page keys.
+pub fn go_hints(pages: &[StartPage]) -> String {
+    pages
+        .iter()
+        .map(|&start| {
+            let page = Page::from(start);
+            messages::go_to_page_key(start, &format!("F{}", page.index() + 1))
+        })
+        .collect::<Vec<_>>()
+        .join(messages::SECTION_LINE_SEPARATOR)
+}
+
+/// The text of an empty list: the core text, then the page keys of its next
+/// step, then `clear_filter` (the page's clear-filter key) when a filter
+/// hides everything.
+pub fn empty_text(state: EmptyState, clear_filter: Option<&str>) -> String {
+    let mut text = state.text.to_owned();
+    if !state.pages.is_empty() {
+        text.push(' ');
+        text.push_str(&go_hints(state.pages));
+    }
+    if let Some(hint) = clear_filter {
+        text.push(' ');
+        text.push_str(hint);
+    }
+    text
+}
+
+/// Draws an empty list's note (see [`empty_text`]) wrapped, dim, in `area`.
+pub fn render_empty(frame: &mut Frame, area: Rect, state: EmptyState, clear_filter: Option<&str>) {
+    frame.render_widget(
+        Paragraph::new(empty_text(state, clear_filter))
+            .wrap(Wrap { trim: true })
+            .style(Style::new().fg(Color::DarkGray)),
+        area,
+    );
 }
 
 /// A bordered panel; the active one has a cyan border.
@@ -661,6 +723,322 @@ mod tests {
         buffer[find(buffer, needle)].fg.into()
     }
 
+    mod empty_states {
+        use super::*;
+        use crate::test_support::category;
+        use txn_core::messages::{
+            IMPORT_NO_ROWS, NO_ACCOUNTS_YET, NO_BUDGETS_YET, NO_CATEGORIES_MATCH,
+            NO_CATEGORIES_YET, NO_REPEATS_YET, NO_TRACKED_ACCOUNTS, NO_TRANSACTIONS_MATCH,
+            NO_TRANSACTIONS_YET, NOT_CHARTED_KEYS, NOTHING_ON_DATE, NOTHING_UPCOMING,
+        };
+
+        /// An app with no data at all, on `page`, with the checklist hidden.
+        fn blank(page: Page) -> App {
+            let mut app = App::new(today());
+            app.page = page;
+            app.preferences.checklist_hidden = true;
+            app
+        }
+
+        /// The screen with line breaks and runs of spaces collapsed, so a
+        /// wrapped sentence can be searched for.
+        fn flat(app: &App) -> String {
+            screen(&draw_sized(app, 160, 40))
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        /// Whether the screen shows the start of `text` (a narrow panel
+        /// wraps the rest onto lines shared with its neighbour).
+        fn shows(app: &App, text: &str) -> bool {
+            let start: String = text.chars().take(18).collect();
+            let words = start.split_whitespace().collect::<Vec<_>>().join(" ");
+            flat(app).contains(&words)
+        }
+
+        #[test]
+        fn accounts_grid_says_to_type_or_import_transactions() {
+            let app = blank(Page::Accounts);
+            assert!(
+                shows(&app, NO_TRANSACTIONS_YET)
+                    && shows(&app, "Go to Entry (F2) · Go to Import (F8)"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn lookahead_without_accounts_says_to_add_one() {
+            let app = blank(Page::Lookahead);
+            assert!(
+                shows(&app, NO_ACCOUNTS_YET) && shows(&app, "Go to Entry (F2)"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn lookahead_without_tracked_accounts_points_at_accounts() {
+            let mut app = loaded();
+            app.page = Page::Lookahead;
+            let mut data = app.data.clone();
+            for account in &mut data.accounts {
+                account.tracked = false;
+            }
+            app.set_data(data);
+            assert!(
+                shows(&app, NO_TRACKED_ACCOUNTS) && shows(&app, "Go to Accounts (F6)"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn entry_lists_say_why_they_are_empty() {
+            let app = blank(Page::Entry);
+            assert!(
+                shows(&app, NO_ACCOUNTS_YET)
+                    && shows(&app, NOTHING_ON_DATE)
+                    && shows(&app, NOTHING_UPCOMING),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn repeats_without_any_point_at_entry() {
+            let app = blank(Page::Repeats);
+            assert!(
+                shows(&app, NO_REPEATS_YET) && shows(&app, "Go to Entry (F2)"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn transactions_without_any_point_at_entry_and_import() {
+            let app = blank(Page::Transactions);
+            assert!(
+                shows(&app, NO_TRANSACTIONS_YET)
+                    && shows(&app, "Go to Entry (F2) · Go to Import (F8)"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn a_filter_hiding_every_transaction_names_the_clear_key() {
+            let mut app = loaded();
+            app.page = Page::Transactions;
+            app.transactions.view.filter.text = "zzzz".into();
+            assert!(
+                shows(&app, NO_TRANSACTIONS_MATCH)
+                    && shows(&app, "Ctrl+U clears a box")
+                    && !shows(&app, "Go to"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn a_filter_hiding_every_category_names_the_clear_key() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            app.categories.filter.text = "zzzz".into();
+            assert!(
+                shows(&app, NO_CATEGORIES_MATCH) && shows(&app, "Ctrl+U to clear the filter"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn only_the_built_in_categories_point_at_entry() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            let mut data = app.data.clone();
+            data.categories = vec![category(1, "Other"), category(2, "Start")];
+            app.set_data(data);
+            assert!(
+                shows(&app, NO_CATEGORIES_YET) && shows(&app, "Go to Entry"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn own_categories_leave_no_note() {
+            let mut app = loaded();
+            app.page = Page::Categories;
+            assert!(!shows(&app, NO_CATEGORIES_YET), "{}", flat(&app));
+        }
+
+        #[test]
+        fn summary_balances_and_budgets_say_what_to_do() {
+            let app = blank(Page::Summary);
+            assert!(
+                shows(&app, NO_ACCOUNTS_YET)
+                    && shows(&app, NO_BUDGETS_YET)
+                    && shows(&app, "Go to Categories"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn summary_chart_says_which_key_plots_an_account() {
+            let mut app = loaded();
+            app.page = Page::Summary;
+            app.preferences.checklist_hidden = true;
+            // Take both tracked accounts off the chart.
+            app.handle_key(ch(' '));
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(ch(' '));
+            assert!(shows(&app, NOT_CHARTED_KEYS), "{}", flat(&app));
+        }
+
+        #[test]
+        fn a_folded_empty_budgets_panel_is_not_drawn() {
+            let mut app = blank(Page::Summary);
+            app.preferences
+                .set_folded(txn_core::SummarySection::Budgets, true);
+            assert!(!shows(&app, NO_BUDGETS_YET), "{}", flat(&app));
+        }
+
+        #[test]
+        fn existing_budgets_replace_the_empty_note() {
+            let mut app = loaded();
+            app.page = Page::Summary;
+            app.preferences.checklist_hidden = true;
+            app.data.budgets = vec![crate::test_support::budget(
+                1,
+                &category(2, "Groceries"),
+                2026,
+                1,
+                30_000,
+            )];
+            assert!(!shows(&app, NO_BUDGETS_YET), "{}", flat(&app));
+        }
+
+        #[test]
+        fn month_table_without_transactions_points_at_entry_and_import() {
+            let mut app = blank(Page::Summary);
+            app.handle_key(key(KeyCode::Tab));
+            assert!(
+                shows(&app, NO_TRANSACTIONS_YET)
+                    && shows(&app, "Go to Entry (F2) · Go to Import (F8)"),
+                "{}",
+                flat(&app)
+            );
+        }
+
+        #[test]
+        fn an_import_with_no_rows_says_so() {
+            let mut app = loaded();
+            app.page = Page::Import;
+            app.import
+                .load_text("bad.csv", "Date,Description,Amount\nnotadate,Foo,5\n");
+            app.import.load_rows();
+            assert!(shows(&app, IMPORT_NO_ROWS), "{}", flat(&app));
+        }
+    }
+
+    mod help_overlay {
+        use super::*;
+
+        fn on_page(page: Page) -> App {
+            let mut app = loaded();
+            app.page = page;
+            app.preferences.checklist_hidden = true;
+            app
+        }
+
+        #[test]
+        fn every_page_footer_mentions_the_help_key() {
+            for page in Page::ALL {
+                let mut app = on_page(page);
+                // The Entry form opens on a text box; Save is not one.
+                app.entry.focus = crate::editor::Field::Save;
+                let text = screen(&draw(&app));
+                assert!(text.contains("? help"), "{page:?}\n{text}");
+            }
+        }
+
+        #[test]
+        fn the_summary_footer_shows_help_at_a_hundred_columns() {
+            let mut app = on_page(Page::Summary);
+            for _ in 0..3 {
+                let footer = lines(&draw_sized(&app, 100, 30)).pop().unwrap();
+                assert!(footer.trim_end().ends_with("? help"), "{footer}");
+                app.handle_key(key(KeyCode::Tab));
+            }
+        }
+
+        #[test]
+        fn the_overlay_lists_the_pages_keys_and_the_global_keys() {
+            let mut app = on_page(Page::Repeats);
+            app.handle_key(ch('?'));
+            let text = screen(&draw_sized(&app, 120, 40));
+            assert!(
+                text.contains("Select a repeat")
+                    && text.contains("Everywhere")
+                    && text.contains("Sync with the server now"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_overlay_footer_says_how_to_close_it() {
+            let mut app = on_page(Page::Repeats);
+            app.handle_key(ch('?'));
+            assert!(screen(&draw(&app)).contains("Esc or ? close"));
+        }
+
+        #[test]
+        fn summary_help_lists_the_focused_parts_keys() {
+            let mut app = on_page(Page::Summary);
+            app.handle_key(ch('?'));
+            let balances = screen(&draw_sized(&app, 120, 40));
+            app.handle_key(ch('?'));
+            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(ch('?'));
+            let month = screen(&draw_sized(&app, 120, 40));
+            assert!(
+                balances.contains("Show or hide it on the chart")
+                    && month.contains("Select a row")
+                    && !month.contains("Show or hide it on the chart"),
+                "{balances}\n{month}"
+            );
+        }
+
+        #[test]
+        fn a_short_terminal_scrolls_the_overlay() {
+            let mut app = on_page(Page::Accounts);
+            app.handle_key(ch('?'));
+            let before = screen(&draw_sized(&app, 100, 14));
+            for _ in 0..40 {
+                app.handle_key(key(KeyCode::Down));
+                draw_sized(&app, 100, 14);
+            }
+            let after = screen(&draw_sized(&app, 100, 14));
+            assert!(
+                !before.contains("Quit from anywhere") && after.contains("Quit from anywhere"),
+                "{before}\n{after}"
+            );
+        }
+
+        #[test]
+        fn home_returns_to_the_top() {
+            let mut app = on_page(Page::Accounts);
+            app.handle_key(ch('?'));
+            draw_sized(&app, 100, 14);
+            app.handle_key(key(KeyCode::End));
+            app.handle_key(key(KeyCode::Home));
+            assert_eq!(app.help.as_ref().unwrap().scroll, 0);
+        }
+    }
+
     mod chrome {
         use super::*;
 
@@ -828,10 +1206,14 @@ mod tests {
         }
 
         #[test]
-        fn summary_without_budgets_has_no_panel() {
+        fn summary_without_budgets_says_how_to_set_one() {
             let mut app = loaded();
             on(&mut app, Page::Summary);
-            assert!(!screen(&draw(&app)).contains("Budgets"));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Budgets") && text.contains("No budgets yet"),
+                "{text}"
+            );
         }
 
         #[test]
@@ -921,7 +1303,7 @@ mod tests {
 
         #[test]
         fn footer_explains_month_keys() {
-            assert!(screen(&draw(&on_page())).contains("←→ month · [ ] year"));
+            assert!(screen(&draw(&on_page())).contains("←→ month · Tab part"));
         }
 
         #[test]
@@ -1158,9 +1540,15 @@ mod tests {
         }
 
         #[test]
-        fn the_footer_lists_the_fold_keys() {
-            let text = screen(&draw_sized(&on_part(0), 220, 24));
-            assert!(text.contains(txn_core::messages::FOLD_KEYS), "{text}");
+        fn the_help_lists_the_fold_keys() {
+            let mut app = on_part(0);
+            app.handle_key(ch('?'));
+            let text = screen(&draw_sized(&app, 160, 40));
+            assert!(
+                text.contains("Fold the focused part away")
+                    && text.contains("Unfold every folded part"),
+                "{text}"
+            );
         }
 
         #[test]
@@ -1370,13 +1758,13 @@ mod tests {
         #[test]
         fn the_balances_footer_lists_chart_keys_and_tab() {
             let text = screen(&draw(&on_part(0)));
-            assert!(text.contains("Space chart") && text.contains("Tab next part"));
+            assert!(text.contains("Space chart") && text.contains("Tab part"));
         }
 
         #[test]
         fn the_table_footer_lists_table_keys_not_chart_keys() {
             let text = screen(&draw(&on_part(1)));
-            assert!(text.contains("s all rows") && !text.contains("Space chart"));
+            assert!(text.contains("s rows") && !text.contains("Space chart"));
         }
 
         #[test]
@@ -1432,7 +1820,7 @@ mod tests {
 
         #[test]
         fn the_month_footer_says_arrows_select_a_row() {
-            assert!(screen(&draw(&on_part(1))).contains("↑↓ select row"));
+            assert!(screen(&draw(&on_part(1))).contains("↑↓ row"));
         }
 
         #[test]
@@ -1807,7 +2195,7 @@ mod tests {
 
         #[test]
         fn footer_explains_the_row_scope_key() {
-            assert!(screen(&draw(&on_page())).contains("s all rows"));
+            assert!(screen(&draw(&on_page())).contains("s rows"));
         }
 
         #[test]
@@ -1843,7 +2231,7 @@ mod tests {
 
         #[test]
         fn footer_explains_view_switch() {
-            assert!(screen(&draw(&on_page())).contains("Tab next part"));
+            assert!(screen(&draw(&on_page())).contains("Tab part"));
         }
 
         #[test]
@@ -1853,7 +2241,7 @@ mod tests {
 
         #[test]
         fn footer_explains_category_account_toggle() {
-            assert!(screen(&draw(&on_page())).contains("a category/account"));
+            assert!(screen(&draw(&on_page())).contains("a view"));
         }
 
         #[test]

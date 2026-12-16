@@ -198,6 +198,15 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   extra height is in the clamp. The handle is the `Scrollable`'s own: `SummaryPage::render` fetches it
   with `window.use_keyed_state(SCROLL_ID, ..)` (the same key `Scrollable::id(SCROLL_ID)` uses).
   Budgets does nothing when the panel isn't shown.
+- **Empty states:** every empty table, list or panel draws a `txn_core::empty::*` `EmptyState` through
+  `style::empty_state(state, id, cx)` (muted text plus a `messages::go_to_page(page)` button per
+  `state.pages`; `id` keeps button ids unique). The button emits `PageEvent::GoToPage(page)`, which
+  `TxnApp::on_page_event` turns into a page switch, so any page (and `DetailsPage`, whose events
+  `SummaryPage` re-emits) can use it. Text-only places (Entry's Today's/Upcoming, Import preview) use
+  `empty_note(state.text)`. Filter-hidden states have no pages (Transactions keeps its "Clear filters"
+  button in the filter row). The Summary Budgets panel is shown with `empty::budgets` text when there
+  are no budgets, so `SummaryPage::has_budgets_panel` (used by `jump_to`) counts it; the Details tables
+  show `empty::details` in both panels when no table has lines and no pie has money.
 - **Section line:** `section_line_view` in `details_page.rs` draws `Details::section_line(section,
   budgets)` pieces above each section's month table, joined by `SECTION_LINE_SEPARATOR`, coloured by
   `role_text_cell` like the change and Left cells.
@@ -267,7 +276,7 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   shading), total row included; other months are shaded by size with `style::shade_colors` (the
   section's `Flow::shade_color()` / `shade_color_dark()` blended over the window background, text picked
   to read on it; never red).
-- **Summary:** `Snapshot::budgets_panel(month, today())` (None hides it) draws a Budgets panel under
+- **Summary:** `Snapshot::budgets_panel(month, today())` (None hides it, unless `empty::budgets` is `Some`: then the panel holds that state) draws a Budgets panel under
   Accounts: name, bar (width `fill()`, colour `role()`), `amounts()`, and a coloured `total_line()`.
 
 ### Repeats page (`ui/repeats_page.rs`)

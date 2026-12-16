@@ -8,20 +8,24 @@
 //! balance cells use the user's Good/Neutral/Bad colours (see
 //! [`crate::ui::palette`]) with text chosen to read on them.
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, Div, FontWeight, Hsla, IntoElement, ParentElement, Rgba, SharedString, Styled, div,
-    prelude::FluentBuilder as _, px, rgb,
+    App, Context, Div, EventEmitter, FontWeight, Hsla, IntoElement, ParentElement, Rgba,
+    SharedString, Styled, div, prelude::FluentBuilder as _, px, rgb,
 };
 use txn_core::chart::{SERIES_COLORS_DARK, SERIES_COLORS_LIGHT};
 use txn_core::colors::Palette;
 use txn_core::details::{Flow, REST_COLOR_DARK, REST_COLOR_LIGHT};
+use txn_core::empty::EmptyState;
+use txn_core::messages::go_to_page;
 use txn_core::{Money, Tone};
 
 use crate::grid::Align;
 use crate::ui::palette::{
     CellColors, active_palette, cell_colors, change_role, from_hsla, text_on, to_hsla, tone_role,
 };
+use crate::ui::{PageEvent, row_id};
 
 /// Grey of header cells.
 const HEADER_BG: u32 = 0x00ef_efef;
@@ -278,6 +282,23 @@ pub fn empty_note(text: &'static str, cx: &App) -> Div {
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(text)
+}
+
+/// An empty table's [`EmptyState`]: its muted text, then a button per page
+/// that fixes it (`messages::go_to_page`), each asking the app to show that
+/// page. `id` keeps the button ids unique when a page has several.
+pub fn empty_state<T: EventEmitter<PageEvent>>(
+    state: EmptyState,
+    id: &'static str,
+    cx: &mut Context<T>,
+) -> Div {
+    let buttons = state.pages.iter().map(|&page| {
+        Button::new(row_id(id, format!("{page:?}")))
+            .label(go_to_page(page))
+            .xsmall()
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(PageEvent::GoToPage(page))))
+    });
+    empty_note(state.text, cx).child(h_flex().gap_2().pt_1().children(buttons))
 }
 
 #[cfg(test)]

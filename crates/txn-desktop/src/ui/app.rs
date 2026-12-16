@@ -884,6 +884,10 @@ impl TxnApp {
                 self.status = Status::Success(message.clone());
                 cx.notify();
             }
+            PageEvent::GoToPage(page) => {
+                self.page = Page::from(*page);
+                cx.notify();
+            }
         }
     }
 

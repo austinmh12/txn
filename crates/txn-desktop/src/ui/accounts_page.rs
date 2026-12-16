@@ -16,6 +16,7 @@ use gpui_kit::{
     ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use txn_core::accounts::{AccountRename, MergePreview, TrackAll, confirm_merge, merge_target};
+use txn_core::empty;
 use txn_core::messages::{self, capitalise};
 use txn_core::{Account, AccountId, BalanceSheet, Snapshot, filter_by_name};
 
@@ -23,7 +24,7 @@ use crate::command::Command;
 use crate::dates::today;
 use crate::grid::{Align, balance_grid};
 use crate::ui::reconcile_dialog::{ReconcileDialog, ReconcileEvent};
-use crate::ui::style::{empty_note, field, header_cell, panel, sheet_row, text_cell};
+use crate::ui::style::{empty_state, field, header_cell, panel, sheet_row, text_cell};
 use crate::ui::table::GridDelegate;
 use crate::ui::{PageEvent, row_id};
 
@@ -493,7 +494,7 @@ impl Render for AccountsPage {
             .map(|account| self.render_account_row(account, cx))
             .collect();
         let accounts_body = if rows.is_empty() {
-            v_flex().child(empty_note("No matching accounts", cx))
+            v_flex().child(empty_state(empty::accounts(&data), "empty-accounts", cx))
         } else {
             v_flex().children(rows)
         };
@@ -529,7 +530,7 @@ impl Render for AccountsPage {
                                     .min_h_0()
                                     .child(DataTable::new(&self.table).stripe(true).bordered(false))
                             } else {
-                                div().child(empty_note("No transactions yet", cx))
+                                div().child(empty_state(empty::balances_by_day(&data), "empty-balances", cx))
                             }),
                     )
                     .child(

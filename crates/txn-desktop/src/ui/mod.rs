@@ -33,6 +33,8 @@ use std::fmt::Display;
 
 use gpui_kit::SharedString;
 
+use txn_core::StartPage;
+
 use crate::command::Command;
 
 /// A unique element id for a per-row control, e.g. `edit-repeat-7`.
@@ -49,4 +51,6 @@ pub enum PageEvent {
     Error(String),
     /// Show a success message in the status bar without touching the database.
     Notice(String),
+    /// Show this page (an empty table's "Go to ..." button).
+    GoToPage(StartPage),
 }

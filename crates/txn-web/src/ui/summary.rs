@@ -5,14 +5,15 @@
 use txn_core::budgets::BudgetsPanel;
 use txn_core::chart::{Axis, ChartSeries};
 use txn_core::checklist::Checklist;
-use txn_core::{MonthSummary, Movement, SummarySection, UserSettings, messages};
+use txn_core::empty;
+use txn_core::{Month, MonthSummary, Movement, SummarySection, UserSettings, messages};
 use web_sys::{ScrollIntoViewOptions, ScrollLogicalPosition};
 use yew::prelude::*;
 
 use super::Ctx;
 use super::details::DetailsSection;
 use super::month_picker::MonthPicker;
-use super::widgets::{fold_heading, section_id};
+use super::widgets::{empty_note, empty_row, fold_heading, section_id};
 use crate::state::budgets::bar_style;
 use crate::state::chart::{BOTTOM, ChartGeometry, HEIGHT, LEFT, RIGHT, TOP, WIDTH};
 use crate::state::format::{change_class, role_class, series_color};
@@ -32,8 +33,6 @@ pub struct SummaryProps {
     pub settings: UserSettings,
     /// Saves a settings change (folding, hiding the checklist).
     pub on_edit: Callback<SettingsEdit>,
-    /// Switches to a page (the checklist's buttons).
-    pub on_go: Callback<Page>,
 }
 
 /// The Summary page.
@@ -98,7 +97,7 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
     html! {
         <div class="summary">
             if Checklist::visible(&ctx.data, settings) {
-                { checklist_panel(&ctx.data, &props.on_go, on_edit) }
+                { checklist_panel(&ctx.data, &ctx.on_go, on_edit) }
             }
             <MonthPicker month={state.month} today={ctx.today}
                 on_action={send.reform(SummaryAction::Month)} />
@@ -119,7 +118,7 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
                             <tr class="total"><td></td>{ movement_cells("Total", summary.total) }</tr>
                             { for rows }
                             if summary.lines.is_empty() {
-                                <tr><td colspan="4" class="empty">{ "No tracked accounts" }</td></tr>
+                                { empty_row(ctx, 4, empty::tracked_accounts(&ctx.data)) }
                             }
                         </table></div>
                     }
@@ -130,13 +129,12 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
                         &format!("Balances · {}", summary.month),
                         reset_chart.unwrap_or_default(), on_edit) }
                     if !chart_folded {
-                        <BalanceChart summary={summary.clone()} series={owned(&series)} />
+                        <BalanceChart ctx={ctx.clone()} summary={summary.clone()}
+                            series={owned(&series)} />
                     }
                 </section>
             </div>
-            { for ctx.data.budgets_panel(state.month, ctx.today).map(|panel| {
-                budgets_panel(&panel, folded(SummarySection::Budgets), on_edit)
-            }) }
+            { budgets_section(ctx, state.month, folded(SummarySection::Budgets), on_edit) }
             <DetailsSection ctx={ctx.clone()} pie_slices={props.pie_slices} month={state.month}
                 state={state.details} on_action={send.reform(SummaryAction::Details)}
                 settings={settings.clone()} on_edit={on_edit.clone()} />
@@ -206,7 +204,7 @@ fn checklist_panel(
                                         let page = Page::from(start);
                                         html! {
                                             <button onclick={on_go.reform(move |_: MouseEvent| page)}>
-                                                { messages::checklist_go(start) }
+                                                { messages::go_to_page(start) }
                                             </button>
                                         }
                                     }) }
@@ -223,6 +221,38 @@ fn checklist_panel(
 
 /// The Budgets panel: a bar per budgeted category and the total line. The
 /// bars are plain CSS, so they shrink to a phone's width.
+fn budgets_section(
+    ctx: &Ctx,
+    month: Month,
+    folded: bool,
+    on_edit: &Callback<SettingsEdit>,
+) -> Html {
+    if let Some(nothing) = empty::budgets(&ctx.data) {
+        let heading = fold_heading(
+            SummarySection::Budgets,
+            folded,
+            &format!("{} \u{b7} {month}", messages::BUDGETS_TITLE),
+            html! {},
+            on_edit,
+        );
+        return html! {
+            <section class={classes!("panel", "budgets-panel", folded.then_some("folded"))}
+                id={section_id(SummarySection::Budgets)}>
+                { heading }
+                if !folded {
+                    <p class="empty-chart">{ empty_note(ctx, nothing) }</p>
+                }
+            </section>
+        };
+    }
+    ctx.data
+        .budgets_panel(month, ctx.today)
+        .map_or_else(Html::default, |panel| {
+            budgets_panel(&panel, folded, on_edit)
+        })
+}
+
+/// The Budgets panel with its bars.
 fn budgets_panel(panel: &BudgetsPanel, folded: bool, on_edit: &Callback<SettingsEdit>) -> Html {
     let heading = fold_heading(
         SummarySection::Budgets,
@@ -280,6 +310,8 @@ fn owned(series: &[ChartSeries<'_>]) -> Vec<Line> {
 /// Props of [`BalanceChart`].
 #[derive(Properties, Clone, PartialEq)]
 pub struct ChartProps {
+    /// Shared app context (empty-state buttons).
+    pub ctx: Ctx,
     /// The month charted (for its days).
     pub summary: MonthSummary,
     /// The lines to draw.
@@ -294,7 +326,8 @@ pub fn BalanceChart(props: &ChartProps) -> Html {
     let series = &props.series;
     if series.is_empty() {
         return html! {
-            <p class="empty-chart">{ "No accounts charted. Use the swatches in the table to add some." }</p>
+            <p class="empty-chart">{ empty_note(&props.ctx, empty::chart(&props.ctx.data,
+                messages::NOT_CHARTED_SWATCHES)) }</p>
         };
     }
     let axis = Axis::fit(series.iter().flat_map(|s| s.points.iter().copied()));

@@ -77,6 +77,69 @@ mod apply_filter {
     }
 }
 
+mod sort_by_select {
+    use txn_core::SortDirection;
+
+    use super::*;
+
+    #[test]
+    fn picking_a_column_uses_its_default_direction() {
+        let view = filtered(vec![FilterAction::SortBy(sort_value(SortColumn::Amount))]);
+        assert_eq!(
+            (view.sort, view.direction),
+            (SortColumn::Amount, SortDirection::Ascending)
+        );
+    }
+
+    #[test]
+    fn picking_the_current_column_keeps_the_direction() {
+        let view = filtered(vec![
+            FilterAction::FlipSort,
+            FilterAction::SortBy(sort_value(SortColumn::Date)),
+        ]);
+        assert_eq!(view.direction, SortDirection::Ascending);
+    }
+
+    #[test]
+    fn unknown_value_changes_nothing() {
+        let view = filtered(vec![FilterAction::SortBy("nope".into())]);
+        assert_eq!(view, TransactionView::default());
+    }
+
+    #[test]
+    fn flip_reverses_the_direction() {
+        let view = filtered(vec![FilterAction::FlipSort]);
+        assert_eq!(view.direction, SortDirection::Ascending);
+    }
+
+    #[test]
+    fn every_column_value_round_trips() {
+        for column in SortColumn::ALL {
+            assert_eq!(parse_sort(&sort_value(column)), Some(column));
+        }
+    }
+
+    #[test]
+    fn flip_label_names_the_next_direction_of_the_order() {
+        assert_eq!(
+            direction_label(&TransactionView::default()),
+            "Newest first \u{25bc}"
+        );
+    }
+
+    #[test]
+    fn flip_label_follows_the_direction() {
+        let view = filtered(vec![FilterAction::FlipSort]);
+        assert_eq!(direction_label(&view), "Oldest first \u{25b2}");
+    }
+
+    #[test]
+    fn non_date_columns_say_ascending_or_descending() {
+        let view = filtered(vec![FilterAction::Sort(SortColumn::Amount)]);
+        assert_eq!(direction_label(&view), "Ascending \u{25b2}");
+    }
+}
+
 mod header_label {
     use super::*;
 

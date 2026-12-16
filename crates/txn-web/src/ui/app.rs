@@ -451,6 +451,10 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         notify,
         reload,
         session_lost,
+        on_go: {
+            let page = page.clone();
+            Callback::from(move |target: Page| page.set(target))
+        },
     };
     let nav = Page::ALL.iter().map(|&target| {
         let page = page.clone();
@@ -474,13 +478,9 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     };
     let body = match *page {
         Page::Summary => {
-            let on_go = {
-                let page = page.clone();
-                Callback::from(move |target: Page| page.set(target))
-            };
             html! {
                 <SummaryPage ctx={ctx} pie_slices={settings.pie_slices}
-                    settings={(*settings).clone()} {on_edit} {on_go} />
+                    settings={(*settings).clone()} {on_edit} />
             }
         }
         Page::Entry => html! { <EntryPage ctx={ctx} /> },

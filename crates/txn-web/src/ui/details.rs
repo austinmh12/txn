@@ -5,13 +5,14 @@
 
 use txn_core::budgets::{BudgetProgress, LineBudget};
 use txn_core::details::{Compare, Details, Flow, Line, Pie, RING_KEY, Section, Totals};
+use txn_core::empty;
 use txn_core::{Budget, MONTH_NAMES, Money, Month, SummarySection, UserSettings, messages};
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use super::Ctx;
 use super::input_checked;
-use super::widgets::{fold_heading, section_id};
+use super::widgets::{empty_note, fold_heading, section_id};
 use crate::state::details::{
     BudgetPeriod, DetailsAction, DetailsState, Rect, TipPlace, budget_tip, shade_style, tip_place,
 };
@@ -126,7 +127,7 @@ pub fn DetailsSection(props: &DetailsProps) -> Html {
                 }
             </section>
             if details.income.lines.is_empty() && details.debit.lines.is_empty() {
-                <p class="empty-chart">{ "No transactions yet." }</p>
+                <p class="empty-chart">{ empty_note(ctx, empty::details(&ctx.data)) }</p>
             }
             if let Some(tip) = &*tip {
                 <div class={classes!("cell-tip", tip.place.below.then_some("below"))} role="tooltip"

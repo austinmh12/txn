@@ -11,6 +11,7 @@ use gpui_kit::{
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, px,
 };
+use txn_core::empty;
 use txn_core::messages::confirm_delete_repeat;
 use txn_core::{Repeat, RepeatColumn, RepeatId, RepeatView, Snapshot};
 
@@ -19,7 +20,7 @@ use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::repeat_editor::{RepeatEditor, RepeatEvent};
 use crate::ui::style::{
-    empty_note, header_cell, money_cell, panel, sheet_row, sort_header, text_cell,
+    empty_state, header_cell, money_cell, panel, sheet_row, sort_header, text_cell,
 };
 use crate::ui::{PageEvent, row_id};
 
@@ -256,7 +257,7 @@ impl RepeatsPage {
             })
             .collect();
         let body = if rows.is_empty() {
-            v_flex().child(empty_note("No repeats yet", cx))
+            v_flex().child(empty_state(empty::repeats(), "empty-repeats", cx))
         } else {
             v_flex().children(rows)
         };

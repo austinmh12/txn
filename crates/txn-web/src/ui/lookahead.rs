@@ -1,11 +1,12 @@
 //! Lookahead page: each tracked account's end-of-day balance for today and
 //! the next few days.
 
+use txn_core::empty;
 use txn_core::format_date;
 use txn_core::lookahead::MAX_DAYS;
 use yew::prelude::*;
 
-use super::widgets::money_cell;
+use super::widgets::{empty_row, money_cell};
 use super::{PageProps, input_value};
 use crate::state::lookahead::LookaheadState;
 
@@ -56,7 +57,7 @@ pub fn LookaheadPage(props: &PageProps) -> Html {
                         </tr>
                     }) }
                     if table.accounts.is_empty() {
-                        <tr><td colspan={columns.to_string()} class="empty">{ "No tracked accounts" }</td></tr>
+                        { empty_row(ctx, columns, empty::tracked_accounts(&ctx.data)) }
                     }
                 </tbody>
             </table>

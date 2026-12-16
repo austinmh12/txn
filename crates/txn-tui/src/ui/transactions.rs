@@ -1,18 +1,18 @@
 //! Transactions page: filter bar, sortable table and edit dialog.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Row, TableState, Wrap};
-use txn_core::{SortColumn, messages, total};
+use txn_core::{SortColumn, empty, messages, total};
 
 use crate::app::App;
 use crate::fields::SUGGESTION_LIMIT;
 use crate::pages::transactions::{TransactionsPage, TxnFocus};
 use crate::text::parse_date;
 use crate::ui::form::{SAVE_HINT_ROWS, render_form};
-use crate::ui::{RenameKind, panel, popup, render_rename, transaction_table};
+use crate::ui::{RenameKind, panel, popup, render_empty, render_rename, transaction_table};
 
 /// Draws the Transactions page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -33,6 +33,15 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let mut state =
         TableState::default().with_selected((!rows.is_empty()).then_some(page.selected));
     frame.render_stateful_widget(table, table_area, &mut state);
+    if rows.is_empty() {
+        let clear = (!app.data.transactions.is_empty()).then_some(CLEAR_FILTER);
+        render_empty(
+            frame,
+            table_area.inner(Margin::new(2, 2)),
+            empty::transactions(&app.data),
+            clear,
+        );
+    }
 
     if let Some(editor) = &page.editor {
         let label = page.apply_label(&app.data);
@@ -65,6 +74,9 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         render_rename(frame, area, RenameKind::Descriptions, dialog, preview);
     }
 }
+
+/// How to clear a filter that hides every transaction.
+const CLEAR_FILTER: &str = "Press / for the filters (Ctrl+U clears a box).";
 
 /// Rows under the edit dialog for the "apply to matching" option.
 const BULK_ROWS: u16 = 6;

@@ -6,12 +6,12 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
-use txn_core::format_date;
 use txn_core::lookahead::{Lookahead, MAX_DAYS};
+use txn_core::{empty, format_date};
 
 use crate::app::App;
 use crate::ui::accounts::{DATE_WIDTH, MONEY_WIDTH, truncate};
-use crate::ui::{SELECTED, money_cell, panel};
+use crate::ui::{SELECTED, money_cell, panel, render_empty};
 
 /// Draws the Lookahead page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -73,7 +73,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
 
     if table.accounts.is_empty() {
         let inner = grid_area.inner(ratatui::layout::Margin::new(2, 2));
-        frame.render_widget(Paragraph::new("No tracked accounts."), inner);
+        render_empty(frame, inner, empty::tracked_accounts(&app.data), None);
     }
 }
 

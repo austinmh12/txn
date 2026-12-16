@@ -9,6 +9,7 @@ use txn_core::{BalanceSheet, Remembered, ServerUrl, Snapshot, StartPage, UserSet
 use crate::command::{Command, Completion, Outcome, SettingChange};
 use crate::draft::DraftStore;
 use crate::editor::{EntryEditor, FormEditor};
+use crate::help::{self, HelpOverlay};
 use crate::pages::accounts::AccountsPage;
 use crate::pages::categories::CategoriesPage;
 use crate::pages::import::ImportPage;
@@ -18,6 +19,7 @@ use crate::pages::settings::{SettingsItem, SettingsPage};
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
+use crate::text;
 
 /// A page of the top navigation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -160,6 +162,8 @@ pub struct App {
     pub status: Option<Status>,
     /// Pending yes/no question.
     pub confirm: Option<Confirm>,
+    /// The `?` help overlay, while open.
+    pub help: Option<HelpOverlay>,
     /// Summary page.
     pub summary: SummaryPage,
     /// Entry page form.
@@ -208,6 +212,7 @@ impl App {
             data: Snapshot::default(),
             status: None,
             confirm: None,
+            help: None,
             summary: SummaryPage::new(today),
             entry: EntryEditor::new(today),
             balances: Snapshot::default().balances_on(today),
@@ -392,8 +397,17 @@ impl App {
             return self.answer_confirmation(&key);
         }
         if let Some(page) = page_shortcut(&key) {
+            self.help = None;
             self.page = page;
             self.scroll_to_today_once();
+            return None;
+        }
+        if self.help.is_some() {
+            self.handle_help_key(&key);
+            return None;
+        }
+        if key.code == KeyCode::Char('?') && text::is_plain(&key) && help::can_open(self) {
+            self.help = Some(HelpOverlay::default());
             return None;
         }
         let reaction = match self.page {
@@ -463,6 +477,24 @@ impl App {
                 },
                 change: SettingChange::AmountWords(words),
             }),
+        }
+    }
+
+    /// Keys while the help is open: Esc or `?` close it, the arrows scroll
+    /// it and every other key is ignored.
+    fn handle_help_key(&mut self, key: &KeyEvent) {
+        let Some(help) = &mut self.help else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') => self.help = None,
+            KeyCode::Up => help.scroll_by(1, true),
+            KeyCode::Down => help.scroll_by(1, false),
+            KeyCode::PageUp => help.scroll_by(help::PAGE_ROWS, true),
+            KeyCode::PageDown => help.scroll_by(help::PAGE_ROWS, false),
+            KeyCode::Home => help.scroll_to(false),
+            KeyCode::End => help.scroll_to(true),
+            _ => {}
         }
     }
 

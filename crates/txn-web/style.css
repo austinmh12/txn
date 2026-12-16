@@ -748,6 +748,84 @@ td.empty {
   font-style: italic;
 }
 
+/* An empty-state text with its "Go to <page>" buttons (ui/widgets.rs). */
+.empty-note button {
+  margin-left: 8px;
+  font-style: normal;
+}
+
+/* ---- Transactions as cards (phones; ui/transactions.rs) -------------------
+   Both layouts are always rendered; the phone block below swaps them. */
+
+.txn-cards,
+.sort-bar {
+  display: none;
+}
+
+.txn-cards {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.txn-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
+.txn-card.selected {
+  border-color: var(--accent);
+}
+
+.txn-card .card-top,
+.txn-card .card-bottom {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.txn-card .card-date {
+  font-weight: bold;
+}
+
+.txn-card .card-amount {
+  padding: 0 6px;
+  border-radius: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.txn-card .card-amount.neg {
+  background: var(--neg);
+  color: var(--neg-text);
+}
+
+.txn-card .card-amount.pos {
+  background: var(--pos);
+  color: var(--pos-text);
+}
+
+.txn-card .card-memo {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.txn-card .card-accounts,
+.txn-card .card-category {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.txn-cards li.empty {
+  color: var(--muted);
+  font-style: italic;
+  text-align: center;
+  padding: 8px;
+}
+
 td.actions {
   text-align: right;
 }
@@ -1693,6 +1771,23 @@ main.sign-in {
 
   .list-tools .list-filter {
     flex-basis: 100%;
+  }
+
+  /* Transactions: one card per row, "Sort by" instead of header clicks. */
+  .txn-table {
+    display: none;
+  }
+
+  .txn-cards {
+    display: block;
+  }
+
+  .sort-bar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
   }
 
   .modal-backdrop {

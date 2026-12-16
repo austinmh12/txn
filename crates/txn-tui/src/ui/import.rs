@@ -6,13 +6,13 @@
 //! the close prompt and Export transactions.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
-use txn_core::format_date;
 use txn_core::import::{BadRow, Field, Filled, ImportSession, Side};
 use txn_core::messages::{self, plural};
+use txn_core::{empty, format_date};
 
 use crate::app::App;
 use crate::fields::name_suggestions;
@@ -20,7 +20,7 @@ use crate::pages::export::{ExportDialog, ExportFocus};
 use crate::pages::import::{
     ClosePrompt, ImportFocus, ImportPage, PREVIEW_ROWS, RowEditor, RowTarget, SourceFile,
 };
-use crate::ui::{RenameKind, SELECTED, header_row, panel, popup, render_rename};
+use crate::ui::{RenameKind, SELECTED, header_row, panel, popup, render_empty, render_rename};
 
 /// Columns taken by the focus marker and a field label.
 const LABEL_WIDTH: u16 = 14;
@@ -525,6 +525,18 @@ fn render_bad_rows(page: &ImportPage, bad: &[BadRow], frame: &mut Frame, area: R
 /// Line | Date | Description | Amount | Category | From | To, with "?" for
 /// missing accounts and descriptions used as accounts in italics.
 fn render_preview(page: &ImportPage, session: &ImportSession, frame: &mut Frame, area: Rect) {
+    if session.rows().is_empty() {
+        let block = panel("Preview · 0 rows", page.focus == ImportFocus::Rows);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        render_empty(
+            frame,
+            inner.inner(Margin::new(1, 0)),
+            empty::import_no_rows(),
+            None,
+        );
+        return;
+    }
     let question = session.next_question();
     let rows = session.rows().iter().enumerate().map(|(index, row)| {
         let account = |side: Side| match session.account(index, side) {

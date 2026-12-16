@@ -79,9 +79,9 @@ Suggestions from a review on 2026-12-16, after Summary and Details were merged. 
 - [x] **7. First-run guidance.** A new account with no data shows a short checklist instead of empty
   tables: add an account, set its starting balance (the built-in "Start" category and an untracked
   "Opening Balance" account), then enter or import transactions.
-- [ ] **8. Empty states that say what to do next.** "No transactions yet" points to Entry or Import,
+- [x] **8. Empty states that say what to do next.** "No transactions yet" points to Entry or Import,
   and an empty Budgets panel points to Categories → Budget….
-- [ ] **9. Terminal `?` help.** An overlay listing every key for the current page (and the focused
+- [x] **9. Terminal `?` help.** An overlay listing every key for the current page (and the focused
   part of Summary), since the footer can't fit them all.
-- [ ] **10. Transactions as cards on phones.** On narrow screens the web Transactions page shows one
+- [x] **10. Transactions as cards on phones.** On narrow screens the web Transactions page shows one
   card per transaction instead of a table you scroll sideways.

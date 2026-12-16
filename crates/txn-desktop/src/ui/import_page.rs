@@ -29,6 +29,7 @@ use gpui_kit::{
 };
 use txn_core::bulk::{AmountRule, DescriptionRename, rows_renamed};
 use txn_core::colors::{ColorRole, Palette};
+use txn_core::empty;
 use txn_core::export::ExportForm;
 use txn_core::import::{
     Answer, BadRow, CsvTable, Field, Filled, FilledCategory, ImportError, ImportSession, RowForm,
@@ -1532,7 +1533,7 @@ fn sample(table: &CsvTable, names: &[String], cx: &mut Context<ImportPage>) -> D
         .child(header)
         .children(rows)
         .when(table.records().is_empty(), |table| {
-            table.child(empty_note("No rows after the header and skipped rows.", cx))
+            table.child(empty_note(empty::import_no_rows().text, cx))
         })
 }
 
@@ -1698,10 +1699,7 @@ impl Render for ImportPage {
             .flex_1()
             .min_h_0()
             .child(preview(session, cx)),
-            None => div().child(empty_note(
-                "Choose a CSV file, check its columns, then load its rows to preview them here.",
-                cx,
-            )),
+            None => div().child(empty_note(empty::import_not_loaded().text, cx)),
         };
         let fixes = session.filter(|_| bad > 0).map(|session| {
             panel(format!("Rows to fix · {}", needs_fixing(bad)), cx)

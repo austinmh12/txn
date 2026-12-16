@@ -28,6 +28,7 @@ use txn_core::details::{
     Compare, DEFAULT_PIE_SLICES, Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope,
     Section, SectionLine, Slice, Totals,
 };
+use txn_core::empty;
 use txn_core::messages::{
     BUDGET_COLUMN, LEFT_COLUMN, SECTION_LINE_SEPARATOR, YTD_BUDGET_COLUMN, YTD_LEFT_COLUMN,
 };
@@ -37,8 +38,10 @@ use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::fold::{FoldToggled, SectionMarks, fold_panel};
 use crate::ui::palette::{active_palette, role_text, to_hsla};
-use crate::ui::row_id;
-use crate::ui::style::{header_cell, pie_color, shade_colors, sheet_row, swatch_of, text_cell};
+use crate::ui::style::{
+    empty_state, header_cell, pie_color, shade_colors, sheet_row, swatch_of, text_cell,
+};
+use crate::ui::{PageEvent, row_id};
 
 const CATEGORY_WIDTH: f32 = 170.;
 const MONEY_WIDTH: f32 = 115.;
@@ -74,6 +77,8 @@ pub struct DetailsPage {
 }
 
 impl EventEmitter<FoldToggled> for DetailsPage {}
+
+impl EventEmitter<PageEvent> for DetailsPage {}
 
 impl DetailsPage {
     /// Creates the view showing the current month.
@@ -771,6 +776,13 @@ impl Render for DetailsPage {
         let rows = details
             .sections()
             .map(|section| self.rows(&details, section));
+        // No lines in any table and no money in any pie (a pie also counts
+        // earlier months, so tables alone can be empty while it isn't).
+        let nothing = rows.iter().all(Vec::is_empty)
+            && details
+                .sections()
+                .into_iter()
+                .all(|s| self.pie(s).is_none());
         let month_folded = self.folded.contains(&SummarySection::Month);
         let year_folded = self.folded.contains(&SummarySection::Year);
         // Each pie sits right of its table when there is room, else wraps below it.
@@ -822,7 +834,15 @@ impl Render for DetailsPage {
                         cx,
                     )
                     .when(!month_folded, |panel| {
-                        panel.child(v_flex().gap_4().children(month_sections))
+                        if nothing {
+                            panel.child(empty_state(
+                                empty::details(&self.data),
+                                "empty-details-month",
+                                cx,
+                            ))
+                        } else {
+                            panel.child(v_flex().gap_4().children(month_sections))
+                        }
                     }),
                 )
                 .child(
@@ -835,13 +855,21 @@ impl Render for DetailsPage {
                         cx,
                     )
                     .when(!year_folded, |panel| {
-                        panel.child(
-                            div()
-                                .id("year-grid")
-                                .w_full()
-                                .overflow_x_scrollbar()
-                                .child(year_table(&details, &rows, &self.data.budgets, cx)),
-                        )
+                        if nothing {
+                            panel.child(empty_state(
+                                empty::details(&self.data),
+                                "empty-details-year",
+                                cx,
+                            ))
+                        } else {
+                            panel.child(
+                                div()
+                                    .id("year-grid")
+                                    .w_full()
+                                    .overflow_x_scrollbar()
+                                    .child(year_table(&details, &rows, &self.data.budgets, cx)),
+                            )
+                        }
                     }),
                 ),
         )

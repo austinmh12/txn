@@ -6,19 +6,24 @@ use std::rc::Rc;
 use txn_core::bulk::{
     BulkEdited, BulkScope, DescriptionRename, UpdatedWithMatching, descriptions_renamed,
 };
-use txn_core::{SortColumn, Transaction, TransactionView, messages};
+use txn_core::{
+    SortColumn, Transaction, TransactionView, account_cell, empty, format_date, messages,
+};
 use web_sys::{Element, ScrollIntoViewOptions, ScrollLogicalPosition};
 use yew::prelude::*;
 
-use super::widgets::{Modal, TransactionForm, category_select, transaction_cells};
+use super::widgets::{
+    Modal, TransactionForm, category_select, empty_note, empty_row, transaction_cells,
+};
 use super::{Ctx, confirm, input_checked, on_input, on_select};
 use crate::state::api::ApiRequest;
 use crate::state::entry::{EntryAction, EntryState};
-use crate::state::format::date_input_value;
+use crate::state::format::{date_input_value, money_class};
 use crate::state::status::Status;
 use crate::state::transactions::{
-    FilterAction, RenameAction, apply_filter, apply_label, apply_rename, header_label,
-    launch_scroll, rename_note, rename_request, repeat_note, save_with_matching_request,
+    FilterAction, RenameAction, apply_filter, apply_label, apply_rename, direction_label,
+    header_label, launch_scroll, rename_note, rename_request, repeat_note,
+    save_with_matching_request, sort_value,
 };
 
 /// Props of [`TransactionsPage`].
@@ -45,6 +50,7 @@ fn scope_of(later_only: bool) -> BulkScope {
 pub fn TransactionsPage(props: &TransactionsProps) -> Html {
     let ctx = &props.ctx;
     let launch_row = use_node_ref();
+    let launch_card = use_node_ref();
     let view = use_state(TransactionView::default);
     let editing = use_state(|| None::<EntryState>);
     let apply_matching = use_state(|| false);
@@ -157,17 +163,18 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
         let editing = editing.clone();
         Callback::from(move |()| editing.set(None))
     };
-    let edit = |txn: &Transaction| {
+    let open_edit = |txn: &Transaction| {
         let editing = editing.clone();
         let apply_matching = apply_matching.clone();
         let later_only = later_only.clone();
         let state = EntryState::editing(txn);
-        Callback::from(move |_: MouseEvent| {
+        Callback::from(move |()| {
             apply_matching.set(false);
             later_only.set(false);
             editing.set(Some(state.clone()));
         })
     };
+    let edit = |txn: &Transaction| open_edit(txn).reform(|_: MouseEvent| ());
     let delete = |txn: &Transaction| {
         let ctx = ctx.clone();
         let editing = editing.clone();
@@ -208,9 +215,16 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
         // After the render that first shows today's row: centre it, once.
         let scrolled = props.scrolled.clone();
         let launch_row = launch_row.clone();
+        let launch_card = launch_card.clone();
         use_effect(move || {
+            // The table and the cards are both rendered; CSS shows one, so
+            // scroll the one that has a box.
+            let shown = [&launch_row, &launch_card]
+                .into_iter()
+                .filter_map(NodeRef::cast::<Element>)
+                .find(|element| element.client_height() > 0);
             if target.is_some()
-                && let Some(row) = launch_row.cast::<Element>()
+                && let Some(row) = shown
             {
                 scrolled.set(true);
                 let options = ScrollIntoViewOptions::new();
@@ -219,6 +233,62 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
             }
         });
     }
+
+    let sort_options = SortColumn::ALL.into_iter().map(|column| {
+        html! {
+            <option value={sort_value(column)} selected={view.sort == column}>
+                { column.label() }
+            </option>
+        }
+    });
+    let on_sort_by = on_select(&filter, FilterAction::SortBy);
+    let on_flip = filter.reform(|_: MouseEvent| FilterAction::FlipSort);
+    let cards = rows.iter().enumerate().map(|(index, &txn)| {
+        let open = open_edit(txn);
+        let onclick = open.reform(|_: MouseEvent| ());
+        let onkeydown = {
+            Callback::from(move |event: KeyboardEvent| {
+                if event.key() == "Enter" || event.key() == " " {
+                    event.prevent_default();
+                    open.emit(());
+                }
+            })
+        };
+        let on_delete = {
+            let delete = delete(txn);
+            Callback::from(move |event: MouseEvent| {
+                event.stop_propagation();
+                delete.emit(event);
+            })
+        };
+        let node = if target == Some(index) {
+            launch_card.clone()
+        } else {
+            NodeRef::default()
+        };
+        html! {
+            <li class={classes!("txn-card", (editing_id == Some(txn.id)).then_some("selected"))}
+                ref={node} role="button" tabindex="0" {onclick}
+                {onkeydown}>
+                <div class="card-top">
+                    <span class="card-date">{ format_date(txn.date) }</span>
+                    <span class={classes!("card-amount", money_class(txn.amount))}>
+                        { txn.amount.to_string() }
+                    </span>
+                </div>
+                <div class="card-memo">{ txn.memo.clone() }</div>
+                <div class="card-accounts">
+                    { account_cell(&txn.from.name, txn.from_cleared) }
+                    { " \u{2192} " }
+                    { account_cell(&txn.to.name, txn.to_cleared) }
+                </div>
+                <div class="card-bottom">
+                    <span class="card-category">{ txn.category.name.clone() }</span>
+                    <button class="danger" onclick={on_delete}>{ "Delete" }</button>
+                </div>
+            </li>
+        }
+    });
 
     html! {
         <div class="stack">
@@ -297,12 +367,24 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
                 </Modal>
             }
             <section class="panel">
-                <div class="table-scroll"><table class="sheet">
+                <div class="sort-bar">
+                    <label>{ "Sort by " }
+                        <select onchange={on_sort_by}>{ for sort_options }</select>
+                    </label>
+                    <button onclick={on_flip}>{ direction_label(&view) }</button>
+                </div>
+                <ul class="txn-cards">
+                    { for cards }
+                    if count == 0 {
+                        <li class="empty">{ empty_note(ctx, empty::transactions(&ctx.data)) }</li>
+                    }
+                </ul>
+                <div class="table-scroll txn-table"><table class="sheet">
                     <tr>
                         { for SortColumn::ALL.into_iter().map(header) }
                         <th></th>
                     </tr>
-                    { for rows.into_iter().enumerate().map(|(index, txn)| html! {
+                    { for rows.iter().copied().enumerate().map(|(index, txn)| html! {
                         <tr class={classes!((editing_id == Some(txn.id)).then_some("selected"))}
                             ref={if target == Some(index) { launch_row.clone() } else { NodeRef::default() }}>
                             { transaction_cells(txn) }
@@ -313,7 +395,7 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
                         </tr>
                     }) }
                     if count == 0 {
-                        <tr><td colspan="7" class="empty">{ "No matching transactions" }</td></tr>
+                        { empty_row(ctx, 7, empty::transactions(&ctx.data)) }
                     }
                 </table></div>
             </section>

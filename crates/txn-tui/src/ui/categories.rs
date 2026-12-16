@@ -1,16 +1,19 @@
 //! Categories page: category list and the add/rename prompt.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState};
-use txn_core::budgets;
 use txn_core::messages;
+use txn_core::{budgets, empty};
 
 use crate::app::App;
 use crate::pages::budget::{BudgetDialog, BudgetFocus};
-use crate::ui::{SELECTED, header_row, panel, popup, render_filter, render_prompt};
+use crate::ui::{SELECTED, header_row, panel, popup, render_empty, render_filter, render_prompt};
+
+/// How to clear a filter that hides every category.
+const CLEAR_FILTER: &str = "Press / then Ctrl+U to clear the filter.";
 
 /// Width of the Budget column.
 const BUDGET_WIDTH: u16 = 12;
@@ -51,6 +54,26 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let mut state =
         TableState::default().with_selected((!categories.is_empty()).then_some(page.selected));
     frame.render_stateful_widget(table, list_area, &mut state);
+    if categories.is_empty() {
+        render_empty(
+            frame,
+            list_area.inner(Margin::new(2, 2)),
+            empty::categories(),
+            Some(CLEAR_FILTER),
+        );
+    } else if let Some(note) = empty::own_categories(&app.data) {
+        // Under the rows, if the list leaves room for it.
+        let top = list_area.y + 3 + u16::try_from(categories.len()).unwrap_or(u16::MAX);
+        if top < list_area.bottom().saturating_sub(1) {
+            let note_area = Rect::new(
+                list_area.x + 2,
+                top,
+                list_area.width.saturating_sub(4),
+                list_area.bottom() - 1 - top,
+            );
+            render_empty(frame, note_area, note, None);
+        }
+    }
 
     let help = Paragraph::new(vec![
         Line::from("/      filter by name (Enter/Esc to stop)"),

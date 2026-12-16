@@ -2,11 +2,12 @@
 //! and Delete for each repeat.
 
 use txn_core::api::{RepeatDeleted, RepeatSaved};
+use txn_core::empty;
 use txn_core::schedule::Interval;
 use txn_core::{Repeat, RepeatColumn, RepeatView, messages};
 use yew::prelude::*;
 
-use super::widgets::{Modal, account_input, amount_cell, category_input, save_hint};
+use super::widgets::{Modal, account_input, amount_cell, category_input, empty_row, save_hint};
 use super::{Ctx, PageProps, confirm, on_input, on_select};
 use crate::state::api::ApiRequest;
 use crate::state::repeats::{RepeatAction, RepeatEditor, delete_prompt, repeat_header};
@@ -178,7 +179,7 @@ pub fn RepeatsPage(props: &PageProps) -> Html {
                     </tr>
                 }) }
                 if ctx.data.repeats.is_empty() {
-                    <tr><td colspan="9" class="empty">{ "No repeats yet" }</td></tr>
+                    { empty_row(ctx, 9, empty::repeats()) }
                 }
             </table></div>
             if let Some(open) = &*editor {

@@ -1,13 +1,14 @@
 //! Entry page: New Transaction form | Balances | Today's & Upcoming.
 
 use txn_core::api::RepeatSaved;
+use txn_core::empty::{self, EmptyState};
 use txn_core::{BalanceCheck, Money, Transaction, format_date, messages, total};
 use yew::prelude::*;
 
 use super::widgets::{
-    TransactionForm, account_input, money_cell, transaction_cells, transaction_header,
+    TransactionForm, account_input, empty_row, money_cell, transaction_cells, transaction_header,
 };
-use super::{PageProps, on_input};
+use super::{Ctx, PageProps, on_input};
 use crate::state::entry::{CheckAction, EntryAction, EntryState, EntrySubmit, apply_check};
 use crate::state::status::Status;
 
@@ -104,6 +105,9 @@ pub fn EntryPage(props: &PageProps) -> Html {
                 <h2>{ "Balances" }</h2>
                 <div class="table-scroll"><table class="sheet">
                     <tr><th>{ "Account" }</th><th>{ format_date(ctx.today) }</th></tr>
+                    if balances.accounts.is_empty() {
+                        { empty_row(ctx, 2, empty::tracked_accounts(&ctx.data)) }
+                    }
                     if let Some((amounts, sum)) = lines {
                         { for balances.accounts.iter().zip(amounts).map(|(account, balance)| html! {
                             <tr><td>{ account.name.clone() }</td>{ money_cell(*balance) }</tr>
@@ -126,15 +130,16 @@ pub fn EntryPage(props: &PageProps) -> Html {
             </section>
             </div>
             <div class="stack">
-                { listing(&format!("Today's Transactions ({})", format_date(state.form.date)), &on_date) }
-                { listing("Upcoming Transactions", &later) }
+                { listing(ctx, &format!("Today's Transactions ({})", format_date(state.form.date)),
+                    &on_date, empty::on_date()) }
+                { listing(ctx, "Upcoming Transactions", &later, empty::upcoming()) }
             </div>
         </div>
     }
 }
 
 /// A titled transaction table whose header shows the summed amount.
-fn listing(title: &str, rows: &[&Transaction]) -> Html {
+fn listing(ctx: &Ctx, title: &str, rows: &[&Transaction], nothing: EmptyState) -> Html {
     let sum: Money = total(rows);
     html! {
         <section class="panel">
@@ -143,7 +148,7 @@ fn listing(title: &str, rows: &[&Transaction]) -> Html {
                 { transaction_header(0) }
                 { for rows.iter().map(|txn| html! { <tr>{ transaction_cells(txn) }</tr> }) }
                 if rows.is_empty() {
-                    <tr><td colspan="6" class="empty">{ "None" }</td></tr>
+                    { empty_row(ctx, 6, nothing) }
                 }
             </table></div>
         </section>

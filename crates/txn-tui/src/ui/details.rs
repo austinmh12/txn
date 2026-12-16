@@ -15,11 +15,11 @@ use txn_core::details::{
     Compare, Details, DetailsView, Flow, Pie, REST_COLOR_DARK, RING_KEY, RowScope, Section,
     SectionLine, Totals,
 };
-use txn_core::{MONTH_NAMES, Money, Snapshot, messages};
+use txn_core::{MONTH_NAMES, Money, Snapshot, empty, messages};
 
 use crate::app::App;
 use crate::pages::summary::SummaryPart;
-use crate::ui::{SELECTED, panel, rgb_bytes, series_color};
+use crate::ui::{SELECTED, panel, render_empty, rgb_bytes, series_color};
 
 const CATEGORY_WIDTH: u16 = 18;
 const MONEY_WIDTH: u16 = 13;
@@ -34,6 +34,8 @@ const COMPARE_WIDTH: u16 = 11;
 /// Rows under the month table for the selected row's explanations: the two
 /// comparisons and the month's and year to date's budget.
 const EXPLAIN_HEIGHT: u16 = 4;
+/// Rows kept under the tables for the note when there is nothing to detail.
+const EMPTY_NOTE_HEIGHT: u16 = 4;
 /// Width the pies need beside the month table.
 const PIES_WIDTH: u16 = 50;
 /// Rows the month table keeps when the pies go below it.
@@ -58,6 +60,15 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
             Layout::vertical([Constraint::Fill(1), Constraint::Length(EXPLAIN_HEIGHT)]).areas(area);
         area = rest;
         explain_area = Some(explain);
+    }
+    // No income or debit lines: the note goes under the table.
+    let mut note_area = None;
+    if details.income.lines.is_empty() && details.debit.lines.is_empty() {
+        let [rest, note] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(EMPTY_NOTE_HEIGHT)])
+                .areas(area);
+        area = rest;
+        note_area = Some(note);
     }
     let mut selected_row = None;
     let mut section_rows = Vec::new();
@@ -106,6 +117,14 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
             &section_rows,
             &details,
             &app.data,
+        );
+    }
+    if let Some(note) = note_area {
+        render_empty(
+            frame,
+            note.inner(Margin::new(2, 0)),
+            empty::details(&app.data),
+            None,
         );
     }
     if let Some(explain_area) = explain_area {

@@ -27,6 +27,7 @@ mod command;
 mod draft;
 mod editor;
 mod fields;
+mod help;
 mod pages;
 mod prompt;
 mod reaction;

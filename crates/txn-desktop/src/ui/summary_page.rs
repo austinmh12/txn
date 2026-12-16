@@ -29,7 +29,10 @@ use gpui_kit::{
 use txn_core::budgets::{BudgetBar, BudgetsPanel};
 use txn_core::chart::{Axis, ChartSelection, ChartSeries, compact_dollars};
 use txn_core::checklist::{Checklist, Step};
-use txn_core::messages::{BUDGETS_TITLE, CHECKLIST_TITLE, HIDE_CHECKLIST, JUMP_TO, checklist_go};
+use txn_core::empty;
+use txn_core::messages::{
+    BUDGETS_TITLE, CHECKLIST_TITLE, HIDE_CHECKLIST, JUMP_TO, NOT_CHARTED_TICK, go_to_page,
+};
 use txn_core::{
     AccountId, Money, Month, MonthSummary, Movement, Snapshot, StartPage, SummarySection,
     UserSettings,
@@ -42,7 +45,7 @@ use crate::ui::fold::{FoldToggled, SectionMarks, fold_panel};
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
 use crate::ui::palette::{active_palette, cell_colors, to_hsla};
 use crate::ui::style::{
-    change_cell, empty_note, header_cell, panel, series_color, sheet_row, swatch, text_cell,
+    change_cell, empty_state, header_cell, panel, series_color, sheet_row, swatch, text_cell,
 };
 use crate::ui::{PageEvent, row_id};
 
@@ -107,6 +110,9 @@ impl SummaryPage {
                 cx.notify();
             }),
             cx.subscribe(&details, |_, _, event: &FoldToggled, cx| cx.emit(*event)),
+            cx.subscribe(&details, |_, _, event: &PageEvent, cx| {
+                cx.emit(event.clone());
+            }),
         ];
         Self {
             data: Rc::default(),
@@ -157,7 +163,7 @@ impl SummaryPage {
     /// when it is folded. Nothing happens for a Budgets panel that isn't
     /// shown.
     pub fn jump_to(&mut self, section: SummarySection, cx: &mut Context<Self>) {
-        if section == SummarySection::Budgets && self.budgets_panel().is_none() {
+        if section == SummarySection::Budgets && !self.has_budgets_panel() {
             return;
         }
         if self.is_folded(section) {
@@ -208,6 +214,12 @@ impl SummaryPage {
     /// The balances shown for the selected month.
     pub fn summary(&self) -> MonthSummary {
         self.data.month_summary(self.month)
+    }
+
+    /// Whether the Budgets panel is shown: with bars, or as the "no budgets
+    /// yet" state.
+    pub fn has_budgets_panel(&self) -> bool {
+        empty::budgets(&self.data).is_some() || self.budgets_panel().is_some()
     }
 
     /// The Budgets panel of the selected month; `None` hides it.
@@ -267,10 +279,16 @@ fn from_dollars(value: f64) -> Money {
 
 /// Daily balances of the charted accounts on one shared dollar axis, with a
 /// legend; a note when nothing is charted.
-fn balance_chart(summary: &MonthSummary, series: &[ChartSeries<'_>], cx: &gpui_kit::App) -> Div {
+fn balance_chart(
+    data: &Snapshot,
+    summary: &MonthSummary,
+    series: &[ChartSeries<'_>],
+    cx: &mut Context<SummaryPage>,
+) -> Div {
     if series.is_empty() {
-        return div().child(empty_note(
-            "No accounts charted. Tick accounts in the table to plot them.",
+        return div().child(empty_state(
+            empty::chart(data, NOT_CHARTED_TICK),
+            "empty-chart",
             cx,
         ));
     }
@@ -443,7 +461,7 @@ fn checklist_view(checklist: &Checklist, cx: &mut Context<SummaryPage>) -> Div {
                         .gap_2()
                         .children(step.pages().iter().map(|&page| {
                             Button::new(row_id("checklist-go", format!("{:?}-{page:?}", step.kind)))
-                                .label(checklist_go(page))
+                                .label(go_to_page(page))
                                 .xsmall()
                                 .on_click(
                                     cx.listener(move |_, _, _, cx| SummaryPage::go_to(page, cx)),
@@ -505,6 +523,7 @@ fn jump_bar(cx: &mut Context<SummaryPage>) -> Div {
 impl SummaryPage {
     /// The balances table: a chart tick box, name, start and end per tracked account.
     fn accounts_table(
+        data: &Snapshot,
         summary: &MonthSummary,
         series: &[ChartSeries<'_>],
         cx: &mut Context<Self>,
@@ -524,7 +543,11 @@ impl SummaryPage {
                     .children(movement_cells("Total".to_owned(), summary.total, cx)),
             );
         if summary.lines.is_empty() {
-            table = table.child(empty_note("No tracked accounts", cx));
+            table = table.child(empty_state(
+                empty::tracked_accounts(data),
+                "empty-balances",
+                cx,
+            ));
         }
         let dark = cx.theme().is_dark();
         for (i, line) in summary.lines.iter().enumerate() {
@@ -562,7 +585,7 @@ impl Render for SummaryPage {
         let summary = self.summary();
         let series = self.chart.series(&summary);
         let budgets = self.budgets_panel();
-        let table = Self::accounts_table(&summary, &series, cx);
+        let table = Self::accounts_table(&self.data, &summary, &series, cx);
         let reset = (!self.chart.is_automatic()).then(|| {
             Button::new("largest-accounts")
                 .label("Largest accounts")
@@ -581,17 +604,29 @@ impl Render for SummaryPage {
         .when(!folded(SummarySection::Balances), |panel| {
             panel.child(table)
         });
-        let budgets_view = budgets.as_ref().map(|data| {
-            let shell = fold_panel(
+        let budgets_folded = folded(SummarySection::Budgets);
+        let budgets_shell = |title: String, cx: &mut Context<Self>| {
+            fold_panel(
                 SummarySection::Budgets,
-                format!("{BUDGETS_TITLE} · {}", data.month),
-                folded(SummarySection::Budgets),
+                title,
+                budgets_folded,
                 &self.marks,
                 toggler(SummarySection::Budgets, cx),
                 cx,
-            );
-            budgets_panel_view(data, folded(SummarySection::Budgets), shell, cx)
-        });
+            )
+        };
+        let budgets_view = if let Some(state) = empty::budgets(&self.data) {
+            let title = format!("{BUDGETS_TITLE} · {}", summary.month);
+            let shell = budgets_shell(title, cx);
+            Some(shell.when(!budgets_folded, |panel| {
+                panel.child(empty_state(state, "empty-budgets", cx))
+            }))
+        } else {
+            budgets.as_ref().map(|data| {
+                let shell = budgets_shell(format!("{BUDGETS_TITLE} · {}", data.month), cx);
+                budgets_panel_view(data, budgets_folded, shell, cx)
+            })
+        };
         let chart_folded = folded(SummarySection::Chart);
         let chart = fold_panel(
             SummarySection::Chart,
@@ -604,7 +639,7 @@ impl Render for SummaryPage {
         .flex_1()
         .min_w(px(360.))
         .when(!chart_folded, |panel| {
-            panel.child(balance_chart(&summary, &series, cx).children(reset))
+            panel.child(balance_chart(&self.data, &summary, &series, cx).children(reset))
         });
         let checklist = self
             .checklist_visible()
@@ -858,7 +893,9 @@ mod tests {
     mod budgets_panel {
         use super::*;
 
-        fn with_budget(cx: &mut TestAppContext) -> (Entity<SummaryPage>, &mut VisualTestContext) {
+        pub(super) fn with_budget(
+            cx: &mut TestAppContext,
+        ) -> (Entity<SummaryPage>, &mut VisualTestContext) {
             let (page, cx) = mount(cx);
             let mut data = Snapshot::clone(&page.read_with(cx, |page, _| Rc::clone(&page.data)));
             // The fixture's transactions are all "Other"; April 2020 has $25.00.
@@ -1038,10 +1075,46 @@ mod tests {
         }
 
         #[gpui_kit::test]
-        fn jumping_to_budgets_without_a_panel_does_nothing(cx: &mut TestAppContext) {
+        fn jumping_to_budgets_without_budgets_scrolls_to_the_empty_panel(cx: &mut TestAppContext) {
             let (page, cx) = mount(cx);
             page.update(cx, |page, cx| page.jump_to(SummarySection::Budgets, cx));
+            assert_eq!(
+                page.read_with(cx, |page, _| page.marks.pending()),
+                Some(SummarySection::Budgets)
+            );
+        }
+
+        #[gpui_kit::test]
+        fn jumping_to_budgets_in_a_month_none_applies_to_does_nothing(cx: &mut TestAppContext) {
+            let (page, cx) = budgets_panel::with_budget(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.set_month(month(2019, 12), window, cx);
+            });
+            page.update(cx, |page, cx| page.jump_to(SummarySection::Budgets, cx));
             assert_eq!(page.read_with(cx, |page, _| page.marks.pending()), None);
+        }
+
+        #[gpui_kit::test]
+        fn the_budgets_panel_counts_as_present_with_no_budgets_at_all(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            assert!(page.read_with(cx, |page, _| page.has_budgets_panel()));
+        }
+
+        #[gpui_kit::test]
+        fn an_empty_state_button_asks_the_app_to_show_the_page(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let s = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&page, move |_, e: &PageEvent, _| {
+                    s.borrow_mut().push(e.clone());
+                })
+                .detach();
+            });
+            page.update(cx, |_, cx| {
+                cx.emit(PageEvent::GoToPage(StartPage::Categories));
+            });
+            assert_eq!(*seen.borrow(), [PageEvent::GoToPage(StartPage::Categories)]);
         }
 
         #[gpui_kit::test]

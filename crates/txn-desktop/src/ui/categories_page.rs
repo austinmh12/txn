@@ -15,6 +15,7 @@ use gpui_kit::{
     ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use txn_core::budgets::{can_budget, current};
+use txn_core::empty;
 use txn_core::messages::{BUDGET_BUTTON, BUDGET_COLUMN, budget_title, confirm_delete_category};
 use txn_core::{Category, CategoryId, OTHER_CATEGORY, Snapshot, filter_by_name};
 
@@ -22,7 +23,7 @@ use crate::command::Command;
 use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::budget_dialog::{BudgetDialog, BudgetEvent};
-use crate::ui::style::{empty_note, header_cell, panel, sheet_row, text_cell};
+use crate::ui::style::{empty_state, header_cell, panel, sheet_row, text_cell};
 use crate::ui::{PageEvent, row_id};
 
 /// Width of the Budget column.
@@ -417,7 +418,7 @@ impl Render for CategoriesPage {
             .map(|category| self.render_row(category, cx))
             .collect();
         let body = if rows.is_empty() {
-            v_flex().child(empty_note("No matching categories", cx))
+            v_flex().child(empty_state(empty::categories(), "empty-categories", cx))
         } else {
             v_flex().children(rows)
         };
@@ -452,6 +453,10 @@ impl Render for CategoriesPage {
                         .min_h_0()
                         .child(body)
                         .overflow_y_scrollbar(),
+                )
+                .children(
+                    empty::own_categories(&categories)
+                        .map(|state| empty_state(state, "empty-own-categories", cx)),
                 )
                 .child(
                     div()

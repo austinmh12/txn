@@ -8,12 +8,14 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 
-use txn_core::{format_date, messages};
+use txn_core::{empty, format_date, messages};
 
 use crate::app::App;
 use crate::fields::name_suggestions;
 use crate::pages::reconcile::{ReconcileDialog, ReconcileField, ReconcileList};
-use crate::ui::{RenameKind, SELECTED, money_cell, panel, popup, render_prompt, render_rename};
+use crate::ui::{
+    RenameKind, SELECTED, money_cell, panel, popup, render_empty, render_prompt, render_rename,
+};
 
 /// Width of the date column.
 pub(super) const DATE_WIDTH: u16 = 10;
@@ -84,7 +86,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
 
     if sheet.rows.is_empty() {
         let inner = grid_area.inner(ratatui::layout::Margin::new(2, 2));
-        frame.render_widget(Paragraph::new("No transactions yet."), inner);
+        render_empty(frame, inner, empty::balances_by_day(&app.data), None);
     }
 
     if let Some(prompt) = &page.prompt {

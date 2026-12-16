@@ -2,11 +2,12 @@
 
 use txn_core::api::{BudgetChange, BudgetSaved, DeleteCategoryResponse};
 use txn_core::budgets;
+use txn_core::empty;
 use txn_core::{Category, filter_by_name, messages};
 use yew::prelude::*;
 
 use super::month_picker::MonthPicker;
-use super::widgets::{Modal, rename_modal};
+use super::widgets::{Modal, empty_note, empty_row, rename_modal};
 use super::{PageProps, confirm, input_value};
 use crate::state::api::ApiRequest;
 use crate::state::budgets::{BudgetCall, BudgetDialog};
@@ -270,6 +271,7 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
             </Modal>
         }
     });
+    let shown = filter_by_name(&ctx.data.categories, &filter);
     let rename_dialog = editor.renaming.as_ref().map(|rename| {
         rename_modal(
             "Rename Category",
@@ -293,8 +295,14 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
                 value={(*filter).clone()} oninput={on_filter} />
             <div class="table-scroll"><table class="sheet">
                 <tr><th>{ "Name" }</th><th class="money">{ messages::BUDGET_COLUMN }</th><th></th></tr>
-                { for filter_by_name(&ctx.data.categories, &filter).into_iter().map(row) }
+                { for shown.iter().copied().map(row) }
+                if shown.is_empty() {
+                    { empty_row(ctx, 3, empty::categories()) }
+                }
             </table></div>
+            if let Some(note) = empty::own_categories(&ctx.data) {
+                <p class="note">{ empty_note(ctx, note) }</p>
+            }
             { for rename_dialog }
             { for budget_dialog }
         </section>

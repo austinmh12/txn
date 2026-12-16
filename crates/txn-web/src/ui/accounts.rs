@@ -2,11 +2,12 @@
 
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed};
 use txn_core::api::TrackedResponse;
+use txn_core::empty;
 use txn_core::{Account, BalanceSheet, format_date, messages};
 use yew::prelude::*;
 
 use super::reconcile::ReconcileModal;
-use super::widgets::{Modal, money_cell, rename_modal};
+use super::widgets::{Modal, empty_row, money_cell, rename_modal};
 use super::{PageProps, confirm, input_checked, input_value, on_input};
 use crate::state::accounts::{AccountsState, PatternAction, RenamePlan, toggle_tracked_request};
 use crate::state::api::ApiRequest;
@@ -259,10 +260,8 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                 <div class="table-scroll"><table class="sheet">
                     <tr><th>{ "Tracked" }</th><th>{ "Name" }</th><th></th></tr>
                     { for shown.iter().copied().map(account_row) }
-                    if ctx.data.accounts.is_empty() {
-                        <tr><td colspan="3" class="empty">{ "Accounts appear when first used" }</td></tr>
-                    } else if shown.is_empty() {
-                        <tr><td colspan="3" class="empty">{ "No matching accounts" }</td></tr>
+                    if shown.is_empty() {
+                        { empty_row(ctx, 3, empty::accounts(&ctx.data)) }
                     }
                 </table></div>
                 <p class="note">{ "Renaming an account to another account's name merges them." }</p>
@@ -297,6 +296,9 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                                 { money_cell(row.total) }
                             </tr>
                         }) }
+                        if sheet.rows.is_empty() {
+                            { empty_row(ctx, sheet.accounts.len() + 2, empty::balances_by_day(&ctx.data)) }
+                        }
                     </tbody>
                 </table>
             </section>

@@ -15,12 +15,13 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 use txn_core::Snapshot;
+use txn_core::empty;
 use txn_core::lookahead::{DEFAULT_DAYS, Lookahead, parse_days};
 
 use crate::dates::today;
 use crate::grid::lookahead_grid;
 use crate::ui::PageEvent;
-use crate::ui::style::{empty_note, field, panel};
+use crate::ui::style::{empty_state, field, panel};
 use crate::ui::table::GridDelegate;
 
 /// The Lookahead page view.
@@ -153,7 +154,11 @@ impl Render for LookaheadPage {
                             .min_h_0()
                             .child(DataTable::new(&self.table).stripe(true).bordered(false))
                     } else {
-                        div().child(empty_note("No tracked accounts", cx))
+                        div().child(empty_state(
+                            empty::tracked_accounts(&self.data),
+                            "empty-lookahead",
+                            cx,
+                        ))
                     }),
             )
     }

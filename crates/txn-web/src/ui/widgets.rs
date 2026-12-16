@@ -1,6 +1,7 @@
 //! Pieces shared by several pages.
 
 use chrono::NaiveDate;
+use txn_core::empty::EmptyState;
 use txn_core::schedule::Interval;
 use txn_core::{
     Category, CategoryId, Money, Named, SummarySection, Transaction, account_cell, completions,
@@ -13,6 +14,7 @@ use yew::prelude::*;
 use super::{Ctx, on_input, on_select};
 use crate::state::entry::{EntryAction, EntryState};
 use crate::state::format::{date_input_value, money_class};
+use crate::state::pages::Page;
 use crate::state::rename::Rename;
 use crate::state::settings::SettingsEdit;
 use crate::state::suggest::{Key, Suggest};
@@ -111,6 +113,30 @@ const SUGGESTION_LIMIT: usize = 20;
 /// A right-aligned amount cell, red when negative and green when positive.
 pub fn money_cell(amount: Money) -> Html {
     html! { <td class={classes!("money", money_class(amount))}>{ amount.to_string() }</td> }
+}
+
+/// An empty table, list or panel's text with one button per page it points
+/// to (core's [`EmptyState`]; a filter-hidden state has no pages, so the
+/// page's own clear-filter control stays beside it).
+pub fn empty_note(ctx: &Ctx, state: EmptyState) -> Html {
+    html! {
+        <span class="empty-note">
+            { state.text }
+            { for state.pages.iter().map(|&start| {
+                let page = Page::from(start);
+                html! {
+                    <button onclick={ctx.on_go.reform(move |_: MouseEvent| page)}>
+                        { messages::go_to_page(start) }
+                    </button>
+                }
+            }) }
+        </span>
+    }
+}
+
+/// A table row holding [`empty_note`] across `columns` columns.
+pub fn empty_row(ctx: &Ctx, columns: usize, state: EmptyState) -> Html {
+    html! { <tr><td colspan={columns.to_string()} class="empty">{ empty_note(ctx, state) }</td></tr> }
 }
 
 /// A right-aligned amount cell without colouring.

@@ -15,12 +15,16 @@ use txn_core::budgets::{BudgetBar, BudgetProgress, BudgetsPanel};
 use txn_core::chart::{self, ChartSeries};
 use txn_core::checklist::{Checklist, Step};
 use txn_core::colors::ColorRole;
+use txn_core::empty::{self, EmptyState};
 use txn_core::{Money, MonthSummary, Movement, SummarySection, messages};
 
-use crate::app::{App, Page};
+use crate::app::App;
 use crate::pages::month_picker;
 use crate::pages::summary::SummaryPart;
-use crate::ui::{SELECTED, change_style, details, header_row, panel, render_prompt, series_color};
+use crate::ui::{
+    SELECTED, change_style, details, go_hints as go_page_hints, header_row, panel, render_empty,
+    render_prompt, series_color,
+};
 
 const SWATCH_WIDTH: u16 = 1;
 const NAME_WIDTH: u16 = 22;
@@ -37,6 +41,9 @@ const BALANCES_HEIGHT: u16 = 12;
 /// show above a focused table: [`BALANCES_HEIGHT`] plus 24 for the table
 /// (14 rows) and its pies below (10); a terminal of 41 rows or more.
 const BALANCES_ABOVE_HEIGHT: u16 = 36;
+/// Rows of the accounts table when it has no accounts: borders, header,
+/// Total row and room for the note.
+const EMPTY_TABLE_HEIGHT: u16 = 9;
 /// The parts in Tab order, with their labels in the parts line.
 const PARTS: [(SummaryPart, &str); 3] = [
     (SummaryPart::Balances, "Balances"),
@@ -186,14 +193,7 @@ fn checklist_lines(app: &App, area: Rect) -> Option<Vec<Line<'static>>> {
 /// "Go to Entry (F2) · Go to Accounts (F6)": where a step is done, with the
 /// app's page keys.
 fn go_hints(step: &Step) -> String {
-    step.pages()
-        .iter()
-        .map(|&start| {
-            let page = Page::from(start);
-            messages::checklist_go_key(start, &format!("F{}", page.index() + 1))
-        })
-        .collect::<Vec<_>>()
-        .join(messages::SECTION_LINE_SEPARATOR)
+    go_page_hints(step.pages())
 }
 
 /// `text` broken at spaces into rows of at most `width` characters (a longer
@@ -223,20 +223,27 @@ fn render_balances(app: &App, frame: &mut Frame, body: Rect, focused: bool) {
         Layout::horizontal([Constraint::Length(table_width), Constraint::Fill(1)])
             .spacing(1)
             .areas(body);
-    let height = u16::try_from(summary.lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(4);
+    // An empty table keeps room for its note under the Total row.
+    let height = if summary.lines.is_empty() {
+        EMPTY_TABLE_HEIGHT
+    } else {
+        u16::try_from(summary.lines.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(4)
+    };
     let [table_area, budgets_area] =
         Layout::vertical([Constraint::Max(height), Constraint::Fill(1)]).areas(table_area);
 
     render_table(app, &summary, &series, frame, table_area, focused);
-    if !app.preferences.is_folded(SummarySection::Budgets)
-        && let Some(panel) = app.data.budgets_panel(summary.month, app.today)
-    {
-        render_budgets(&panel, frame, budgets_area);
+    if !app.preferences.is_folded(SummarySection::Budgets) {
+        if let Some(panel) = app.data.budgets_panel(summary.month, app.today) {
+            render_budgets(&panel, frame, budgets_area);
+        } else if let Some(state) = empty::budgets(&app.data) {
+            render_no_budgets(state, frame, budgets_area);
+        }
     }
     if !app.preferences.is_folded(SummarySection::Chart) {
-        render_chart(&summary, &series, frame, chart_area);
+        render_chart(app, &summary, &series, frame, chart_area);
     }
 }
 
@@ -264,6 +271,18 @@ fn render_budgets(panel_data: &BudgetsPanel, frame: &mut Frame, area: Rect) {
         Style::new().add_modifier(Modifier::BOLD),
     )));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The Budgets panel of a user with no budgets: the core note and where to
+/// set one. Left off when `area` can't hold the borders and a line.
+fn render_no_budgets(state: EmptyState, frame: &mut Frame, area: Rect) {
+    if area.height < PANEL_CHROME || area.width < 20 {
+        return;
+    }
+    let block = panel(messages::BUDGETS_TITLE, false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    render_empty(frame, inner, state, None);
 }
 
 /// The text colour of a bar: green within the budget, red over.
@@ -346,17 +365,30 @@ fn render_table(
     let selected = (!summary.lines.is_empty()).then_some(page.row + 1);
     let mut state = TableState::default().with_selected(selected);
     frame.render_stateful_widget(table, area, &mut state);
+    if summary.lines.is_empty() {
+        let note = Rect::new(
+            area.x + 2,
+            area.y + 4,
+            area.width.saturating_sub(4),
+            area.height.saturating_sub(5),
+        );
+        render_empty(frame, note, empty::tracked_accounts(&app.data), None);
+    }
 }
 
-fn render_chart(summary: &MonthSummary, series: &[ChartSeries<'_>], frame: &mut Frame, area: Rect) {
+fn render_chart(
+    app: &App,
+    summary: &MonthSummary,
+    series: &[ChartSeries<'_>],
+    frame: &mut Frame,
+    area: Rect,
+) {
     let block = panel(&format!("Balances · {}", summary.month), false);
     if series.is_empty() {
         let inner = block.inner(area).inner(Margin::new(1, 1));
         frame.render_widget(block, area);
-        frame.render_widget(
-            Paragraph::new("No accounts charted. Highlight one and press Space."),
-            inner,
-        );
+        let state = empty::chart(&app.data, messages::NOT_CHARTED_KEYS);
+        render_empty(frame, inner, state, None);
         return;
     }
 

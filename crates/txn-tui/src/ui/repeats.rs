@@ -1,16 +1,16 @@
 //! Repeats page: a table of repeats with the repeat edit form.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
-use txn_core::RepeatColumn;
+use txn_core::{RepeatColumn, empty};
 
 use crate::app::App;
 use crate::pages::repeats::RepeatsPage;
 use crate::ui::form::render_form;
-use crate::ui::{SELECTED, money_cell, panel};
+use crate::ui::{SELECTED, money_cell, panel, render_empty};
 
 /// Draws the Repeats page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
@@ -76,6 +76,9 @@ fn render_table(app: &App, frame: &mut Frame, area: Rect, active: bool) {
     let mut state = TableState::default()
         .with_selected((!app.data.repeats.is_empty()).then_some(page.selected));
     frame.render_stateful_widget(table, area, &mut state);
+    if app.data.repeats.is_empty() {
+        render_empty(frame, area.inner(Margin::new(2, 2)), empty::repeats(), None);
+    }
 }
 
 /// Column headers with the sort arrow; the column under the ←/→ cursor is

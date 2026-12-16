@@ -31,6 +31,7 @@ use yew::prelude::*;
 use crate::http;
 use crate::state::api::{ApiError, ApiRequest};
 use crate::state::error::UiError;
+use crate::state::pages::Page;
 use crate::state::status::Status;
 
 /// What every page needs from the app shell.
@@ -48,6 +49,8 @@ pub struct Ctx {
     pub reload: Callback<()>,
     /// Returns to the sign-in page because the server forgot the session.
     pub session_lost: Callback<()>,
+    /// Switches to a page (checklist and empty-state buttons).
+    pub on_go: Callback<Page>,
 }
 
 /// Props of a page component.

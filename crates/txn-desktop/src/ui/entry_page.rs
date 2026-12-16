@@ -11,6 +11,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 
+use txn_core::empty::{self, EmptyState};
 use txn_core::{BalanceCheck, Money, Snapshot, Transaction, format_date, total};
 
 use crate::command::Command;
@@ -19,7 +20,7 @@ use crate::grid::Align;
 use crate::ui::PageEvent;
 use crate::ui::name_input::AccountInput;
 use crate::ui::style::{
-    empty_note, header_cell, money_cell, panel, panel_with_total, sheet_row, text_cell,
+    empty_note, empty_state, header_cell, money_cell, panel, panel_with_total, sheet_row, text_cell,
 };
 use crate::ui::transaction_form::{FormEvent, TransactionForm};
 
@@ -158,7 +159,7 @@ impl EntryPage {
         }
     }
 
-    fn render_balances(&self, cx: &App) -> Div {
+    fn render_balances(&self, cx: &mut Context<Self>) -> Div {
         let sheet = self.data.balances_on(today());
         let row = sheet.rows.first();
         let mut body = v_flex().child(
@@ -167,7 +168,11 @@ impl EntryPage {
                 .child(header_cell("Balance", Some(120.), Align::Right, cx)),
         );
         if sheet.accounts.is_empty() {
-            body = body.child(empty_note("No tracked accounts", cx));
+            body = body.child(empty_state(
+                empty::tracked_accounts(&self.data),
+                "empty-balances",
+                cx,
+            ));
         }
         let balances = row.map(|r| r.balances.as_slice()).unwrap_or_default();
         for (account, balance) in sheet.accounts.iter().zip(balances) {
@@ -196,7 +201,7 @@ impl EntryPage {
 
 /// The Date | Description | Amount | Category | From | To list used by the
 /// Today's and Upcoming panels.
-fn transaction_list(id: &'static str, rows: &[&Transaction], cx: &App) -> Div {
+fn transaction_list(id: &'static str, rows: &[&Transaction], empty: EmptyState, cx: &App) -> Div {
     let header = sheet_row(cx)
         .child(header_cell("Date", Some(95.), Align::Left, cx))
         .child(header_cell("Description", None, Align::Left, cx))
@@ -218,7 +223,7 @@ fn transaction_list(id: &'static str, rows: &[&Transaction], cx: &App) -> Div {
             .child(text_cell(txn.to.name.clone(), Some(140.), Align::Left))
     });
     let body = if rows.is_empty() {
-        v_flex().child(empty_note("No transactions", cx))
+        v_flex().child(empty_note(empty.text, cx))
     } else {
         v_flex().children(body_rows)
     };
@@ -269,13 +274,23 @@ impl Render for EntryPage {
                         )
                         .flex_1()
                         .min_h_0()
-                        .child(transaction_list("today-list", &on_day, cx)),
+                        .child(transaction_list(
+                            "today-list",
+                            &on_day,
+                            empty::on_date(),
+                            cx,
+                        )),
                     )
                     .child(
                         panel_with_total("Upcoming Transactions", Some(total(&later)), cx)
                             .flex_1()
                             .min_h_0()
-                            .child(transaction_list("upcoming-list", &later, cx)),
+                            .child(transaction_list(
+                                "upcoming-list",
+                                &later,
+                                empty::upcoming(),
+                                cx,
+                            )),
                     ),
             )
     }

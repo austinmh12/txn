@@ -7,8 +7,8 @@ use txn_core::bulk::{
 };
 use txn_core::messages::capitalise;
 use txn_core::{
-    AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionFilter, TransactionView,
-    parse_date,
+    AccountId, CategoryId, Snapshot, SortColumn, SortDirection, Transaction, TransactionFilter,
+    TransactionView, parse_date,
 };
 
 use super::api::ApiRequest;
@@ -31,6 +31,10 @@ pub enum FilterAction {
     DateTo(String),
     /// A column header was clicked.
     Sort(SortColumn),
+    /// The phone "Sort by" select picked this value (see [`sort_value`]).
+    SortBy(String),
+    /// The phone sort-direction button was pressed.
+    FlipSort,
     /// Reset every filter (sort is kept).
     Clear,
 }
@@ -45,8 +49,40 @@ pub fn apply_filter(view: &mut TransactionView, action: FilterAction) {
         FilterAction::DateFrom(value) => filter.date_from = parse_date(&value),
         FilterAction::DateTo(value) => filter.date_to = parse_date(&value),
         FilterAction::Sort(column) => view.toggle_sort(column),
+        FilterAction::SortBy(value) => {
+            if let Some(column) = parse_sort(&value)
+                && column != view.sort
+            {
+                view.toggle_sort(column);
+            }
+        }
+        FilterAction::FlipSort => view.direction = view.direction.flipped(),
         FilterAction::Clear => *filter = TransactionFilter::default(),
     }
+}
+
+/// The `<option value>` of `column` in the phone "Sort by" select.
+pub fn sort_value(column: SortColumn) -> String {
+    column.label().to_owned()
+}
+
+/// The column a "Sort by" option value names.
+pub fn parse_sort(value: &str) -> Option<SortColumn> {
+    SortColumn::ALL
+        .into_iter()
+        .find(|column| column.label() == value)
+}
+
+/// Text of the phone sort-direction button: the current order with its
+/// arrow (dates read "Newest first" / "Oldest first").
+pub fn direction_label(view: &TransactionView) -> String {
+    let words = match (view.sort, view.direction) {
+        (SortColumn::Date, SortDirection::Descending) => "Newest first",
+        (SortColumn::Date, SortDirection::Ascending) => "Oldest first",
+        (_, SortDirection::Ascending) => "Ascending",
+        (_, SortDirection::Descending) => "Descending",
+    };
+    format!("{words} {}", view.direction.indicator())
 }
 
 /// Header text for `column`, with ▲/▼ on the sorted column.
