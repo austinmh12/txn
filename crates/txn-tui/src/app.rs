@@ -257,7 +257,8 @@ impl App {
     pub fn with_settings(mut self, preferences: UserSettings) -> Self {
         self.page = preferences.start_page.into();
         self.settings.show_pie_slices(preferences.pie_slices);
-        self.preferences = preferences;
+        self.settings.show_amount_words(&preferences.amount_words);
+        self.set_preferences(preferences);
         self
     }
 
@@ -345,12 +346,24 @@ impl App {
     /// Records their version.
     pub fn apply_settings(&mut self, response: SettingsResponse) {
         self.sync.loaded_settings(response.settings_version);
-        self.preferences = response.settings;
-        let typing_pie =
-            self.page == Page::Settings && self.settings.selected == SettingsItem::PieSlices;
-        if !typing_pie {
+        let on_settings = self.page == Page::Settings;
+        if !(on_settings && self.settings.selected == SettingsItem::PieSlices) {
             self.settings.show_pie_slices(response.settings.pie_slices);
         }
+        if !(on_settings && self.settings.selected == SettingsItem::AmountWords) {
+            self.settings
+                .show_amount_words(&response.settings.amount_words);
+        }
+        self.set_preferences(response.settings);
+    }
+
+    /// Makes `preferences` the saved settings and gives the amount rule they
+    /// define to every page that matches descriptions.
+    fn set_preferences(&mut self, preferences: UserSettings) {
+        let rule = preferences.amount_rule();
+        self.transactions.amount_rule.clone_from(&rule);
+        self.import.set_amount_rule(&rule);
+        self.preferences = preferences;
     }
 
     /// The first time the Transactions table is shown with loaded data,
@@ -439,16 +452,23 @@ impl App {
             Reaction::SetStartPage(page) => Some(Command::SaveSettings {
                 settings: UserSettings {
                     start_page: page.into(),
-                    ..self.preferences
+                    ..self.preferences.clone()
                 },
                 change: SettingChange::StartPage(page),
             }),
             Reaction::SetPieSlices(slices) => Some(Command::SaveSettings {
                 settings: UserSettings {
                     pie_slices: slices,
-                    ..self.preferences
+                    ..self.preferences.clone()
                 },
                 change: SettingChange::PieSlices(slices),
+            }),
+            Reaction::SetAmountWords(words) => Some(Command::SaveSettings {
+                settings: UserSettings {
+                    amount_words: words.clone(),
+                    ..self.preferences.clone()
+                },
+                change: SettingChange::AmountWords(words),
             }),
         }
     }
@@ -516,7 +536,7 @@ impl App {
             }
             Command::Undo(_) => self.settings.undo_done(),
             Command::SaveSettings { settings, .. } => {
-                self.preferences = *settings;
+                self.set_preferences(settings.clone());
                 if let Outcome::SettingsSaved(_, Some(version)) = completion.outcome {
                     self.sync.saved_settings(version);
                 }
@@ -564,8 +584,10 @@ impl App {
             return;
         };
         self.sync.loaded_settings(settings.settings_version);
-        self.preferences = settings.settings;
+        self.set_preferences(settings.settings.clone());
         self.settings.show_pie_slices(settings.settings.pie_slices);
+        self.settings
+            .show_amount_words(&settings.settings.amount_words);
         self.settings.restore_done();
     }
 }
@@ -1815,7 +1837,7 @@ mod tests {
                 start_page: StartPage::Repeats,
                 ..UserSettings::default()
             };
-            let mut app = on_pie_item(saved);
+            let mut app = on_pie_item(saved.clone());
             assert_eq!(
                 enter(&mut app, "3"),
                 Some(Command::SaveSettings {
@@ -1870,6 +1892,178 @@ mod tests {
             let command = enter(&mut app, "3").unwrap();
             app.complete(&command, Err("Server down".into()));
             assert_eq!(app.preferences.pie_slices, 5);
+        }
+    }
+
+    mod amount_words_setting {
+        use txn_core::bulk::AmountRule;
+
+        use super::*;
+        use crate::command::{Outcome, SettingChange};
+
+        fn words(list: &[&str]) -> Vec<String> {
+            list.iter().map(|w| (*w).to_owned()).collect()
+        }
+
+        fn with_words(list: &[&str]) -> UserSettings {
+            UserSettings {
+                amount_words: words(list),
+                ..UserSettings::default()
+            }
+        }
+
+        /// Amount words item of the Settings page with `saved` settings.
+        fn on_item(saved: UserSettings) -> App {
+            let mut app = App::new(today()).with_settings(saved);
+            app.set_data(data());
+            app.page = Page::Settings;
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// Types `text` over the input and presses Enter.
+        fn enter(app: &mut App, text: &str) -> Option<Command> {
+            app.handle_key(ctrl('u'));
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+            app.handle_key(key(KeyCode::Enter))
+        }
+
+        fn saved_ok(change: SettingChange) -> Completion {
+            Completion {
+                data: None,
+                outcome: Outcome::SettingsSaved(change, None),
+            }
+        }
+
+        #[test]
+        fn saved_words_are_shown() {
+            let app = App::new(today()).with_settings(with_words(&["Venmo", "Square"]));
+            assert_eq!(app.settings.amount_words_input, "Venmo, Square");
+        }
+
+        #[test]
+        fn enter_saves_the_whole_settings_with_the_words() {
+            let saved = UserSettings {
+                pie_slices: 3,
+                ..UserSettings::default()
+            };
+            let mut app = on_item(saved.clone());
+            assert_eq!(
+                enter(&mut app, "PayPal, Venmo"),
+                Some(Command::SaveSettings {
+                    settings: UserSettings {
+                        amount_words: words(&["PayPal", "Venmo"]),
+                        ..saved
+                    },
+                    change: SettingChange::AmountWords(words(&["PayPal", "Venmo"])),
+                })
+            );
+        }
+
+        #[test]
+        fn invalid_words_show_the_error_and_save_nothing() {
+            let mut app = on_item(UserSettings::default());
+            let long = "x".repeat(41);
+            let error = txn_core::bulk::parse_amount_words(&long).unwrap_err();
+            assert_eq!(
+                (enter(&mut app, &long), app.status),
+                (None, Some(Status::error(error.to_string())))
+            );
+        }
+
+        #[test]
+        fn saved_words_take_effect_and_are_reported() {
+            let mut app = on_item(UserSettings::default());
+            let command = enter(&mut app, "Venmo").unwrap();
+            app.complete(
+                &command,
+                Ok(saved_ok(SettingChange::AmountWords(words(&["Venmo"])))),
+            );
+            assert_eq!(
+                (app.preferences.amount_words, app.status),
+                (
+                    words(&["Venmo"]),
+                    Some(Status::info(txn_core::messages::amount_words_set(&words(
+                        &["Venmo"]
+                    ))))
+                )
+            );
+        }
+
+        #[test]
+        fn failed_save_keeps_the_old_words() {
+            let mut app = on_item(UserSettings::default());
+            let command = enter(&mut app, "Venmo").unwrap();
+            app.complete(&command, Err("Server down".into()));
+            assert_eq!(app.preferences.amount_words, words(&["PayPal"]));
+        }
+
+        #[test]
+        fn saved_words_reach_the_transactions_page_and_import() {
+            let mut app = on_item(UserSettings::default());
+            let command = enter(&mut app, "Venmo").unwrap();
+            app.complete(
+                &command,
+                Ok(saved_ok(SettingChange::AmountWords(words(&["Venmo"])))),
+            );
+            let rule = AmountRule::new(&words(&["Venmo"]));
+            assert_eq!(
+                (&app.transactions.amount_rule, app.import.amount_rule()),
+                (&rule, &rule)
+            );
+        }
+
+        #[test]
+        fn launch_settings_reach_the_pages() {
+            let app = App::new(today()).with_settings(with_words(&["Square"]));
+            let rule = AmountRule::new(&words(&["Square"]));
+            assert_eq!(
+                (&app.transactions.amount_rule, app.import.amount_rule()),
+                (&rule, &rule)
+            );
+        }
+
+        #[test]
+        fn settings_from_another_device_reach_the_pages() {
+            let mut app = App::new(today());
+            app.apply_settings(SettingsResponse {
+                settings: with_words(&["Square"]),
+                settings_version: 9,
+            });
+            assert_eq!(
+                app.transactions.amount_rule,
+                AmountRule::new(&words(&["Square"]))
+            );
+        }
+
+        #[test]
+        fn settings_from_another_device_leave_the_box_alone_while_it_is_selected() {
+            let mut app = on_item(UserSettings::default());
+            app.handle_key(ch('x'));
+            app.apply_settings(SettingsResponse {
+                settings: with_words(&["Square"]),
+                settings_version: 9,
+            });
+            assert_eq!(
+                (
+                    app.settings.amount_words_input.as_str(),
+                    app.preferences.amount_words
+                ),
+                ("PayPalx", words(&["Square"]))
+            );
+        }
+
+        #[test]
+        fn settings_from_another_device_show_in_the_box_otherwise() {
+            let mut app = App::new(today());
+            app.apply_settings(SettingsResponse {
+                settings: with_words(&["Square"]),
+                settings_version: 9,
+            });
+            assert_eq!(app.settings.amount_words_input, "Square");
         }
     }
 
@@ -2440,7 +2634,7 @@ mod tests {
                 pie_slices: 3,
                 ..UserSettings::default()
             };
-            app.complete(&restore_command("p"), Ok(restored(settings)));
+            app.complete(&restore_command("p"), Ok(restored(settings.clone())));
             assert_eq!(
                 (app.preferences, app.settings.pie_input.as_str()),
                 (settings, "3")

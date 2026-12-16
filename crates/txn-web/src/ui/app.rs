@@ -25,6 +25,7 @@ use chrono::Local;
 use gloo_events::EventListener;
 use gloo_timers::callback::Interval;
 use txn_core::api::{SettingsResponse, Versions};
+use txn_core::bulk::AmountRule;
 use txn_core::settings::UserSettings;
 use txn_core::sync::POLL_INTERVAL;
 use txn_core::{Snapshot, messages};
@@ -121,7 +122,7 @@ pub fn App() -> Html {
             };
             html! {
                 <SignedInApp status={status.clone()} username={username.clone()}
-                    settings={*settings} settings_version={*settings_version}
+                    settings={(*settings).clone()} settings_version={*settings_version}
                     import={(*import).clone()}
                     {on_session_lost} {on_signed_out} />
             }
@@ -168,8 +169,12 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let palette = use_memo((), |()| series_palette_css());
     // `current` is the source of truth for edits (read synchronously, so
     // two quick changes both land); `settings` is its copy for rendering.
-    let current = use_mut_ref(|| props.settings);
-    let settings = use_state(|| props.settings);
+    let current = use_mut_ref(|| props.settings.clone());
+    let settings = use_state(|| props.settings.clone());
+    // The "match the amount too" rule; rebuilt only when the user's words change.
+    let rule = use_memo(settings.amount_words.clone(), |words| {
+        Rc::new(AmountRule::new(words))
+    });
 
     // What the status line shows, readable synchronously: a poll clears its
     // own error only if nothing else has replaced it.
@@ -210,7 +215,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                             versions
                                 .borrow_mut()
                                 .loaded_settings(loaded.settings_version);
-                            *current.borrow_mut() = loaded.settings;
+                            *current.borrow_mut() = loaded.settings.clone();
                             settings.set(loaded.settings);
                         } else {
                             versions
@@ -379,9 +384,9 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     {
         let import = import.clone();
         let notify = notify.clone();
-        use_effect_with((*data).clone(), move |data| {
+        use_effect_with(((*data).clone(), (*rule).clone()), move |(data, rule)| {
             let mut next = (*import).clone();
-            let message = next.refresh_history(&data.transactions);
+            let message = next.refresh_history(&data.transactions, rule);
             if next.session.is_some() {
                 import.set(next);
             }
@@ -410,13 +415,14 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                 record_saved.clone(),
             );
             Callback::from(move |edit: SettingsEdit| {
-                let next = edited(*current.borrow(), edit);
-                *current.borrow_mut() = next;
-                settings.set(next);
+                let message = save_message(&edit);
+                let next = edited(current.borrow().clone(), edit);
+                *current.borrow_mut() = next.clone();
+                settings.set(next.clone());
                 if save {
                     save_settings(
                         &next,
-                        save_message(edit),
+                        message,
                         notify.clone(),
                         session_lost.clone(),
                         record_saved.clone(),
@@ -429,7 +435,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let on_preview = change(false);
     // index.html applied the cached theme and colours before first paint;
     // this applies the user's own and refreshes that cache.
-    use_effect_with(*settings, |settings| {
+    use_effect_with((*settings).clone(), |settings| {
         apply_theme(Theme::from(settings.theme));
         apply_palette(&settings.colors);
         cache_appearance(settings);
@@ -439,6 +445,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
 
     let ctx = Ctx {
         data: (*data).clone(),
+        rule: (*rule).clone(),
         today,
         notify,
         reload,
@@ -479,7 +486,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
             <ImportPage ctx={ctx} state={import} {export} draft_key={(*draft_key).clone()} />
         },
         Page::Settings => html! {
-            <SettingsPage ctx={ctx} username={props.username.clone()} settings={*settings}
+            <SettingsPage ctx={ctx} username={props.username.clone()} settings={(*settings).clone()}
                 {on_edit} {on_preview} {dark}
                 {on_sign_out} {on_restored} />
         },

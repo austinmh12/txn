@@ -9,11 +9,12 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::bulk::{self, AmountRule};
 use crate::colors::Palette;
 use crate::details;
 
 /// Everything a user can choose on the Settings page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
     /// The page each app opens on after signing in.
@@ -29,6 +30,14 @@ pub struct UserSettings {
     /// Colour overrides.
     #[serde(deserialize_with = "or_default")]
     pub colors: Palette,
+    /// "Match the amount too for descriptions containing": descriptions
+    /// containing one of these words (ignoring case) only match others with
+    /// the same amount ([`UserSettings::amount_rule`]). Default
+    /// [`bulk::DEFAULT_AMOUNT_WORDS`] (also when missing or unreadable); an
+    /// empty list is allowed. Kept within the [`bulk::clean_amount_words`]
+    /// rules on load.
+    #[serde(deserialize_with = "amount_words")]
+    pub amount_words: Vec<String>,
 }
 
 impl Default for UserSettings {
@@ -38,20 +47,34 @@ impl Default for UserSettings {
             pie_slices: details::DEFAULT_PIE_SLICES,
             theme: Theme::default(),
             colors: Palette::default(),
+            amount_words: default_amount_words(),
         }
     }
 }
 
 impl UserSettings {
     /// These settings with `pie_slices` brought into its allowed range
-    /// ([`details::clamp_pie_slices`]). The store saves this form.
+    /// ([`details::clamp_pie_slices`]) and `amount_words` cleaned
+    /// ([`bulk::clean_amount_words`]). The store saves this form.
     #[must_use]
     pub fn clamped(self) -> Self {
         Self {
             pie_slices: details::clamp_pie_slices(self.pie_slices),
+            amount_words: bulk::clean_amount_words(&self.amount_words),
             ..self
         }
     }
+
+    /// The rule every description match uses (edit dialog, import).
+    #[must_use]
+    pub fn amount_rule(&self) -> AmountRule {
+        AmountRule::new(&self.amount_words)
+    }
+}
+
+/// [`bulk::DEFAULT_AMOUNT_WORDS`] as owned strings.
+fn default_amount_words() -> Vec<String> {
+    bulk::DEFAULT_AMOUNT_WORDS.map(str::to_owned).to_vec()
 }
 
 /// The page an app opens on after signing in. Each UI maps it to its own
@@ -188,6 +211,16 @@ fn pie_slices<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Erro
     })
 }
 
+/// Reads `amount_words`: cleaned, or the default when it isn't a list of
+/// strings.
+fn amount_words<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(Vec::<String>::deserialize(value).map_or_else(
+        |_| default_amount_words(),
+        |words| bulk::clean_amount_words(&words),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -211,6 +244,7 @@ mod tests {
                     pie_slices: 5,
                     theme: Theme::System,
                     colors: Palette::default(),
+                    amount_words: vec!["PayPal".into()],
                 }
             );
         }
@@ -305,6 +339,75 @@ mod tests {
         }
     }
 
+    mod amount_words {
+        use super::*;
+
+        fn words(list: &[&str]) -> Vec<String> {
+            list.iter().map(|&w| w.to_owned()).collect()
+        }
+
+        #[test]
+        fn missing_field_reads_as_paypal() {
+            assert_eq!(
+                read(json!({ "theme": "dark", "pie_slices": 3 })).amount_words,
+                words(&["PayPal"])
+            );
+        }
+
+        #[test]
+        fn an_empty_list_is_kept() {
+            assert_eq!(
+                read(json!({ "amount_words": [] })).amount_words,
+                Vec::<String>::new()
+            );
+        }
+
+        #[test]
+        fn unreadable_reads_as_paypal() {
+            assert_eq!(
+                read(json!({ "amount_words": "venmo" })).amount_words,
+                words(&["PayPal"])
+            );
+        }
+
+        #[test]
+        fn stored_words_are_cleaned() {
+            assert_eq!(
+                read(json!({ "amount_words": [" Venmo ", "", "VENMO", "Square"] })).amount_words,
+                words(&["Venmo", "Square"])
+            );
+        }
+
+        #[test]
+        fn clamped_cleans_them() {
+            let settings = UserSettings {
+                amount_words: (0..25).map(|i| format!(" w{i} ")).collect(),
+                ..UserSettings::default()
+            };
+            assert_eq!(settings.clamped().amount_words.len(), 20);
+        }
+
+        #[test]
+        fn are_written_as_a_list() {
+            let json = serde_json::to_value(UserSettings::default()).unwrap();
+            assert_eq!(json["amount_words"], json!(["PayPal"]));
+        }
+
+        #[test]
+        fn rule_uses_the_words() {
+            let settings = UserSettings {
+                amount_words: words(&["Venmo"]),
+                ..UserSettings::default()
+            };
+            assert_eq!(settings.amount_rule(), AmountRule::new(&["venmo"]));
+        }
+
+        #[test]
+        fn default_rule_is_paypal() {
+            assert_eq!(UserSettings::default().amount_rule(), AmountRule::default());
+        }
+    }
+
     #[test]
     fn round_trips_through_json() {
         let settings = UserSettings {
@@ -315,8 +418,9 @@ mod tests {
                 accent: Some(Rgb::from_u32(0x00b7_e1cd)),
                 ..Palette::default()
             },
+            amount_words: vec!["Venmo".into(), "Square".into()],
         };
-        let json = serde_json::to_value(settings).unwrap();
+        let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(read(json), settings);
     }
 

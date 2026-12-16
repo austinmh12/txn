@@ -40,7 +40,7 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
   60 minutes, so a second device can be an hour behind. Add a cheap change check (a version or
   ETag that changes on every write, polled every 30–60 seconds) or server-sent events, then
   remove the "Sync every N minutes" setting.
-- [ ] **The "PayPal" rule is hard-coded.** Make `MATCH_AMOUNT_TOO` in `txn-core/src/bulk.rs` a
+- [x] **The "PayPal" rule is hard-coded.** Make `MATCH_AMOUNT_TOO` in `txn-core/src/bulk.rs` a
   per-user list in settings (Venmo, Amazon, Square…).
 - [x] **Delete all data** should ask for the password, like Change password, and offer a backup
   download first (item 6).
@@ -48,7 +48,7 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
 
 ## Remove or clean up
 
-- [ ] **Stray build folder** `crates/txn-core/src/target/` (about 4.3 GB, untracked and
+- [x] **Stray build folder** `crates/txn-core/src/target/` (about 4.3 GB, untracked and
   ignored): a cargo run with a relative `--target-dir` from inside `src`. Safe to delete.
 - [x] **Bills as a separate concept.** A bill is a memo template that fills in the form. Once
   stored repeat rules (item 2) and remembered import answers (item 3) exist, bills could become

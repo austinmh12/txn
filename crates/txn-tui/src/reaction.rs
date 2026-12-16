@@ -33,6 +33,8 @@ pub enum Reaction {
     SetStartPage(Page),
     /// Show this many lines in each Details pie and save the settings.
     SetPieSlices(u32),
+    /// Save these words as the ones that need the same amount to match.
+    SetAmountWords(Vec<String>),
 }
 
 impl Reaction {

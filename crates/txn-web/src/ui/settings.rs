@@ -11,6 +11,7 @@
 
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
+use txn_core::messages::{AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL};
 use txn_core::settings::UserSettings;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::JsCast;
@@ -23,8 +24,9 @@ use crate::state::api::ApiRequest;
 use crate::state::colors::{palette_properties, picker_value};
 use crate::state::pages::Page;
 use crate::state::settings::{
-    LEGACY_STORAGE_KEYS, PasswordEdit, PasswordField, PasswordForm, PasswordOutcome,
-    PieSlicesCommit, PieSlicesSetting, SettingsEdit, appearance_cache, pie_slices_commit,
+    AmountWordsCommit, AmountWordsSetting, LEGACY_STORAGE_KEYS, PasswordEdit, PasswordField,
+    PasswordForm, PasswordOutcome, PieSlicesCommit, PieSlicesSetting, SettingsEdit,
+    amount_words_commit, appearance_cache, pie_slices_commit,
 };
 use crate::state::status::Status;
 use crate::state::theme::Theme;
@@ -196,6 +198,48 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
             },
         )
     };
+    let words_setting = use_state(|| AmountWordsSetting::new(&props.settings.amount_words));
+    // As with the pie count: words changed on another device must not
+    // overwrite what is being typed.
+    let words_editing = use_mut_ref(|| false);
+    let on_words_focus = {
+        let words_editing = words_editing.clone();
+        Callback::from(move |_: FocusEvent| *words_editing.borrow_mut() = true)
+    };
+    let on_words_blur = {
+        let words_editing = words_editing.clone();
+        Callback::from(move |_: FocusEvent| *words_editing.borrow_mut() = false)
+    };
+    {
+        let words_setting = words_setting.clone();
+        use_effect_with(props.settings.amount_words.clone(), move |words| {
+            let mut next = (*words_setting).clone();
+            if next.follow(words, *words_editing.borrow()) {
+                words_setting.set(next);
+            }
+        });
+    }
+    let on_words_input = {
+        let words_setting = words_setting.clone();
+        Callback::from(move |event: InputEvent| {
+            let mut next = (*words_setting).clone();
+            next.set_text(input_value(&event));
+            words_setting.set(next);
+        })
+    };
+    // Committed when the box changes (Enter or leaving it).
+    let on_words_commit = {
+        let (on_edit, notify) = (props.on_edit.clone(), props.ctx.notify.clone());
+        let current = props.settings.amount_words.clone();
+        Callback::from(move |event: Event| {
+            match amount_words_commit(&input_value(&event), &current) {
+                AmountWordsCommit::Save(words) => on_edit.emit(SettingsEdit::AmountWords(words)),
+                AmountWordsCommit::Unchanged => {}
+                AmountWordsCommit::Invalid(error) => notify.emit(Status::error(&error)),
+            }
+        })
+    };
+    let words_error = words_setting.error_text();
     let pie_error = pie_setting.error_text();
     let colors = ColorRole::ALL.iter().map(|&role| color_row(props, role));
 
@@ -237,6 +281,22 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                     { " categories or accounts" }
                 </label>
                 if let Some(error) = pie_error {
+                    <p class="note error">{ error }</p>
+                }
+            </section>
+            <section class="panel">
+                <h2>{ "Matching transactions" }</h2>
+                <label class="amount-words">
+                    { AMOUNT_WORDS_LABEL }
+                    <input type="text" placeholder="PayPal, Venmo"
+                        class={classes!(words_error.is_some().then_some("invalid"))}
+                        aria-invalid={words_error.is_some().to_string()}
+                        value={words_setting.text.clone()} oninput={on_words_input}
+                        onfocus={on_words_focus} onblur={on_words_blur}
+                        onchange={on_words_commit} />
+                </label>
+                <p class="note">{ AMOUNT_WORDS_HINT }</p>
+                if let Some(error) = words_error {
                     <p class="note error">{ error }</p>
                 }
             </section>

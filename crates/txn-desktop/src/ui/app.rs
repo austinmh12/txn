@@ -178,7 +178,7 @@ pub struct SignedOut(pub Status);
 
 /// The user's settings were saved on the server (the window keeps a copy of
 /// the theme and colours for the sign-in page).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSaved(pub UserSettings);
 
 /// Why a background call failed.
@@ -239,6 +239,7 @@ impl TxnApp {
         let mut tracker = SyncTracker::new();
         tracker.loaded_settings(settings_version);
         let pie_slices = settings.pie_slices;
+        let amount_rule = settings.amount_rule();
         let settings = cx.new(|cx| SettingsPage::new(settings, window, cx));
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
         let details = cx.new(|cx| {
@@ -251,8 +252,17 @@ impl TxnApp {
         let repeats = cx.new(|cx| RepeatsPage::new(window, cx));
         let categories = cx.new(|cx| CategoriesPage::new(window, cx));
         let accounts = cx.new(|cx| AccountsPage::new(window, cx));
-        let transactions = cx.new(|cx| TransactionsPage::new(window, cx));
-        let import = cx.new(|cx| ImportPage::with_drafts(DraftStore::new(draft_path), window, cx));
+        let transactions = cx.new(|cx| {
+            let mut page = TransactionsPage::new(window, cx);
+            page.set_amount_rule(amount_rule.clone(), cx);
+            page
+        });
+        let import = cx.new(|cx| {
+            let mut page = ImportPage::with_drafts(DraftStore::new(draft_path), window, cx);
+            // Before the draft is resumed, so its rows use the user's rule.
+            page.set_amount_rule(amount_rule, cx);
+            page
+        });
         let restored = import.update(cx, |page, cx| page.restore_draft(window, cx));
         let mut subscriptions = vec![
             subscribe_page(&summary, window, cx),
@@ -271,9 +281,7 @@ impl TxnApp {
                 &settings,
                 window,
                 |this, _, event: &SettingsChanged, window, cx| {
-                    let slices = event.settings.pie_slices;
-                    this.details
-                        .update(cx, |page, cx| page.set_pie_slices(slices, cx));
+                    this.apply_derived_settings(&event.settings, cx);
                     this.save_settings(event.clone(), window, cx);
                 },
             ),
@@ -384,7 +392,7 @@ impl TxnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let task = self.backend.save_settings(change.settings);
+        let task = self.backend.save_settings(change.settings.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = flatten(task.await);
             // The update only fails if the window has closed; nothing to do then.
@@ -392,7 +400,7 @@ impl TxnApp {
                 match result {
                     Ok(()) => {
                         this.status = Status::Success(change.notice);
-                        cx.emit(SettingsSaved(change.settings));
+                        cx.emit(SettingsSaved(change.settings.clone()));
                     }
                     Err(Failure::SessionEnded) => return this.session_ended(cx),
                     Err(Failure::Message(message)) => {
@@ -637,11 +645,22 @@ impl TxnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_derived_settings(&settings, cx);
+        self.settings.update(cx, |page, cx| {
+            page.apply_settings(settings.clone(), window, cx);
+        });
+        cx.emit(SettingsSaved(settings));
+    }
+
+    /// Gives the pages that use them the pie count and the amount words.
+    fn apply_derived_settings(&mut self, settings: &UserSettings, cx: &mut Context<Self>) {
         self.details
             .update(cx, |page, cx| page.set_pie_slices(settings.pie_slices, cx));
-        self.settings
-            .update(cx, |page, cx| page.apply_settings(settings, window, cx));
-        cx.emit(SettingsSaved(settings));
+        let rule = settings.amount_rule();
+        self.transactions
+            .update(cx, |page, cx| page.set_amount_rule(rule.clone(), cx));
+        self.import
+            .update(cx, |page, cx| page.set_amount_rule(rule, cx));
     }
 
     /// Starts the poll timer: every [`POLL_INTERVAL`] the server is asked
@@ -728,8 +747,8 @@ impl TxnApp {
                     if this.saves.is_busy() {
                         return;
                     }
-                    let current = *this.settings.read(cx).settings();
-                    if current != loaded.settings {
+                    let differs = this.settings.read(cx).settings() != &loaded.settings;
+                    if differs {
                         this.apply_server_settings(loaded.settings, window, cx);
                     }
                     this.tracker.loaded_settings(loaded.settings_version);

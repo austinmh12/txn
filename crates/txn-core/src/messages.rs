@@ -75,6 +75,46 @@ pub fn pie_slices_set(n: u32) -> String {
     }
 }
 
+/// Settings label of the "match the amount too" words (a text box of
+/// comma-separated words follows it).
+pub const AMOUNT_WORDS_LABEL: &str = "Match the amount too for descriptions containing";
+
+/// Hint under (or placeholder of) the "match the amount too" text box.
+pub const AMOUNT_WORDS_HINT: &str = "Words separated by commas, e.g. PayPal, Venmo; blank for none";
+
+/// Status line after the user saves the "match the amount too" words, e.g.
+/// `Descriptions containing PayPal, Venmo or Square match only the same
+/// amount`; `No descriptions need the same amount` for none.
+#[must_use]
+pub fn amount_words_set(words: &[String]) -> String {
+    match words {
+        [] => "No descriptions need the same amount".to_owned(),
+        [word] => format!("Descriptions containing {word} match only the same amount"),
+        [rest @ .., last] => format!(
+            "Descriptions containing {} or {last} match only the same amount",
+            rest.join(", ")
+        ),
+    }
+}
+
+/// Error when the "match the amount too" text has too many words.
+#[must_use]
+pub fn too_many_amount_words() -> String {
+    format!(
+        "List at most {} words to match the amount for",
+        crate::bulk::MAX_AMOUNT_WORDS
+    )
+}
+
+/// Error when one "match the amount too" word is too long.
+#[must_use]
+pub fn amount_word_too_long(word: &str) -> String {
+    format!(
+        "\"{word}\" is too long: words can have at most {} characters",
+        crate::bulk::MAX_AMOUNT_WORD_CHARS
+    )
+}
+
 /// `text` with its first letter in upper case, for showing an error
 /// message on its own.
 #[must_use]
@@ -1149,6 +1189,49 @@ mod tests {
                 "No account called \"Chequing\""
             );
         }
+    }
+
+    #[test]
+    fn amount_words_set_lists_the_words() {
+        assert_eq!(
+            amount_words_set(&["PayPal".into(), "Venmo".into(), "Square".into()]),
+            "Descriptions containing PayPal, Venmo or Square match only the same amount"
+        );
+    }
+
+    #[test]
+    fn amount_words_set_with_two_words() {
+        assert_eq!(
+            amount_words_set(&["PayPal".into(), "Venmo".into()]),
+            "Descriptions containing PayPal or Venmo match only the same amount"
+        );
+    }
+
+    #[test]
+    fn amount_words_set_with_one_word() {
+        assert_eq!(
+            amount_words_set(&["PayPal".into()]),
+            "Descriptions containing PayPal match only the same amount"
+        );
+    }
+
+    #[test]
+    fn amount_words_set_with_none() {
+        assert_eq!(
+            amount_words_set(&[]),
+            "No descriptions need the same amount"
+        );
+    }
+
+    #[test]
+    fn amount_word_errors_name_the_limits() {
+        assert_eq!(
+            (too_many_amount_words(), amount_word_too_long("Venmo")),
+            (
+                "List at most 20 words to match the amount for".to_owned(),
+                "\"Venmo\" is too long: words can have at most 40 characters".to_owned()
+            )
+        );
     }
 
     #[test]

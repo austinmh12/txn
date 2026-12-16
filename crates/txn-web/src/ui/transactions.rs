@@ -125,7 +125,7 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
             let editing = editing.clone();
             let scope = scope_of(*later_only);
             let with_matching = (*apply_matching)
-                .then(|| save_with_matching_request(&state, &ctx.data, scope))
+                .then(|| save_with_matching_request(&state, &ctx.data, scope, &ctx.rule))
                 .flatten();
             if let Some(request) = with_matching {
                 ctx.submit(request, move |saved: UpdatedWithMatching| {
@@ -278,7 +278,7 @@ pub fn TransactionsPage(props: &TransactionsProps) -> Html {
                 if let Some(note) = repeat_note(state, &ctx.data) {
                     <p class="repeat-note">{ note }</p>
                 }
-                if let Some(label) = apply_label(state, &ctx.data, scope_of(*later_only)) {
+                if let Some(label) = apply_label(state, &ctx.data, scope_of(*later_only), &ctx.rule) {
                     <label class="apply-matching">
                         <input type="checkbox" checked={*apply_matching}
                             onchange={on_apply_matching} />

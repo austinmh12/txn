@@ -25,12 +25,14 @@ use crate::app::Page;
 use crate::pages::backup::Password;
 
 /// Which setting a [`Command::SaveSettings`] changes, for the status line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingChange {
     /// The startup tab became this page.
     StartPage(Page),
     /// Details pies now show this many lines.
     PieSlices(u32),
+    /// Descriptions with these words now need the same amount to match.
+    AmountWords(Vec<String>),
 }
 
 /// An action for the event loop.
@@ -375,6 +377,9 @@ impl Outcome {
             Self::SettingsSaved(SettingChange::PieSlices(slices), _) => {
                 messages::pie_slices_set(*slices)
             }
+            Self::SettingsSaved(SettingChange::AmountWords(words), _) => {
+                messages::amount_words_set(words)
+            }
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
             Self::Undone(summary) => messages::undone(&summary.point),
         };
@@ -586,7 +591,7 @@ async fn execute_account(
             // Read back so this app's own save isn't mistaken for another
             // device's change by the next poll.
             let version = client.settings().await.ok().map(|r| r.settings_version);
-            Outcome::SettingsSaved(*change, version)
+            Outcome::SettingsSaved(change.clone(), version)
         }
         Command::ChangePassword(change) => {
             client.change_password(&change.current, &change.new).await?;

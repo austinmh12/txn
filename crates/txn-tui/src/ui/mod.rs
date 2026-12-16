@@ -200,6 +200,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         SettingsItem::PieSlices => {
             "Type a number (1-8) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
         }
+        SettingsItem::AmountWords => {
+            "Type words separated by commas (blank for none) · Enter apply · Esc undo typing · ↑↓ select · Ctrl+C quit"
+        }
         SettingsItem::ChangePassword => {
             "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
         }
@@ -1944,11 +1947,52 @@ soon,PAYROLL,1500
             app
         }
 
-        /// Settings page with "Change password" selected.
-        fn on_change_password() -> App {
+        /// Settings page with "Match the amount too …" selected.
+        fn on_amount_words() -> App {
             let mut app = on_pie();
             app.handle_key(key(KeyCode::Down));
             app
+        }
+
+        /// Settings page with "Change password" selected.
+        fn on_change_password() -> App {
+            let mut app = on_amount_words();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        #[test]
+        fn amount_words_item_shows_its_input() {
+            assert!(
+                screen(&draw(&on_page()))
+                    .contains("Match the amount too for descriptions containing [PayPal]")
+            );
+        }
+
+        #[test]
+        fn amount_words_item_is_marked_when_selected() {
+            assert!(row_with(&on_amount_words(), "Match the amount too").contains('▸'));
+        }
+
+        #[test]
+        fn amount_words_item_shows_the_hint() {
+            assert!(screen(&draw(&on_page())).contains(txn_core::messages::AMOUNT_WORDS_HINT));
+        }
+
+        #[test]
+        fn amount_words_item_says_typed_text_needs_enter() {
+            let mut app = on_amount_words();
+            app.handle_key(ch('x'));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("[PayPalx]") && text.contains("Enter to apply"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn footer_explains_the_amount_words_item() {
+            assert!(screen(&draw(&on_amount_words())).contains("separated by commas"));
         }
 
         #[test]
@@ -2111,7 +2155,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn sign_out_is_listed() {
-            assert!(screen(&draw(&on_page())).contains("Sign out"));
+            assert!(screen(&draw_sized(&on_page(), 160, 45)).contains("Sign out"));
         }
 
         #[test]

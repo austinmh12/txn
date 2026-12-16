@@ -1571,7 +1571,7 @@ async fn write_settings<'e>(
          ON CONFLICT (user_id) DO UPDATE SET settings = EXCLUDED.settings",
     )
     .bind(user)
-    .bind(Json(settings.clamped()))
+    .bind(Json(settings.clone().clamped()))
     .execute(conn)
     .await?;
     Ok(())

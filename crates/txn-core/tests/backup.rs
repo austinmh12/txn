@@ -53,6 +53,7 @@ fn custom_settings() -> UserSettings {
             accent: Some(Rgb::from_u32(0x00b7_e1cd)),
             ..Palette::default()
         },
+        amount_words: vec!["Venmo".into(), "Square".into()],
     }
 }
 
@@ -230,8 +231,8 @@ mod backup {
         let snapshot = alice.snapshot().await.unwrap();
         let backup = alice.backup().await.unwrap();
         assert_eq!(
-            (backup.settings, backup.counts()),
-            (custom_settings(), BackupCounts::of_snapshot(&snapshot))
+            (&backup.settings, backup.counts()),
+            (&custom_settings(), BackupCounts::of_snapshot(&snapshot))
         );
     }
 

@@ -167,6 +167,15 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   under "Also apply…", enabled only when that is ticked. The label is recomputed on each render
   with `bulk::apply_label_for` from the form's current draft and `BulkScope`; `update_command`
   plans with `BulkEdit::plan_in` and `Command::UpdateTransactionWithMatching` carries the `scope`.
+- **Amount words** (`UserSettings::amount_words`, default `PayPal`): the Settings page's "Matching
+  descriptions" panel has a box (`AMOUNT_WORDS_LABEL`/`HINT`, text = `format_amount_words`) that
+  applies like the pie box (Enter or blur, `apply_amount_words`: `parse_amount_words` then save and
+  `amount_words_set`, or a `PageEvent::Error` with the text kept; `apply_settings` leaves it alone
+  while focused). `TxnApp::apply_derived_settings` (at start, on every `SettingsChanged` and every
+  `apply_server_settings`) gives `settings.amount_rule()` to `TransactionsPage::set_amount_rule`
+  (edit dialog label and plan) and `ImportPage::set_amount_rule` (set before the draft is restored;
+  `ImportFlow::set_amount_rule` after `load_rows`/`from_draft`, as drafts don't keep it).
+  `UserSettings` is no longer `Copy`.
 - Import sets `ImportBatch::with_file_name` so the undo label names the file.
 
 ### Details page (`ui/details_page.rs`)

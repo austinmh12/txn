@@ -488,6 +488,7 @@ mod settings {
                 accent: Some(Rgb::from_u32(0x00b7_e1cd)),
                 ..Palette::default()
             },
+            amount_words: vec!["Venmo".into(), "Square".into()],
         }
     }
 
@@ -558,6 +559,52 @@ mod settings {
                 ..UserSettings::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn stored_settings_without_amount_words_load_paypal() {
+        let db = TestDb::new().await;
+        let (alice_user, alice) = db.user("alice").await;
+        sqlx::query(
+            r#"INSERT INTO user_settings (user_id, settings)
+               VALUES ($1, '{"start_page": "lookahead", "pie_slices": 3, "theme": "dark"}')"#,
+        )
+        .bind(alice_user.id)
+        .execute(db.store().pool())
+        .await
+        .unwrap();
+        assert_eq!(alice.settings().await.unwrap().amount_words, ["PayPal"]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_amount_words_list_round_trips() {
+        let db = TestDb::new().await;
+        let (_, alice) = db.user("alice").await;
+        alice
+            .save_settings(&UserSettings {
+                amount_words: Vec::new(),
+                ..UserSettings::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            alice.settings().await.unwrap().amount_words,
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn amount_words_are_cleaned_when_saved() {
+        let db = TestDb::new().await;
+        let (_, alice) = db.user("alice").await;
+        alice
+            .save_settings(&UserSettings {
+                amount_words: vec![" Venmo ".into(), String::new(), "VENMO".into()],
+                ..UserSettings::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(alice.settings().await.unwrap().amount_words, ["Venmo"]);
     }
 
     #[tokio::test]

@@ -59,6 +59,9 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         ),
         Line::from(Span::styled(pie_note(app), dim)),
         Line::default(),
+    ];
+    lines.extend(amount_words_lines(app));
+    lines.extend([
         item_line(
             selected == SettingsItem::ChangePassword,
             "Change password".to_owned(),
@@ -66,7 +69,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         ),
         Line::from(Span::styled("    press p (or Enter) to start", dim)),
         Line::default(),
-    ];
+    ]);
     lines.extend(data_item_lines(selected));
     lines.extend([
         item_line(
@@ -252,6 +255,39 @@ fn pie_note(app: &App) -> String {
         format!(
             "    The rest are combined as \"Everything else\"; {MIN_PIE_SLICES} to {MAX_PIE_SLICES}"
         )
+    }
+}
+
+/// The amount words item, its note and a blank line.
+fn amount_words_lines(app: &App) -> Vec<Line<'static>> {
+    vec![
+        item_line(
+            app.settings.selected == SettingsItem::AmountWords,
+            format!(
+                "{} [{}]",
+                messages::AMOUNT_WORDS_LABEL,
+                app.settings.amount_words_input
+            ),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            amount_words_note(app),
+            Style::new().fg(Color::DarkGray),
+        )),
+        Line::default(),
+    ]
+}
+
+/// The line under the amount words item: the hint, or that typed text still
+/// needs Enter.
+fn amount_words_note(app: &App) -> String {
+    if app
+        .settings
+        .is_amount_words_pending(&app.preferences.amount_words)
+    {
+        "    Enter to apply".to_owned()
+    } else {
+        format!("    {}", messages::AMOUNT_WORDS_HINT)
     }
 }
 

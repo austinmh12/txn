@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use txn_core::bulk::rows_renamed;
+use txn_core::bulk::{AmountRule, rows_renamed};
 use txn_core::import::{
     Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
     RowForm, import_exported, read_csv,
@@ -285,9 +285,31 @@ pub struct ImportPage {
     /// Whether [`ImportPage::set_history`] has run since launch, so a
     /// restored draft is reported once the data first arrives.
     history_set: bool,
+    /// Which descriptions only match another with the same amount (the
+    /// user's setting, see [`ImportPage::set_amount_rule`]).
+    amount_rule: AmountRule,
 }
 
 impl ImportPage {
+    /// The rule set by [`ImportPage::set_amount_rule`].
+    #[cfg(test)]
+    pub const fn amount_rule(&self) -> &AmountRule {
+        &self.amount_rule
+    }
+
+    /// Uses `rule` (built from the user's settings) for the loaded session
+    /// and every session loaded or restored later. Call it whenever the
+    /// settings load or change.
+    pub fn set_amount_rule(&mut self, rule: &AmountRule) {
+        if self.amount_rule == *rule {
+            return;
+        }
+        self.amount_rule = rule.clone();
+        if let Some(session) = &mut self.session {
+            session.set_amount_rule(rule.clone());
+        }
+    }
+
     /// Remembers the user's current `transactions` and gives them to the
     /// loaded session, so blank accounts and categories are filled from
     /// earlier transactions. Call it after every sync or reload.
@@ -388,6 +410,7 @@ impl ImportPage {
         self.session.clone_from(&draft.session);
         // History isn't saved in a draft.
         if let Some(session) = &mut self.session {
+            session.set_amount_rule(self.amount_rule.clone());
             session.set_history(&self.history);
         }
         self.default_account = self
@@ -464,6 +487,7 @@ impl ImportPage {
         match table.session(&file.columns) {
             Ok(mut session) => {
                 session.set_default_account(&self.default_account);
+                session.set_amount_rule(self.amount_rule.clone());
                 session.set_history(&self.history);
                 let message = loaded_message(&session);
                 self.session = Some(session);
@@ -2153,6 +2177,40 @@ mod tests {
         fn without_a_store_nothing_is_saved() {
             let mut page = loaded();
             assert_eq!(press(&mut page, ctrl('a')), Reaction::Handled);
+        }
+    }
+
+    mod amount_rule {
+        use super::*;
+
+        fn rule(words: &[&str]) -> AmountRule {
+            AmountRule::new(&words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>())
+        }
+
+        #[test]
+        fn starts_with_the_default_rule() {
+            assert_eq!(ImportPage::default().amount_rule(), &AmountRule::default());
+        }
+
+        #[test]
+        fn loaded_rows_use_the_rule() {
+            let mut page = mapping(BANK);
+            page.set_amount_rule(&rule(&["Venmo"]));
+            page.load_rows();
+            assert_eq!(
+                page.session.as_ref().map(ImportSession::amount_rule),
+                Some(&rule(&["Venmo"]))
+            );
+        }
+
+        #[test]
+        fn a_changed_rule_reaches_the_loaded_session() {
+            let mut page = rows_of(BANK);
+            page.set_amount_rule(&rule(&["Square"]));
+            assert_eq!(
+                page.session.as_ref().map(ImportSession::amount_rule),
+                Some(&rule(&["Square"]))
+            );
         }
     }
 

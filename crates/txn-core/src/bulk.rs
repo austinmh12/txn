@@ -3,7 +3,10 @@
 //!
 //! Two descriptions match when they are equal ignoring case and surrounding
 //! spaces and are not blank. Descriptions that say nothing about the
-//! purchase, such as `PayPal` debits, also need the same amount.
+//! purchase, such as `PayPal` debits, also need the same amount: which ones
+//! is the user's "Match the amount too for descriptions containing" setting
+//! ([`crate::settings::UserSettings::amount_words`], default `PayPal`), turned
+//! into an [`AmountRule`] that every matching function takes.
 
 use chrono::NaiveDate;
 use regex::{Regex, RegexBuilder};
@@ -13,22 +16,169 @@ use crate::messages::{self, plural};
 use crate::model::{Transaction, TransactionDraft, TransactionId, names_match};
 use crate::money::Money;
 
-/// Lowercase words marking descriptions that say nothing about the purchase
-/// (`PayPal` debits and transfers to `PayPal` look the same whatever they
-/// paid for). Such descriptions only match when the amount matches too.
-pub const MATCH_AMOUNT_TOO: &[&str] = &["paypal"];
+/// The words of a new user's [`AmountRule`]: `PayPal` debits and transfers
+/// to `PayPal` look the same whatever they paid for.
+pub const DEFAULT_AMOUNT_WORDS: [&str; 1] = ["PayPal"];
 
-/// Whether `memo` only matches other rows with the same amount.
+/// Most words the "match the amount too" setting keeps.
+pub const MAX_AMOUNT_WORDS: usize = 20;
+
+/// Most characters in one "match the amount too" word.
+pub const MAX_AMOUNT_WORD_CHARS: usize = 40;
+
+/// Which descriptions only match others with the same amount: those
+/// containing one of the user's words, ignoring case.
+///
+/// Build it from the settings with
+/// [`UserSettings::amount_rule`](crate::settings::UserSettings::amount_rule);
+/// [`AmountRule::default`] is the [`DEFAULT_AMOUNT_WORDS`] rule, for callers
+/// with no settings.
+///
+/// ```
+/// use txn_core::bulk::AmountRule;
+///
+/// let rule = AmountRule::new(&["Venmo"]);
+/// assert!(rule.needs_same_amount("VENMO *PAYMENT"));
+/// assert!(!rule.needs_same_amount("PAYPAL *XFER"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmountRule {
+    /// Trimmed, lowercase and not blank.
+    words: Vec<String>,
+}
+
+impl Default for AmountRule {
+    fn default() -> Self {
+        Self::new(&DEFAULT_AMOUNT_WORDS)
+    }
+}
+
+impl AmountRule {
+    /// A rule for `words`, matched ignoring case and surrounding spaces;
+    /// blank words are ignored, so an empty list means no description needs
+    /// the same amount.
+    #[must_use]
+    pub fn new<S: AsRef<str>>(words: &[S]) -> Self {
+        Self {
+            words: words
+                .iter()
+                .map(|word| word.as_ref().trim().to_lowercase())
+                .filter(|word| !word.is_empty())
+                .collect(),
+        }
+    }
+
+    /// Whether `memo` only matches other rows with the same amount.
+    #[must_use]
+    pub fn needs_same_amount(&self, memo: &str) -> bool {
+        let lower = memo.to_lowercase();
+        self.words.iter().any(|word| lower.contains(word.as_str()))
+    }
+
+    /// Whether a row with `memo` and `amount` matches one with `other_memo`
+    /// and `other_amount`.
+    ///
+    /// ```
+    /// use txn_core::Money;
+    /// use txn_core::bulk::AmountRule;
+    ///
+    /// let rule = AmountRule::default();
+    /// let bill = |cents| Money::from_cents(cents);
+    /// assert!(rule.same_description("NGRID BILL", bill(100), " ngrid bill", bill(250)));
+    /// assert!(!rule.same_description("PAYPAL *XFER", bill(100), "PAYPAL *XFER", bill(250)));
+    /// ```
+    #[must_use]
+    pub fn same_description(
+        &self,
+        memo: &str,
+        amount: Money,
+        other_memo: &str,
+        other_amount: Money,
+    ) -> bool {
+        !memo.trim().is_empty()
+            && description_key(memo) == description_key(other_memo)
+            && (!self.needs_same_amount(memo) || amount == other_amount)
+    }
+}
+
+/// Why the "match the amount too" text can't be saved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AmountWordsError {
+    /// More than [`MAX_AMOUNT_WORDS`] different words.
+    #[error("{}", messages::too_many_amount_words())]
+    TooMany,
+    /// A word longer than [`MAX_AMOUNT_WORD_CHARS`] characters (the word, trimmed).
+    #[error("{}", messages::amount_word_too_long(.0))]
+    TooLong(String),
+}
+
+/// Parses the "match the amount too" text box: words separated by commas,
+/// each trimmed, blank ones and repeats (ignoring case; the first is kept)
+/// dropped. Blank text is an empty list (no description needs the amount).
+///
+/// ```
+/// use txn_core::bulk::parse_amount_words;
+///
+/// assert_eq!(
+///     parse_amount_words(" PayPal, venmo,,paypal ").unwrap(),
+///     ["PayPal", "venmo"]
+/// );
+/// ```
+///
+/// # Errors
+///
+/// [`AmountWordsError::TooLong`] for a word over [`MAX_AMOUNT_WORD_CHARS`]
+/// characters, [`AmountWordsError::TooMany`] for more than
+/// [`MAX_AMOUNT_WORDS`] words.
+pub fn parse_amount_words(text: &str) -> Result<Vec<String>, AmountWordsError> {
+    let words = unique_words(text.split(','));
+    if let Some(long) = words.iter().find(|word| !fits(word)) {
+        return Err(AmountWordsError::TooLong(long.clone()));
+    }
+    if words.len() > MAX_AMOUNT_WORDS {
+        return Err(AmountWordsError::TooMany);
+    }
+    Ok(words)
+}
+
+/// The words as the text box shows them: `PayPal, Venmo, Square`.
 #[must_use]
-pub fn needs_same_amount(memo: &str) -> bool {
-    let lower = memo.to_lowercase();
-    MATCH_AMOUNT_TOO.iter().any(|word| lower.contains(word))
+pub fn format_amount_words(words: &[String]) -> String {
+    words.join(", ")
+}
+
+/// Stored words brought within the rules [`parse_amount_words`] checks,
+/// without refusing: trimmed, blank ones, repeats and words over
+/// [`MAX_AMOUNT_WORD_CHARS`] characters dropped, then the first
+/// [`MAX_AMOUNT_WORDS`] kept.
+#[must_use]
+pub fn clean_amount_words(words: &[String]) -> Vec<String> {
+    let mut words = unique_words(words.iter().map(String::as_str));
+    words.retain(|word| fits(word));
+    words.truncate(MAX_AMOUNT_WORDS);
+    words
+}
+
+/// Trimmed, non-blank words, without repeats ignoring case (first kept).
+fn unique_words<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    for word in words.map(str::trim).filter(|word| !word.is_empty()) {
+        if !unique.iter().any(|kept| names_match(kept, word)) {
+            unique.push(word.to_owned());
+        }
+    }
+    unique
+}
+
+/// Whether `word` is short enough to keep.
+fn fits(word: &str) -> bool {
+    word.chars().count() <= MAX_AMOUNT_WORD_CHARS
 }
 
 /// The key two descriptions share when they match, ignoring the amount:
 /// trimmed and lowercased. Blank descriptions never match anything (see
-/// [`same_description`]), but still have a key (the empty string), so
-/// callers indexing by key must skip blank ones.
+/// [`AmountRule::same_description`]), but still have a key (the empty
+/// string), so callers indexing by key must skip blank ones.
 ///
 /// ```
 /// use txn_core::bulk::description_key;
@@ -40,31 +190,18 @@ pub fn description_key(memo: &str) -> String {
     memo.trim().to_lowercase()
 }
 
-/// Whether a row with `memo` and `amount` matches one with `other_memo` and
-/// `other_amount`.
-///
-/// ```
-/// use txn_core::Money;
-/// use txn_core::bulk::same_description;
-///
-/// let bill = |cents| Money::from_cents(cents);
-/// assert!(same_description("NGRID BILL", bill(100), " ngrid bill", bill(250)));
-/// assert!(!same_description("PAYPAL *XFER", bill(100), "PAYPAL *XFER", bill(250)));
-/// ```
+/// The other transactions with the same description as `txn` under `rule`.
 #[must_use]
-pub fn same_description(memo: &str, amount: Money, other_memo: &str, other_amount: Money) -> bool {
-    !memo.trim().is_empty()
-        && description_key(memo) == description_key(other_memo)
-        && (!needs_same_amount(memo) || amount == other_amount)
-}
-
-/// The other transactions with the same description as `txn`.
-#[must_use]
-pub fn matching<'a>(transactions: &'a [Transaction], txn: &Transaction) -> Vec<&'a Transaction> {
+pub fn matching<'a>(
+    transactions: &'a [Transaction],
+    txn: &Transaction,
+    rule: &AmountRule,
+) -> Vec<&'a Transaction> {
     transactions
         .iter()
         .filter(|other| {
-            other.id != txn.id && same_description(&txn.memo, txn.amount, &other.memo, other.amount)
+            other.id != txn.id
+                && rule.same_description(&txn.memo, txn.amount, &other.memo, other.amount)
         })
         .collect()
 }
@@ -100,16 +237,17 @@ impl BulkScope {
     }
 }
 
-/// The other transactions with the same description as `original` that an
-/// edit saved with date `edited` copies to under `scope`.
+/// The other transactions with the same description as `original` (under
+/// `rule`) that an edit saved with date `edited` copies to under `scope`.
 #[must_use]
 pub fn matching_in<'a>(
     transactions: &'a [Transaction],
     original: &Transaction,
     edited: NaiveDate,
     scope: BulkScope,
+    rule: &AmountRule,
 ) -> Vec<&'a Transaction> {
-    matching(transactions, original)
+    matching(transactions, original, rule)
         .into_iter()
         .filter(|txn| scope.includes(txn.date, edited))
         .collect()
@@ -119,9 +257,13 @@ pub fn matching_in<'a>(
 /// other transactions with this description`; `None` when nothing matches.
 /// Counts every match ([`BulkScope::All`]); see [`apply_label_for`].
 #[must_use]
-pub fn apply_label(transactions: &[Transaction], txn: &Transaction) -> Option<String> {
-    let count = matching(transactions, txn).len();
-    (count > 0).then(|| messages::also_apply(count, needs_same_amount(&txn.memo), false))
+pub fn apply_label(
+    transactions: &[Transaction],
+    txn: &Transaction,
+    rule: &AmountRule,
+) -> Option<String> {
+    let count = matching(transactions, txn, rule).len();
+    (count > 0).then(|| messages::also_apply(count, rule.needs_same_amount(&txn.memo), false))
 }
 
 /// Label of the "apply to matching" option while `original` is being
@@ -137,15 +279,16 @@ pub fn apply_label_for(
     original: &Transaction,
     draft: &TransactionDraft,
     scope: BulkScope,
+    rule: &AmountRule,
 ) -> Option<String> {
-    if matching(transactions, original).is_empty() {
+    if matching(transactions, original, rule).is_empty() {
         return None;
     }
-    let count = matching_in(transactions, original, draft.date, scope).len();
+    let count = matching_in(transactions, original, draft.date, scope, rule).len();
     let amount = scope.copies_amount() && draft.amount != original.amount;
     Some(messages::also_apply(
         count,
-        needs_same_amount(&original.memo),
+        rule.needs_same_amount(&original.memo),
         amount,
     ))
 }
@@ -176,18 +319,20 @@ pub struct BulkEdit {
 
 impl BulkEdit {
     /// The changes `draft` makes to `original`, for every other transaction
-    /// matching `original`: [`BulkEdit::plan_in`] with [`BulkScope::All`].
+    /// matching `original` under `rule`: [`BulkEdit::plan_in`] with
+    /// [`BulkScope::All`].
     #[must_use]
     pub fn plan(
         original: &Transaction,
         draft: &TransactionDraft,
         transactions: &[Transaction],
+        rule: &AmountRule,
     ) -> Option<Self> {
-        Self::plan_in(original, draft, transactions, BulkScope::All)
+        Self::plan_in(original, draft, transactions, BulkScope::All, rule)
     }
 
     /// The changes `draft` makes to `original`, for the other transactions
-    /// matching `original` in `scope` ([`matching_in`]). Only fields that
+    /// matching `original` (under `rule`) in `scope` ([`matching_in`]). Only fields that
     /// changed are copied; the amount only when the scope
     /// [copies it](BulkScope::copies_amount). Matches the change would leave
     /// with the same From and To account are left out.
@@ -200,6 +345,7 @@ impl BulkEdit {
         draft: &TransactionDraft,
         transactions: &[Transaction],
         scope: BulkScope,
+        rule: &AmountRule,
     ) -> Option<Self> {
         let changed =
             |new: &str, old: &str| (!names_match(new, old)).then(|| new.trim().to_owned());
@@ -218,7 +364,7 @@ impl BulkEdit {
         {
             return None;
         }
-        let ids: Vec<TransactionId> = matching_in(transactions, original, draft.date, scope)
+        let ids: Vec<TransactionId> = matching_in(transactions, original, draft.date, scope, rule)
             .into_iter()
             .filter(|txn| {
                 let from = from_account.as_deref().unwrap_or(&txn.from.name);
@@ -589,6 +735,10 @@ mod tests {
         }
     }
 
+    fn paypal() -> AmountRule {
+        AmountRule::default()
+    }
+
     fn ids(found: &[&Transaction]) -> Vec<i64> {
         found.iter().map(|t| t.id.0).collect()
     }
@@ -611,8 +761,203 @@ mod tests {
             let amount = Money::from_cents(100);
             assert_eq!(
                 description_key("A b") == description_key(" a B"),
-                same_description("A b", amount, " a B", amount)
+                paypal().same_description("A b", amount, " a B", amount)
             );
+        }
+    }
+
+    mod amount_rule {
+        use super::*;
+
+        /// Two Venmo payments with different amounts, as rows 8 and 9.
+        fn with_venmo() -> Vec<Transaction> {
+            let mut all = transactions();
+            let venmo = account(6, "Venmo");
+            all.push(transaction(
+                8,
+                date(2026, 11, 2),
+                "VENMO *PAYMENT",
+                2_000,
+                &checking(),
+                &venmo,
+            ));
+            all.push(transaction(
+                9,
+                date(2026, 11, 3),
+                "venmo *payment",
+                3_000,
+                &checking(),
+                &venmo,
+            ));
+            all
+        }
+
+        #[test]
+        fn default_is_paypal() {
+            assert_eq!(AmountRule::default(), AmountRule::new(&["PayPal"]));
+        }
+
+        #[test]
+        fn words_match_ignoring_case_and_spaces() {
+            assert!(AmountRule::new(&[" VenMo "]).needs_same_amount("Paid venmo friend"));
+        }
+
+        #[test]
+        fn blank_words_match_nothing() {
+            assert!(!AmountRule::new(&["", "  "]).needs_same_amount("Coffee"));
+        }
+
+        #[test]
+        fn a_user_word_needs_the_same_amount() {
+            let all = with_venmo();
+            let rule = AmountRule::new(&["PayPal", "Venmo"]);
+            assert_eq!(ids(&matching(&all, &all[7], &rule)), Vec::<i64>::new());
+        }
+
+        #[test]
+        fn without_the_word_different_amounts_match() {
+            let all = with_venmo();
+            assert_eq!(ids(&matching(&all, &all[7], &paypal())), [9]);
+        }
+
+        #[test]
+        fn removing_paypal_lets_paypal_amounts_differ() {
+            let all = transactions();
+            let rule = AmountRule::new::<String>(&[]);
+            assert_eq!(ids(&matching(&all, &all[4], &rule)), [6, 7]);
+        }
+
+        #[test]
+        fn label_follows_the_rule() {
+            let all = transactions();
+            let rule = AmountRule::new::<String>(&[]);
+            assert_eq!(
+                apply_label(&all, &all[4], &rule),
+                Some("Also apply to 2 other transactions with this description".into())
+            );
+        }
+
+        #[test]
+        fn plan_follows_the_rule() {
+            let all = with_venmo();
+            let mut draft = draft_of(&all[7]);
+            draft.category = "Gifts".into();
+            let rule = AmountRule::new(&["venmo"]);
+            assert_eq!(BulkEdit::plan(&all[7], &draft, &all, &rule), None);
+        }
+
+        #[test]
+        fn label_for_mentions_the_amount_under_a_user_word() {
+            let mut all = with_venmo();
+            all[8].amount = all[7].amount;
+            let draft = draft_of(&all[7]);
+            let rule = AmountRule::new(&["venmo"]);
+            assert_eq!(
+                apply_label_for(&all, &all[7], &draft, BulkScope::All, &rule).as_deref(),
+                Some("Also apply to 1 other transaction with this description and amount")
+            );
+        }
+    }
+
+    mod amount_words {
+        use super::*;
+
+        fn words(list: &[&str]) -> Vec<String> {
+            list.iter().map(|&w| w.to_owned()).collect()
+        }
+
+        #[test]
+        fn parse_splits_on_commas_and_trims() {
+            assert_eq!(
+                parse_amount_words(" PayPal ,Venmo, Square "),
+                Ok(words(&["PayPal", "Venmo", "Square"]))
+            );
+        }
+
+        #[test]
+        fn parse_drops_blanks_and_repeats_ignoring_case() {
+            assert_eq!(
+                parse_amount_words("PayPal,, ,paypal, PAYPAL ,Venmo"),
+                Ok(words(&["PayPal", "Venmo"]))
+            );
+        }
+
+        #[test]
+        fn parse_blank_text_is_an_empty_list() {
+            assert_eq!(parse_amount_words("  , "), Ok(Vec::new()));
+        }
+
+        #[test]
+        fn parse_allows_twenty_words() {
+            let text: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
+            assert_eq!(parse_amount_words(&text.join(",")).map(|w| w.len()), Ok(20));
+        }
+
+        #[test]
+        fn parse_refuses_more_than_twenty_words() {
+            let text: Vec<String> = (0..21).map(|i| format!("w{i}")).collect();
+            assert_eq!(
+                parse_amount_words(&text.join(",")),
+                Err(AmountWordsError::TooMany)
+            );
+        }
+
+        #[test]
+        fn parse_allows_forty_characters() {
+            let word = "x".repeat(40);
+            assert_eq!(parse_amount_words(&word), Ok(vec![word]));
+        }
+
+        #[test]
+        fn parse_refuses_a_longer_word() {
+            let word = "é".repeat(41);
+            assert_eq!(
+                parse_amount_words(&format!("PayPal, {word} ")),
+                Err(AmountWordsError::TooLong(word))
+            );
+        }
+
+        #[test]
+        fn errors_read_from_messages() {
+            assert_eq!(
+                (
+                    AmountWordsError::TooMany.to_string(),
+                    AmountWordsError::TooLong("abc".into()).to_string()
+                ),
+                (
+                    messages::too_many_amount_words(),
+                    messages::amount_word_too_long("abc")
+                )
+            );
+        }
+
+        #[test]
+        fn format_joins_with_commas() {
+            assert_eq!(
+                format_amount_words(&words(&["PayPal", "Venmo", "Square"])),
+                "PayPal, Venmo, Square"
+            );
+        }
+
+        #[test]
+        fn format_then_parse_round_trips() {
+            let list = words(&["PayPal", "Venmo"]);
+            assert_eq!(parse_amount_words(&format_amount_words(&list)), Ok(list));
+        }
+
+        #[test]
+        fn clean_trims_and_drops_blanks_repeats_and_long_words() {
+            let long = "x".repeat(41);
+            assert_eq!(
+                clean_amount_words(&words(&[" Venmo ", "", "venmo", &long, "PayPal"])),
+                words(&["Venmo", "PayPal"])
+            );
+        }
+
+        #[test]
+        fn clean_keeps_the_first_twenty() {
+            let list: Vec<String> = (0..25).map(|i| format!("w{i}")).collect();
+            assert_eq!(clean_amount_words(&list), list[..20]);
         }
     }
 
@@ -622,13 +967,13 @@ mod tests {
         #[test]
         fn finds_other_transactions_with_the_same_description() {
             let all = transactions();
-            assert_eq!(ids(&matching(&all, &all[0])), [2, 3]);
+            assert_eq!(ids(&matching(&all, &all[0], &paypal())), [2, 3]);
         }
 
         #[test]
         fn paypal_also_needs_the_same_amount() {
             let all = transactions();
-            assert_eq!(ids(&matching(&all, &all[4])), [7]);
+            assert_eq!(ids(&matching(&all, &all[4], &paypal())), [7]);
         }
 
         #[test]
@@ -636,14 +981,14 @@ mod tests {
             let mut all = transactions();
             all[3].memo = String::new();
             all[0].memo = " ".into();
-            assert_eq!(ids(&matching(&all, &all[3])), Vec::<i64>::new());
+            assert_eq!(ids(&matching(&all, &all[3], &paypal())), Vec::<i64>::new());
         }
 
         #[test]
         fn label_counts_other_transactions() {
             let all = transactions();
             assert_eq!(
-                apply_label(&all, &all[0]),
+                apply_label(&all, &all[0], &paypal()),
                 Some("Also apply to 2 other transactions with this description".into())
             );
         }
@@ -652,7 +997,7 @@ mod tests {
         fn paypal_label_mentions_the_amount() {
             let all = transactions();
             assert_eq!(
-                apply_label(&all, &all[4]),
+                apply_label(&all, &all[4], &paypal()),
                 Some("Also apply to 1 other transaction with this description and amount".into())
             );
         }
@@ -660,7 +1005,7 @@ mod tests {
         #[test]
         fn no_label_without_matches() {
             let all = transactions();
-            assert_eq!(apply_label(&all, &all[3]), None);
+            assert_eq!(apply_label(&all, &all[3], &paypal()), None);
         }
     }
 
@@ -805,7 +1150,7 @@ mod tests {
             draft.to_account = "National Grid".into();
             draft.category = "Utilities".into();
             assert_eq!(
-                BulkEdit::plan(&all[0], &draft, &all),
+                BulkEdit::plan(&all[0], &draft, &all, &paypal()),
                 Some(BulkEdit {
                     ids: vec![TransactionId(2), TransactionId(3)],
                     memo: None,
@@ -822,7 +1167,7 @@ mod tests {
             let all = transactions();
             let mut draft = draft_of(&all[0]);
             draft.memo = "National Grid bill".into();
-            let plan = BulkEdit::plan(&all[0], &draft, &all).unwrap();
+            let plan = BulkEdit::plan(&all[0], &draft, &all, &paypal()).unwrap();
             assert_eq!(plan.memo.as_deref(), Some("National Grid bill"));
         }
 
@@ -831,7 +1176,7 @@ mod tests {
             let all = transactions();
             let mut draft = draft_of(&all[0]);
             draft.from_account = "checking".into();
-            assert_eq!(BulkEdit::plan(&all[0], &draft, &all), None);
+            assert_eq!(BulkEdit::plan(&all[0], &draft, &all, &paypal()), None);
         }
 
         #[test]
@@ -840,7 +1185,7 @@ mod tests {
             let mut draft = draft_of(&all[0]);
             draft.date = date(2027, 1, 1);
             draft.amount = Money::from_cents(1);
-            assert_eq!(BulkEdit::plan(&all[0], &draft, &all), None);
+            assert_eq!(BulkEdit::plan(&all[0], &draft, &all, &paypal()), None);
         }
 
         #[test]
@@ -848,7 +1193,7 @@ mod tests {
             let all = transactions();
             let mut draft = draft_of(&all[3]);
             draft.category = "Food".into();
-            assert_eq!(BulkEdit::plan(&all[3], &draft, &all), None);
+            assert_eq!(BulkEdit::plan(&all[3], &draft, &all, &paypal()), None);
         }
 
         #[test]
@@ -857,7 +1202,7 @@ mod tests {
             all[0].category = category(5, "Utilities");
             let mut draft = draft_of(&all[0]);
             draft.category = String::new();
-            let plan = BulkEdit::plan(&all[0], &draft, &all).unwrap();
+            let plan = BulkEdit::plan(&all[0], &draft, &all, &paypal()).unwrap();
             assert_eq!(plan.category.as_deref(), Some("Other"));
         }
 
@@ -866,7 +1211,7 @@ mod tests {
             let all = transactions();
             let mut draft = draft_of(&all[0]);
             draft.to_account = "Card".into();
-            let plan = BulkEdit::plan(&all[0], &draft, &all).unwrap();
+            let plan = BulkEdit::plan(&all[0], &draft, &all, &paypal()).unwrap();
             assert_eq!(plan.ids, [TransactionId(2)]);
         }
 
@@ -876,7 +1221,9 @@ mod tests {
             let mut draft = draft_of(&all[4]);
             draft.to_account = "Spotify".into();
             assert_eq!(
-                BulkEdit::plan(&all[4], &draft, &all).unwrap().ids,
+                BulkEdit::plan(&all[4], &draft, &all, &paypal())
+                    .unwrap()
+                    .ids,
                 [TransactionId(7)]
             );
         }
@@ -923,7 +1270,8 @@ mod tests {
             let all = rents();
             let mut draft = draft_of(&all[1]);
             draft.category = "Housing".into();
-            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater, &paypal())
+                .unwrap();
             assert_eq!(plan.ids, [TransactionId(3), TransactionId(4)]);
         }
 
@@ -933,7 +1281,8 @@ mod tests {
             let mut draft = draft_of(&all[1]);
             draft.category = "Housing".into();
             draft.date = date(2026, 12, 15);
-            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater, &paypal())
+                .unwrap();
             assert_eq!(plan.ids, [TransactionId(4)]);
         }
 
@@ -943,7 +1292,8 @@ mod tests {
             let mut draft = draft_of(&all[1]);
             draft.category = "Housing".into();
             draft.date = date(2026, 12, 1);
-            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater, &paypal())
+                .unwrap();
             assert_eq!(plan.ids, [TransactionId(3), TransactionId(4)]);
         }
 
@@ -952,7 +1302,8 @@ mod tests {
             let all = rents();
             let mut draft = draft_of(&all[1]);
             draft.amount = Money::from_cents(160_000);
-            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater, &paypal())
+                .unwrap();
             assert_eq!(plan.amount, Some(Money::from_cents(160_000)));
         }
 
@@ -962,7 +1313,7 @@ mod tests {
             let mut draft = draft_of(&all[1]);
             draft.amount = Money::from_cents(160_000);
             assert_eq!(
-                BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::All),
+                BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::All, &paypal()),
                 None
             );
         }
@@ -972,7 +1323,8 @@ mod tests {
             let all = rents();
             let mut draft = draft_of(&all[1]);
             draft.category = "Housing".into();
-            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater).unwrap();
+            let plan = BulkEdit::plan_in(&all[1], &draft, &all, BulkScope::ThisAndLater, &paypal())
+                .unwrap();
             assert_eq!(plan.amount, None);
         }
 
@@ -982,7 +1334,7 @@ mod tests {
             let mut draft = draft_of(&all[3]);
             draft.category = "Housing".into();
             assert_eq!(
-                BulkEdit::plan_in(&all[3], &draft, &all, BulkScope::ThisAndLater),
+                BulkEdit::plan_in(&all[3], &draft, &all, BulkScope::ThisAndLater, &paypal()),
                 None
             );
         }
@@ -992,11 +1344,12 @@ mod tests {
             let all = rents();
             let draft = draft_of(&all[1]);
             assert_eq!(
-                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater).as_deref(),
+                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater, &paypal())
+                    .as_deref(),
                 Some("Also apply to 2 other transactions with this description")
             );
             assert_eq!(
-                apply_label_for(&all, &all[1], &draft, BulkScope::All).as_deref(),
+                apply_label_for(&all, &all[1], &draft, BulkScope::All, &paypal()).as_deref(),
                 Some("Also apply to 3 other transactions with this description")
             );
         }
@@ -1007,7 +1360,8 @@ mod tests {
             let mut draft = draft_of(&all[1]);
             draft.date = date(2027, 2, 1);
             assert_eq!(
-                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater).as_deref(),
+                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater, &paypal())
+                    .as_deref(),
                 Some("Also apply to 0 other transactions with this description")
             );
         }
@@ -1018,11 +1372,12 @@ mod tests {
             let mut draft = draft_of(&all[1]);
             draft.amount = Money::from_cents(1);
             assert_eq!(
-                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater).as_deref(),
+                apply_label_for(&all, &all[1], &draft, BulkScope::ThisAndLater, &paypal())
+                    .as_deref(),
                 Some("Also apply to 2 other transactions with this description, amount included")
             );
             assert_eq!(
-                apply_label_for(&all, &all[1], &draft, BulkScope::All).as_deref(),
+                apply_label_for(&all, &all[1], &draft, BulkScope::All, &paypal()).as_deref(),
                 Some("Also apply to 3 other transactions with this description")
             );
         }
@@ -1032,7 +1387,7 @@ mod tests {
             let all = transactions();
             let draft = draft_of(&all[3]);
             assert_eq!(
-                apply_label_for(&all, &all[3], &draft, BulkScope::ThisAndLater),
+                apply_label_for(&all, &all[3], &draft, BulkScope::ThisAndLater, &paypal()),
                 None
             );
         }

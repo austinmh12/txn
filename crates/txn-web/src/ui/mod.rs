@@ -23,6 +23,7 @@ use std::rc::Rc;
 use chrono::NaiveDate;
 use serde::de::DeserializeOwned;
 use txn_core::Snapshot;
+use txn_core::bulk::AmountRule;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlInputElement, HtmlSelectElement};
 use yew::prelude::*;
@@ -37,6 +38,8 @@ use crate::state::status::Status;
 pub struct Ctx {
     /// Server data as last loaded.
     pub data: Rc<Snapshot>,
+    /// The user's "match the amount too" rule, built from their settings.
+    pub rule: Rc<AmountRule>,
     /// The browser's current date.
     pub today: NaiveDate,
     /// Shows a message in the status line.

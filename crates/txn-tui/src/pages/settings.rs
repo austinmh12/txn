@@ -10,6 +10,7 @@ use chrono::{DateTime, FixedOffset, Local, NaiveDate};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::api::PasswordChange;
 use txn_core::backup::suggested_file_name;
+use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::details::{self, parse_pie_slices};
 use txn_core::signin::{PasswordError, validate_new_password};
 use txn_core::undo::UndoPoint;
@@ -32,6 +33,8 @@ pub enum SettingsItem {
     StartPage,
     /// How many categories or accounts the Details pies show.
     PieSlices,
+    /// The words that make a description match only the same amount.
+    AmountWords,
     /// Changing the password.
     ChangePassword,
     /// Writing all data to a backup file.
@@ -48,9 +51,10 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::StartPage,
         Self::PieSlices,
+        Self::AmountWords,
         Self::ChangePassword,
         Self::BackUp,
         Self::Restore,
@@ -199,6 +203,8 @@ pub struct SettingsPage {
     pub undo: Option<UndoDialog>,
     /// Text of the "Pie charts show the top … " input as typed.
     pub pie_input: String,
+    /// Text of the "Match the amount too …" input as typed.
+    pub amount_words_input: String,
     /// First visible content row when the page is taller than its area.
     /// Drawing keeps the selected item in view, so it updates the offset
     /// through a `Cell`.
@@ -216,6 +222,7 @@ impl Default for SettingsPage {
             restore: None,
             undo: None,
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
+            amount_words_input: format_amount_words(&UserSettings::default().amount_words),
             scroll: Cell::new(0),
         }
     }
@@ -259,6 +266,11 @@ impl SettingsPage {
         let start_page = Page::from(preferences.start_page);
         if self.selected == SettingsItem::PieSlices
             && let Some(reaction) = self.handle_pie_key(key, preferences.pie_slices)
+        {
+            return reaction;
+        }
+        if self.selected == SettingsItem::AmountWords
+            && let Some(reaction) = self.handle_amount_words_key(key, &preferences.amount_words)
         {
             return reaction;
         }
@@ -435,6 +447,42 @@ impl SettingsPage {
         }
     }
 
+    /// The amount words item's keys. Every printable character is typed
+    /// (letters included, so the page's letter shortcuts are off here); ↑/↓
+    /// leave the item. Enter parses the text (an invalid one is reported and
+    /// kept), and Enter on the saved words changes nothing; Esc puts back the
+    /// saved words.
+    fn handle_amount_words_key(&mut self, key: &KeyEvent, saved: &[String]) -> Option<Reaction> {
+        match key.code {
+            KeyCode::Enter => Some(match parse_amount_words(&self.amount_words_input) {
+                Ok(words) => {
+                    self.show_amount_words(&words);
+                    if words == saved {
+                        Reaction::Handled
+                    } else {
+                        Reaction::SetAmountWords(words)
+                    }
+                }
+                Err(error) => Reaction::Error(error.to_string()),
+            }),
+            KeyCode::Esc => {
+                self.show_amount_words(saved);
+                Some(Reaction::Handled)
+            }
+            _ => edit_text(&mut self.amount_words_input, key).then_some(Reaction::Handled),
+        }
+    }
+
+    /// Shows the saved amount `words` in the amount words input.
+    pub fn show_amount_words(&mut self, words: &[String]) {
+        self.amount_words_input = format_amount_words(words);
+    }
+
+    /// Whether the amount words input differs from the `saved` words.
+    pub fn is_amount_words_pending(&self, saved: &[String]) -> bool {
+        parse_amount_words(&self.amount_words_input).as_deref() != Ok(saved)
+    }
+
     /// Shows the saved pie size `slices` in the pie input.
     pub fn show_pie_slices(&mut self, slices: u32) {
         self.pie_input = slices.to_string();
@@ -529,9 +577,16 @@ mod tests {
         page
     }
 
+    /// Page with "Match the amount too …" selected.
+    fn on_amount_words() -> SettingsPage {
+        let mut page = on_pie();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Change password" selected.
     fn on_change_password() -> SettingsPage {
-        let mut page = on_pie();
+        let mut page = on_amount_words();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -777,7 +832,12 @@ mod tests {
         }
 
         #[test]
-        fn down_from_the_pie_item_selects_change_password() {
+        fn down_from_the_pie_item_selects_the_amount_words() {
+            assert_eq!(on_amount_words().selected, SettingsItem::AmountWords);
+        }
+
+        #[test]
+        fn down_from_the_amount_words_selects_change_password() {
             assert_eq!(on_change_password().selected, SettingsItem::ChangePassword);
         }
 
@@ -877,6 +937,139 @@ mod tests {
         #[test]
         fn saved_value_is_not_pending() {
             assert!(!pie_typed("5").is_pie_pending(5));
+        }
+    }
+
+    mod amount_words {
+        use super::*;
+
+        fn words(text: &str) -> Vec<String> {
+            text.split(", ").map(str::to_owned).collect()
+        }
+
+        /// Page on the item with its input cleared and `text` typed.
+        fn typed_words(text: &str) -> SettingsPage {
+            let mut page = on_amount_words();
+            press(&mut page, &ctrl('u'));
+            for c in text.chars() {
+                press(&mut page, &ch(c));
+            }
+            page
+        }
+
+        fn enter(page: &mut SettingsPage) -> Reaction {
+            press(page, &key(KeyCode::Enter))
+        }
+
+        #[test]
+        fn input_starts_at_the_default() {
+            assert_eq!(SettingsPage::default().amount_words_input, "PayPal");
+        }
+
+        #[test]
+        fn letters_and_commas_are_typed_not_shortcuts() {
+            let mut page = on_amount_words();
+            let reactions = [press(&mut page, &ch('s')), press(&mut page, &ch(','))];
+            assert_eq!(
+                (reactions, page.amount_words_input.as_str()),
+                ([Reaction::Handled, Reaction::Handled], "PayPals,")
+            );
+        }
+
+        #[test]
+        fn q_is_typed_not_quit() {
+            assert_eq!(press(&mut on_amount_words(), &ch('q')), Reaction::Handled);
+        }
+
+        #[test]
+        fn arrows_still_move_the_selection() {
+            let mut page = on_amount_words();
+            press(&mut page, &key(KeyCode::Up));
+            assert_eq!(page.selected, SettingsItem::PieSlices);
+        }
+
+        #[test]
+        fn backspace_deletes() {
+            let mut page = on_amount_words();
+            press(&mut page, &key(KeyCode::Backspace));
+            assert_eq!(page.amount_words_input, "PayPa");
+        }
+
+        #[test]
+        fn enter_applies_changed_words() {
+            assert_eq!(
+                enter(&mut typed_words("PayPal, Venmo")),
+                Reaction::SetAmountWords(words("PayPal, Venmo"))
+            );
+        }
+
+        #[test]
+        fn applied_text_is_tidied() {
+            let mut page = typed_words("  venmo ,Square,,");
+            enter(&mut page);
+            assert_eq!(page.amount_words_input, "venmo, Square");
+        }
+
+        #[test]
+        fn enter_on_the_saved_words_changes_nothing() {
+            assert_eq!(enter(&mut typed_words("PayPal")), Reaction::Handled);
+        }
+
+        #[test]
+        fn blank_applies_an_empty_list() {
+            assert_eq!(
+                enter(&mut typed_words("")),
+                Reaction::SetAmountWords(vec![])
+            );
+        }
+
+        #[test]
+        fn too_long_a_word_is_refused_and_kept() {
+            let long = "x".repeat(41);
+            let mut page = typed_words(&long);
+            let reaction = enter(&mut page);
+            assert_eq!(
+                (
+                    matches!(reaction, Reaction::Error(_)),
+                    page.amount_words_input
+                ),
+                (true, long)
+            );
+        }
+
+        #[test]
+        fn refusal_uses_the_core_message() {
+            let long = "x".repeat(41);
+            let error = parse_amount_words(&long).unwrap_err();
+            assert_eq!(
+                enter(&mut typed_words(&long)),
+                Reaction::Error(error.to_string())
+            );
+        }
+
+        #[test]
+        fn esc_puts_back_the_saved_words() {
+            let mut page = typed_words("Venmo");
+            page.handle_key(
+                &key(KeyCode::Esc),
+                &UserSettings {
+                    amount_words: words("Square"),
+                    ..UserSettings::default()
+                },
+                &data(),
+                today(),
+            );
+            assert_eq!(page.amount_words_input, "Square");
+        }
+
+        #[test]
+        fn typed_words_are_pending() {
+            assert!(typed_words("Venmo").is_amount_words_pending(&words("PayPal")));
+        }
+
+        #[test]
+        fn saved_words_are_not_pending() {
+            assert!(!typed_words("paypal").is_amount_words_pending(&words("paypal")));
         }
     }
 

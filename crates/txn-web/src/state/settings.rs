@@ -10,9 +10,12 @@
 use std::fmt;
 
 use txn_core::api::PasswordChange;
+use txn_core::bulk::{AmountWordsError, format_amount_words, parse_amount_words};
 use txn_core::colors::{ColorRole, Rgb};
 use txn_core::details::{PieSlicesError, parse_pie_slices};
-use txn_core::messages::{BAD_LOGIN, PASSWORD_CHANGED, SETTINGS_SAVED, pie_slices_set};
+use txn_core::messages::{
+    BAD_LOGIN, PASSWORD_CHANGED, SETTINGS_SAVED, amount_words_set, pie_slices_set,
+};
 use txn_core::settings::UserSettings;
 use txn_core::{PasswordError, validate_new_password};
 
@@ -32,7 +35,7 @@ pub const LEGACY_STORAGE_KEYS: [&str; 3] = [
 ];
 
 /// A change made on the Settings page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsEdit {
     /// Colour theme.
     Theme(Theme),
@@ -40,14 +43,17 @@ pub enum SettingsEdit {
     StartPage(Page),
     /// How many categories or accounts the Details pies show (already checked).
     PieSlices(u32),
+    /// The words whose descriptions must also match the amount (already parsed).
+    AmountWords(Vec<String>),
     /// A role's custom colour, or `None` for the theme default.
     Color(ColorRole, Option<Rgb>),
 }
 
 /// The status line after `edit` was saved.
-pub fn save_message(edit: SettingsEdit) -> String {
+pub fn save_message(edit: &SettingsEdit) -> String {
     match edit {
-        SettingsEdit::PieSlices(n) => pie_slices_set(n),
+        SettingsEdit::PieSlices(n) => pie_slices_set(*n),
+        SettingsEdit::AmountWords(words) => amount_words_set(words),
         _ => SETTINGS_SAVED.to_owned(),
     }
 }
@@ -114,10 +120,73 @@ pub fn pie_slices_commit(text: &str, current: u32) -> PieSlicesCommit {
     }
 }
 
+/// The "Match the amount too for descriptions containing" input: what is
+/// typed and why it was refused, if it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmountWordsSetting {
+    /// What is in the input, exactly as typed.
+    pub text: String,
+    /// Why the current input was refused, if it was.
+    pub error: Option<AmountWordsError>,
+}
+
+impl AmountWordsSetting {
+    /// The input showing the user's saved words.
+    pub fn new(words: &[String]) -> Self {
+        Self {
+            text: format_amount_words(words),
+            error: None,
+        }
+    }
+
+    /// Records new input text and whether it is acceptable.
+    pub fn set_text(&mut self, text: String) {
+        self.error = parse_amount_words(&text).err();
+        self.text = text;
+    }
+
+    /// The message for refused input, shown beside it.
+    pub fn error_text(&self) -> Option<String> {
+        self.error.as_ref().map(ToString::to_string)
+    }
+
+    /// Follows words that changed elsewhere (another device) unless the
+    /// input is being edited here, so typing is never overwritten. Returns
+    /// whether the input changed.
+    pub fn follow(&mut self, words: &[String], editing: bool) -> bool {
+        if editing || parse_amount_words(&self.text).as_deref() == Ok(words) {
+            return false;
+        }
+        *self = Self::new(words);
+        true
+    }
+}
+
+/// What committing the amount words input (change or leaving it) does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AmountWordsCommit {
+    /// New valid words: save them.
+    Save(Vec<String>),
+    /// Valid but already the saved words: nothing to do.
+    Unchanged,
+    /// Refused: show the error.
+    Invalid(AmountWordsError),
+}
+
+/// Decides what committing `text` does when `current` is saved.
+pub fn amount_words_commit(text: &str, current: &[String]) -> AmountWordsCommit {
+    match parse_amount_words(text) {
+        Ok(words) if words == current => AmountWordsCommit::Unchanged,
+        Ok(words) => AmountWordsCommit::Save(words),
+        Err(error) => AmountWordsCommit::Invalid(error),
+    }
+}
+
 /// `settings` with `edit` applied.
 pub fn edited(mut settings: UserSettings, edit: SettingsEdit) -> UserSettings {
     match edit {
         SettingsEdit::PieSlices(n) => settings.pie_slices = n,
+        SettingsEdit::AmountWords(words) => settings.amount_words = words,
         SettingsEdit::Theme(theme) => settings.theme = theme.into(),
         SettingsEdit::StartPage(page) => settings.start_page = page.into(),
         SettingsEdit::Color(role, color) => settings.colors.set(role, color),

@@ -2,7 +2,9 @@
 //! Transactions page.
 
 use chrono::NaiveDate;
-use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename, UpdateWithMatching};
+use txn_core::bulk::{
+    self, AmountRule, BulkEdit, BulkScope, DescriptionRename, UpdateWithMatching,
+};
 use txn_core::messages::capitalise;
 use txn_core::{
     AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionFilter, TransactionView,
@@ -62,11 +64,16 @@ pub fn header_label(view: &TransactionView, column: SortColumn) -> String {
 /// Follows the dialog's current values and `scope` (core's
 /// `apply_label_for`), so call it again whenever either changes. While the
 /// form can't be read as a draft, it counts every match.
-pub fn apply_label(state: &EntryState, data: &Snapshot, scope: BulkScope) -> Option<String> {
+pub fn apply_label(
+    state: &EntryState,
+    data: &Snapshot,
+    scope: BulkScope,
+    rule: &AmountRule,
+) -> Option<String> {
     let original = editing_transaction(state, data)?;
     match state.form.to_draft() {
-        Ok(draft) => bulk::apply_label_for(&data.transactions, original, &draft, scope),
-        Err(_) => bulk::apply_label(&data.transactions, original),
+        Ok(draft) => bulk::apply_label_for(&data.transactions, original, &draft, scope, rule),
+        Err(_) => bulk::apply_label(&data.transactions, original, rule),
     }
 }
 
@@ -78,13 +85,14 @@ pub fn save_with_matching_request(
     state: &EntryState,
     data: &Snapshot,
     scope: BulkScope,
+    rule: &AmountRule,
 ) -> Option<Result<ApiRequest, UiError>> {
     let original = editing_transaction(state, data)?;
     let draft = match state.form.to_draft() {
         Ok(draft) => draft,
         Err(error) => return Some(Err(error.into())),
     };
-    let bulk = BulkEdit::plan_in(original, &draft, &data.transactions, scope)?;
+    let bulk = BulkEdit::plan_in(original, &draft, &data.transactions, scope, rule)?;
     let body = UpdateWithMatching { draft, bulk, scope };
     Some(ApiRequest::update_transaction_with_matching(original.id, &body).map_err(UiError::from))
 }

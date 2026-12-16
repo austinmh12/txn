@@ -1348,6 +1348,18 @@ label.sync-minutes input {
   width: 5em;
 }
 
+label.amount-words {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+label.amount-words input {
+  width: 100%;
+  max-width: 28em;
+}
+
 /* ---- sign in ------------------------------------------------------------ */
 
 main.sign-in {

@@ -4,6 +4,7 @@
 //! this and forwards the user's actions.
 
 use txn_core::Transaction;
+use txn_core::bulk::AmountRule;
 use txn_core::import::{
     ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession, read_csv,
 };
@@ -211,6 +212,14 @@ impl ImportFlow {
         }
     }
 
+    /// Uses `rule` (the user's "match the amount too" words) for the loaded
+    /// rows; drafts don't keep it, so call this after loading or resuming.
+    pub fn set_amount_rule(&mut self, rule: &AmountRule) {
+        if let Some(session) = &mut self.session {
+            session.set_amount_rule(rule.clone());
+        }
+    }
+
     /// The text to save as a copy, and how many rows it holds: the session's
     /// CSV once rows are loaded, else the original file and its data rows.
     pub fn export(&self) -> (String, usize) {
@@ -264,6 +273,25 @@ mod tests {
         let mut flow = open(text);
         flow.load_rows("", &[]).unwrap();
         flow
+    }
+
+    mod amount_rule {
+        use super::*;
+
+        #[test]
+        fn is_given_to_the_loaded_rows() {
+            let rule = AmountRule::new(&["Venmo"]);
+            let mut flow = loaded(BANK);
+            flow.set_amount_rule(&rule);
+            assert_eq!(flow.session().map(ImportSession::amount_rule), Some(&rule));
+        }
+
+        #[test]
+        fn without_rows_does_nothing() {
+            let mut flow = open(BANK);
+            flow.set_amount_rule(&AmountRule::new(&["Venmo"]));
+            assert!(flow.session().is_none());
+        }
     }
 
     mod open {

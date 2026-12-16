@@ -60,7 +60,7 @@ mod pie_slices {
     #[test]
     fn saving_pie_slices_reports_the_count() {
         assert_eq!(
-            save_message(SettingsEdit::PieSlices(3)),
+            save_message(&SettingsEdit::PieSlices(3)),
             "Pie charts show the top 3 categories or accounts"
         );
     }
@@ -68,7 +68,7 @@ mod pie_slices {
     #[test]
     fn saving_anything_else_reports_saved() {
         assert_eq!(
-            save_message(SettingsEdit::StartPage(crate::state::pages::Page::Summary)),
+            save_message(&SettingsEdit::StartPage(crate::state::pages::Page::Summary)),
             SETTINGS_SAVED
         );
     }
@@ -106,6 +106,129 @@ mod follow {
         input.set_text("x".into());
         input.follow(8, false);
         assert_eq!(input.error_text(), None);
+    }
+}
+
+mod amount_words {
+    use txn_core::bulk::AmountWordsError;
+
+    use super::*;
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&w| w.to_owned()).collect()
+    }
+
+    fn typed(text: &str) -> AmountWordsSetting {
+        let mut setting = AmountWordsSetting::new(&words(&["PayPal"]));
+        setting.set_text(text.to_owned());
+        setting
+    }
+
+    #[test]
+    fn starts_with_the_words_comma_separated() {
+        assert_eq!(
+            AmountWordsSetting::new(&words(&["PayPal", "Venmo"])).text,
+            "PayPal, Venmo"
+        );
+    }
+
+    #[test]
+    fn too_many_words_show_the_core_message() {
+        let text = (0..21)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            typed(&text).error_text(),
+            Some(AmountWordsError::TooMany.to_string())
+        );
+    }
+
+    #[test]
+    fn invalid_text_is_kept_as_typed() {
+        let long = "x".repeat(41);
+        assert_eq!(typed(&long).text, long);
+    }
+
+    #[test]
+    fn valid_text_has_no_error() {
+        assert_eq!(typed("Venmo, Square").error_text(), None);
+    }
+
+    #[test]
+    fn commit_saves_changed_words() {
+        assert_eq!(
+            amount_words_commit("PayPal, Venmo", &words(&["PayPal"])),
+            AmountWordsCommit::Save(words(&["PayPal", "Venmo"]))
+        );
+    }
+
+    #[test]
+    fn commit_of_blank_text_saves_an_empty_list() {
+        assert_eq!(
+            amount_words_commit(" ", &words(&["PayPal"])),
+            AmountWordsCommit::Save(vec![])
+        );
+    }
+
+    #[test]
+    fn commit_of_the_saved_words_is_unchanged() {
+        assert_eq!(
+            amount_words_commit("paypal,", &words(&["paypal"])),
+            AmountWordsCommit::Unchanged
+        );
+    }
+
+    #[test]
+    fn commit_of_too_many_words_is_invalid() {
+        let text = (0..21)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            amount_words_commit(&text, &[]),
+            AmountWordsCommit::Invalid(AmountWordsError::TooMany)
+        );
+    }
+
+    #[test]
+    fn saving_reports_the_words() {
+        assert_eq!(
+            save_message(&SettingsEdit::AmountWords(words(&["PayPal", "Venmo"]))),
+            txn_core::messages::amount_words_set(&words(&["PayPal", "Venmo"]))
+        );
+    }
+
+    #[test]
+    fn edited_sets_the_words() {
+        let next = edited(
+            UserSettings::default(),
+            SettingsEdit::AmountWords(words(&["Venmo"])),
+        );
+        assert_eq!(next.amount_words, words(&["Venmo"]));
+    }
+
+    #[test]
+    fn a_remote_change_replaces_the_input() {
+        let mut input = AmountWordsSetting::new(&words(&["PayPal"]));
+        assert!(input.follow(&words(&["Venmo"]), false));
+        assert_eq!(input.text, "Venmo");
+    }
+
+    #[test]
+    fn a_remote_change_is_ignored_while_editing() {
+        let mut input = AmountWordsSetting::new(&words(&["PayPal"]));
+        input.set_text("Pay".into());
+        assert!(!input.follow(&words(&["Venmo"]), true));
+        assert_eq!(input.text, "Pay");
+    }
+
+    #[test]
+    fn the_same_words_keep_the_typed_text() {
+        let mut input = AmountWordsSetting::new(&words(&["PayPal"]));
+        input.set_text("paypal,".into());
+        assert!(!input.follow(&words(&["paypal"]), false));
+        assert_eq!(input.text, "paypal,");
     }
 }
 

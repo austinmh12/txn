@@ -27,7 +27,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px, rgb,
 };
-use txn_core::bulk::{DescriptionRename, rows_renamed};
+use txn_core::bulk::{AmountRule, DescriptionRename, rows_renamed};
 use txn_core::colors::{ColorRole, Palette};
 use txn_core::export::ExportForm;
 use txn_core::import::{
@@ -64,6 +64,8 @@ pub struct ImportPage {
     data: Rc<Snapshot>,
     /// The import in progress, once a file is chosen.
     flow: Option<ImportFlow>,
+    /// The user's "match the amount too" words, given to every session.
+    amount_rule: AmountRule,
     /// Where the unfinished import is kept.
     drafts: DraftStore,
     problems: Vec<String>,
@@ -264,10 +266,10 @@ impl ImportPage {
             columns.push((field, select));
         }
         subscriptions.extend(export_subscriptions);
-        let row_inputs = RowInputs::new(window, cx);
         Self {
             data: Rc::default(),
             flow: None,
+            amount_rule: AmountRule::default(),
             drafts,
             problems: Vec::new(),
             skip_input,
@@ -279,7 +281,7 @@ impl ImportPage {
             answer,
             editing_row: None,
             fixing_row: None,
-            row_inputs,
+            row_inputs: RowInputs::new(window, cx),
             rename: DescriptionRename::default(),
             rename_pattern,
             rename_description,
@@ -367,7 +369,8 @@ impl ImportPage {
             Restore::Failed(message) => Some(PageEvent::Error(message)),
             Restore::Restored(draft) => {
                 let mut message = draft.restored_message();
-                let flow = ImportFlow::from_draft(*draft, &self.data.transactions);
+                let mut flow = ImportFlow::from_draft(*draft, &self.data.transactions);
+                flow.set_amount_rule(&self.amount_rule);
                 if let Some(filled) = flow.session().and_then(|session| {
                     messages::filled_from_history(session.history_filled_count())
                 }) {
@@ -887,6 +890,19 @@ impl ImportPage {
         cx.notify();
     }
 
+    /// Uses the user's "match the amount too" words for the loaded rows,
+    /// now and for rows loaded later.
+    pub fn set_amount_rule(&mut self, rule: AmountRule, cx: &mut Context<Self>) {
+        if self.amount_rule == rule {
+            return;
+        }
+        if let Some(flow) = &mut self.flow {
+            flow.set_amount_rule(&rule);
+        }
+        self.amount_rule = rule;
+        cx.notify();
+    }
+
     /// Shows freshly loaded data (for account suggestions and duplicates).
     pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
         self.default_account.set_items(&data.accounts, cx);
@@ -1092,7 +1108,10 @@ impl ImportPage {
             return;
         };
         match flow.load_rows(&default_account, &self.data.transactions) {
-            Ok(()) => self.problems.clear(),
+            Ok(()) => {
+                flow.set_amount_rule(&self.amount_rule);
+                self.problems.clear();
+            }
             Err(error) => self.problems = problems(&error),
         }
         let filled = flow

@@ -1,3 +1,4 @@
+use txn_core::bulk::AmountRule;
 use txn_core::{AccountId, CategoryId, SortColumn, TransactionView};
 
 use super::*;
@@ -135,7 +136,12 @@ mod apply_to_matching {
     fn label_counts_matching_transactions() {
         let data = twin_data();
         assert_eq!(
-            apply_label(&editing_grid(&data), &data, BulkScope::All),
+            apply_label(
+                &editing_grid(&data),
+                &data,
+                BulkScope::All,
+                &AmountRule::default()
+            ),
             Some("Also apply to 1 other transaction with this description".into())
         );
     }
@@ -144,7 +150,12 @@ mod apply_to_matching {
     fn no_label_without_matches() {
         let data = data();
         assert_eq!(
-            apply_label(&editing_grid(&data), &data, BulkScope::All),
+            apply_label(
+                &editing_grid(&data),
+                &data,
+                BulkScope::All,
+                &AmountRule::default()
+            ),
             None
         );
     }
@@ -153,7 +164,13 @@ mod apply_to_matching {
     fn label_counts_only_later_matches_under_this_and_later() {
         // The twin is dated before the edited transaction.
         let data = twin_data();
-        let label = apply_label(&editing_grid(&data), &data, BulkScope::ThisAndLater).unwrap();
+        let label = apply_label(
+            &editing_grid(&data),
+            &data,
+            BulkScope::ThisAndLater,
+            &AmountRule::default(),
+        )
+        .unwrap();
         assert!(
             label.starts_with("Also apply to 0 other transactions"),
             "{label}"
@@ -165,7 +182,13 @@ mod apply_to_matching {
         let data = twin_data();
         let mut state = editing_grid(&data);
         state.apply(EntryAction::Date("2026-10-01".into()));
-        let label = apply_label(&state, &data, BulkScope::ThisAndLater).unwrap();
+        let label = apply_label(
+            &state,
+            &data,
+            BulkScope::ThisAndLater,
+            &AmountRule::default(),
+        )
+        .unwrap();
         assert!(
             label.starts_with("Also apply to 1 other transaction "),
             "{label}"
@@ -177,9 +200,10 @@ mod apply_to_matching {
         let data = twin_data();
         let mut state = editing_grid(&data);
         state.apply(EntryAction::To("National Grid".into()));
-        let request = save_with_matching_request(&state, &data, BulkScope::All)
-            .unwrap()
-            .unwrap();
+        let request =
+            save_with_matching_request(&state, &data, BulkScope::All, &AmountRule::default())
+                .unwrap()
+                .unwrap();
         let body: UpdateWithMatching =
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -203,9 +227,14 @@ mod apply_to_matching {
         let mut state = editing_grid(&data);
         state.apply(EntryAction::Date("2026-10-01".into()));
         state.apply(EntryAction::Amount("123.45".into()));
-        let request = save_with_matching_request(&state, &data, BulkScope::ThisAndLater)
-            .unwrap()
-            .unwrap();
+        let request = save_with_matching_request(
+            &state,
+            &data,
+            BulkScope::ThisAndLater,
+            &AmountRule::default(),
+        )
+        .unwrap()
+        .unwrap();
         let body: UpdateWithMatching =
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -222,7 +251,10 @@ mod apply_to_matching {
     fn no_request_when_nothing_copyable_changed() {
         let data = twin_data();
         let state = editing_grid(&data);
-        assert!(save_with_matching_request(&state, &data, BulkScope::All).is_none());
+        assert!(
+            save_with_matching_request(&state, &data, BulkScope::All, &AmountRule::default())
+                .is_none()
+        );
     }
 }
 

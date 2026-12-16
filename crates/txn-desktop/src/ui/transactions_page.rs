@@ -15,7 +15,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Window, div, px,
 };
-use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
+use txn_core::bulk::{self, AmountRule, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::messages::{self, ONLY_THIS_AND_LATER, capitalise, confirm_delete_transaction};
 use txn_core::{
     AccountId, CategoryId, EntryForm, Snapshot, SortColumn, Transaction, TransactionDraft,
@@ -83,6 +83,8 @@ pub struct TransactionsPage {
     apply_to_matching: bool,
     /// Whether that copy is limited to this and later transactions.
     later_only: bool,
+    /// The user's "match the amount too" words.
+    amount_rule: AmountRule,
     /// Pattern and new description of the rename dialog.
     rename: DescriptionRename,
     rename_pattern: Entity<InputState>,
@@ -185,6 +187,7 @@ impl TransactionsPage {
             editing: None,
             apply_to_matching: false,
             later_only: false,
+            amount_rule: AmountRule::default(),
             rename: DescriptionRename::default(),
             rename_pattern,
             rename_description,
@@ -391,15 +394,27 @@ impl TransactionsPage {
         }
     }
 
+    /// Uses the user's "match the amount too" words for the edit dialog.
+    pub fn set_amount_rule(&mut self, rule: AmountRule, cx: &mut Context<Self>) {
+        if self.amount_rule != rule {
+            self.amount_rule = rule;
+            cx.notify();
+        }
+    }
+
     /// The "Also apply to N other transactions…" label for the transaction
     /// being edited; `None` when no other transaction matches.
     pub fn apply_label(&self, cx: &App) -> Option<String> {
         let txn = self.editing_transaction()?;
         match self.current_draft(txn, cx) {
-            Some(draft) => {
-                bulk::apply_label_for(&self.data.transactions, txn, &draft, self.scope())
-            }
-            None => bulk::apply_label(&self.data.transactions, txn),
+            Some(draft) => bulk::apply_label_for(
+                &self.data.transactions,
+                txn,
+                &draft,
+                self.scope(),
+                &self.amount_rule,
+            ),
+            None => bulk::apply_label(&self.data.transactions, txn, &self.amount_rule),
         }
     }
 
@@ -449,7 +464,13 @@ impl TransactionsPage {
             .editing_transaction()
             .filter(|_| self.apply_to_matching)
             .and_then(|original| {
-                BulkEdit::plan_in(original, &draft, &self.data.transactions, scope)
+                BulkEdit::plan_in(
+                    original,
+                    &draft,
+                    &self.data.transactions,
+                    scope,
+                    &self.amount_rule,
+                )
             });
         match bulk {
             Some(bulk) => Command::UpdateTransactionWithMatching {
@@ -898,6 +919,36 @@ mod tests {
             label,
             Some("Also apply to 1 other transaction with this description".into())
         );
+    }
+
+    /// Two "Venmo" transactions with different amounts, first one being edited.
+    fn venmo_data() -> Rc<Snapshot> {
+        let mut data = (*data()).clone();
+        for txn in &mut data.transactions {
+            txn.memo = "VENMO PAYMENT".into();
+        }
+        Rc::new(data)
+    }
+
+    #[gpui_kit::test]
+    fn amounts_do_not_matter_without_a_user_word(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(venmo_data(), window, cx);
+            page.edit(TransactionId(1), window, cx);
+        });
+        assert!(page.read_with(cx, TransactionsPage::apply_label).is_some());
+    }
+
+    #[gpui_kit::test]
+    fn a_user_word_makes_the_amount_matter(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(venmo_data(), window, cx);
+            page.set_amount_rule(AmountRule::new(&["Venmo"]), cx);
+            page.edit(TransactionId(1), window, cx);
+        });
+        assert_eq!(page.read_with(cx, TransactionsPage::apply_label), None);
     }
 
     #[gpui_kit::test]

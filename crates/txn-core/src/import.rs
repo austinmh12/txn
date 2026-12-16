@@ -39,10 +39,7 @@ use std::fmt;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::bulk::{
-    DescriptionRename, RenameError, RenamePreview, description_key, needs_same_amount,
-    same_description,
-};
+use crate::bulk::{AmountRule, DescriptionRename, RenameError, RenamePreview, description_key};
 use crate::dates::{format_date, parse_date};
 use crate::messages::plural;
 use crate::model::{
@@ -797,11 +794,15 @@ impl History {
         Self(index)
     }
 
-    /// Earlier transactions matching `row` the way [`same_description`]
-    /// does, newest first.
-    fn matches<'a>(&'a self, row: &'a ImportRow) -> impl Iterator<Item = &'a HistoryEntry> {
+    /// Earlier transactions matching `row` the way
+    /// [`AmountRule::same_description`] does under `rule`, newest first.
+    fn matches<'a>(
+        &'a self,
+        row: &'a ImportRow,
+        rule: &AmountRule,
+    ) -> impl Iterator<Item = &'a HistoryEntry> {
         let key = description_key(&row.memo);
-        let amount_too = needs_same_amount(&row.memo);
+        let amount_too = rule.needs_same_amount(&row.memo);
         let amount = if row.amount.is_negative() {
             -row.amount
         } else {
@@ -814,6 +815,19 @@ impl History {
             .filter(move |entry| !key.is_empty() && (!amount_too || entry.amount == amount))
     }
 }
+
+/// The session's [`AmountRule`]. Like [`History`] it comes from the user's
+/// settings, not the import, so it never makes two sessions unequal.
+#[derive(Debug, Clone, Default)]
+struct SessionRule(AmountRule);
+
+impl PartialEq for SessionRule {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SessionRule {}
 
 /// One import row as editable text, for changing it before importing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -890,6 +904,9 @@ pub struct ImportSession {
     /// Not saved: rebuilt by [`ImportSession::set_history`].
     #[serde(skip)]
     history: History,
+    /// Not saved: set by [`ImportSession::set_amount_rule`].
+    #[serde(skip)]
+    amount_rule: SessionRule,
 }
 
 /// [`ImportSession`] as stored, checked before use so that a damaged draft
@@ -924,6 +941,7 @@ impl TryFrom<SessionData> for ImportSession {
             answers: data.answers,
             skip_all: data.skip_all,
             history: History::default(),
+            amount_rule: SessionRule::default(),
         })
     }
 }
@@ -940,6 +958,7 @@ impl ImportSession {
             answers,
             skip_all: false,
             history: History::default(),
+            amount_rule: SessionRule::default(),
         }
     }
 
@@ -952,6 +971,27 @@ impl ImportSession {
     /// It indexes `transactions` once; later lookups do not scan them.
     pub fn set_history(&mut self, transactions: &[Transaction]) {
         self.history = History::new(transactions);
+    }
+
+    /// Replaces the rule for which descriptions also need the same amount
+    /// (one answer filling rows "like it", and the fill from history).
+    /// Defaults to [`AmountRule::default`] (`PayPal`).
+    ///
+    /// Like [`ImportSession::set_history`] it is not saved in a draft: call
+    /// it with the user's [`UserSettings::amount_rule`] after creating or
+    /// restoring a session and whenever the settings change. Answers already
+    /// given stay as they are; what is filled in from them or from history
+    /// follows the new rule at once.
+    ///
+    /// [`UserSettings::amount_rule`]: crate::settings::UserSettings::amount_rule
+    pub fn set_amount_rule(&mut self, rule: AmountRule) {
+        self.amount_rule = SessionRule(rule);
+    }
+
+    /// The rule set by [`ImportSession::set_amount_rule`].
+    #[must_use]
+    pub fn amount_rule(&self) -> &AmountRule {
+        &self.amount_rule.0
     }
 
     /// How many account sides are filled in from history, for the
@@ -978,7 +1018,7 @@ impl ImportSession {
             return FilledCategory::File(row.category.clone());
         }
         self.history
-            .matches(row)
+            .matches(row, &self.amount_rule.0)
             .map(|entry| entry.category.as_str())
             .find(|name| !names_match(name, OTHER_CATEGORY) && !names_match(name, START_CATEGORY))
             .map_or(FilledCategory::Blank, |name| {
@@ -1173,10 +1213,13 @@ impl ImportSession {
         for side in 0..2 {
             if filled[side] == Filled::Missing {
                 let other = filled[1 - side].name();
-                let found = self.history.matches(row).find_map(|entry| {
-                    let name = if side == 0 { &entry.from } else { &entry.to };
-                    (!clash(other, Some(name))).then(|| name.clone())
-                });
+                let found = self
+                    .history
+                    .matches(row, &self.amount_rule.0)
+                    .find_map(|entry| {
+                        let name = if side == 0 { &entry.from } else { &entry.to };
+                        (!clash(other, Some(name))).then(|| name.clone())
+                    });
                 if let Some(name) = found {
                     filled[side] = Filled::History(name);
                 }
@@ -1271,13 +1314,20 @@ impl ImportSession {
         }
     }
 
-    /// Rows matching row `index` by [`same_description`] (so `PayPal` rows
-    /// also need the same amount); includes `index` itself.
+    /// Rows matching row `index` by [`AmountRule::same_description`] under
+    /// the session's rule (so `PayPal` rows also need the same amount by
+    /// default); includes `index` itself.
     fn alike(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         let row = &self.rows[index];
         (0..self.rows.len()).filter(move |&i| {
             let other = &self.rows[i];
-            i == index || same_description(&row.memo, row.amount, &other.memo, other.amount)
+            i == index
+                || self.amount_rule.0.same_description(
+                    &row.memo,
+                    row.amount,
+                    &other.memo,
+                    other.amount,
+                )
         })
     }
 
@@ -2003,6 +2053,72 @@ mod tests {
             );
         }
 
+        /// Venmo payments only differ by amount.
+        const VENMO: &str = "Date,Description,Amount\n\
+            11/3/2026,VENMO *PAYMENT,-15.00\n\
+            11/9/2026,venmo *payment,-42.00\n";
+
+        #[test]
+        fn default_amount_rule_is_paypal() {
+            assert_eq!(session(VENMO).amount_rule(), &AmountRule::default());
+        }
+
+        #[test]
+        fn a_user_word_needs_the_same_amount() {
+            let mut s = session(VENMO);
+            s.set_default_account("Checking");
+            s.set_amount_rule(AmountRule::new(&["PayPal", "Venmo"]));
+            s.answer(0, Side::To, Answer::Account("Friend".into()))
+                .unwrap();
+            assert_eq!(s.account(1, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn without_a_user_word_the_answer_fills_every_amount() {
+            let mut s = session(VENMO);
+            s.set_default_account("Checking");
+            s.answer(0, Side::To, Answer::Account("Friend".into()))
+                .unwrap();
+            assert_eq!(s.account(1, Side::To), Filled::Typed("Friend".into()));
+        }
+
+        #[test]
+        fn removing_paypal_lets_the_answer_fill_every_amount() {
+            let mut s = session(PAYPAL);
+            s.set_default_account("Checking");
+            s.set_amount_rule(AmountRule::new::<String>(&[]));
+            s.answer(0, Side::To, Answer::Account("Spotify".into()))
+                .unwrap();
+            assert_eq!(s.account(1, Side::To), Filled::Typed("Spotify".into()));
+        }
+
+        #[test]
+        fn question_counts_rows_under_the_rule() {
+            let mut s = session(PAYPAL);
+            s.set_default_account("Checking");
+            s.set_amount_rule(AmountRule::new::<String>(&[]));
+            assert_eq!(
+                s.question(0, Side::To),
+                "Row 2 (11/3/2026 · PAYPAL *INST XFER · -$15.99) has no To account; \
+                 the answer also fills 2 more rows like it"
+            );
+        }
+
+        #[test]
+        fn amount_rule_is_not_part_of_equality() {
+            let mut s = session(VENMO);
+            s.set_amount_rule(AmountRule::new(&["Venmo"]));
+            assert_eq!(s, session(VENMO));
+        }
+
+        #[test]
+        fn amount_rule_is_not_saved() {
+            let mut s = session(VENMO);
+            s.set_amount_rule(AmountRule::new(&["Venmo"]));
+            let json = serde_json::to_value(&s).unwrap();
+            assert_eq!(json.get("amount_rule"), None);
+        }
+
         #[test]
         fn question_for_a_single_row_has_no_note() {
             assert_eq!(
@@ -2600,6 +2716,33 @@ mod tests {
             let mut s = session("Date,Description,Amount\n11/3/2026,PAYPAL *XFER,-5.00\n");
             s.set_history(&[past(1, 20, "PAYPAL *XFER", 700, "Card", "Wrong")]);
             assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn without_paypal_in_the_rule_any_amount_fills() {
+            let mut s = session("Date,Description,Amount\n11/3/2026,PAYPAL *XFER,-5.00\n");
+            s.set_history(&[past(1, 20, "PAYPAL *XFER", 700, "Card", "Shop")]);
+            s.set_amount_rule(AmountRule::new::<String>(&[]));
+            assert_eq!(s.account(0, Side::To), Filled::History("Shop".into()));
+        }
+
+        #[test]
+        fn a_user_word_needs_the_same_amount_from_history() {
+            let mut s = session("Date,Description,Amount\n11/3/2026,VENMO *PAY,-5.00\n");
+            s.set_history(&[past(1, 20, "VENMO *PAY", 700, "Card", "Friend")]);
+            s.set_amount_rule(AmountRule::new(&["venmo"]));
+            assert_eq!(s.account(0, Side::To), Filled::Missing);
+        }
+
+        #[test]
+        fn the_rule_also_applies_to_the_category() {
+            let mut s = session("Date,Description,Amount\n11/3/2026,VENMO *PAY,-5.00\n");
+            s.set_history(&[in_category(
+                past(1, 20, "VENMO *PAY", 700, "Card", "Friend"),
+                "Gifts",
+            )]);
+            s.set_amount_rule(AmountRule::new(&["venmo"]));
+            assert_eq!(s.category(0), FilledCategory::Blank);
         }
 
         #[test]

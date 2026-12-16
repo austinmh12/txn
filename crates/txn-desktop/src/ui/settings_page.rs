@@ -34,10 +34,12 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 use txn_core::api::PasswordChange;
+use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::parse_pie_slices;
 use txn_core::messages::RESTORE;
 use txn_core::messages::pie_slices_set;
+use txn_core::messages::{AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL, amount_words_set};
 use txn_core::messages::{
     BACK_UP_BUTTON, RESTORE_BUTTON, UNDO, UNDO_BUTTON, confirm_delete_all_data,
 };
@@ -87,6 +89,10 @@ pub struct SettingsPage {
     /// The pie box text last applied or rejected, so Enter followed by the
     /// box losing focus acts (and reports an error) only once.
     pie_committed: String,
+    /// The "Match the amount too for descriptions containing" box.
+    amount_words_input: Entity<InputState>,
+    /// The amount-words text last applied or rejected (as `pie_committed`).
+    amount_committed: String,
     /// Change password: the current password, the new one and its
     /// confirmation (all masked).
     current_password: Entity<InputState>,
@@ -225,6 +231,14 @@ impl SettingsPage {
             window,
             cx,
         );
+        let amount_committed = format_amount_words(&settings.amount_words);
+        let amount_words_input = applying_box(
+            &amount_committed,
+            Self::apply_amount_words,
+            &mut subscriptions,
+            window,
+            cx,
+        );
         let masked = |cx: &mut Context<Self>, window: &mut Window| {
             cx.new(|cx| InputState::new(window, cx).masked(true))
         };
@@ -247,6 +261,8 @@ impl SettingsPage {
             settings,
             pie_input,
             pie_committed,
+            amount_words_input,
+            amount_committed,
             start_page,
             pickers,
             current_password,
@@ -321,6 +337,25 @@ impl SettingsPage {
         }
     }
 
+    /// Applies the typed amount words: saves them, or keeps the old words
+    /// and reports why the text was refused. Does nothing when the text is
+    /// as last applied or rejected.
+    pub fn apply_amount_words(&mut self, cx: &mut Context<Self>) {
+        let text = self.amount_words_input.read(cx).value().to_string();
+        if text == self.amount_committed {
+            return;
+        }
+        self.amount_committed.clone_from(&text);
+        match parse_amount_words(&text) {
+            Ok(words) => {
+                let notice = amount_words_set(&words);
+                self.settings.amount_words = words;
+                self.save_and_report(notice, cx);
+            }
+            Err(error) => cx.emit(PageEvent::Error(error.to_string())),
+        }
+    }
+
     /// The settings as last chosen or applied.
     pub fn settings(&self) -> &UserSettings {
         &self.settings
@@ -368,10 +403,9 @@ impl SettingsPage {
         set_active_palette(self.settings.colors, cx);
         if role == ColorRole::Accent {
             // Clearing the accent needs the theme's own colours reloaded.
-            let settings = self.settings;
             apply_appearance(
-                settings.theme,
-                &settings.colors,
+                self.settings.theme,
+                &self.settings.colors,
                 color.is_none(),
                 window,
                 cx,
@@ -399,7 +433,7 @@ impl SettingsPage {
     /// Asks the app to save the settings and then report `notice`.
     fn save_and_report(&self, notice: String, cx: &mut Context<Self>) {
         cx.emit(SettingsChanged {
-            settings: self.settings,
+            settings: self.settings.clone(),
             notice,
         });
         cx.notify();
@@ -415,22 +449,29 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         self.settings = settings;
+        let settings = &self.settings;
         set_active_palette(settings.colors, cx);
         apply_appearance(settings.theme, &settings.colors, true, window, cx);
+        let page = Page::from(settings.start_page);
         for role in ColorRole::ALL {
             self.sync_picker(role, window, cx);
         }
-        let page = Page::from(settings.start_page);
         self.start_page.update(cx, |select, cx| {
             select.set_selected_value(&page, window, cx);
         });
         // A box the user is typing in keeps its text; it applies (and is
         // saved) when they finish.
         if !self.pie_input.focus_handle(cx).is_focused(window) {
-            self.pie_committed = settings.pie_slices.to_string();
+            self.pie_committed = self.settings.pie_slices.to_string();
             let pie = self.pie_committed.clone();
             self.pie_input
                 .update(cx, |input, cx| input.set_value(pie, window, cx));
+        }
+        if !self.amount_words_input.focus_handle(cx).is_focused(window) {
+            self.amount_committed = format_amount_words(&self.settings.amount_words);
+            let words = self.amount_committed.clone();
+            self.amount_words_input
+                .update(cx, |input, cx| input.set_value(words, window, cx));
         }
         cx.notify();
     }
@@ -728,6 +769,22 @@ impl SettingsPage {
         )
     }
 
+    fn render_amount_words(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        panel("Matching descriptions", cx).w(px(PANEL_WIDTH)).child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .child(AMOUNT_WORDS_LABEL),
+                )
+                .child(Input::new(&self.amount_words_input).small())
+                .child(note(AMOUNT_WORDS_HINT, cx)),
+        )
+    }
+
     fn render_colors(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.pickers.iter().map(|(role, picker)| {
             let role = *role;
@@ -909,6 +966,7 @@ impl Render for SettingsPage {
                     .child(self.render_theme(cx))
                     .child(self.render_startup(cx))
                     .child(self.render_pies(cx))
+                    .child(self.render_amount_words(cx))
                     .child(self.render_colors(cx))
                     .child(self.render_password(cx))
                     .child(Self::render_account(cx))
@@ -1027,7 +1085,7 @@ mod tests {
 
     /// The settings sent by the last [`SettingsChanged`].
     fn last_saved(seen: &Rc<RefCell<Vec<SettingsChanged>>>) -> Option<UserSettings> {
-        seen.borrow().last().map(|change| change.settings)
+        seen.borrow().last().map(|change| change.settings.clone())
     }
 
     /// The notices of every [`SettingsChanged`].
@@ -1397,6 +1455,112 @@ mod tests {
                 page.set_data(Rc::default(), window, cx);
             });
             assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "6");
+        }
+    }
+
+    mod amount_words {
+        use txn_core::bulk::{format_amount_words, parse_amount_words};
+        use txn_core::messages::amount_words_set;
+
+        use super::*;
+
+        fn with(words: &[&str]) -> UserSettings {
+            UserSettings {
+                amount_words: words.iter().map(|w| (*w).to_owned()).collect(),
+                ..UserSettings::default()
+            }
+        }
+
+        fn box_of(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> Entity<InputState> {
+            page.read_with(cx, |page, _| page.amount_words_input.clone())
+        }
+
+        fn apply(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, text: &str) {
+            let input = box_of(page, cx);
+            input.update_in(cx, |input, window, cx| input.set_value(text, window, cx));
+            page.update_in(cx, |page, _, cx| page.apply_amount_words(cx));
+        }
+
+        fn text(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String {
+            box_of(page, cx).read_with(cx, |i, _| i.value().to_string())
+        }
+
+        #[gpui_kit::test]
+        fn shows_the_saved_words(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, with(&["PayPal", "Venmo"]));
+            assert_eq!(text(&page, cx), "PayPal, Venmo");
+        }
+
+        #[gpui_kit::test]
+        fn valid_words_are_saved_and_reported(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
+            apply(&page, cx, "PayPal, Venmo");
+            let words = parse_amount_words("PayPal, Venmo").unwrap();
+            assert_eq!(
+                (
+                    last_saved(&seen).map(|settings| settings.amount_words),
+                    notices(&seen)
+                ),
+                (Some(words.clone()), vec![amount_words_set(&words)])
+            );
+        }
+
+        #[gpui_kit::test]
+        fn blank_text_saves_no_words(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
+            apply(&page, cx, "");
+            assert_eq!(
+                last_saved(&seen).map(|settings| settings.amount_words),
+                Some(Vec::new())
+            );
+        }
+
+        #[gpui_kit::test]
+        fn too_many_words_are_reported_and_not_saved(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
+            let long = "x".repeat(41);
+            apply(&page, cx, &long);
+            let error = parse_amount_words(&long).unwrap_err().to_string();
+            assert_eq!(
+                (
+                    events.borrow().as_slice(),
+                    seen.borrow().len(),
+                    text(&page, cx)
+                ),
+                ([PageEvent::Error(error)].as_slice(), 0, long)
+            );
+        }
+
+        #[gpui_kit::test]
+        fn unchanged_text_does_nothing(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
+            page.update_in(cx, |page, _, cx| page.apply_amount_words(cx));
+            assert_eq!((events.borrow().len(), seen.borrow().len()), (0, 0));
+        }
+
+        #[gpui_kit::test]
+        fn settings_from_another_device_fill_the_box_when_not_typing(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let other = with(&["Square"]);
+            page.update_in(cx, |page, window, cx| {
+                page.apply_settings(other, window, cx);
+            });
+            assert_eq!(text(&page, cx), format_amount_words(&["Square".to_owned()]));
+        }
+
+        #[gpui_kit::test]
+        fn reload_keeps_half_typed_words(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let input = box_of(&page, cx);
+            input.update_in(cx, |input, window, cx| input.set_value("Ven", window, cx));
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::default(), window, cx);
+            });
+            assert_eq!(text(&page, cx), "Ven");
         }
     }
 
@@ -1840,10 +2004,10 @@ mod tests {
                 ..UserSettings::default()
             };
             page.update_in(cx, |page, window, cx| {
-                page.apply_settings(restored, window, cx);
+                page.apply_settings(restored.clone(), window, cx);
             });
             let (settings, dark) = (
-                page.read_with(cx, |page, _| *page.settings()),
+                page.read_with(cx, |page, _| page.settings().clone()),
                 cx.update(|_, cx| cx.theme().is_dark()),
             );
             assert_eq!((settings, dark), (restored, true));

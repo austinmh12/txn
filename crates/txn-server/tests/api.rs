@@ -562,13 +562,14 @@ mod settings {
         let saved = UserSettings {
             start_page: StartPage::Lookahead,
             theme: Theme::Dark,
+            amount_words: vec!["Venmo".into()],
             ..UserSettings::default()
         };
         let (status, _) = send(
             &app,
             Method::PUT,
             "/api/settings",
-            Some(serde_json::to_value(saved).unwrap()),
+            Some(serde_json::to_value(&saved).unwrap()),
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
@@ -596,7 +597,7 @@ mod settings {
             &app,
             Method::PUT,
             "/api/settings",
-            Some(serde_json::to_value(dark).unwrap()),
+            Some(serde_json::to_value(&dark).unwrap()),
         )
         .await;
         let loaded: SettingsResponse =

@@ -1,3 +1,4 @@
+use txn_core::bulk::AmountRule;
 use txn_core::import::{Field, Filled, ImportDraft, Side};
 
 use super::*;
@@ -960,7 +961,7 @@ mod history {
     fn load_rows_fills_accounts_from_history() {
         let mut state = picked_bank();
         state
-            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .apply_with_history(ImportAction::LoadRows, &earlier(), &AmountRule::default())
             .unwrap();
         let session = state.session.as_ref().unwrap();
         assert_eq!(
@@ -973,7 +974,7 @@ mod history {
     fn load_rows_reports_how_many_were_filled() {
         let mut state = picked_bank();
         let message = state
-            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .apply_with_history(ImportAction::LoadRows, &earlier(), &AmountRule::default())
             .unwrap();
         assert_eq!(
             message,
@@ -985,7 +986,7 @@ mod history {
     fn load_rows_without_a_match_says_nothing() {
         let mut state = picked_bank();
         let message = state
-            .apply_with_history(ImportAction::LoadRows, &[])
+            .apply_with_history(ImportAction::LoadRows, &[], &AmountRule::default())
             .unwrap();
         assert_eq!(message, None);
     }
@@ -994,10 +995,14 @@ mod history {
     fn other_actions_say_nothing() {
         let mut state = picked_bank();
         state
-            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .apply_with_history(ImportAction::LoadRows, &earlier(), &AmountRule::default())
             .unwrap();
         let message = state
-            .apply_with_history(ImportAction::SetDefault("Checking".into()), &earlier())
+            .apply_with_history(
+                ImportAction::SetDefault("Checking".into()),
+                &earlier(),
+                &AmountRule::default(),
+            )
             .unwrap();
         assert_eq!(message, None);
     }
@@ -1006,18 +1011,42 @@ mod history {
     fn restored_draft_needs_history_again() {
         let mut state = picked_bank();
         state
-            .apply_with_history(ImportAction::LoadRows, &earlier())
+            .apply_with_history(ImportAction::LoadRows, &earlier(), &AmountRule::default())
             .unwrap();
         let json = state.draft().unwrap().to_json();
         let (mut restored, _) = ImportState::restore(&json).unwrap();
         assert_eq!(missing(&restored), Some(4));
-        restored.refresh_history(&earlier());
+        restored.refresh_history(&earlier(), &AmountRule::default());
         assert_eq!(missing(&restored), Some(2));
     }
 
     #[test]
+    fn refresh_gives_the_session_the_users_rule() {
+        let mut state = picked_bank();
+        state
+            .apply_with_history(ImportAction::LoadRows, &earlier(), &AmountRule::default())
+            .unwrap();
+        let venmo = AmountRule::new(&["Venmo"]);
+        state.refresh_history(&earlier(), &venmo);
+        assert_eq!(state.session.as_ref().unwrap().amount_rule(), &venmo);
+    }
+
+    #[test]
+    fn loading_rows_gives_the_session_the_users_rule() {
+        let mut state = picked_bank();
+        let venmo = AmountRule::new(&["Venmo"]);
+        state
+            .apply_with_history(ImportAction::LoadRows, &earlier(), &venmo)
+            .unwrap();
+        assert_eq!(state.session.as_ref().unwrap().amount_rule(), &venmo);
+    }
+
+    #[test]
     fn refresh_without_rows_is_quiet() {
-        assert_eq!(ImportState::default().refresh_history(&earlier()), None);
+        assert_eq!(
+            ImportState::default().refresh_history(&earlier(), &AmountRule::default()),
+            None
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Transactions page: filter bar, sortable table, edit and delete.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
+use txn_core::bulk::{self, AmountRule, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::{
     AccountId, CategoryId, Snapshot, SortColumn, Transaction, TransactionView, messages,
 };
@@ -79,6 +79,9 @@ pub struct TransactionsPage {
     pub only_this_and_later: bool,
     /// Open description rename dialog.
     pub rename: Option<RenameDialog>,
+    /// Which descriptions only match another with the same amount (the
+    /// user's setting; `App` keeps it current).
+    pub amount_rule: AmountRule,
 }
 
 impl TransactionsPage {
@@ -111,9 +114,15 @@ impl TransactionsPage {
             .iter()
             .find(|t| Some(t.id) == editor.editing)?;
         match editor.form.to_draft() {
-            Ok(draft) => bulk::apply_label_for(&data.transactions, txn, &draft, self.scope()),
+            Ok(draft) => bulk::apply_label_for(
+                &data.transactions,
+                txn,
+                &draft,
+                self.scope(),
+                &self.amount_rule,
+            ),
             // A half-typed form can't be counted yet: count every match.
-            Err(_) => bulk::apply_label(&data.transactions, txn),
+            Err(_) => bulk::apply_label(&data.transactions, txn, &self.amount_rule),
         }
     }
 
@@ -144,7 +153,9 @@ impl TransactionsPage {
                 .editing
                 .and_then(|id| data.transactions.iter().find(|t| t.id == id));
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
-                if original.is_some_and(|txn| !bulk::matching(&data.transactions, txn).is_empty()) {
+                if original.is_some_and(|txn| {
+                    !bulk::matching(&data.transactions, txn, &self.amount_rule).is_empty()
+                }) {
                     self.apply_to_matching = !self.apply_to_matching;
                 }
                 return Reaction::Handled;
@@ -167,7 +178,13 @@ impl TransactionsPage {
             }
             if let (true, Some(original), Reaction::Run(Command::UpdateTransaction(id, draft))) =
                 (self.apply_to_matching, original, &reaction)
-                && let Some(bulk) = BulkEdit::plan_in(original, draft, &data.transactions, scope)
+                && let Some(bulk) = BulkEdit::plan_in(
+                    original,
+                    draft,
+                    &data.transactions,
+                    scope,
+                    &self.amount_rule,
+                )
             {
                 return Reaction::Run(Command::UpdateTransactionWithMatching {
                     id: *id,
@@ -504,6 +521,49 @@ mod tests {
                 editor.form.to_account = "Landlord".into();
             }
             page
+        }
+
+        /// The fixture data plus a "Rent" of a different amount.
+        fn other_amount_data() -> Snapshot {
+            let mut data = data();
+            data.transactions.push(transaction(
+                4,
+                date(2026, 11, 1),
+                "Rent",
+                40_000,
+                &account(1, "Empower Checking", true),
+                &account(3, "Nat Grid", false),
+            ));
+            data
+        }
+
+        #[test]
+        fn a_different_amount_matches_by_default() {
+            let mut page = TransactionsPage::default();
+            page.handle_key(&ch('e'), &other_amount_data());
+            page.handle_key(&ctrl('b'), &other_amount_data());
+            assert!(page.apply_to_matching);
+        }
+
+        #[test]
+        fn a_word_in_the_rule_needs_the_same_amount() {
+            let mut page = TransactionsPage {
+                amount_rule: AmountRule::new(&["rent".to_owned()]),
+                ..TransactionsPage::default()
+            };
+            page.handle_key(&ch('e'), &other_amount_data());
+            page.handle_key(&ctrl('b'), &other_amount_data());
+            assert!(!page.apply_to_matching);
+        }
+
+        #[test]
+        fn label_follows_the_rule() {
+            let mut page = TransactionsPage {
+                amount_rule: AmountRule::new(&["rent".to_owned()]),
+                ..TransactionsPage::default()
+            };
+            page.handle_key(&ch('e'), &other_amount_data());
+            assert_eq!(page.apply_label(&other_amount_data()), None);
         }
 
         #[test]

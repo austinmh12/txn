@@ -7,7 +7,7 @@
 //! the user's own key ([`draft_storage_key`]) so it survives closing the
 //! page, and each user who signs in on this browser has their own.
 
-use txn_core::bulk::{DescriptionRename, rows_renamed};
+use txn_core::bulk::{AmountRule, DescriptionRename, rows_renamed};
 use txn_core::import::{
     Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
     RowForm, import_exported, read_csv,
@@ -287,21 +287,28 @@ impl ImportState {
         &mut self,
         action: ImportAction,
         transactions: &[Transaction],
+        rule: &AmountRule,
     ) -> Result<Option<String>, String> {
         let rebuilds = action.rebuilds_session();
         self.apply(action)?;
         Ok(if rebuilds {
-            self.refresh_history(transactions)
+            self.refresh_history(transactions, rule)
         } else {
             None
         })
     }
 
-    /// Gives the loaded session the user's `transactions` as history (after
-    /// restoring a draft and after every sync). Returns the status line
+    /// Gives the loaded session the user's `transactions` as history and
+    /// their amount `rule` (after restoring a draft, after every sync and
+    /// when the settings change). Returns the status line
     /// message for accounts filled from history, if any.
-    pub fn refresh_history(&mut self, transactions: &[Transaction]) -> Option<String> {
+    pub fn refresh_history(
+        &mut self,
+        transactions: &[Transaction],
+        rule: &AmountRule,
+    ) -> Option<String> {
         let session = self.session.as_mut()?;
+        session.set_amount_rule(rule.clone());
         session.set_history(transactions);
         filled_from_history(session.history_filled_count())
     }

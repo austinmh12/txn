@@ -338,7 +338,7 @@ pub struct Versions {
 /// `settings_version`, so a client that reads plain
 /// [`UserSettings`] ignores the version, and a response without one (an
 /// older server) reads as version 0.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsResponse {
     /// The user's settings.
     #[serde(flatten)]

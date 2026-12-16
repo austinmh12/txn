@@ -497,6 +497,7 @@ mod settings {
                     "pie_slices": 5,
                     "theme": "dark",
                     "colors": {},
+                    "amount_words": ["PayPal"],
                 })
             )
         );

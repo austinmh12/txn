@@ -104,7 +104,7 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   while drawing since rendering takes `&App`) is moved the minimum needed to keep the selected item's title and
   note rows in view, and `▲`/`▼` scrollbar ends show only when the content is clipped.
 - Theme and colours are desktop and web only (but are preserved when saving settings). The
-  TUI settings page has the start page, Pie charts show the top N categories or accounts (typed digits, Enter applies), a dim note that other devices' changes arrive within about 30 seconds and F12 syncs now, Change password (`p`, or Enter
+  TUI settings page has the start page, Pie charts show the top N categories or accounts (typed digits, Enter applies), "Match the amount too for descriptions containing" (the third item; see below), a dim note that other devices' changes arrive within about 30 seconds and F12 syncs now, Change password (`p`, or Enter
   on the item), Back up… (`b`), Restore… (`r`), Undo… (`u`), Delete all data (`d`) and Sign out (`s`, or Enter on the item).
 - The Transactions table selects `txn_core::launch_row` (today's row) the first time it is shown
   with loaded data in a session (`App::scroll_to_today_once`, run from `set_data` and page
@@ -130,6 +130,15 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   `Details::shows_budgets`, dropped below `BUDGET_TABLE_WIDTH` columns; the Jan-Dec grid colours a budgeted month's
   text green/red by `BudgetProgress::role` (also the Total row). Summary draws the Budgets panel (block bars) under
   the Accounts table only when it has room for a bar and the total line.
+
+- Amount words (`UserSettings::amount_words`, Settings item `SettingsItem::AmountWords`, between the pie item and Change password): a text box
+  (`SettingsPage::amount_words_input`, `format_amount_words`) where **every** printable key is typed, so the page's letter shortcuts
+  (`p b r u d s q`) are off while it is selected (↑↓ move away, Ctrl+C quits). Enter runs `parse_amount_words`: an error goes to the
+  status (text kept), the saved words change nothing, otherwise `Reaction::SetAmountWords` -> `Command::SaveSettings` with
+  `SettingChange::AmountWords` (status `messages::amount_words_set`). Esc restores the saved words; `apply_settings` leaves the box
+  alone while it is selected. `App::set_preferences` is the one place preferences change: it builds `UserSettings::amount_rule()` and
+  gives it to `TransactionsPage::amount_rule` (edit dialog label, Ctrl+B, `BulkEdit::plan_in`) and `ImportPage::set_amount_rule`
+  (loaded session and any later or restored one).
 
 - Change-detecting sync: `main.rs::run` waits for keys with the timeout left until the next poll
   (`txn_core::sync::POLL_INTERVAL`, 30 s). `main::poll` calls `Client::versions`, then

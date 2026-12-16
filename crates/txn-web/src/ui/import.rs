@@ -143,10 +143,11 @@ pub fn ImportPage(props: &ImportProps) -> Html {
         let notify = ctx.notify.clone();
         let key = props.draft_key.clone();
         let data = ctx.data.clone();
+        let rule = ctx.rule.clone();
         Callback::from(move |action: ImportAction| {
             let change = action.draft_change();
             let mut next = (*state).clone();
-            match next.apply_with_history(action, &data.transactions) {
+            match next.apply_with_history(action, &data.transactions, &rule) {
                 Ok(Some(message)) => notify.emit(Status::success(message)),
                 Ok(None) => {}
                 Err(message) => notify.emit(Status::error(&message)),
