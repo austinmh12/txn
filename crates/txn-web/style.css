@@ -127,12 +127,28 @@ body {
 
 /* ---- navigation and status ------------------------------------------ */
 
+/* The tabs stay at the top of the window while the page scrolls. The bar has a
+   fixed height (--nav-height) so table headers that stick to the page can sit
+   just under it; keep the tab buttons' line-height small enough to fit. */
+:root {
+  --nav-height: 36px;
+}
+
+html {
+  scroll-padding-top: var(--nav-height);
+}
+
 nav {
   display: flex;
+  align-items: flex-end;
   gap: 2px;
+  height: var(--nav-height);
   padding: 6px 12px 0;
   background: var(--header);
   border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 5;
 }
 
 nav button {
@@ -142,6 +158,7 @@ nav button {
   background: var(--tab);
   color: var(--text);
   padding: 6px 16px;
+  line-height: 16px;
   font-weight: bold;
   cursor: pointer;
 }
@@ -254,6 +271,12 @@ table.sheet th {
   font-weight: bold;
   text-align: left;
   position: sticky;
+  /* Under the sticky tabs when the header sticks to the page; inside a
+     scrolling panel it sticks to the panel's top. */
+  top: var(--nav-height);
+}
+
+.scroll table.sheet th {
   top: 0;
 }
 
@@ -1473,7 +1496,14 @@ main.sign-in {
   nav {
     flex-wrap: wrap;
     gap: 4px;
+    height: auto;
     padding: 6px;
+  }
+
+  /* Wrapped tabs have no fixed height; tables scroll inside .table-scroll
+     here, so their headers don't stick to the page anyway. */
+  :root {
+    --nav-height: 0px;
   }
 
   nav button {

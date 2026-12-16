@@ -176,6 +176,10 @@ access must fall back quietly to the default.
   in `<div class="table-scroll">` so its panel fits the screen; the balance grids sit in
   `.scroll` panels instead (a wrapper would unpin their sticky header and Date column).
   Check new layouts at phone width.
+- The tab bar (`nav`) is sticky with a fixed height `--nav-height` (36px; 0 on phones, where the
+  tabs wrap). Anything else that sticks to the page must use `top: var(--nav-height)`, and the bar
+  sits at `z-index: 5`, under modals (10) and popups (20). `table.sheet th` sticks under it; inside
+  a `.scroll` panel it sticks at `top: 0`.
 - chrono needs the `wasmbind` feature so `Local::now()` reads the browser clock. Use
   `Ctx::today` in components rather than calling the clock directly.
 - Add any new `web-sys` API to the feature list in `Cargo.toml`.
