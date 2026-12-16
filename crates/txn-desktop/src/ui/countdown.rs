@@ -1,4 +1,4 @@
-//! A repeating timer owned by a view, used for the automatic sync.
+//! A repeating timer owned by a view, used for the 30-second version poll.
 //!
 //! [`repeat_every`] returns the gpui [`Task`] that runs the loop. Keep it in
 //! a field: replacing it with a new one restarts the countdown, and dropping

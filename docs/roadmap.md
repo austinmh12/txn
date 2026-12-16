@@ -36,7 +36,7 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
 
 ## Improve
 
-- [ ] **Sync.** Every change reloads the whole snapshot, and the default automatic sync is every
+- [x] **Sync.** Every change reloads the whole snapshot, and the default automatic sync is every
   60 minutes, so a second device can be an hour behind. Add a cheap change check (a version or
   ETag that changes on every write, polled every 30–60 seconds) or server-sent events, then
   remove the "Sync every N minutes" setting.
@@ -53,4 +53,4 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
 - [x] **Bills as a separate concept.** A bill is a memo template that fills in the form. Once
   stored repeat rules (item 2) and remembered import answers (item 3) exist, bills could become
   one or the other, removing a page and a table.
-- [ ] **"Sync every N minutes"**, once sync detects changes itself.
+- [x] **"Sync every N minutes"**, once sync detects changes itself.

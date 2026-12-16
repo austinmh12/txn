@@ -10,7 +10,7 @@ use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll
 use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
     MergeRequest, NameRequest, PasswordChange, RepeatDeleted, RepeatSaved, ResetRequest,
-    RestoreRequest, RestoreSummary, SessionResponse, TrackedResponse,
+    RestoreRequest, RestoreSummary, SessionResponse, SettingsResponse, TrackedResponse, Versions,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
@@ -129,8 +129,9 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
 
 // ---- settings and password ------------------------------------------------
 
-pub async fn settings(Session { store, .. }: Session) -> ApiResult<Json<UserSettings>> {
-    Ok(Json(store.settings().await?))
+/// The user's settings with the settings version they reflect.
+pub async fn settings(Session { store, .. }: Session) -> ApiResult<Json<SettingsResponse>> {
+    Ok(Json(store.settings_with_version().await?))
 }
 
 pub async fn save_settings(
@@ -170,7 +171,13 @@ pub async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---- snapshot -------------------------------------------------------------
+// ---- version and snapshot -------------------------------------------------
+
+/// The user's change counters, polled by every app: one row read, no
+/// snapshot and no repeat top-up.
+pub async fn versions(Session { store, .. }: Session) -> ApiResult<Json<Versions>> {
+    Ok(Json(store.versions().await?))
+}
 
 /// The server's local date: what "today" means for repeats.
 fn today() -> chrono::NaiveDate {

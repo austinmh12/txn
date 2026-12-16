@@ -12,7 +12,6 @@
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::settings::UserSettings;
-use txn_core::sync::{MAX_MINUTES, MIN_MINUTES, parse_minutes};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
@@ -28,7 +27,6 @@ use crate::state::settings::{
     PieSlicesCommit, PieSlicesSetting, SettingsEdit, appearance_cache, pie_slices_commit,
 };
 use crate::state::status::Status;
-use crate::state::sync::SyncSetting;
 use crate::state::theme::Theme;
 
 /// Copies `settings`' theme and colours to browser storage for
@@ -126,10 +124,6 @@ pub struct SettingsProps {
     pub on_preview: Callback<SettingsEdit>,
     /// Whether the dark palette is showing (for the colour pickers' defaults).
     pub dark: bool,
-    /// The "Sync every … minutes" input and the minutes in use.
-    pub sync: SyncSetting,
-    /// Text typed in the "Sync every … minutes" input.
-    pub on_sync_minutes: Callback<String>,
     /// Signs out and returns to the sign-in page.
     pub on_sign_out: Callback<()>,
     /// Reloads the user's settings after a restore replaced them.
@@ -161,21 +155,27 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
     let on_start_page = props.on_edit.reform(|event: Event| {
         SettingsEdit::StartPage(Page::from_key(Some(&select_value(&event))))
     });
-    let on_sync_minutes = props
-        .on_sync_minutes
-        .reform(|event: InputEvent| input_value(&event));
-    // Saved when the input is committed (Enter, leaving it, or the
-    // arrows), not on every keystroke; invalid text is not saved.
-    let on_sync_commit = {
-        let on_edit = props.on_edit.clone();
-        Callback::from(move |event: Event| {
-            if let Ok(minutes) = parse_minutes(&input_value(&event)) {
-                on_edit.emit(SettingsEdit::SyncMinutes(minutes));
-            }
-        })
-    };
-    let sync_error = props.sync.error_text();
     let pie_setting = use_state(|| PieSlicesSetting::new(props.settings.pie_slices));
+    // While the input has focus, a count changed on another device must not
+    // overwrite what is being typed.
+    let pie_editing = use_mut_ref(|| false);
+    let on_pie_focus = {
+        let pie_editing = pie_editing.clone();
+        Callback::from(move |_: FocusEvent| *pie_editing.borrow_mut() = true)
+    };
+    let on_pie_blur = {
+        let pie_editing = pie_editing.clone();
+        Callback::from(move |_: FocusEvent| *pie_editing.borrow_mut() = false)
+    };
+    {
+        let pie_setting = pie_setting.clone();
+        use_effect_with(props.settings.pie_slices, move |&slices| {
+            let mut next = (*pie_setting).clone();
+            if next.follow(slices, *pie_editing.borrow()) {
+                pie_setting.set(next);
+            }
+        });
+    }
     let on_pie_slices = {
         let pie_setting = pie_setting.clone();
         Callback::from(move |event: InputEvent| {
@@ -184,7 +184,7 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
             pie_setting.set(next);
         })
     };
-    // Like the sync input: committed on Enter, leaving it or the arrows.
+    // Committed on Enter, leaving it or the arrows.
     let on_pie_commit = {
         let (on_edit, notify) = (props.on_edit.clone(), props.ctx.notify.clone());
         let current = props.settings.pie_slices;
@@ -221,21 +221,9 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
             <section class="panel">
                 <h2>{ "Sync" }</h2>
                 <p class="note">
-                    { "Reloads everything from the server, so changes made in the other apps show up. \
-                       Sync in the tab bar reloads now." }
+                    { "Changes made in the other apps show up within about 30 seconds. \
+                       Sync in the tab bar reloads everything now." }
                 </p>
-                <label class="sync-minutes">
-                    { "Sync every " }
-                    <input type="number" min={MIN_MINUTES.to_string()} max={MAX_MINUTES.to_string()}
-                        step="1" class={classes!(sync_error.is_some().then_some("invalid"))}
-                        aria-invalid={sync_error.is_some().to_string()}
-                        value={props.sync.text.clone()} oninput={on_sync_minutes}
-                        onchange={on_sync_commit} />
-                    { " minutes" }
-                </label>
-                if let Some(error) = sync_error {
-                    <p class="note error">{ error }</p>
-                }
             </section>
             <section class="panel">
                 <h2>{ "Details pie charts" }</h2>
@@ -244,7 +232,7 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                     <input type="number" min={MIN_PIE_SLICES.to_string()} max={MAX_PIE_SLICES.to_string()}
                         step="1" class={classes!(pie_error.is_some().then_some("invalid"))}
                         aria-invalid={pie_error.is_some().to_string()}
-                        value={pie_setting.text.clone()} oninput={on_pie_slices}
+                        value={pie_setting.text.clone()} oninput={on_pie_slices} onfocus={on_pie_focus} onblur={on_pie_blur}
                         onchange={on_pie_commit} />
                     { " categories or accounts" }
                 </label>

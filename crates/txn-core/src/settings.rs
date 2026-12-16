@@ -11,7 +11,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::colors::Palette;
 use crate::details;
-use crate::sync;
 
 /// Everything a user can choose on the Settings page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,10 +19,6 @@ pub struct UserSettings {
     /// The page each app opens on after signing in.
     #[serde(deserialize_with = "or_default")]
     pub start_page: StartPage,
-    /// Minutes between automatic syncs, kept from
-    /// [`sync::MIN_MINUTES`] to [`sync::MAX_MINUTES`].
-    #[serde(deserialize_with = "minutes")]
-    pub sync_minutes: u32,
     /// How many categories or accounts each Details pie shows before combining
     /// the rest, kept from [`details::MIN_PIE_SLICES`] to [`details::MAX_PIE_SLICES`].
     #[serde(deserialize_with = "pie_slices")]
@@ -40,7 +35,6 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             start_page: StartPage::default(),
-            sync_minutes: sync::DEFAULT_MINUTES,
             pie_slices: details::DEFAULT_PIE_SLICES,
             theme: Theme::default(),
             colors: Palette::default(),
@@ -49,13 +43,11 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
-    /// These settings with `sync_minutes` and `pie_slices` brought into their allowed
-    /// ranges ([`sync::clamp_minutes`], [`details::clamp_pie_slices`]). The store saves
-    /// this form.
+    /// These settings with `pie_slices` brought into its allowed range
+    /// ([`details::clamp_pie_slices`]). The store saves this form.
     #[must_use]
     pub fn clamped(self) -> Self {
         Self {
-            sync_minutes: sync::clamp_minutes(self.sync_minutes),
             pie_slices: details::clamp_pie_slices(self.pie_slices),
             ..self
         }
@@ -187,15 +179,6 @@ where
     Ok(T::deserialize(value).unwrap_or_default())
 }
 
-/// Reads `sync_minutes`: clamped into range, or the default when unreadable.
-fn minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(match value.as_u64() {
-        Some(minutes) => sync::clamp_minutes(u32::try_from(minutes).unwrap_or(u32::MAX)),
-        None => sync::DEFAULT_MINUTES,
-    })
-}
-
 /// Reads `pie_slices`: clamped into range, or the default when unreadable.
 fn pie_slices<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
@@ -220,12 +203,11 @@ mod tests {
         use super::*;
 
         #[test]
-        fn are_summary_sixty_minutes_system_and_default_colours() {
+        fn are_summary_five_slices_system_and_default_colours() {
             assert_eq!(
                 UserSettings::default(),
                 UserSettings {
                     start_page: StartPage::Summary,
-                    sync_minutes: 60,
                     pie_slices: 5,
                     theme: Theme::System,
                     colors: Palette::default(),
@@ -268,8 +250,20 @@ mod tests {
         }
 
         #[test]
-        fn replace_unreadable_minutes() {
-            assert_eq!(read(json!({ "sync_minutes": "soon" })).sync_minutes, 60);
+        fn ignore_the_removed_sync_minutes() {
+            assert_eq!(
+                read(json!({ "sync_minutes": 15, "theme": "dark" })),
+                UserSettings {
+                    theme: Theme::Dark,
+                    ..UserSettings::default()
+                }
+            );
+        }
+
+        #[test]
+        fn do_not_write_sync_minutes() {
+            let json = serde_json::to_value(UserSettings::default()).unwrap();
+            assert_eq!(json.get("sync_minutes"), None);
         }
     }
 
@@ -278,7 +272,7 @@ mod tests {
 
         #[test]
         fn missing_field_reads_as_five() {
-            assert_eq!(read(json!({ "sync_minutes": 10 })).pie_slices, 5);
+            assert_eq!(read(json!({ "theme": "dark" })).pie_slices, 5);
         }
 
         #[test]
@@ -311,34 +305,10 @@ mod tests {
         }
     }
 
-    mod sync_minutes {
-        use super::*;
-
-        #[test]
-        fn are_clamped_when_read() {
-            assert_eq!(read(json!({ "sync_minutes": 500 })).sync_minutes, 60);
-        }
-
-        #[test]
-        fn zero_reads_as_the_minimum() {
-            assert_eq!(read(json!({ "sync_minutes": 0 })).sync_minutes, 1);
-        }
-
-        #[test]
-        fn clamped_brings_them_into_range() {
-            let settings = UserSettings {
-                sync_minutes: 0,
-                ..UserSettings::default()
-            };
-            assert_eq!(settings.clamped().sync_minutes, 1);
-        }
-    }
-
     #[test]
     fn round_trips_through_json() {
         let settings = UserSettings {
             start_page: StartPage::Lookahead,
-            sync_minutes: 15,
             pie_slices: 3,
             theme: Theme::Light,
             colors: Palette {

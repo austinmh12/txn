@@ -26,7 +26,8 @@
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`signin`]: the sign-in form, server address and password rules.
 //! - [`settings`]: per-user settings stored on the server.
-//! - [`sync`]: the Sync action's message and the auto-sync interval setting.
+//! - [`sync`]: the Sync action's message, the 30-second poll interval and
+//!   [`SyncTracker`](sync::SyncTracker), which decides what a poll reloads.
 //! - [`dates`]: date parsing and display.
 //! - [`import`]: reading CSV exports and filling in their missing accounts.
 //! - [`export`]: writing transactions in a date range to CSV.

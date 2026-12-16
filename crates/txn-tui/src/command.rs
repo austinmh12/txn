@@ -10,7 +10,9 @@
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest};
+use txn_core::api::{
+    AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest, SettingsResponse,
+};
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoPoint, UndoSummary};
@@ -27,8 +29,6 @@ use crate::pages::backup::Password;
 pub enum SettingChange {
     /// The startup tab became this page.
     StartPage(Page),
-    /// Automatic syncs now happen this many minutes apart.
-    SyncMinutes(u32),
     /// Details pies now show this many lines.
     PieSlices(u32),
 }
@@ -43,11 +43,11 @@ pub enum Command {
     Quit,
     /// End the session and go back to the sign-in screen.
     SignOut,
-    /// Reload all data without a status message: at launch and for the
-    /// automatic sync.
+    /// Reload all data without a status message: at launch and when a poll
+    /// finds the data changed.
     Reload,
-    /// Reload all data because the user asked to sync, reporting
-    /// [`txn_core::sync::SYNCED`].
+    /// Reload all data and the settings because the user asked to sync,
+    /// reporting [`txn_core::sync::SYNCED`].
     Sync,
     /// Save a new transaction.
     CreateTransaction(TransactionDraft),
@@ -162,8 +162,8 @@ pub enum Command {
 pub enum Outcome {
     /// Data was reloaded; nothing to report.
     Reloaded,
-    /// The user synced with the database.
-    Synced,
+    /// The user synced with the database; the settings were reloaded too.
+    Synced(SettingsResponse),
     /// A transaction was created.
     TransactionCreated(Transaction),
     /// A repeat was saved with `created` transactions.
@@ -273,18 +273,20 @@ pub enum Outcome {
     DataReset(DataReset),
     /// A backup was fetched; it still has to be written to its file.
     BackedUp(Box<Backup>),
-    /// A backup was restored: what it held, and the user's settings as the
-    /// server now has them.
+    /// A backup was restored: what it held, and the user's settings (with
+    /// their version) as the server now has them.
     Restored {
         /// The day the backup was made.
         created_on: NaiveDate,
         /// What was restored.
         counts: BackupCounts,
-        /// The restored settings.
-        settings: UserSettings,
+        /// The restored settings and their version.
+        settings: SettingsResponse,
     },
-    /// The settings were saved on the server.
-    SettingsSaved(SettingChange),
+    /// The settings were saved on the server; the second field is their
+    /// version as the server now has it (`None` if it couldn't be read, so
+    /// the next poll reloads them).
+    SettingsSaved(SettingChange, Option<u64>),
     /// The password was changed.
     PasswordChanged,
     /// The restore points, newest first.
@@ -299,7 +301,7 @@ impl Outcome {
         let text = match self {
             // Written to its file (and reported) by `App::complete`.
             Self::Reloaded | Self::BackedUp(_) | Self::UndoPoints(_) => return None,
-            Self::Synced => sync::SYNCED.to_owned(),
+            Self::Synced(_) => sync::SYNCED.to_owned(),
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
             Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
             Self::RepeatUpdated { repeat, created } => {
@@ -367,13 +369,10 @@ impl Outcome {
             Self::Restored {
                 created_on, counts, ..
             } => messages::restored(*created_on, counts),
-            Self::SettingsSaved(SettingChange::StartPage(page)) => {
+            Self::SettingsSaved(SettingChange::StartPage(page), _) => {
                 format!("Startup tab set to {}", page.title())
             }
-            Self::SettingsSaved(SettingChange::SyncMinutes(minutes)) => {
-                sync::interval_set(*minutes)
-            }
-            Self::SettingsSaved(SettingChange::PieSlices(slices)) => {
+            Self::SettingsSaved(SettingChange::PieSlices(slices), _) => {
                 messages::pie_slices_set(*slices)
             }
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
@@ -424,7 +423,7 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         | Command::BackUp { .. }
         | Command::LoadUndo
         | Command::Reload => Outcome::Reloaded,
-        Command::Sync => Outcome::Synced,
+        Command::Sync => Outcome::Synced(client.settings().await?),
         Command::CreateTransaction(draft) => {
             Outcome::TransactionCreated(client.create_transaction(draft).await?)
         }
@@ -584,7 +583,10 @@ async fn execute_account(
     Ok(Some(match command {
         Command::SaveSettings { settings, change } => {
             client.save_settings(settings).await?;
-            Outcome::SettingsSaved(*change)
+            // Read back so this app's own save isn't mistaken for another
+            // device's change by the next poll.
+            let version = client.settings().await.ok().map(|r| r.settings_version);
+            Outcome::SettingsSaved(*change, version)
         }
         Command::ChangePassword(change) => {
             client.change_password(&change.current, &change.new).await?;
@@ -728,7 +730,7 @@ mod tests {
     #[test]
     fn sync_says_synced() {
         assert_eq!(
-            Outcome::Synced.message(),
+            Outcome::Synced(SettingsResponse::default()).message(),
             Some(txn_core::sync::SYNCED.into())
         );
     }
@@ -814,7 +816,7 @@ mod tests {
     #[test]
     fn start_page_change_names_the_page() {
         assert_eq!(
-            Outcome::SettingsSaved(SettingChange::StartPage(Page::Repeats)).message(),
+            Outcome::SettingsSaved(SettingChange::StartPage(Page::Repeats), None).message(),
             Some("Startup tab set to Repeats".into())
         );
     }
@@ -822,16 +824,8 @@ mod tests {
     #[test]
     fn pie_change_names_the_count() {
         assert_eq!(
-            Outcome::SettingsSaved(SettingChange::PieSlices(3)).message(),
+            Outcome::SettingsSaved(SettingChange::PieSlices(3), None).message(),
             Some(messages::pie_slices_set(3))
-        );
-    }
-
-    #[test]
-    fn sync_change_names_the_interval() {
-        assert_eq!(
-            Outcome::SettingsSaved(SettingChange::SyncMinutes(15)).message(),
-            Some(sync::interval_set(15))
         );
     }
 
@@ -897,7 +891,7 @@ mod tests {
         let outcome = Outcome::Restored {
             created_on,
             counts,
-            settings: UserSettings::default(),
+            settings: SettingsResponse::default(),
         };
         assert_eq!(
             outcome.message(),

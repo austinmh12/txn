@@ -6,7 +6,7 @@
 
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
-use txn_core::api::AccountUpdate;
+use txn_core::api::{AccountUpdate, SettingsResponse, Versions};
 use txn_core::bulk::BulkEdit;
 use txn_core::import::ImportBatch;
 use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, server_unreachable};
@@ -151,7 +151,10 @@ mod settings {
     async fn default_before_saving() {
         let server = Server::start().await;
         let client = server.sign_in("alice").await;
-        assert_eq!(client.settings().await.unwrap(), UserSettings::default());
+        assert_eq!(
+            client.settings().await.unwrap(),
+            SettingsResponse::default()
+        );
     }
 
     #[tokio::test]
@@ -160,12 +163,74 @@ mod settings {
         let client = server.sign_in("alice").await;
         let saved = UserSettings {
             start_page: StartPage::Repeats,
-            sync_minutes: 15,
             theme: Theme::Light,
             ..UserSettings::default()
         };
         client.save_settings(&saved).await.unwrap();
-        assert_eq!(client.settings().await.unwrap(), saved);
+        assert_eq!(
+            client.settings().await.unwrap(),
+            SettingsResponse {
+                settings: saved,
+                settings_version: 1,
+            }
+        );
+    }
+}
+
+mod versions {
+    use super::*;
+
+    #[tokio::test]
+    async fn follow_data_and_settings_changes() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client
+            .create_transaction(&txn_draft("Coffee", "Food"))
+            .await
+            .unwrap();
+        client
+            .save_settings(&UserSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.versions().await.unwrap(),
+            Versions {
+                data: 1,
+                settings: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_the_data_version() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client
+            .create_transaction(&txn_draft("Coffee", "Food"))
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().await.unwrap().data_version, 1);
+    }
+
+    #[tokio::test]
+    async fn are_per_user() {
+        let server = Server::start().await;
+        let alice = server.sign_in("alice").await;
+        let bob = server.sign_in("bob").await;
+        alice
+            .create_transaction(&txn_draft("Coffee", "Food"))
+            .await
+            .unwrap();
+        assert_eq!(bob.versions().await.unwrap(), Versions::default());
+    }
+
+    #[tokio::test]
+    async fn need_a_session() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let other = client.clone();
+        client.sign_out().await.unwrap();
+        assert!(other.versions().await.unwrap_err().is_unauthorized());
     }
 }
 

@@ -1,4 +1,4 @@
-//! Settings page: the startup tab, the sync interval, the pie size, changing the password,
+//! Settings page: the startup tab, the pie size, changing the password,
 //! what is stored, the delete-all dialog and signing out.
 
 use ratatui::Frame;
@@ -10,7 +10,6 @@ use std::cell::Cell;
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::messages::{self, plural, signed_in};
 use txn_core::signin::MIN_PASSWORD_LENGTH;
-use txn_core::sync::{MAX_MINUTES, MIN_MINUTES};
 
 use crate::app::{App, Page};
 use crate::pages::backup::{Password, PathPrompt};
@@ -45,12 +44,10 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             dim,
         )),
         Line::default(),
-        item_line(
-            selected == SettingsItem::SyncMinutes,
-            format!("Sync every [{}] minutes", app.settings.sync_input),
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-        Line::from(Span::styled(sync_note(app), dim)),
+        Line::from(Span::styled(
+            "Changes from other devices appear within about 30 seconds; F12 syncs now",
+            dim,
+        )),
         Line::default(),
         item_line(
             selected == SettingsItem::PieSlices,
@@ -240,21 +237,6 @@ fn render_password_dialog(frame: &mut Frame, area: Rect, dialog: &PasswordDialog
         .unwrap_or(u16::MAX);
     if row < inner.height && column < inner.width {
         frame.set_cursor_position((inner.x + column, inner.y + row));
-    }
-}
-
-/// The line under the sync item: the allowed range, or that typed minutes
-/// still need Enter.
-fn sync_note(app: &App) -> String {
-    if app.settings.is_sync_pending(app.preferences.sync_minutes) {
-        format!(
-            "    Enter to apply (now every {} minutes)",
-            app.preferences.sync_minutes
-        )
-    } else {
-        format!(
-            "    F12 syncs now; synced automatically, {MIN_MINUTES} to {MAX_MINUTES} minutes apart"
-        )
     }
 }
 

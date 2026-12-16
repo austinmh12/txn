@@ -1,4 +1,7 @@
-use txn_core::sync::{DEFAULT_MINUTES, SYNCED};
+use chrono::NaiveDate;
+use txn_core::api::Versions;
+use txn_core::messages;
+use txn_core::sync::SYNCED;
 
 use super::*;
 use crate::state::api::ApiError;
@@ -8,103 +11,36 @@ fn offline() -> ApiError {
     ApiError::Network("offline".into())
 }
 
-fn typed(text: &str) -> SyncSetting {
-    let mut setting = SyncSetting::new(15);
-    setting.set_text(text.to_owned());
-    setting
-}
-
-mod setting {
-    use super::*;
-
-    #[test]
-    fn starts_with_the_users_minutes() {
-        assert_eq!(SyncSetting::new(15).minutes, 15);
-    }
-
-    #[test]
-    fn text_matches_the_minutes() {
-        assert_eq!(SyncSetting::new(15).text, "15");
-    }
-
-    #[test]
-    fn starts_without_an_error() {
-        assert_eq!(SyncSetting::new(15).error_text(), None);
-    }
-
-    #[test]
-    fn valid_input_is_applied() {
-        assert_eq!(typed("5").minutes, 5);
-    }
-
-    #[test]
-    fn valid_input_is_returned_for_saving() {
-        let mut setting = SyncSetting::new(DEFAULT_MINUTES);
-        assert_eq!(setting.set_text("5".into()), Some(5));
-    }
-
-    #[test]
-    fn invalid_input_keeps_the_old_value() {
-        assert_eq!(typed("0").minutes, 15);
-    }
-
-    #[test]
-    fn invalid_input_is_not_saved() {
-        let mut setting = SyncSetting::new(DEFAULT_MINUTES);
-        assert_eq!(setting.set_text("61".into()), None);
-    }
-
-    #[test]
-    fn invalid_input_shows_the_error() {
-        assert_eq!(
-            typed("").error_text().as_deref(),
-            Some("Sync every must be a whole number of minutes from 1 to 60")
-        );
-    }
-
-    #[test]
-    fn invalid_input_keeps_the_typed_text() {
-        assert_eq!(typed("abc").text, "abc");
-    }
-
-    #[test]
-    fn valid_input_clears_the_error() {
-        let mut setting = typed("0");
-        setting.set_text("30".into());
-        assert_eq!(setting.error_text(), None);
-    }
-}
-
 mod tracker {
     use super::*;
 
     #[test]
     fn idle_at_first() {
-        assert!(!SyncTracker::default().is_syncing());
+        assert!(!LoadTracker::default().is_syncing());
     }
 
     #[test]
     fn manual_sync_starts_when_idle() {
-        assert!(SyncTracker::default().begin(SyncKind::Manual).is_some());
+        assert!(LoadTracker::default().begin(SyncKind::Manual).is_some());
     }
 
     #[test]
     fn syncing_while_a_load_is_in_flight() {
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let _ = tracker.begin(SyncKind::Manual);
         assert!(tracker.is_syncing());
     }
 
     #[test]
     fn manual_sync_is_ignored_while_one_is_in_flight() {
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let _ = tracker.begin(SyncKind::Manual);
         assert_eq!(tracker.begin(SyncKind::Manual), None);
     }
 
     #[test]
     fn auto_sync_is_skipped_while_one_is_in_flight() {
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let _ = tracker.begin(SyncKind::Manual);
         assert_eq!(tracker.begin(SyncKind::Auto), None);
     }
@@ -112,14 +48,14 @@ mod tracker {
     #[test]
     fn reload_after_a_save_always_runs() {
         // The in-flight load may have started before the save was stored.
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let _ = tracker.begin(SyncKind::Manual);
         assert!(tracker.begin(SyncKind::AfterSave).is_some());
     }
 
     #[test]
     fn idle_again_when_every_load_has_finished() {
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let first = tracker.begin(SyncKind::Manual).unwrap();
         let second = tracker.begin(SyncKind::AfterSave).unwrap();
         tracker.finish(first);
@@ -129,7 +65,7 @@ mod tracker {
 
     #[test]
     fn still_syncing_while_one_load_is_left() {
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let first = tracker.begin(SyncKind::Manual).unwrap();
         let _ = tracker.begin(SyncKind::AfterSave);
         tracker.finish(first);
@@ -138,34 +74,18 @@ mod tracker {
 
     #[test]
     fn a_finished_load_is_applied() {
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let ticket = tracker.begin(SyncKind::Manual).unwrap();
         assert!(tracker.finish(ticket));
     }
 
     #[test]
     fn an_older_load_finishing_last_is_not_applied() {
-        let mut tracker = SyncTracker::default();
+        let mut tracker = LoadTracker::default();
         let older = tracker.begin(SyncKind::Manual).unwrap();
         let newer = tracker.begin(SyncKind::AfterSave).unwrap();
         tracker.finish(newer);
         assert!(!tracker.finish(older));
-    }
-
-    #[test]
-    fn finishing_counts_completed_loads() {
-        let mut tracker = SyncTracker::default();
-        let ticket = tracker.begin(SyncKind::Auto).unwrap();
-        tracker.finish(ticket);
-        assert_eq!(tracker.completed(), 1);
-    }
-
-    #[test]
-    fn ignored_sync_does_not_count() {
-        let mut tracker = SyncTracker::default();
-        let _ = tracker.begin(SyncKind::Manual);
-        let _ = tracker.begin(SyncKind::Manual);
-        assert_eq!(tracker.completed(), 0);
     }
 }
 
@@ -212,5 +132,112 @@ mod outcome {
             sync_status(SyncKind::AfterSave, Err(&offline())),
             Some(Status::error(&offline()))
         );
+    }
+}
+
+mod poll {
+    use super::*;
+
+    fn day(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    fn versions(data: u64, settings: u64) -> Versions {
+        Versions { data, settings }
+    }
+
+    fn holding() -> VersionTracker {
+        let mut tracker = VersionTracker::new();
+        tracker.loaded_snapshot(3, day(16));
+        tracker.loaded_settings(2);
+        tracker
+    }
+
+    #[test]
+    fn unchanged_versions_need_nothing() {
+        let outcome = poll_outcome(&mut holding(), Ok(&versions(3, 2)), day(16));
+        assert!(!outcome.needs.any());
+    }
+
+    #[test]
+    fn a_new_data_version_reloads_only_the_snapshot() {
+        let outcome = poll_outcome(&mut holding(), Ok(&versions(4, 2)), day(16));
+        assert_eq!(
+            outcome.needs,
+            SyncNeeds {
+                snapshot: true,
+                settings: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_new_settings_version_reloads_only_the_settings() {
+        let outcome = poll_outcome(&mut holding(), Ok(&versions(3, 5)), day(16));
+        assert_eq!(
+            outcome.needs,
+            SyncNeeds {
+                snapshot: false,
+                settings: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_new_day_reloads_the_snapshot() {
+        let outcome = poll_outcome(&mut holding(), Ok(&versions(3, 2)), day(17));
+        assert!(outcome.needs.snapshot);
+    }
+
+    #[test]
+    fn the_first_failure_is_shown() {
+        let outcome = poll_outcome(&mut holding(), Err(&offline()), day(16));
+        assert_eq!(
+            outcome.show,
+            Some(Status::error(&messages::sync_check_failed(
+                &offline().to_string()
+            )))
+        );
+    }
+
+    #[test]
+    fn a_second_failure_is_not_shown_again() {
+        let mut tracker = holding();
+        let _ = poll_outcome(&mut tracker, Err(&offline()), day(16));
+        let outcome = poll_outcome(&mut tracker, Err(&offline()), day(16));
+        assert_eq!(outcome.show, None);
+    }
+
+    #[test]
+    fn success_after_failures_clears_the_error() {
+        let mut tracker = holding();
+        let _ = poll_outcome(&mut tracker, Err(&offline()), day(16));
+        let outcome = poll_outcome(&mut tracker, Ok(&versions(3, 2)), day(16));
+        assert!(outcome.clear_error);
+    }
+
+    #[test]
+    fn success_without_failures_clears_nothing() {
+        let outcome = poll_outcome(&mut holding(), Ok(&versions(3, 2)), day(16));
+        assert!(!outcome.clear_error);
+    }
+
+    #[test]
+    fn a_failure_streak_can_show_again_after_a_success() {
+        let mut tracker = holding();
+        let _ = poll_outcome(&mut tracker, Err(&offline()), day(16));
+        let _ = poll_outcome(&mut tracker, Ok(&versions(3, 2)), day(16));
+        let outcome = poll_outcome(&mut tracker, Err(&offline()), day(16));
+        assert!(outcome.show.is_some());
+    }
+
+    #[test]
+    fn a_lost_session_goes_to_sign_in_without_an_error() {
+        let lost = ApiError::Server {
+            status: 401,
+            message: "Not signed in".into(),
+        };
+        let outcome = poll_outcome(&mut holding(), Err(&lost), day(16));
+        assert!(outcome.session_lost && outcome.show.is_none());
     }
 }

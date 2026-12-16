@@ -35,6 +35,12 @@ impl<T> SaveQueue<T> {
         }
     }
 
+    /// Whether a save is running or waiting (settings from the server must
+    /// not overwrite what the user just changed).
+    pub const fn is_busy(&self) -> bool {
+        self.in_flight
+    }
+
     /// The running save finished: returns the waiting change to send next,
     /// if any.
     pub fn finished(&mut self) -> Option<T> {
@@ -47,6 +53,26 @@ impl<T> SaveQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_queue_is_not_busy() {
+        assert!(!SaveQueue::<u8>::default().is_busy());
+    }
+
+    #[test]
+    fn a_running_save_is_busy() {
+        let mut queue = SaveQueue::default();
+        queue.push(1);
+        assert!(queue.is_busy());
+    }
+
+    #[test]
+    fn a_finished_save_is_not_busy() {
+        let mut queue = SaveQueue::default();
+        queue.push(1);
+        queue.finished();
+        assert!(!queue.is_busy());
+    }
 
     #[test]
     fn first_change_is_sent_at_once() {

@@ -3,15 +3,18 @@
 //!
 //! [`App`] shows the sign-in page until the user signs in (which also loads
 //! their settings), then mounts [`SignedInApp`]; nothing else is loaded and
-//! the sync timer doesn't run before that. Signing out, or any request
+//! the version poll doesn't run before that. Signing out, or any request
 //! answered 401, unmounts it again.
 //!
-//! The settings (theme, colours, start page, sync interval) come from the
+//! The settings (theme, colours, start page, pie count) come from the
 //! server; every change on the Settings page is saved back with
 //! `PUT /api/settings`.
 //!
 //! Every load of the `Snapshot` (startup, after a save, the Sync button and
-//! the automatic sync timer) goes through one `sync` callback. Pages keep
+//! a poll that found a change) goes through one `sync` callback. Every 30
+//! seconds, while the tab is visible, `GET /api/version` says whether the
+//! data or the settings changed elsewhere; the poll pauses while the tab is
+//! hidden and runs at once when it is shown again. Pages keep
 //! their own state in their components, which stay mounted while the
 //! snapshot changes, so a sync never resets a form, filter or open edit.
 
@@ -19,10 +22,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use chrono::Local;
-use gloo_timers::callback::Timeout;
-use txn_core::Snapshot;
+use gloo_events::EventListener;
+use gloo_timers::callback::Interval;
+use txn_core::api::{SettingsResponse, Versions};
 use txn_core::settings::UserSettings;
-use txn_core::sync::interval;
+use txn_core::sync::POLL_INTERVAL;
+use txn_core::{Snapshot, messages};
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
@@ -48,7 +53,7 @@ use crate::state::pages::Page;
 use crate::state::settings::{SettingsEdit, edited, save_message};
 use crate::state::signin::Screen;
 use crate::state::status::Status;
-use crate::state::sync::{SyncKind, SyncSetting, SyncTracker, sync_status};
+use crate::state::sync::{LoadTracker, SyncKind, VersionTracker, poll_outcome, sync_status};
 use crate::state::theme::{Theme, series_palette_css};
 
 /// Sends the whole `settings` to the server, reporting the outcome in the
@@ -58,6 +63,7 @@ fn save_settings(
     saved: String,
     notify: Callback<Status>,
     session_lost: Callback<()>,
+    on_saved: Callback<()>,
 ) {
     let request = match ApiRequest::save_settings(settings) {
         Ok(request) => request,
@@ -65,7 +71,10 @@ fn save_settings(
     };
     spawn_local(async move {
         match http::execute(&request).await {
-            Ok(()) => notify.emit(Status::success(saved)),
+            Ok(()) => {
+                notify.emit(Status::success(saved));
+                on_saved.emit(());
+            }
             Err(error) if error.is_unauthorized() => session_lost.emit(()),
             Err(error) => notify.emit(Status::error(&error)),
         }
@@ -80,16 +89,19 @@ pub fn App() -> Html {
     // restored as it was. The app still opens on the user's startup tab
     // (like desktop and terminal); the status line says it was restored.
     let import = use_state(ImportState::default);
+    // The version of the settings loaded when signing in.
+    let settings_version = use_state(|| 0_u64);
     use_effect_with((), |()| forget_legacy_storage());
 
     match &*screen {
         Screen::SignIn { notice } => {
             let on_signed_in = {
                 let screen = screen.clone();
-                Callback::from(move |(username, settings): (String, UserSettings)| {
+                Callback::from(move |(username, loaded): (String, SettingsResponse)| {
                     let (restored, message) = load_draft(&draft_storage_key(&username));
                     import.set(restored);
-                    screen.set(Screen::signed_in(&username, settings, message));
+                    settings_version.set(loaded.settings_version);
+                    screen.set(Screen::signed_in(&username, loaded.settings, message));
                 })
             };
             html! { <SignInPage notice={notice.clone()} {on_signed_in} /> }
@@ -109,7 +121,8 @@ pub fn App() -> Html {
             };
             html! {
                 <SignedInApp status={status.clone()} username={username.clone()}
-                    settings={*settings} import={(*import).clone()}
+                    settings={*settings} settings_version={*settings_version}
+                    import={(*import).clone()}
                     {on_session_lost} {on_signed_out} />
             }
         }
@@ -125,6 +138,8 @@ pub struct SignedInProps {
     pub username: AttrValue,
     /// The user's settings as loaded when signing in.
     pub settings: UserSettings,
+    /// The version of those settings, for change detection.
+    pub settings_version: u64,
     /// The unfinished import restored when signing in.
     pub import: ImportState,
     /// Goes back to the sign-in page saying the session was lost.
@@ -145,7 +160,9 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     });
     let data = use_state(|| Rc::new(Snapshot::default()));
     let status = use_state(|| Some(props.status.clone()));
-    let today = *use_state(|| Local::now().date_naive());
+    // Moves on whenever a snapshot loads, so a poll after midnight sees a new day.
+    let today_state = use_state(|| Local::now().date_naive());
+    let today = *today_state;
     // Whether the Transactions table already scrolled to today; per sign-in.
     let launch_scrolled = use_memo((), |()| Cell::new(false));
     let palette = use_memo((), |()| series_palette_css());
@@ -154,27 +171,77 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let current = use_mut_ref(|| props.settings);
     let settings = use_state(|| props.settings);
 
+    // What the status line shows, readable synchronously: a poll clears its
+    // own error only if nothing else has replaced it.
+    let shown = use_mut_ref(|| Some(props.status.clone()));
     let notify = {
-        let status = status.clone();
-        Callback::from(move |message: Status| status.set(Some(message)))
+        let (status, shown) = (status.clone(), shown.clone());
+        Callback::from(move |message: Status| {
+            *shown.borrow_mut() = Some(message.clone());
+            status.set(Some(message));
+        })
     };
-    // The tracker is the source of truth for loads in flight (read
+    // The load tracker is the source of truth for loads in flight (read
     // synchronously, so a double click can't start two syncs); `tracked` is
-    // its copy for rendering and for restarting the sync timer.
-    let tracker = use_mut_ref(SyncTracker::default);
-    let tracked = use_state(SyncTracker::default);
-    let sync_setting = use_state(|| SyncSetting::new(props.settings.sync_minutes));
+    // its copy for rendering.
+    let tracker = use_mut_ref(LoadTracker::default);
+    let tracked = use_state(LoadTracker::default);
+    // The data and settings versions held, for the poll.
+    let versions = use_mut_ref(|| {
+        let mut held = VersionTracker::new();
+        held.loaded_settings(props.settings_version);
+        held
+    });
     let session_lost = props.on_session_lost.clone();
+    // Loads the settings. `apply` shows them (another device changed them,
+    // or a restore); otherwise only the version is recorded, after this
+    // app's own save, so that save isn't mistaken for another device's.
+    let fetch_settings = {
+        let (current, settings, versions) = (current.clone(), settings.clone(), versions.clone());
+        let (notify, session_lost) = (notify.clone(), session_lost.clone());
+        Callback::from(move |apply: bool| {
+            let (current, settings, versions) =
+                (current.clone(), settings.clone(), versions.clone());
+            let (notify, session_lost) = (notify.clone(), session_lost.clone());
+            spawn_local(async move {
+                match http::fetch_json::<SettingsResponse>(&ApiRequest::settings()).await {
+                    Ok(loaded) => {
+                        if apply {
+                            versions
+                                .borrow_mut()
+                                .loaded_settings(loaded.settings_version);
+                            *current.borrow_mut() = loaded.settings;
+                            settings.set(loaded.settings);
+                        } else {
+                            versions
+                                .borrow_mut()
+                                .saved_settings(loaded.settings_version);
+                        }
+                    }
+                    Err(error) if error.is_unauthorized() => session_lost.emit(()),
+                    Err(error) => notify.emit(Status::error(&messages::settings_load_failed(
+                        &error.to_string(),
+                    ))),
+                }
+            });
+        })
+    };
     let sync = {
         let data = data.clone();
         let notify = notify.clone();
         let tracked = tracked.clone();
         let session_lost = session_lost.clone();
+        let versions = versions.clone();
+        let fetch_settings = fetch_settings.clone();
         Callback::from(move |kind: SyncKind| {
             let Some(ticket) = tracker.borrow_mut().begin(kind) else {
                 return;
             };
             tracked.set(*tracker.borrow());
+            // The Sync button reloads the settings too.
+            if kind == SyncKind::Manual {
+                fetch_settings.emit(true);
+            }
             let (data, notify, tracker, tracked, session_lost) = (
                 data.clone(),
                 notify.clone(),
@@ -182,6 +249,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                 tracked.clone(),
                 session_lost.clone(),
             );
+            let (versions, today_state) = (versions.clone(), today_state.clone());
             spawn_local(async move {
                 let loaded = http::load_snapshot().await;
                 let newest = tracker.borrow_mut().finish(ticket);
@@ -193,6 +261,11 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                 let result = loaded.map(|snapshot| {
                     // A slower, older load must not replace newer data.
                     if newest {
+                        let today = Local::now().date_naive();
+                        versions
+                            .borrow_mut()
+                            .loaded_snapshot(snapshot.data_version, today);
+                        today_state.set(today);
                         data.set(Rc::new(snapshot));
                     }
                 });
@@ -218,22 +291,85 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         })
     };
     {
-        // The first load is silent on success, like an automatic sync.
+        // The first load is silent on success, like a poll's reload.
         let sync = sync.clone();
         use_effect_with((), move |()| sync.emit(SyncKind::Auto));
     }
+    // Asks the server which versions it holds and reloads what changed.
+    let poll = {
+        let (sync, fetch_settings) = (sync.clone(), fetch_settings.clone());
+        let (notify, session_lost) = (notify.clone(), session_lost.clone());
+        let status = status.clone();
+        let poll_error = use_mut_ref(|| None::<Status>);
+        let in_flight = use_mut_ref(|| false);
+        Callback::from(move |()| {
+            if in_flight.replace(true) {
+                return;
+            }
+            let (sync, fetch_settings) = (sync.clone(), fetch_settings.clone());
+            let (notify, session_lost, versions) =
+                (notify.clone(), session_lost.clone(), versions.clone());
+            let (status, shown) = (status.clone(), shown.clone());
+            let (poll_error, in_flight) = (poll_error.clone(), in_flight.clone());
+            spawn_local(async move {
+                let result = http::fetch_json::<Versions>(&ApiRequest::versions()).await;
+                let today = Local::now().date_naive();
+                let outcome = poll_outcome(&mut versions.borrow_mut(), result.as_ref(), today);
+                in_flight.replace(false);
+                if outcome.session_lost {
+                    session_lost.emit(());
+                    return;
+                }
+                if outcome.clear_error {
+                    let ours = poll_error.borrow_mut().take();
+                    if ours.is_some() && *shown.borrow() == ours {
+                        *shown.borrow_mut() = None;
+                        status.set(None);
+                    }
+                }
+                if let Some(message) = outcome.show {
+                    *poll_error.borrow_mut() = Some(message.clone());
+                    notify.emit(message);
+                }
+                if outcome.needs.snapshot {
+                    sync.emit(SyncKind::Auto);
+                }
+                if outcome.needs.settings {
+                    fetch_settings.emit(true);
+                }
+            });
+        })
+    };
+    // Whether the tab is showing; polling pauses while it is hidden.
+    let visible = use_state(tab_visible);
     {
-        // Restarts the countdown whenever a load finishes (from any cause)
-        // or the interval changes; dropping the timeout cancels it.
-        let sync = sync.clone();
-        use_effect_with(
-            (sync_setting.minutes, tracked.completed()),
-            move |&(minutes, _)| {
-                let millis = u32::try_from(interval(minutes).as_millis()).unwrap_or(u32::MAX);
-                let timeout = Timeout::new(millis, move || sync.emit(SyncKind::Auto));
-                move || drop(timeout)
-            },
-        );
+        let visible = visible.clone();
+        use_effect_with((), move |()| {
+            let listener = web_sys::window()
+                .and_then(|window| window.document())
+                .map(|document| {
+                    EventListener::new(&document, "visibilitychange", move |_| {
+                        visible.set(tab_visible());
+                    })
+                });
+            move || drop(listener)
+        });
+    }
+    {
+        // Polls every POLL_INTERVAL while visible, and at once when the tab
+        // comes back (not on the first mount: the first load is running).
+        let first = use_mut_ref(|| true);
+        use_effect_with(*visible, move |&visible| {
+            let interval = visible.then(|| {
+                if !first.replace(false) {
+                    poll.emit(());
+                }
+                let millis = u32::try_from(POLL_INTERVAL.as_millis()).unwrap_or(u32::MAX);
+                Interval::new(millis, move || poll.emit(()))
+            });
+            first.replace(false);
+            move || drop(interval)
+        });
     }
     // History fills the import's blank accounts and is not kept in the
     // draft, so a restored import gets it with the first real load and
@@ -257,47 +393,21 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
             }
         });
     }
-    let on_sync_minutes = {
-        let sync_setting = sync_setting.clone();
-        Callback::from(move |text: String| {
-            let mut next = (*sync_setting).clone();
-            next.set_text(text);
-            sync_setting.set(next);
-        })
-    };
     // After a restore replaced the settings on the server: load and apply them.
-    let on_restored = {
-        let (current, settings, sync_setting) =
-            (current.clone(), settings.clone(), sync_setting.clone());
-        let (notify, session_lost) = (notify.clone(), session_lost.clone());
-        Callback::from(move |()| {
-            let (current, settings, sync_setting) =
-                (current.clone(), settings.clone(), sync_setting.clone());
-            let (notify, session_lost) = (notify.clone(), session_lost.clone());
-            spawn_local(async move {
-                match http::fetch_json::<UserSettings>(&ApiRequest::settings()).await {
-                    Ok(loaded) => {
-                        *current.borrow_mut() = loaded;
-                        sync_setting.set(SyncSetting::new(loaded.sync_minutes));
-                        settings.set(loaded);
-                    }
-                    Err(error) if error.is_unauthorized() => session_lost.emit(()),
-                    Err(error) => notify.emit(Status::error(&error)),
-                }
-            });
-        })
-    };
+    let on_restored = fetch_settings.reform(|()| true);
     // Applies a change for this page; `save` also sends it to the server.
     let change = {
         let settings = settings.clone();
         let notify = notify.clone();
         let session_lost = session_lost.clone();
+        let record_saved = fetch_settings.reform(|()| false);
         move |save: bool| {
-            let (current, settings, notify, session_lost) = (
+            let (current, settings, notify, session_lost, record_saved) = (
                 current.clone(),
                 settings.clone(),
                 notify.clone(),
                 session_lost.clone(),
+                record_saved.clone(),
             );
             Callback::from(move |edit: SettingsEdit| {
                 let next = edited(*current.borrow(), edit);
@@ -309,6 +419,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                         save_message(edit),
                         notify.clone(),
                         session_lost.clone(),
+                        record_saved.clone(),
                     );
                 }
             })
@@ -369,8 +480,8 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         },
         Page::Settings => html! {
             <SettingsPage ctx={ctx} username={props.username.clone()} settings={*settings}
-                {on_edit} {on_preview} {dark} sync={(*sync_setting).clone()}
-                {on_sync_minutes} {on_sign_out} {on_restored} />
+                {on_edit} {on_preview} {dark}
+                {on_sign_out} {on_restored} />
         },
     };
     html! {
@@ -381,4 +492,11 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
             <main>{ body }</main>
         </>
     }
+}
+
+/// Whether the browser tab is showing (`document.hidden` is false).
+fn tab_visible() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .is_none_or(|document| !document.hidden())
 }

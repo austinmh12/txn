@@ -34,12 +34,15 @@ main.rs: tokio runtime (2 workers), settings load
          gpui application → window → Shell (ui/shell.rs)
 
 Shell: SignInView ──SignInRequested{server, credentials, remember}──►
-       Client::sign_in + client.settings() on tokio ──JoinHandle──► gpui task
+       Client::sign_in + client.settings() (SettingsResponse) on tokio ──JoinHandle──► gpui task
        ok → save remembered server/username + cached theme/colours (settings.toml)
-          → Backend + TxnApp(UserSettings, per-user draft path), status signed_in(username)
+          → Backend + TxnApp(UserSettings, settings_version, per-user draft path), status signed_in(username)
        err → SignInView::failed(message, failure_focus(&error))
        TxnApp ──SignedOut(Status)──► Shell → SignInView again (SIGNED_OUT or NOT_SIGNED_IN)
        TxnApp ──SettingsSaved(UserSettings)──► Shell (refreshes the cached theme/colours)
+
+TxnApp poll_timer (every POLL_INTERVAL, 30 s) ──Backend::versions──► SyncTracker::check
+       ──► snapshot reload (Reason::Auto, silent) and/or settings reload (apply_server_settings)
 
 page view ──emit PageEvent::Run(Command)──► TxnApp
 TxnApp ──backend: cmd.execute(&client)──► tokio  ──JoinHandle──► gpui task
@@ -56,14 +59,14 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 
 - `ui/shell.rs`: `Shell` is the window's content. It owns the tokio `Handle` and the
   local `Settings`, shows `SignInView` until sign-in succeeds, then swaps in a fresh `TxnApp`.
-  Sign out (Settings page → `SignOutRequested` → `TxnApp` stops the auto-sync timer,
+  Sign out (Settings page → `SignOutRequested` → `TxnApp` stops the poll timer,
   calls `Backend::sign_out` and emits `SignedOut`) drops the `TxnApp`, which ends all its tasks.
 - **Lost session:** any `ClientError::Unauthorized` from a command, reload, settings save
   or password change makes `TxnApp` emit `SignedOut(Status::Error(NOT_SIGNED_IN))` (once;
   `ui/app.rs` `flatten` maps it to `Failure::SessionEnded`). `BadLogin` (wrong current
   password) is only a status-bar error.
 - **Settings** are the user's `txn_core::UserSettings`, loaded from the server right after
-  sign-in (start page ↔ `Page` via `From`, sync minutes, pie slices, theme, colours). Each Settings page
+  sign-in (start page ↔ `Page` via `From`, pie slices, theme, colours). Each Settings page
   change applies at once and emits `SettingsChanged`; `TxnApp` saves the whole struct with
   `save_settings`, one save at a time (`SaveQueue`, newest waiting change wins), and shows
   the notice or "Settings not saved: …". Before sign-in no user is known, so the sign-in
@@ -82,9 +85,9 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | File | Purpose |
 |---|---|
 | `main.rs` | tokio runtime, settings load, opens the 1440×900 window on `Shell` |
-| `backend.rs` | `Backend` (tokio handle + `Client`): `load`, `run`, `save_settings`, `change_password`, `sign_out` |
+| `backend.rs` | `Backend` (tokio handle + `Client`): `load`, `versions`, `load_settings`, `run`, `save_settings`, `change_password`, `sign_out` |
 | `command.rs` | `Command` (data changes) with `Command::execute(&Client)`; `Outcome` with `message()` for the status bar |
-| `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next |
+| `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next; `is_busy()` |
 | `grid.rs` | Window-independent table models (`Grid`) for the Accounts and Transactions pages |
 | `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`). `load_rows`, `apply` and `from_draft` take the user's transactions and call `ImportSession::set_history` (history isn't in drafts); `set_history` refreshes it after a sync |
 | `backup_flow.rs` | Back up / Restore / Delete all data without a window: `write_backup` ("Backed up …" status), `read_backup` (`Backup::from_json`, errors go to the status and nothing is sent), `restore_prompt`/`restored_message` (backup's local date), `ProtectedAction`, `classify` (`BadLogin` becomes `WRONG_PASSWORD` for the dialog, 429 keeps the server text, `Unauthorized` ends the session), `can_submit` |
@@ -94,13 +97,13 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
 | `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/`: `remember_server`/`remember_username` (old `remember_host` still read; never the password) plus a cache of the last user's `theme` and `color.*` for the sign-in page; old `start_page`/`sync_minutes` keys are ignored. Also `THEMES`, `theme_label`, `theme_mode` for `txn_core::Theme`. Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
 | `dates.rs` | chrono ↔ jiff conversion (the gpui-component date picker uses `jiff`) |
-| `sync_state.rs` | `SyncState`: one manual/auto Sync at a time, `Ticket`s so a stale reload never replaces newer data, which `Reason` (Startup/Command/Manual/Auto) reports what |
+| `sync_state.rs` | `SyncState`: one Sync (manual or poll-triggered, `Reason::Auto`) at a time, `begin_poll`/`end_poll` (one version poll at a time, never during a Sync), `Ticket`s so a stale reload never replaces newer data, which `Reason` (Startup/Command/Manual/Auto) reports what |
 | `fixtures.rs` | Test builders |
 | `ui/shell.rs` | `Shell`: sign-in page or `TxnApp`; runs `Client::sign_in` + `settings()`, saves remembered values and the appearance cache, handles sign out / lost session |
 | `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
 | `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 10 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-repeat-7`) |
-| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' Sync and pie-count boxes work the same; grid from `grid::lookahead_grid`), transactions (see below), repeats (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, sync, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, and a "Your data" panel with Back up…, Restore… and Delete all data; see below) |
+| `ui/*_page.rs` | One view per page: summary, details (see below), entry, lookahead (Days applies on Enter/blur; Settings' pie-count box works the same; grid from `grid::lookahead_grid`), transactions (see below), repeats (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, and a "Your data" panel with Back up…, Restore… and Delete all data; see below) |
 | `ui/password_dialog.rs` | `PasswordDialog`: content of the Restore… and Delete all data dialogs: confirmation text, masked Password box, error line, confirm (disabled until a password is typed and while a request is out), Cancel and optionally "Back up first". Emits `PasswordEvent::Submit(password)` / `BackUpFirst`; `rejected(message)` shows the error and allows another try |
 | `ui/repeat_editor.rs` | `RepeatEditor`: the Edit Repeat dialog's content, mirroring `txn_core::RepeatForm` (Description, Amount, Category, From, To, read-only start date, Every + unit `Select`, Until with the `REPEAT_UNTIL_HINT`, `form.note(today)`); emits `RepeatEvent::Submit(RepeatDraft)` or `Invalid` |
 | `ui/transaction_form.rs` | The New Transaction form, shared by Entry and the Transactions edit dialog. Mirrors `txn_core::EntryForm` into inputs. `.editing()` (edit dialog only) adds the "Cleared on <From>" / "Cleared on <To>" checkboxes bound to `EntryForm::from_cleared`/`to_cleared` (`messages::cleared_on`; a side shows once its account is filled in) |
@@ -110,9 +113,28 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `ui/style.rs` | Spreadsheet-like styling helpers (header cells, borders, money cells) for light and dark; `series_color`/`swatch` map a `txn_core::chart` colour slot to the light or dark series palette (Summary chart, Details pies) |
 | `ui/palette.rs` | User `Palette` as gpui colours, stored in a gpui `Global`. Pure functions plus thin `App` helpers |
 | `ui/name_input.rs` | Text input with autocomplete for account and category names |
-| `ui/countdown.rs` | `repeat_every(period, …) -> Task`: the auto-sync timer; replacing the stored `Task` restarts it |
+| `ui/countdown.rs` | `repeat_every(period, …) -> Task`: the 30-second poll timer; replacing the stored `Task` restarts it |
 | `ui/month_picker.rs` | ◀ Month Year ▶ / "This month", shared by Summary and Details |
 | `ui/choice.rs` | Item types for `Select` dropdowns |
+
+### Sync (`ui/app.rs`, `sync_state.rs`)
+
+- `TxnApp` owns a `txn_core::sync::SyncTracker` (new per sign-in; the sign-in `settings_version`
+  is recorded in `TxnApp::new`). Every snapshot that is shown records `data_version` with today's
+  local date (`reloaded`; a stale ticket's data records nothing). Every 30 s `poll` asks
+  `Backend::versions`; `needs.snapshot` runs `reload(Reason::Auto)` (silent), `needs.settings` runs
+  `reload_settings`, which applies via `apply_server_settings` (same path as a restore) only when
+  they differ from the page's and no own save is queued (`SaveQueue::is_busy`; the next poll retries).
+- After this app's own settings saves (last one in the queue) and after a restore,
+  `record_settings_version` re-reads the settings version without applying them, so its own change
+  doesn't cause a reload.
+- Errors: a failed poll, a failed poll-triggered reload or settings reload goes through
+  `SyncTracker::poll_failed` (status bar once per streak); the next good poll clears the status
+  line if it still shows that error. `Unauthorized` signs out as usual.
+- The Sync button (`sync_now`) reloads snapshot and settings and shows `SYNCED`. There is no
+  "Sync every N minutes" setting any more.
+- `SettingsPage::apply_settings` (restore, other device) leaves the pie-count box alone while it
+  has focus.
 
 ### Back up, Restore and Delete all data (`ui/settings_page.rs`, `ui/app.rs`)
 
@@ -123,7 +145,7 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   file is a `PageEvent::Error` and nothing is sent. Otherwise the password dialog opens with
   `messages::confirm_restore` (via `restore_prompt`). Submit emits `ProtectedRequested`; on success
   `TxnApp` shows `messages::restored`, applies `backup.settings` (`SettingsPage::apply_settings`
-  without saving, `sync.set_minutes`, restart the timer, pie count, `SettingsSaved` so the shell
+  without saving (`apply_server_settings`), pie count, `SettingsSaved` so the shell
   re-caches theme/colours) and reloads the snapshot.
 - **Delete all data** opens the same dialog with `messages::confirm_delete_all_data` and a
   "Back up first" button: it closes the dialog, runs Back up… and `back_up_finished` reopens the
@@ -229,7 +251,7 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   and balance cells use the user's Good, Neutral and Bad colours, with text contrast
   picked automatically.
 - Repeated per-row controls need unique ids from `ui::row_id`.
-- A page's `set_data` runs on every reload, including auto sync. It may replace data and
+- A page's `set_data` runs on every reload, including poll-triggered reloads. It may replace data and
   suggestion lists but must never rewrite inputs the user is editing, close dialogs or
   reset sorts, filters or the chosen month.
 

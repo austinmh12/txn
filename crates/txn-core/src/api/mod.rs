@@ -6,10 +6,11 @@
 //! |---|---|---|
 //! | `POST /session` | [`Credentials`](crate::signin::Credentials) | [`SessionResponse`], also sets the [`SESSION_COOKIE`] |
 //! | `DELETE /session` | | 204, deletes the session and clears the cookie |
-//! | `GET /settings` | | [`UserSettings`](crate::settings::UserSettings) |
-//! | `PUT /settings` | [`UserSettings`](crate::settings::UserSettings) | 204 |
+//! | `GET /settings` | | [`SettingsResponse`] (the settings' fields plus `settings_version`) |
+//! | `PUT /settings` | [`UserSettings`](crate::settings::UserSettings) | 204; moves the settings version |
+//! | `GET /version` | | [`Versions`] (`data`, `settings`) |
 //! | `PUT /password` | [`PasswordChange`] | 204; other sessions of the user are signed out |
-//! | `GET /snapshot` | | [`Snapshot`](crate::Snapshot) |
+//! | `GET /snapshot` | | [`Snapshot`](crate::Snapshot) (with the `data_version` it reflects) |
 //! | `GET/POST /categories`, `PUT /categories/{id}` | [`NameRequest`] | `Category` |
 //! | `DELETE /categories/{id}` | | [`DeleteCategoryResponse`] |
 //! | `PUT /categories/{id}/budget` | [`BudgetChange`] | [`BudgetSaved`] (`budget` is `null` after a removal) |
@@ -29,6 +30,15 @@
 //! | `POST /restore` | [`RestoreRequest`] (up to 64 MB) | [`RestoreSummary`] |
 //! | `GET /undo` | | `Vec<`[`UndoPoint`](crate::undo::UndoPoint)`>`, newest first |
 //! | `POST /undo/{id}` | | [`UndoSummary`](crate::undo::UndoSummary) |
+//!
+//! `GET /version` is the cheap call apps poll every 30 seconds
+//! ([`sync`](crate::sync)): one row read, no snapshot and no repeat top-up.
+//! `data` moves with every change to the user's data (not settings and not
+//! the top-up); `settings` moves with every `PUT /settings` and every
+//! `POST /restore`. `GET /snapshot` carries the `data_version` read before
+//! loading, and `GET /settings` the `settings_version` read with the
+//! settings, so a change racing a load makes the next poll reload again
+//! rather than be missed. Both default to 0 when absent (older servers).
 //!
 //! `GET /snapshot` first tops up every repeat's transactions to 12 months
 //! after the server's today ([`horizon`](crate::schedule::horizon)).
@@ -106,6 +116,7 @@ use chrono::NaiveDate;
 use crate::backup::{Backup, BackupCounts};
 use crate::model::{AccountId, Budget, Reconciliation, Repeat, TransactionId};
 use crate::money::Money;
+use crate::settings::UserSettings;
 
 /// Name of the `HttpOnly` cookie that carries the web session token.
 pub const SESSION_COOKIE: &str = "txn_session";
@@ -308,6 +319,35 @@ pub struct RestoreSummary {
     pub restored: BackupCounts,
 }
 
+/// Response to `GET /version`: the user's change counters. Apps poll it
+/// (see [`sync`](crate::sync)) and reload only what changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Versions {
+    /// Moves with every change to the user's data (not settings, and not
+    /// the server topping up repeats); [`Snapshot::data_version`](crate::Snapshot::data_version)
+    /// is the one a snapshot reflects.
+    pub data: u64,
+    /// Moves with every save of the user's settings (and a restore);
+    /// [`SettingsResponse::settings_version`] is the one a settings load
+    /// reflects.
+    pub settings: u64,
+}
+
+/// Response to `GET /settings`: the settings, plus the version they
+/// reflect. In JSON the settings' fields sit at the top level next to
+/// `settings_version`, so a client that reads plain
+/// [`UserSettings`] ignores the version, and a response without one (an
+/// older server) reads as version 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsResponse {
+    /// The user's settings.
+    #[serde(flatten)]
+    pub settings: UserSettings,
+    /// The [`Versions::settings`] these settings were read at.
+    #[serde(default)]
+    pub settings_version: u64,
+}
+
 /// Body of every error response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {
@@ -371,6 +411,93 @@ mod tests {
                 .iter()
                 .any(|secret| text.contains(secret)),
             "{text}"
+        );
+    }
+
+    mod settings_response {
+        use serde_json::json;
+
+        use super::*;
+        use crate::settings::Theme;
+
+        fn dark() -> UserSettings {
+            UserSettings {
+                theme: Theme::Dark,
+                ..UserSettings::default()
+            }
+        }
+
+        #[test]
+        fn puts_the_version_next_to_the_settings() {
+            let json = serde_json::to_value(SettingsResponse {
+                settings: dark(),
+                settings_version: 7,
+            })
+            .unwrap();
+            assert_eq!(
+                (json["theme"].clone(), json["settings_version"].clone()),
+                (json!("dark"), json!(7))
+            );
+        }
+
+        #[test]
+        fn round_trips() {
+            let response = SettingsResponse {
+                settings: dark(),
+                settings_version: 7,
+            };
+            let json = serde_json::to_string(&response).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SettingsResponse>(&json).unwrap(),
+                response
+            );
+        }
+
+        #[test]
+        fn reads_as_plain_settings() {
+            let json = serde_json::to_string(&SettingsResponse {
+                settings: dark(),
+                settings_version: 7,
+            })
+            .unwrap();
+            assert_eq!(serde_json::from_str::<UserSettings>(&json).unwrap(), dark());
+        }
+
+        #[test]
+        fn missing_version_reads_as_zero() {
+            let response: SettingsResponse =
+                serde_json::from_value(json!({ "theme": "dark" })).unwrap();
+            assert_eq!(
+                response,
+                SettingsResponse {
+                    settings: dark(),
+                    settings_version: 0,
+                }
+            );
+        }
+
+        #[test]
+        fn unreadable_fields_still_fall_back() {
+            let response: SettingsResponse = serde_json::from_value(
+                json!({ "theme": "sepia", "pie_slices": 99, "settings_version": 3 }),
+            )
+            .unwrap();
+            assert_eq!(
+                (response.settings.theme, response.settings.pie_slices),
+                (Theme::System, 8)
+            );
+        }
+    }
+
+    #[test]
+    fn versions_read_from_json() {
+        let versions: Versions = serde_json::from_str(r#"{"data":4,"settings":2}"#).unwrap();
+        assert_eq!(
+            versions,
+            Versions {
+                data: 4,
+                settings: 2
+            }
         );
     }
 

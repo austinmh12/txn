@@ -5,8 +5,7 @@
 //! set the session cookie; the remembered username is saved (or forgotten),
 //! the user's settings are loaded and the app is shown.
 
-use txn_core::api::SessionResponse;
-use txn_core::settings::UserSettings;
+use txn_core::api::{SessionResponse, SettingsResponse};
 use txn_core::{Credentials, SignInField, SignInFocus};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
@@ -27,14 +26,14 @@ pub struct SignInProps {
     /// Why the page is showing ("Signed out", "Not signed in"), if known.
     pub notice: Option<Status>,
     /// Called with the username (as the server knows it) and the user's
-    /// settings once the server accepted the credentials.
-    pub on_signed_in: Callback<(String, UserSettings)>,
+    /// settings (with their version) once the server accepted the credentials.
+    pub on_signed_in: Callback<(String, SettingsResponse)>,
 }
 
 /// Signs in with the form's credentials, then loads the user's settings.
 /// Failing to load them fails the sign-in, so the app never runs (and
 /// saves) on settings that aren't the user's.
-async fn sign_in(credentials: &Credentials) -> Result<(String, UserSettings), ApiError> {
+async fn sign_in(credentials: &Credentials) -> Result<(String, SettingsResponse), ApiError> {
     let session: SessionResponse = http::fetch_json(&ApiRequest::sign_in(credentials)?).await?;
     let settings = http::fetch_json(&ApiRequest::settings()).await?;
     Ok((session.username, settings))

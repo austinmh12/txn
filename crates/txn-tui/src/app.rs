@@ -2,6 +2,8 @@
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use txn_core::api::{SettingsResponse, Versions};
+use txn_core::sync::{SyncNeeds, SyncTracker};
 use txn_core::{BalanceSheet, Remembered, ServerUrl, Snapshot, StartPage, UserSettings, messages};
 
 use crate::command::{Command, Completion, Outcome, SettingChange};
@@ -13,7 +15,7 @@ use crate::pages::details::DetailsPage;
 use crate::pages::import::ImportPage;
 use crate::pages::lookahead::LookaheadPage;
 use crate::pages::repeats::RepeatsPage;
-use crate::pages::settings::SettingsPage;
+use crate::pages::settings::{SettingsItem, SettingsPage};
 use crate::pages::summary::SummaryPage;
 use crate::pages::transactions::TransactionsPage;
 use crate::reaction::{Confirm, Reaction};
@@ -191,6 +193,11 @@ pub struct App {
     /// Server address and username signed in with (shown on the Settings
     /// page); `None` before [`App::with_session`].
     pub session: Option<Remembered>,
+    /// The data and settings versions held, and the state of the polling.
+    pub sync: SyncTracker,
+    /// The error text a failed poll put in the status line, so the next
+    /// successful poll can clear it (only if it is still showing).
+    poll_error: Option<String>,
     /// Data has been loaded at least once.
     data_loaded: bool,
     /// The Transactions table has already scrolled to today once this
@@ -222,6 +229,8 @@ impl App {
             settings: SettingsPage::default(),
             preferences: UserSettings::default(),
             session: None,
+            sync: SyncTracker::new(),
+            poll_error: None,
             data_loaded: false,
             launch_scrolled: false,
         }
@@ -247,9 +256,16 @@ impl App {
     #[must_use]
     pub fn with_settings(mut self, preferences: UserSettings) -> Self {
         self.page = preferences.start_page.into();
-        self.settings.show_sync_minutes(preferences.sync_minutes);
         self.settings.show_pie_slices(preferences.pie_slices);
         self.preferences = preferences;
+        self
+    }
+
+    /// Records that settings at `version` are the ones held (from the first
+    /// load), so the first poll doesn't reload them.
+    #[must_use]
+    pub fn with_settings_version(mut self, version: u64) -> Self {
+        self.sync.loaded_settings(version);
         self
     }
 
@@ -270,6 +286,7 @@ impl App {
 
     /// Replaces the data and recomputes everything derived from it.
     pub fn set_data(&mut self, data: Snapshot) {
+        self.sync.loaded_snapshot(data.data_version, self.today);
         self.data = data;
         if let Some(filled) = self.import.set_history(&self.data.transactions) {
             // First data after restoring a draft: add to its status.
@@ -293,6 +310,47 @@ impl App {
         self.lookahead.column = self.lookahead.column.min(columns.saturating_sub(1));
         self.data_loaded = true;
         self.scroll_to_today_once();
+    }
+
+    /// Handles a successful poll of the server's `versions` on `today`
+    /// (the local date): ends a failure streak (clearing its error if the
+    /// status line still shows it) and says what to reload. A new day moves
+    /// [`App::today`] on first, so the reload that follows is for it.
+    pub fn poll_succeeded(&mut self, versions: &Versions, today: NaiveDate) -> SyncNeeds {
+        if self.sync.poll_succeeded()
+            && let Some(error) = self.poll_error.take()
+            && self.status.as_ref().is_some_and(|s| s.text == error)
+        {
+            self.status = None;
+        }
+        let needs = self.sync.check(versions, today);
+        if needs.snapshot {
+            self.today = today;
+        }
+        needs
+    }
+
+    /// Handles a failed poll: its error goes to the status line only for the
+    /// first failure of a streak.
+    pub fn poll_failed(&mut self, message: String) {
+        if self.sync.poll_failed() {
+            self.status = Some(Status::error(message.clone()));
+            self.poll_error = Some(message);
+        }
+    }
+
+    /// Applies settings loaded from the server (a poll found them changed,
+    /// or a manual sync): they become the saved ones and the pie box shows
+    /// them, unless the user is on that box (it keeps what they are typing).
+    /// Records their version.
+    pub fn apply_settings(&mut self, response: SettingsResponse) {
+        self.sync.loaded_settings(response.settings_version);
+        self.preferences = response.settings;
+        let typing_pie =
+            self.page == Page::Settings && self.settings.selected == SettingsItem::PieSlices;
+        if !typing_pie {
+            self.settings.show_pie_slices(response.settings.pie_slices);
+        }
     }
 
     /// The first time the Transactions table is shown with loaded data,
@@ -385,13 +443,6 @@ impl App {
                 },
                 change: SettingChange::StartPage(page),
             }),
-            Reaction::SetSyncMinutes(minutes) => Some(Command::SaveSettings {
-                settings: UserSettings {
-                    sync_minutes: minutes,
-                    ..self.preferences
-                },
-                change: SettingChange::SyncMinutes(minutes),
-            }),
             Reaction::SetPieSlices(slices) => Some(Command::SaveSettings {
                 settings: UserSettings {
                     pie_slices: slices,
@@ -464,12 +515,21 @@ impl App {
                 }
             }
             Command::Undo(_) => self.settings.undo_done(),
-            Command::SaveSettings { settings, .. } => self.preferences = *settings,
+            Command::SaveSettings { settings, .. } => {
+                self.preferences = *settings;
+                if let Outcome::SettingsSaved(_, Some(version)) = completion.outcome {
+                    self.sync.saved_settings(version);
+                }
+            }
+            Command::Sync => {
+                if let Outcome::Synced(response) = completion.outcome {
+                    self.apply_settings(response);
+                }
+            }
             Command::ChangePassword(_) => self.settings.password_changed(),
             Command::Quit
             | Command::SignOut
             | Command::Reload
-            | Command::Sync
             | Command::DeleteTransaction(_)
             | Command::DeleteRepeat(_)
             | Command::DeleteCategory(_)
@@ -503,9 +563,9 @@ impl App {
         let Outcome::Restored { settings, .. } = outcome else {
             return;
         };
-        self.preferences = *settings;
-        self.settings.show_sync_minutes(settings.sync_minutes);
-        self.settings.show_pie_slices(settings.pie_slices);
+        self.sync.loaded_settings(settings.settings_version);
+        self.preferences = settings.settings;
+        self.settings.show_pie_slices(settings.settings.pie_slices);
         self.settings.restore_done();
     }
 }
@@ -895,7 +955,7 @@ mod tests {
         fn saved_ok(change: SettingChange) -> Completion {
             Completion {
                 data: None,
-                outcome: Outcome::SettingsSaved(change),
+                outcome: Outcome::SettingsSaved(change, None),
             }
         }
 
@@ -1220,7 +1280,7 @@ mod tests {
                 &Command::Sync,
                 Ok(Completion {
                     data: Some(data()),
-                    outcome: Outcome::Synced,
+                    outcome: Outcome::Synced(SettingsResponse::default()),
                 }),
             );
             assert_eq!(app.status, Some(Status::info(SYNCED)));
@@ -1284,7 +1344,7 @@ mod tests {
                 &Command::Sync,
                 Ok(Completion {
                     data: Some(data()),
-                    outcome: Outcome::Synced,
+                    outcome: Outcome::Synced(SettingsResponse::default()),
                 }),
             );
             app
@@ -1363,6 +1423,7 @@ mod tests {
             let app = busy();
             let mut after = synced(app.clone());
             after.status = app.status.clone();
+            after.sync = app.sync;
             assert_eq!(after, app);
         }
 
@@ -1521,136 +1582,193 @@ mod tests {
         }
     }
 
-    mod sync_setting {
-        use txn_core::sync::MinutesError;
+    mod polling {
+        use txn_core::api::{SettingsResponse, Versions};
 
         use super::*;
         use crate::command::{Outcome, SettingChange};
 
-        /// Sync item of the Settings page with `saved` settings.
-        fn on_sync_item(saved: UserSettings) -> App {
-            let mut app = App::new(today()).with_settings(saved);
-            app.set_data(data());
-            app.page = Page::Settings;
-            app.handle_key(key(KeyCode::Down));
+        fn versions(data: u64, settings: u64) -> Versions {
+            Versions { data, settings }
+        }
+
+        fn response(pie_slices: u32, version: u64) -> SettingsResponse {
+            SettingsResponse {
+                settings: UserSettings {
+                    pie_slices,
+                    ..UserSettings::default()
+                },
+                settings_version: version,
+            }
+        }
+
+        /// An app that loaded data version 4 and settings version 2.
+        fn loaded_app() -> App {
+            let mut app = App::new(today()).with_settings_version(2);
+            app.set_data(Snapshot {
+                data_version: 4,
+                ..data()
+            });
             app
         }
 
-        /// Types `text` over the sync input and presses Enter.
-        fn enter(app: &mut App, text: &str) -> Option<Command> {
-            app.handle_key(ctrl('u'));
-            for c in text.chars() {
-                app.handle_key(ch(c));
-            }
-            app.handle_key(key(KeyCode::Enter))
+        #[test]
+        fn same_versions_reload_nothing() {
+            let mut app = loaded_app();
+            assert_eq!(
+                app.poll_succeeded(&versions(4, 2), today()),
+                SyncNeeds::default()
+            );
         }
 
-        /// Types `text`, presses Enter and has the server accept the save.
-        fn entered_and_saved(app: &mut App, text: &str) {
-            let command = enter(app, text).unwrap();
-            let Command::SaveSettings { change, .. } = &command else {
-                panic!("not a save: {command:?}");
+        #[test]
+        fn new_data_version_asks_for_the_snapshot() {
+            let mut app = loaded_app();
+            assert_eq!(
+                app.poll_succeeded(&versions(5, 2), today()),
+                SyncNeeds {
+                    snapshot: true,
+                    settings: false
+                }
+            );
+        }
+
+        #[test]
+        fn new_settings_version_asks_for_the_settings() {
+            let mut app = loaded_app();
+            assert_eq!(
+                app.poll_succeeded(&versions(4, 3), today()),
+                SyncNeeds {
+                    snapshot: false,
+                    settings: true
+                }
+            );
+        }
+
+        #[test]
+        fn new_day_asks_for_the_snapshot_and_moves_today() {
+            let mut app = loaded_app();
+            let tomorrow = today().succ_opt().unwrap();
+            let needs = app.poll_succeeded(&versions(4, 2), tomorrow);
+            assert_eq!((needs.snapshot, app.today), (true, tomorrow));
+        }
+
+        #[test]
+        fn reload_records_its_version() {
+            let mut app = loaded_app();
+            app.complete(
+                &Command::Reload,
+                Ok(Completion {
+                    data: Some(Snapshot {
+                        data_version: 5,
+                        ..data()
+                    }),
+                    outcome: Outcome::Reloaded,
+                }),
+            );
+            assert!(!app.poll_succeeded(&versions(5, 2), today()).any());
+        }
+
+        #[test]
+        fn own_saved_settings_are_not_reloaded() {
+            let mut app = loaded_app();
+            let command = Command::SaveSettings {
+                settings: UserSettings::default(),
+                change: SettingChange::PieSlices(5),
             };
-            let outcome = Outcome::SettingsSaved(*change);
             app.complete(
                 &command,
                 Ok(Completion {
                     data: None,
-                    outcome,
+                    outcome: Outcome::SettingsSaved(SettingChange::PieSlices(5), Some(3)),
                 }),
             );
-        }
-
-        fn every(minutes: u32) -> UserSettings {
-            UserSettings {
-                sync_minutes: minutes,
-                ..UserSettings::default()
-            }
+            assert!(!app.poll_succeeded(&versions(4, 3), today()).any());
         }
 
         #[test]
-        fn saved_minutes_are_shown() {
-            let app = App::new(today()).with_settings(every(15));
-            assert_eq!(app.settings.sync_input, "15");
-        }
-
-        #[test]
-        fn saved_minutes_are_remembered() {
-            let app = App::new(today()).with_settings(every(15));
-            assert_eq!(app.preferences.sync_minutes, 15);
-        }
-
-        #[test]
-        fn enter_saves_the_interval() {
-            let mut app = on_sync_item(UserSettings::default());
+        fn manual_sync_applies_and_records_the_settings() {
+            let mut app = loaded_app();
+            app.complete(
+                &Command::Sync,
+                Ok(Completion {
+                    data: Some(data()),
+                    outcome: Outcome::Synced(response(3, 9)),
+                }),
+            );
             assert_eq!(
-                enter(&mut app, "15"),
-                Some(Command::SaveSettings {
-                    settings: every(15),
-                    change: SettingChange::SyncMinutes(15),
-                })
+                (app.preferences.pie_slices, app.settings.pie_input.as_str()),
+                (3, "3")
             );
         }
 
         #[test]
-        fn saving_keeps_the_startup_tab() {
-            let saved = UserSettings {
-                start_page: StartPage::Repeats,
-                ..UserSettings::default()
-            };
-            let mut app = on_sync_item(saved);
-            let Some(Command::SaveSettings { settings, .. }) = enter(&mut app, "15") else {
-                panic!("no save");
-            };
-            assert_eq!(settings.start_page, StartPage::Repeats);
+        fn applying_settings_records_their_version() {
+            let mut app = loaded_app();
+            app.apply_settings(response(3, 9));
+            assert!(!app.poll_succeeded(&versions(4, 9), today()).settings);
         }
 
         #[test]
-        fn saved_interval_takes_effect() {
-            let mut app = on_sync_item(UserSettings::default());
-            entered_and_saved(&mut app, "15");
-            assert_eq!(app.preferences.sync_minutes, 15);
+        fn applied_settings_show_in_the_pie_box() {
+            let mut app = loaded_app();
+            app.apply_settings(response(3, 9));
+            assert_eq!(app.settings.pie_input, "3");
         }
 
         #[test]
-        fn saved_interval_is_reported_in_status() {
-            let mut app = on_sync_item(UserSettings::default());
-            entered_and_saved(&mut app, "15");
+        fn applied_settings_leave_the_pie_box_alone_while_it_is_selected() {
+            let mut app = loaded_app();
+            app.page = Page::Settings;
+            app.handle_key(key(KeyCode::Down));
+            app.handle_key(ch('7'));
+            app.apply_settings(response(3, 9));
             assert_eq!(
-                app.status,
-                Some(Status::info(txn_core::sync::interval_set(15)))
+                (app.settings.pie_input.as_str(), app.preferences.pie_slices),
+                ("57", 3)
             );
         }
 
         #[test]
-        fn failed_save_keeps_the_old_interval() {
-            let mut app = on_sync_item(UserSettings::default());
-            let command = enter(&mut app, "15").unwrap();
-            app.complete(&command, Err("Server down".into()));
-            assert_eq!(
-                (app.preferences.sync_minutes, app.status),
-                (60, Some(Status::error("Server down")))
-            );
+        fn first_failure_shows_its_error() {
+            let mut app = loaded_app();
+            app.poll_failed("connection refused".into());
+            assert_eq!(app.status, Some(Status::error("connection refused")));
         }
 
         #[test]
-        fn invalid_value_shows_the_error() {
-            let mut app = on_sync_item(UserSettings::default());
-            enter(&mut app, "0");
-            assert_eq!(app.status, Some(Status::error(MinutesError.to_string())));
+        fn later_failures_in_the_streak_stay_quiet() {
+            let mut app = loaded_app();
+            app.poll_failed("connection refused".into());
+            app.status = None;
+            app.poll_failed("connection refused".into());
+            assert_eq!(app.status, None);
         }
 
         #[test]
-        fn invalid_value_is_not_saved() {
-            let mut app = on_sync_item(UserSettings::default());
-            assert_eq!(enter(&mut app, "61"), None);
+        fn success_clears_the_poll_error() {
+            let mut app = loaded_app();
+            app.poll_failed("connection refused".into());
+            app.poll_succeeded(&versions(4, 2), today());
+            assert_eq!(app.status, None);
         }
 
         #[test]
-        fn invalid_value_keeps_the_old_interval() {
-            let mut app = on_sync_item(UserSettings::default());
-            enter(&mut app, "61");
-            assert_eq!(app.preferences.sync_minutes, 60);
+        fn success_keeps_a_newer_status() {
+            let mut app = loaded_app();
+            app.poll_failed("connection refused".into());
+            app.status = Some(Status::info("Saved"));
+            app.poll_succeeded(&versions(4, 2), today());
+            assert_eq!(app.status, Some(Status::info("Saved")));
+        }
+
+        #[test]
+        fn a_new_streak_shows_its_error_again() {
+            let mut app = loaded_app();
+            app.poll_failed("down".into());
+            app.poll_succeeded(&versions(4, 2), today());
+            app.poll_failed("down again".into());
+            assert_eq!(app.status, Some(Status::error("down again")));
         }
     }
 
@@ -1665,7 +1783,6 @@ mod tests {
             let mut app = App::new(today()).with_settings(saved);
             app.set_data(data());
             app.page = Page::Settings;
-            app.handle_key(key(KeyCode::Down));
             app.handle_key(key(KeyCode::Down));
             app
         }
@@ -1696,7 +1813,6 @@ mod tests {
         fn enter_saves_the_whole_settings_with_the_count() {
             let saved = UserSettings {
                 start_page: StartPage::Repeats,
-                sync_minutes: 20,
                 ..UserSettings::default()
             };
             let mut app = on_pie_item(saved);
@@ -1739,7 +1855,7 @@ mod tests {
                 &command,
                 Ok(Completion {
                     data: None,
-                    outcome: Outcome::SettingsSaved(SettingChange::PieSlices(3)),
+                    outcome: Outcome::SettingsSaved(SettingChange::PieSlices(3), None),
                 }),
             );
             assert_eq!(
@@ -2240,6 +2356,10 @@ mod tests {
         }
 
         fn restored(settings: UserSettings) -> Completion {
+            let settings = SettingsResponse {
+                settings,
+                settings_version: 6,
+            };
             Completion {
                 data: Some(Snapshot::default()),
                 outcome: Outcome::Restored {
@@ -2317,18 +2437,13 @@ mod tests {
         fn success_applies_the_restored_settings() {
             let (_dir, mut app) = confirming();
             let settings = UserSettings {
-                sync_minutes: 15,
                 pie_slices: 3,
                 ..UserSettings::default()
             };
             app.complete(&restore_command("p"), Ok(restored(settings)));
             assert_eq!(
-                (
-                    app.preferences,
-                    app.settings.sync_input.as_str(),
-                    app.settings.pie_input.as_str()
-                ),
-                (settings, "15", "3")
+                (app.preferences, app.settings.pie_input.as_str()),
+                (settings, "3")
             );
         }
 

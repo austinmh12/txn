@@ -67,7 +67,45 @@ mod pie_slices {
 
     #[test]
     fn saving_anything_else_reports_saved() {
-        assert_eq!(save_message(SettingsEdit::SyncMinutes(5)), SETTINGS_SAVED);
+        assert_eq!(
+            save_message(SettingsEdit::StartPage(crate::state::pages::Page::Summary)),
+            SETTINGS_SAVED
+        );
+    }
+}
+
+mod follow {
+    use super::*;
+
+    #[test]
+    fn a_remote_count_replaces_the_input() {
+        let mut input = PieSlicesSetting::new(5);
+        assert!(input.follow(8, false));
+        assert_eq!(input.text, "8");
+    }
+
+    #[test]
+    fn a_remote_count_is_ignored_while_editing() {
+        let mut input = PieSlicesSetting::new(5);
+        input.set_text("12".into());
+        assert!(!input.follow(8, true));
+        assert_eq!(input.text, "12");
+    }
+
+    #[test]
+    fn the_same_count_keeps_the_typed_text() {
+        let mut input = PieSlicesSetting::new(5);
+        input.set_text("05".into());
+        assert!(!input.follow(5, false));
+        assert_eq!(input.text, "05");
+    }
+
+    #[test]
+    fn a_remote_count_clears_an_error() {
+        let mut input = PieSlicesSetting::new(5);
+        input.set_text("x".into());
+        input.follow(8, false);
+        assert_eq!(input.error_text(), None);
     }
 }
 
@@ -95,22 +133,9 @@ mod edited {
     }
 
     #[test]
-    fn sets_the_sync_minutes() {
-        let next = edited(UserSettings::default(), SettingsEdit::SyncMinutes(5));
-        assert_eq!(next.sync_minutes, 5);
-    }
-
-    #[test]
     fn sets_the_pie_slices() {
         let next = edited(UserSettings::default(), SettingsEdit::PieSlices(3));
         assert_eq!(next.pie_slices, 3);
-    }
-
-    #[test]
-    fn a_pie_slices_edit_leaves_the_sync_minutes() {
-        let before = UserSettings::default();
-        let next = edited(before, SettingsEdit::PieSlices(3));
-        assert_eq!(next.sync_minutes, before.sync_minutes);
     }
 
     #[test]

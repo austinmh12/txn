@@ -35,7 +35,8 @@ use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll
 use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
-    PasswordChange, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse, TrackedResponse,
+    PasswordChange, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse, SettingsResponse,
+    TrackedResponse, Versions,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
@@ -135,12 +136,14 @@ impl Client {
 
     // ---- settings and password --------------------------------------------
 
-    /// The user's settings (defaults if never saved).
+    /// The user's settings (defaults if never saved) with the settings
+    /// version they reflect; record it with
+    /// [`SyncTracker::loaded_settings`](txn_core::sync::SyncTracker::loaded_settings).
     ///
     /// # Errors
     ///
     /// See [`ClientError`]; [`ClientError::Unauthorized`] means sign in again.
-    pub async fn settings(&self) -> Result<UserSettings> {
+    pub async fn settings(&self) -> Result<SettingsResponse> {
         self.call(ApiRequest::settings()).await
     }
 
@@ -170,7 +173,20 @@ impl Client {
 
     // ---- everything at once -------------------------------------------------
 
-    /// Every category, account, transaction, repeat and reconciliation.
+    /// The user's change counters (`GET /api/version`), polled every
+    /// [`POLL_INTERVAL`](txn_core::sync::POLL_INTERVAL) and handed to a
+    /// [`SyncTracker`](txn_core::sync::SyncTracker). Cheap: the server reads
+    /// one row.
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`]; [`ClientError::Unauthorized`] means sign in again.
+    pub async fn versions(&self) -> Result<Versions> {
+        self.call(ApiRequest::versions()).await
+    }
+
+    /// Every category, account, transaction, repeat, reconciliation and
+    /// budget, with the [`data_version`](Snapshot::data_version) it reflects.
     ///
     /// # Errors
     ///

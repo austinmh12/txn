@@ -3,7 +3,7 @@
 //! `%APPDATA%\txn-desktop\settings.toml` on Windows or
 //! `~/.config/txn-desktop/settings.toml` on Linux.
 //!
-//! The user's real settings (start page, sync minutes, theme, colours) live
+//! The user's real settings (start page, theme, colours) live
 //! on the server ([`txn_core::UserSettings`]) and are loaded after signing
 //! in. This file only holds what is needed *before* signing in:
 //!

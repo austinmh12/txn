@@ -5,7 +5,7 @@
 //!
 //! Only "Remember me" lives here (`remember_server`, `remember_username`;
 //! never a password), because it is needed before signing in. Everything
-//! else (startup tab, sync interval) is the user's
+//! else (startup tab, pie size) is the user's
 //! [`txn_core::UserSettings`], kept on the server.
 //!
 //! Parsing is lenient: unknown keys (such as the old `start_page` and

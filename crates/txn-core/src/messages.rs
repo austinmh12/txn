@@ -747,6 +747,21 @@ pub const PASSWORD_CHANGED: &str = "Password changed";
 /// Status after the Settings page's changes are saved on the server.
 pub const SETTINGS_SAVED: &str = "Settings saved";
 
+/// Status when the automatic check for changes on other devices fails, e.g.
+/// `"Could not check for changes: connection refused"`. Shown once per run
+/// of failures.
+#[must_use]
+pub fn sync_check_failed(detail: &str) -> String {
+    format!("Could not check for changes: {detail}")
+}
+
+/// Status when settings changed on another device can't be loaded, e.g.
+/// `"Could not load settings: timed out"`.
+#[must_use]
+pub fn settings_load_failed(detail: &str) -> String {
+    format!("Could not load settings: {detail}")
+}
+
 /// Error when nothing answers at the server address, e.g.
 /// `"Could not reach the server at https://budget.example.com"`.
 #[must_use]
@@ -1190,6 +1205,22 @@ mod tests {
     }
 
     #[test]
+    fn sync_check_failed_gives_the_reason() {
+        assert_eq!(
+            sync_check_failed("connection refused"),
+            "Could not check for changes: connection refused"
+        );
+    }
+
+    #[test]
+    fn settings_load_failed_gives_the_reason() {
+        assert_eq!(
+            settings_load_failed("timed out"),
+            "Could not load settings: timed out"
+        );
+    }
+
+    #[test]
     fn server_unreachable_names_the_server() {
         assert_eq!(
             server_unreachable("https://budget.example.com"),
@@ -1380,6 +1411,7 @@ mod tests {
                 repeats: vec![repeat(1, "Rent", 100, date(2026, 1, 1))],
                 reconciliations: Vec::new(),
                 budgets: Vec::new(),
+                data_version: 0,
             };
             assert_eq!(
                 confirm_delete_all_data(&data),

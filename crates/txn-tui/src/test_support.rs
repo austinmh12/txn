@@ -135,6 +135,7 @@ pub fn data() -> Snapshot {
         ],
         reconciliations: Vec::new(),
         budgets: Vec::new(),
+        data_version: 0,
     }
 }
 

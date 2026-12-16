@@ -46,7 +46,6 @@ fn draft(
 
 fn custom_settings() -> UserSettings {
     UserSettings {
-        sync_minutes: 15,
         start_page: StartPage::Lookahead,
         pie_slices: 3,
         theme: Theme::Dark,

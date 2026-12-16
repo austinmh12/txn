@@ -4,16 +4,17 @@
 //! `txn-server` address, username and password and
 //! [`txn_client::Client::sign_in`] starts a session. With "Remember me"
 //! ticked the server and username are saved in the settings file. The
-//! user's settings (startup tab, sync interval) are then loaded from the
+//! user's settings (startup tab, pie size) are then loaded from the
 //! server, and a ratatui event loop runs the main app:
 //! key presses go to [`app::App::handle_key`], which returns
 //! [`command::Command`]s that are executed through the client; the results
 //! are fed back with [`app::App::complete`].
 //!
 //! While waiting for a key the loop also watches the clock: every
-//! "Sync every … minutes" it reloads the data on its own through
-//! [`autosync::SyncTimer`], so changes made in the desktop or web app show
-//! up. F12 syncs straight away. Settings → Sign out ends the session and
+//! [`POLL_INTERVAL`] it asks the server for the user's change counters
+//! (`GET /api/version`) and reloads the data and/or settings only when they
+//! moved (or the date changed), so changes made in the desktop or web app
+//! show up. F12 syncs straight away. Settings → Sign out ends the session and
 //! goes back to the sign-in screen; so does any request the server answers
 //! with "not signed in" (the session expired or was ended elsewhere).
 //!
@@ -22,7 +23,6 @@
 //! [`draft::default_dir`] (one file per server and username).
 
 mod app;
-mod autosync;
 mod command;
 mod draft;
 mod editor;
@@ -45,10 +45,10 @@ use chrono::Local;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event};
 use txn_client::Client;
-use txn_core::{Remembered, UserSettings};
+use txn_core::sync::POLL_INTERVAL;
+use txn_core::{Remembered, UserSettings, messages};
 
 use crate::app::{App, Status};
-use crate::autosync::SyncTimer;
 use crate::command::{Command, error_text, execute};
 use crate::draft::DraftStore;
 use crate::settings::Settings;
@@ -122,16 +122,22 @@ async fn run_session(
     client: &Client,
     notice: Option<String>,
 ) -> anyhow::Result<Exit> {
-    let (preferences, settings_error) = match client.settings().await {
-        Ok(preferences) => (preferences, None),
+    let (loaded_settings, settings_error) = match client.settings().await {
+        Ok(response) => (Some(response), None),
         Err(error) if error.is_unauthorized() => return Ok(Exit::SessionEnded),
-        Err(error) => (UserSettings::default(), Some(error.to_string())),
+        Err(error) => (None, Some(error.to_string())),
     };
     let drafts = draft::default_dir()
         .map(|dir| DraftStore::for_user(dir, client.server(), client.username()));
-    let mut app = App::new(Local::now().date_naive())
-        .with_settings(preferences)
-        .with_import_drafts(drafts);
+    let mut app = App::new(Local::now().date_naive());
+    // Without settings the first poll tries them again.
+    app = match loaded_settings {
+        Some(response) => app
+            .with_settings(response.settings)
+            .with_settings_version(response.settings_version),
+        None => app.with_settings(UserSettings::default()),
+    }
+    .with_import_drafts(drafts);
     if let Some(message) = notice.or(settings_error) {
         app.status = Some(Status::error(message));
     }
@@ -214,7 +220,7 @@ fn load_settings(path: Option<&Path>) -> Settings {
     })
 }
 
-/// Draws, waits for a key (or the next automatic sync) and runs the
+/// Draws, waits for a key (or the next poll) and runs the
 /// resulting command until the user quits or signs out, or the server ends
 /// the session.
 async fn run(
@@ -223,25 +229,25 @@ async fn run(
     client: &Client,
 ) -> anyhow::Result<Exit> {
     // The data was just loaded by `run_session`.
-    let mut timer = SyncTimer::new(app.preferences.sync_minutes, Instant::now());
+    let mut next_poll = Instant::now() + POLL_INTERVAL;
     loop {
         terminal.draw(|frame| ui::render(app, frame))?;
-        // A changed "Sync every" setting takes effect straight away.
-        timer.set_minutes(app.preferences.sync_minutes);
-        let command = if timer.is_due(Instant::now()) {
-            // Silent on success; a failure shows in the status line.
-            Command::Reload
-        } else {
-            if !event::poll(timer.wait(Instant::now()))? {
-                continue;
+        let now = Instant::now();
+        if now >= next_poll {
+            if poll(client, app).await? == PollEnd::SessionEnded {
+                return Ok(Exit::SessionEnded);
             }
-            let Event::Key(key) = event::read()? else {
-                continue;
-            };
-            let Some(command) = app.handle_key(key) else {
-                continue;
-            };
-            command
+            next_poll = Instant::now() + POLL_INTERVAL;
+            continue;
+        }
+        if !event::poll(next_poll - now)? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        let Some(command) = app.handle_key(key) else {
+            continue;
         };
         match command {
             Command::Quit => return Ok(Exit::Quit),
@@ -255,7 +261,51 @@ async fn run(
         {
             return Ok(Exit::SessionEnded);
         }
-        timer.after(&command, result.is_ok(), Instant::now());
         app.complete(&command, result.map_err(|e| error_text(&command, &e)));
     }
+}
+
+/// How a poll ended, as far as the loop cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollEnd {
+    /// Carry on (a failed poll is already in the status line).
+    Continue,
+    /// The server no longer accepts the session.
+    SessionEnded,
+}
+
+/// Asks the server for the change counters and reloads the data and/or
+/// settings that moved, silently (no "Synced" status). A failure shows once
+/// per streak in the status line; a lost session ends the app's session.
+async fn poll(client: &Client, app: &mut App) -> anyhow::Result<PollEnd> {
+    let versions = match client.versions().await {
+        Ok(versions) => versions,
+        Err(error) if error.is_unauthorized() => return Ok(PollEnd::SessionEnded),
+        Err(error) => {
+            app.poll_failed(messages::sync_check_failed(&error.to_string()));
+            return Ok(PollEnd::Continue);
+        }
+    };
+    let needs = app.poll_succeeded(&versions, Local::now().date_naive());
+    if needs.snapshot {
+        let result = execute(client, &Command::Reload).await;
+        if result
+            .as_ref()
+            .is_err_and(txn_client::ClientError::is_unauthorized)
+        {
+            return Ok(PollEnd::SessionEnded);
+        }
+        match result {
+            Ok(_) => app.complete(&Command::Reload, result.map_err(|e| e.to_string())),
+            Err(error) => app.poll_failed(messages::sync_check_failed(&error.to_string())),
+        }
+    }
+    if needs.settings {
+        match client.settings().await {
+            Ok(response) => app.apply_settings(response),
+            Err(error) if error.is_unauthorized() => return Ok(PollEnd::SessionEnded),
+            Err(error) => app.poll_failed(messages::settings_load_failed(&error.to_string())),
+        }
+    }
+    Ok(PollEnd::Continue)
 }

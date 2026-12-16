@@ -19,7 +19,10 @@ use super::rows::{
 };
 use super::{Result, StoreError, duplicate_or};
 use crate::accounts::{AccountMerge, AccountsRenamed};
-use crate::api::{AccountUpdate, BudgetChange, DataReset, ReconcileRequest, RestoreSummary};
+use crate::api::{
+    AccountUpdate, BudgetChange, DataReset, ReconcileRequest, RestoreSummary, SettingsResponse,
+    Versions,
+};
 use crate::backup::{
     Backup, BackupAccount, BackupBudget, BackupCategory, BackupReconciliation, BackupRepeat,
     BackupTransaction, category_or_other,
@@ -71,8 +74,31 @@ impl UserStore {
         read_settings(&self.pool, self.user).await
     }
 
-    /// Saves the user's settings, replacing any saved before. The sync
-    /// interval is clamped into range first.
+    /// The user's settings (as [`settings`](Self::settings)) with the
+    /// settings version they were read at, in one query: the body of
+    /// `GET /api/settings`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn settings_with_version(&self) -> Result<SettingsResponse> {
+        let (version, saved): (i64, Option<Json<serde_json::Value>>) = sqlx::query_as(
+            "SELECT u.settings_version, s.settings
+             FROM users u LEFT JOIN user_settings s ON s.user_id = u.id
+             WHERE u.id = $1",
+        )
+        .bind(self.user)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(SettingsResponse {
+            settings: settings_or_default(saved),
+            settings_version: version_of(version),
+        })
+    }
+
+    /// Saves the user's settings, replacing any saved before, and adds one
+    /// to their settings version in the same statement. The pie size is
+    /// clamped into range first.
     ///
     /// # Errors
     ///
@@ -129,7 +155,8 @@ impl UserStore {
     /// case, are the user's own built-ins), accounts, repeats, transactions
     /// and reconciliations. Repeats are not topped up here
     /// (`generated_through` is restored; the next snapshot load tops them
-    /// up). Other users are untouched.
+    /// up). Other users are untouched. Both the data and the settings
+    /// version move.
     ///
     /// # Errors
     ///
@@ -160,11 +187,27 @@ impl UserStore {
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn data_version(&self) -> Result<u64> {
-        let version: i64 = sqlx::query_scalar("SELECT data_version FROM users WHERE id = $1")
-            .bind(self.user)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(u64::try_from(version).unwrap_or_default())
+        read_data_version(&self.pool, self.user).await
+    }
+
+    /// The user's change counters, read from their `users` row in one
+    /// query: what apps poll (`GET /api/version`). `data` is
+    /// [`data_version`](Self::data_version); `settings` moves with every
+    /// [`save_settings`](Self::save_settings) and [`restore`](Self::restore).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn versions(&self) -> Result<Versions> {
+        let (data, settings): (i64, i64) =
+            sqlx::query_as("SELECT data_version, settings_version FROM users WHERE id = $1")
+                .bind(self.user)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(Versions {
+            data: version_of(data),
+            settings: version_of(settings),
+        })
     }
 
     /// The user's restore points, newest first (at most
@@ -679,14 +722,17 @@ impl UserStore {
         })
     }
 
-    /// Loads categories, accounts, transactions, repeats and
-    /// reconciliations in one go. It does not top up repeats; call [`UserStore::extend_repeats`]
-    /// first.
+    /// Loads categories, accounts, transactions, repeats,
+    /// reconciliations and budgets in one go. It does not top up repeats;
+    /// call [`UserStore::extend_repeats`] first. The data version is read
+    /// first, so a change saved while loading moves the version past it
+    /// and the next poll reloads again.
     ///
     /// # Errors
     ///
     /// [`StoreError::Database`] on query failure.
     pub async fn snapshot(&self) -> Result<Snapshot> {
+        let data_version = read_data_version(&self.pool, self.user).await?;
         let (categories, accounts, transactions, repeats, reconciliations, budgets) = tokio::try_join!(
             self.categories(),
             self.accounts(),
@@ -702,6 +748,7 @@ impl UserStore {
             repeats,
             reconciliations,
             budgets,
+            data_version,
         })
     }
 
@@ -1476,6 +1523,20 @@ async fn restore_data(conn: &mut PgConnection, user: UserId, backup: &Backup) ->
     Ok(deleted)
 }
 
+/// The user's data version (see [`UserStore::data_version`]).
+async fn read_data_version<'e>(conn: impl PgExecutor<'e>, user: UserId) -> Result<u64> {
+    let version: i64 = sqlx::query_scalar("SELECT data_version FROM users WHERE id = $1")
+        .bind(user)
+        .fetch_one(conn)
+        .await?;
+    Ok(version_of(version))
+}
+
+/// A stored version counter as `u64` (they start at 0 and only grow).
+fn version_of(stored: i64) -> u64 {
+    u64::try_from(stored).unwrap_or_default()
+}
+
 /// The user's saved settings, the defaults when none are saved, and per
 /// field when a saved one can't be read.
 async fn read_settings<'e>(conn: impl PgExecutor<'e>, user: UserId) -> Result<UserSettings> {
@@ -1484,19 +1545,29 @@ async fn read_settings<'e>(conn: impl PgExecutor<'e>, user: UserId) -> Result<Us
             .bind(user)
             .fetch_optional(conn)
             .await?;
-    Ok(saved
-        .and_then(|Json(value)| UserSettings::deserialize(value).ok())
-        .unwrap_or_default())
+    Ok(settings_or_default(saved))
 }
 
-/// Saves the user's settings (clamped), replacing any saved before.
+/// Stored settings JSON as [`UserSettings`]: the defaults when there is
+/// none or it isn't an object, and per field when a value can't be read.
+fn settings_or_default(saved: Option<Json<serde_json::Value>>) -> UserSettings {
+    saved
+        .and_then(|Json(value)| UserSettings::deserialize(value).ok())
+        .unwrap_or_default()
+}
+
+/// Saves the user's settings (clamped), replacing any saved before, and
+/// adds one to their settings version in the same statement.
 async fn write_settings<'e>(
     conn: impl PgExecutor<'e>,
     user: UserId,
     settings: &UserSettings,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO user_settings (user_id, settings) VALUES ($1, $2)
+        "WITH bump AS (
+             UPDATE users SET settings_version = settings_version + 1 WHERE id = $1
+         )
+         INSERT INTO user_settings (user_id, settings) VALUES ($1, $2)
          ON CONFLICT (user_id) DO UPDATE SET settings = EXCLUDED.settings",
     )
     .bind(user)

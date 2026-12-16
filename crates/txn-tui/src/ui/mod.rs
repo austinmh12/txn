@@ -197,9 +197,6 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         SettingsItem::StartPage => {
             "↑↓ select · ←→ change startup tab · p password · b back up · r restore · u undo · d delete all data · s sign out · q quit"
         }
-        SettingsItem::SyncMinutes => {
-            "Type minutes (1-60) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
-        }
         SettingsItem::PieSlices => {
             "Type a number (1-8) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
         }
@@ -1940,16 +1937,9 @@ soon,PAYROLL,1500
             assert!(screen(&draw(&on_page())).contains("d delete all data"));
         }
 
-        /// Settings page with "Sync every … minutes" selected.
-        fn on_sync() -> App {
-            let mut app = on_page();
-            app.handle_key(key(KeyCode::Down));
-            app
-        }
-
         /// Settings page with the pie size item selected.
         fn on_pie() -> App {
-            let mut app = on_sync();
+            let mut app = on_page();
             app.handle_key(key(KeyCode::Down));
             app
         }
@@ -2048,40 +2038,13 @@ soon,PAYROLL,1500
         }
 
         #[test]
-        fn sync_interval_is_listed() {
-            assert!(screen(&draw(&on_page())).contains("Sync every [60] minutes"));
+        fn sync_interval_field_is_gone() {
+            assert!(!screen(&draw(&on_page())).contains("Sync every"));
         }
 
         #[test]
-        fn sync_interval_shows_the_typed_value() {
-            let mut app = on_sync();
-            app.handle_key(ctrl('u'));
-            app.handle_key(ch('1'));
-            app.handle_key(ch('5'));
-            assert!(screen(&draw(&app)).contains("Sync every [15] minutes"));
-        }
-
-        #[test]
-        fn sync_interval_is_marked_when_selected() {
-            assert!(row_with(&on_sync(), "Sync every").contains('▸'));
-        }
-
-        #[test]
-        fn sync_interval_is_not_marked_on_the_startup_tab() {
-            assert!(!row_with(&on_page(), "Sync every").contains('▸'));
-        }
-
-        #[test]
-        fn sync_interval_explains_the_range() {
-            assert!(screen(&draw(&on_page())).contains("1 to 60 minutes"));
-        }
-
-        #[test]
-        fn footer_explains_the_sync_input() {
-            assert!(
-                screen(&draw(&on_sync()))
-                    .contains("Type minutes (1-60) · Enter apply · Esc undo typing")
-            );
+        fn page_says_changes_arrive_by_themselves() {
+            assert!(screen(&draw(&on_page())).contains("within about 30 seconds; F12 syncs now"));
         }
 
         /// The screen row containing `needle`.

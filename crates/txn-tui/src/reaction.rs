@@ -31,9 +31,6 @@ pub enum Reaction {
     Cancel,
     /// Make this the page shown on launch and save the settings file.
     SetStartPage(Page),
-    /// Sync with the database every this many minutes and save the
-    /// settings file.
-    SetSyncMinutes(u32),
     /// Show this many lines in each Details pie and save the settings.
     SetPieSlices(u32),
 }

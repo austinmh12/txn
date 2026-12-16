@@ -2,10 +2,13 @@
 //! It runs the pages' commands on the server and reloads afterwards.
 //!
 //! It also syncs: the Sync button at the right of the tab bar reloads
-//! everything straight away, and a timer reloads every few minutes (the
-//! "Sync every" setting) so changes saved by the terminal or web app show up.
-//! Pages keep their in-progress state across a reload; only their data is
-//! replaced. The bookkeeping lives in [`crate::sync_state`].
+//! everything straight away, and every [`POLL_INTERVAL`] the app asks the
+//! server for the user's change counters and reloads the snapshot and/or the
+//! settings only when [`SyncTracker`] says they changed (or the date rolled
+//! over), so changes saved by the terminal or web app show up. A poll's
+//! reload is silent; a failing poll shows one error per streak. Pages keep
+//! their in-progress state across a reload; only their data is replaced.
+//! The bookkeeping lives in [`crate::sync_state`].
 //!
 //! Settings → Sign out stops the timer, ends the session and emits
 //! [`SignedOut`] so the window goes back to the sign-in page. Any call the
@@ -26,8 +29,9 @@ use gpui_kit::{
     Render, Styled as _, Subscription, Task, Window, div,
 };
 use txn_client::ClientError;
-use txn_core::api::PasswordChange;
-use txn_core::messages::{NOT_SIGNED_IN, PASSWORD_CHANGED, SIGNED_OUT, undone};
+use txn_core::api::{PasswordChange, Versions};
+use txn_core::messages::{self, NOT_SIGNED_IN, PASSWORD_CHANGED, SIGNED_OUT, undone};
+use txn_core::sync::{POLL_INTERVAL, SyncTracker};
 use txn_core::undo::UndoPoint;
 use txn_core::{Backup, Snapshot, StartPage, UserSettings};
 
@@ -51,7 +55,7 @@ use crate::ui::lookahead_page::LookaheadPage;
 use crate::ui::repeats_page::RepeatsPage;
 use crate::ui::settings_page::{
     BackUpRequested, ChangePasswordRequested, ProtectedRequested, SettingsChanged, SettingsPage,
-    SignOutRequested, SyncIntervalChanged, UndoListRequested, UndoRequested,
+    SignOutRequested, UndoListRequested, UndoRequested,
 };
 use crate::ui::style::success_color;
 use crate::ui::summary_page::SummaryPage;
@@ -201,10 +205,15 @@ pub struct TxnApp {
     transactions: Entity<TransactionsPage>,
     import: Entity<ImportPage>,
     settings: Entity<SettingsPage>,
-    /// Sync interval, whether a Sync is loading, and reload ordering.
+    /// Whether a Sync or poll is running, and reload ordering.
     sync: SyncState,
-    /// The automatic sync timer; replacing it restarts the countdown.
-    auto_sync: Task<()>,
+    /// The versions this app holds, and the state of its polling.
+    tracker: SyncTracker,
+    /// The error a failing poll put in the status bar, so the next good
+    /// poll can clear it (only while it is still showing).
+    poll_error: Option<String>,
+    /// The 30-second poll of the server's change counters.
+    poll_timer: Task<()>,
     /// Settings saves, one at a time.
     saves: SaveQueue<SettingsChanged>,
     /// [`SignedOut`] was emitted; later failures are ignored.
@@ -214,19 +223,21 @@ pub struct TxnApp {
 
 impl TxnApp {
     /// Creates the pages, applies the user's `settings` (loaded from the
-    /// server), resumes an unfinished import kept at `draft_path` and starts
+    /// server, at `settings_version`), resumes an unfinished import kept at `draft_path` and starts
     /// loading data. `status` is shown in the status bar until something
     /// newer replaces it.
     pub fn new(
         backend: Backend,
         settings: UserSettings,
+        settings_version: u64,
         draft_path: Option<PathBuf>,
         status: Status,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let start_page = Page::from(settings.start_page);
-        let sync = SyncState::new(settings.sync_minutes);
+        let mut tracker = SyncTracker::new();
+        tracker.loaded_settings(settings_version);
         let pie_slices = settings.pie_slices;
         let settings = cx.new(|cx| SettingsPage::new(settings, window, cx));
         let summary = cx.new(|cx| SummaryPage::new(window, cx));
@@ -253,14 +264,6 @@ impl TxnApp {
             subscribe_page(&transactions, window, cx),
             subscribe_page(&import, window, cx),
             subscribe_page(&settings, window, cx),
-            cx.subscribe_in(
-                &settings,
-                window,
-                |this, _, event: &SyncIntervalChanged, window, cx| {
-                    this.sync.set_minutes(event.0);
-                    this.restart_auto_sync(window, cx);
-                },
-            ),
             cx.subscribe_in(&settings, window, |this, _, _: &SignOutRequested, _, cx| {
                 this.sign_out(cx);
             }),
@@ -311,8 +314,10 @@ impl TxnApp {
             transactions,
             import,
             settings,
-            sync,
-            auto_sync: Task::ready(()),
+            sync: SyncState::new(),
+            tracker,
+            poll_error: None,
+            poll_timer: Task::ready(()),
             saves: SaveQueue::default(),
             ended: false,
             _subscriptions: subscriptions,
@@ -322,13 +327,18 @@ impl TxnApp {
             this.on_page_event(&event, window, cx);
         }
         this.reload(Reason::Startup, window, cx);
-        this.restart_auto_sync(window, cx);
+        this.start_polling(window, cx);
         this
     }
 
-    /// Syncs now, unless a Sync is already loading (the Sync button).
+    /// Syncs now (data and settings), unless a Sync is already loading (the
+    /// Sync button).
     pub fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync.is_syncing() {
+            return;
+        }
         self.reload(Reason::Manual, window, cx);
+        self.reload_settings(window, cx);
     }
 
     /// Stops the automatic sync, ends the session on the server and tells
@@ -345,13 +355,13 @@ impl TxnApp {
         self.end(Status::Error(NOT_SIGNED_IN.to_owned()), cx);
     }
 
-    /// Stops the automatic sync and emits [`SignedOut`] (once).
+    /// Stops polling and emits [`SignedOut`] (once).
     fn end(&mut self, status: Status, cx: &mut Context<Self>) {
         if self.ended {
             return;
         }
         self.ended = true;
-        self.auto_sync = Task::ready(());
+        self.poll_timer = Task::ready(());
         cx.emit(SignedOut(status));
     }
 
@@ -391,6 +401,10 @@ impl TxnApp {
                 }
                 if let Some(next) = this.saves.finished() {
                     this.send_settings(next, window, cx);
+                } else {
+                    // The saves moved the settings version; note it so the
+                    // next poll doesn't reload what this app just wrote.
+                    this.record_settings_version(window, cx);
                 }
                 cx.notify();
             });
@@ -535,7 +549,8 @@ impl TxnApp {
             .update(cx, |page, cx| page.protected_finished(finished, window, cx));
         if succeeded {
             if let Some(settings) = restored {
-                self.settings_restored(settings, window, cx);
+                self.apply_server_settings(settings, window, cx);
+                self.record_settings_version(window, cx);
             }
             self.reload(Reason::Command, window, cx);
         }
@@ -613,15 +628,15 @@ impl TxnApp {
         .detach();
     }
 
-    /// Applies the settings a restore brought back everywhere they show.
-    fn settings_restored(
+    /// Applies settings the server holds (a restore, or another device's
+    /// change) everywhere they show. A settings box being typed in keeps its
+    /// text.
+    fn apply_server_settings(
         &mut self,
         settings: UserSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sync.set_minutes(settings.sync_minutes);
-        self.restart_auto_sync(window, cx);
         self.details
             .update(cx, |page, cx| page.set_pie_slices(settings.pie_slices, cx));
         self.settings
@@ -629,11 +644,117 @@ impl TxnApp {
         cx.emit(SettingsSaved(settings));
     }
 
-    /// Starts the countdown to the next automatic sync afresh.
-    fn restart_auto_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.auto_sync = repeat_every(self.sync.interval(), window, cx, |this, window, cx| {
-            this.reload(Reason::Auto, window, cx);
+    /// Starts the poll timer: every [`POLL_INTERVAL`] the server is asked
+    /// for the change counters.
+    fn start_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.poll_timer = repeat_every(POLL_INTERVAL, window, cx, |this, window, cx| {
+            this.poll(window, cx);
         });
+    }
+
+    /// Asks the server for the change counters (unless a poll or a Sync is
+    /// still running) and reloads what changed.
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ended || !self.sync.begin_poll() {
+            return;
+        }
+        let task = self.backend.versions();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sync.end_poll();
+                this.polled(result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Handles a poll's answer: reload what changed, or report a failure
+    /// once per streak.
+    fn polled(
+        &mut self,
+        result: Result<Versions, Failure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(versions) => {
+                if self.tracker.poll_succeeded() {
+                    self.clear_poll_error();
+                }
+                let needs = self.tracker.check(&versions, today());
+                if needs.snapshot {
+                    self.reload(Reason::Auto, window, cx);
+                }
+                if needs.settings {
+                    self.reload_settings(window, cx);
+                }
+                cx.notify();
+            }
+            Err(Failure::SessionEnded) => self.session_ended(cx),
+            Err(Failure::Message(message)) => {
+                self.poll_failed(messages::sync_check_failed(&message), cx);
+            }
+        }
+    }
+
+    /// Shows a background failure in the status bar for the first failure of
+    /// a streak only.
+    fn poll_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        if self.tracker.poll_failed() {
+            self.status = Status::Error(message.clone());
+            self.poll_error = Some(message);
+            cx.notify();
+        }
+    }
+
+    /// Clears the status bar if it still shows the poll's error.
+    fn clear_poll_error(&mut self) {
+        if let Some(message) = self.poll_error.take()
+            && self.status == Status::Error(message)
+        {
+            self.status = Status::Info(String::new());
+        }
+    }
+
+    /// Reloads the settings and applies them (silently), unless the user's
+    /// own change is still being saved: then the next poll tries again.
+    fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend.load_settings();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(loaded) => {
+                    if this.saves.is_busy() {
+                        return;
+                    }
+                    let current = *this.settings.read(cx).settings();
+                    if current != loaded.settings {
+                        this.apply_server_settings(loaded.settings, window, cx);
+                    }
+                    this.tracker.loaded_settings(loaded.settings_version);
+                }
+                Err(Failure::SessionEnded) => this.session_ended(cx),
+                Err(Failure::Message(message)) => {
+                    this.poll_failed(messages::settings_load_failed(&message), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Notes the settings version after this app saved (or restored)
+    /// settings, without applying what comes back.
+    fn record_settings_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend.load_settings();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(loaded)) = task.await {
+                let _ = this.update(cx, |this, _| {
+                    this.tracker.saved_settings(loaded.settings_version);
+                });
+            }
+        })
+        .detach();
     }
 
     /// Loads fresh data in the background and hands it to every page. A
@@ -658,7 +779,7 @@ impl TxnApp {
     }
 
     /// Shows a finished reload: its data (unless newer data is already
-    /// shown), its status message, and restarts the sync countdown.
+    /// shown), its status message, and records the data version it holds.
     fn reloaded(
         &mut self,
         ticket: Ticket,
@@ -667,7 +788,15 @@ impl TxnApp {
         cx: &mut Context<Self>,
     ) {
         let finished = self.sync.finish(ticket, result);
-        match finished.report {
+        let report = match finished.report {
+            // A poll's failed reload speaks once per streak, like the poll.
+            Report::Error(message) if ticket.reason() == Reason::Auto => {
+                self.poll_failed(message, cx);
+                Report::Keep
+            }
+            report => report,
+        };
+        match report {
             Report::Keep => {
                 if finished.data.is_some() && matches!(self.status, Status::Info(_)) {
                     self.status = Status::Success("Connected".to_owned());
@@ -676,10 +805,8 @@ impl TxnApp {
             Report::Success(message) => self.status = Status::Success(message),
             Report::Error(message) => self.status = Status::Error(message),
         }
-        if finished.restart_countdown {
-            self.restart_auto_sync(window, cx);
-        }
         if let Some(data) = finished.data {
+            self.tracker.loaded_snapshot(data.data_version, today());
             self.set_data(Rc::new(data), window, cx);
         }
         cx.notify();

@@ -1,4 +1,4 @@
-//! Settings page: the startup tab, how often to sync with the server, how
+//! Settings page: the startup tab, how
 //! many lines the Details pies show (all saved on the server as the user's [`UserSettings`]), changing the
 //! password, backing up and restoring all data, deleting all data behind
 //! the user's password and signing out.
@@ -13,7 +13,7 @@ use txn_core::backup::suggested_file_name;
 use txn_core::details::{self, parse_pie_slices};
 use txn_core::signin::{PasswordError, validate_new_password};
 use txn_core::undo::UndoPoint;
-use txn_core::{Backup, BackupCounts, Snapshot, UserSettings, messages, sync};
+use txn_core::{Backup, BackupCounts, Snapshot, UserSettings, messages};
 
 use crate::app::Page;
 use crate::command::Command;
@@ -30,8 +30,6 @@ pub enum SettingsItem {
     /// The page shown on launch.
     #[default]
     StartPage,
-    /// Minutes between automatic syncs with the server.
-    SyncMinutes,
     /// How many categories or accounts the Details pies show.
     PieSlices,
     /// Changing the password.
@@ -50,9 +48,8 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::StartPage,
-        Self::SyncMinutes,
         Self::PieSlices,
         Self::ChangePassword,
         Self::BackUp,
@@ -200,8 +197,6 @@ pub struct SettingsPage {
     pub restore: Option<RestoreDialog>,
     /// Open Undo… list of restore points.
     pub undo: Option<UndoDialog>,
-    /// Text of the "Sync every … minutes" input as typed.
-    pub sync_input: String,
     /// Text of the "Pie charts show the top … " input as typed.
     pub pie_input: String,
     /// First visible content row when the page is taller than its area.
@@ -220,7 +215,6 @@ impl Default for SettingsPage {
             restore_path: None,
             restore: None,
             undo: None,
-            sync_input: sync::DEFAULT_MINUTES.to_string(),
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
             scroll: Cell::new(0),
         }
@@ -241,8 +235,8 @@ impl SettingsPage {
     /// Handles a key given the saved `preferences`, the loaded `data` (for
     /// the restore and delete texts) and today's date (the suggested backup
     /// name): ↑/↓ select an item; on the startup tab ←/→ (or Space) pick the
-    /// previous/next page; on the sync item digits, Backspace and Ctrl+U
-    /// edit the minutes, Enter applies them (an invalid value is reported
+    /// previous/next page; on the pie item digits, Backspace and Ctrl+U
+    /// edit the count, Enter applies it (an invalid value is reported
     /// and the saved one kept) and Esc puts back the saved value; `p`, or
     /// Enter on "Change password", opens the password dialog; `b`, or Enter
     /// on "Back up…", asks for the file to write; `r`, or Enter on
@@ -263,11 +257,6 @@ impl SettingsPage {
             return reaction;
         }
         let start_page = Page::from(preferences.start_page);
-        if self.selected == SettingsItem::SyncMinutes
-            && let Some(reaction) = self.handle_sync_key(key, preferences.sync_minutes)
-        {
-            return reaction;
-        }
         if self.selected == SettingsItem::PieSlices
             && let Some(reaction) = self.handle_pie_key(key, preferences.pie_slices)
         {
@@ -421,29 +410,8 @@ impl SettingsPage {
         Reaction::Handled
     }
 
-    /// The sync item's keys, given the saved interval `saved`; `None` leaves
-    /// the key to the rest of the page (letters stay free for `d`, `s` and
-    /// `q`).
-    fn handle_sync_key(&mut self, key: &KeyEvent, saved: u32) -> Option<Reaction> {
-        match key.code {
-            KeyCode::Enter => Some(match sync::parse_minutes(&self.sync_input) {
-                Ok(minutes) => {
-                    self.show_sync_minutes(minutes);
-                    Reaction::SetSyncMinutes(minutes)
-                }
-                Err(error) => Reaction::Error(error.to_string()),
-            }),
-            KeyCode::Esc => {
-                self.show_sync_minutes(saved);
-                Some(Reaction::Handled)
-            }
-            // Only digits are typed, so letters stay free for the shortcuts.
-            KeyCode::Char(c) if is_plain(key) && !c.is_ascii_digit() => None,
-            _ => edit_text(&mut self.sync_input, key).then_some(Reaction::Handled),
-        }
-    }
-
-    /// The pie item's keys, like [`Self::handle_sync_key`]; Enter on the
+    /// The pie item's keys (`None` leaves the key to the rest of the page, so
+    /// letters stay free for `d`, `s` and `q`); Enter on the
     /// saved value changes nothing.
     fn handle_pie_key(&mut self, key: &KeyEvent, saved: u32) -> Option<Reaction> {
         match key.code {
@@ -475,16 +443,6 @@ impl SettingsPage {
     /// Whether the pie input differs from the saved `slices`.
     pub fn is_pie_pending(&self, slices: u32) -> bool {
         parse_pie_slices(&self.pie_input) != Ok(slices)
-    }
-
-    /// Shows the saved interval `minutes` in the sync input.
-    pub fn show_sync_minutes(&mut self, minutes: u32) {
-        self.sync_input = minutes.to_string();
-    }
-
-    /// Whether the sync input differs from the saved `minutes`.
-    pub fn is_sync_pending(&self, minutes: u32) -> bool {
-        sync::parse_minutes(&self.sync_input) != Ok(minutes)
     }
 
     /// Closes the dialog after the data was deleted.
@@ -531,7 +489,7 @@ mod tests {
     use crate::test_support::{ch, ctrl, data, key, today};
 
     /// Sends `key` to `page` with the default settings (Summary as the
-    /// startup tab, syncing every 60 minutes).
+    /// startup tab, default pie size).
     fn press(page: &mut SettingsPage, key: &KeyEvent) -> Reaction {
         page.handle_key(key, &UserSettings::default(), &data(), today())
     }
@@ -554,16 +512,9 @@ mod tests {
         page
     }
 
-    /// Page with "Sync every … minutes" selected.
-    fn on_sync() -> SettingsPage {
-        let mut page = SettingsPage::default();
-        press(&mut page, &key(KeyCode::Down));
-        page
-    }
-
     /// Page with "Pie charts show the top …" selected.
     fn on_pie() -> SettingsPage {
-        let mut page = on_sync();
+        let mut page = SettingsPage::default();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -617,16 +568,6 @@ mod tests {
     fn on_sign_out() -> SettingsPage {
         let mut page = on_delete_all();
         press(&mut page, &key(KeyCode::Down));
-        page
-    }
-
-    /// Page with the sync item selected, its input cleared and `text` typed.
-    fn sync_typed(text: &str) -> SettingsPage {
-        let mut page = on_sync();
-        press(&mut page, &ctrl('u'));
-        for c in text.chars() {
-            press(&mut page, &ch(c));
-        }
         page
     }
 
@@ -787,13 +728,8 @@ mod tests {
         }
 
         #[test]
-        fn down_from_sync_selects_change_password() {
-            assert_eq!(on_change_password().selected, SettingsItem::ChangePassword);
-        }
-
-        #[test]
         fn up_selects_the_startup_tab() {
-            let mut page = on_sync();
+            let mut page = on_pie();
             press(&mut page, &key(KeyCode::Up));
             assert_eq!(page.selected, SettingsItem::StartPage);
         }
@@ -803,11 +739,6 @@ mod tests {
             let mut page = SettingsPage::default();
             press(&mut page, &key(KeyCode::Up));
             assert_eq!(page.selected, SettingsItem::StartPage);
-        }
-
-        #[test]
-        fn down_from_the_startup_tab_selects_sync() {
-            assert_eq!(on_sync().selected, SettingsItem::SyncMinutes);
         }
 
         #[test]
@@ -826,145 +757,6 @@ mod tests {
         }
     }
 
-    mod sync_minutes {
-        use txn_core::sync::MinutesError;
-
-        use super::*;
-
-        #[test]
-        fn input_starts_at_sixty() {
-            assert_eq!(SettingsPage::default().sync_input, "60");
-        }
-
-        #[test]
-        fn showing_saved_minutes_fills_the_input() {
-            let mut page = SettingsPage::default();
-            page.show_sync_minutes(15);
-            assert_eq!(page.sync_input, "15");
-        }
-
-        #[test]
-        fn digits_are_typed() {
-            assert_eq!(sync_typed("15").sync_input, "15");
-        }
-
-        #[test]
-        fn typing_runs_nothing() {
-            let mut page = sync_typed("");
-            assert_eq!(press(&mut page, &ch('5')), Reaction::Handled);
-        }
-
-        #[test]
-        fn backspace_deletes() {
-            let mut page = sync_typed("15");
-            press(&mut page, &key(KeyCode::Backspace));
-            assert_eq!(page.sync_input, "1");
-        }
-
-        #[test]
-        fn digits_are_not_typed_on_other_items() {
-            let mut page = SettingsPage::default();
-            press(&mut page, &ch('5'));
-            assert_eq!(page.sync_input, "60");
-        }
-
-        #[test]
-        fn letters_are_left_for_shortcuts() {
-            let mut page = on_sync();
-            assert_eq!(press(&mut page, &ch('q')), Reaction::Ignored);
-        }
-
-        #[test]
-        fn d_still_opens_the_delete_dialog() {
-            let mut page = on_sync();
-            press(&mut page, &ch('d'));
-            assert_eq!(page.delete, Some(DeleteDialog::default()));
-        }
-
-        #[test]
-        fn enter_applies_a_valid_value() {
-            let mut page = sync_typed("15");
-            assert_eq!(
-                press(&mut page, &key(KeyCode::Enter)),
-                Reaction::SetSyncMinutes(15)
-            );
-        }
-
-        #[test]
-        fn applied_value_is_tidied() {
-            let mut page = sync_typed("05");
-            press(&mut page, &key(KeyCode::Enter));
-            assert_eq!(page.sync_input, "5");
-        }
-
-        #[test]
-        fn zero_is_refused() {
-            let mut page = sync_typed("0");
-            assert_eq!(
-                press(&mut page, &key(KeyCode::Enter)),
-                Reaction::Error(MinutesError.to_string())
-            );
-        }
-
-        #[test]
-        fn more_than_sixty_is_refused() {
-            let mut page = sync_typed("61");
-            assert_eq!(
-                press(&mut page, &key(KeyCode::Enter)),
-                Reaction::Error(MinutesError.to_string())
-            );
-        }
-
-        #[test]
-        fn blank_is_refused() {
-            let mut page = sync_typed("");
-            assert_eq!(
-                press(&mut page, &key(KeyCode::Enter)),
-                Reaction::Error(MinutesError.to_string())
-            );
-        }
-
-        #[test]
-        fn refused_value_stays_in_the_input() {
-            let mut page = sync_typed("99");
-            press(&mut page, &key(KeyCode::Enter));
-            assert_eq!(page.sync_input, "99");
-        }
-
-        #[test]
-        fn esc_puts_back_the_saved_value() {
-            let mut page = sync_typed("99");
-            page.handle_key(
-                &key(KeyCode::Esc),
-                &UserSettings {
-                    sync_minutes: 20,
-                    ..UserSettings::default()
-                },
-                &data(),
-                today(),
-            );
-            assert_eq!(page.sync_input, "20");
-        }
-
-        #[test]
-        fn arrows_do_not_change_the_startup_tab() {
-            assert!(!matches!(
-                press(&mut on_sync(), &key(KeyCode::Right)),
-                Reaction::SetStartPage(_)
-            ));
-        }
-
-        #[test]
-        fn typed_value_is_pending() {
-            assert!(sync_typed("15").is_sync_pending(60));
-        }
-
-        #[test]
-        fn saved_value_is_not_pending() {
-            assert!(!sync_typed("60").is_sync_pending(60));
-        }
-    }
-
     mod pie_slices {
         use txn_core::details::PieSlicesError;
 
@@ -980,7 +772,7 @@ mod tests {
         }
 
         #[test]
-        fn down_from_sync_selects_the_pie_item() {
+        fn down_from_the_startup_tab_selects_the_pie_item() {
             assert_eq!(on_pie().selected, SettingsItem::PieSlices);
         }
 
@@ -992,11 +784,6 @@ mod tests {
         #[test]
         fn digits_are_typed() {
             assert_eq!(pie_typed("7").pie_input, "7");
-        }
-
-        #[test]
-        fn digits_do_not_reach_the_sync_input() {
-            assert_eq!(pie_typed("7").sync_input, "60");
         }
 
         #[test]
@@ -1279,9 +1066,9 @@ mod tests {
         }
 
         #[test]
-        fn s_signs_out_from_the_sync_item() {
+        fn s_signs_out_from_the_pie_item() {
             assert_eq!(
-                press(&mut on_sync(), &ch('s')),
+                press(&mut on_pie(), &ch('s')),
                 Reaction::Run(Command::SignOut)
             );
         }
@@ -1522,8 +1309,8 @@ mod tests {
         }
 
         #[test]
-        fn b_on_the_sync_item_still_backs_up() {
-            let mut page = on_sync();
+        fn b_on_the_pie_item_still_backs_up() {
+            let mut page = on_pie();
             press(&mut page, &ch('b'));
             assert!(page.backup.is_some());
         }

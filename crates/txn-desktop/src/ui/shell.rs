@@ -6,7 +6,7 @@
 //! the window never blocks. On success the remembered server and username
 //! and a copy of the user's theme and colours are saved in `settings.toml`,
 //! and the app opens on the user's start page with that user's import draft.
-//! Signing out drops the app, which stops its sync timer, and shows the
+//! Signing out drops the app, which stops its poll timer, and shows the
 //! sign-in page again.
 
 use std::path::PathBuf;
@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use tokio::runtime::Handle;
 use txn_client::Client;
+use txn_core::api::SettingsResponse;
 use txn_core::messages::signed_in;
 use txn_core::{Remembered, SignInFocus, Theme, UserSettings};
 
@@ -100,7 +101,7 @@ impl Shell {
         let task = spawn_on(&self.runtime, async move {
             let client = Client::sign_in(&server, &credentials).await?;
             match client.settings().await {
-                Ok(settings) => Ok((client, settings)),
+                Ok(loaded) => Ok((client, loaded)),
                 Err(error) => {
                     // Don't leave a session behind that nobody can use.
                     let _ = client.sign_out().await;
@@ -112,8 +113,8 @@ impl Shell {
             let result = task.await;
             // The update only fails if the window has closed; nothing to do then.
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(Ok((client, settings))) => {
-                    this.signed_in(client, settings, remember, window, cx);
+                Ok(Ok((client, loaded))) => {
+                    this.signed_in(client, loaded, remember, window, cx);
                 }
                 Ok(Err(error)) => {
                     this.sign_in_failed(error.to_string(), failure_focus(&error), window, cx);
@@ -145,11 +146,12 @@ impl Shell {
     fn signed_in(
         &mut self,
         client: Client,
-        user: UserSettings,
+        loaded: SettingsResponse,
         remember: Option<Remembered>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let user = loaded.settings;
         let status = match self.remember(remember, &user) {
             Ok(()) => Status::Success(signed_in(client.username())),
             Err(error) => Status::Error(format!("Could not save settings: {error}")),
@@ -159,7 +161,17 @@ impl Shell {
             .as_deref()
             .map(|dir| import_draft::path_for(dir, client.server(), client.username()));
         let backend = Backend::new(self.runtime.clone(), client);
-        let app = cx.new(|cx| TxnApp::new(backend, user, draft_path, status, window, cx));
+        let app = cx.new(|cx| {
+            TxnApp::new(
+                backend,
+                user,
+                loaded.settings_version,
+                draft_path,
+                status,
+                window,
+                cx,
+            )
+        });
         let events = vec![
             cx.subscribe_in(&app, window, |this, _, event: &SignedOut, window, cx| {
                 this.signed_out(event.0.clone(), window, cx);

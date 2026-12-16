@@ -35,6 +35,11 @@ pub struct Snapshot {
     /// first (see [`budgets`](crate::budgets)).
     #[serde(default)]
     pub budgets: Vec<Budget>,
+    /// The user's data version ([`Versions::data`](crate::api::Versions::data))
+    /// read before loading, so a change racing the load is seen by the next
+    /// poll. 0 when absent (an older server).
+    #[serde(default)]
+    pub data_version: u64,
 }
 
 /// How many rows refer to a category, shown when confirming its deletion.
@@ -195,6 +200,7 @@ mod tests {
             repeats: Vec::new(),
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            data_version: 0,
         }
     }
 
@@ -355,8 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_without_data_version_reads_as_zero() {
+        let json = r#"{"categories":[],"accounts":[],"transactions":[]}"#;
+        assert_eq!(
+            serde_json::from_str::<Snapshot>(json).unwrap().data_version,
+            0
+        );
+    }
+
+    #[test]
     fn serializes_round_trip() {
-        let snap = with_repeat();
+        let mut snap = with_repeat();
+        snap.data_version = 12;
         let json = serde_json::to_string(&snap).unwrap();
         assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snap);
     }

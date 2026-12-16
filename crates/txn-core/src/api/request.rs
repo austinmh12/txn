@@ -128,7 +128,9 @@ impl ApiRequest {
         Self::new(Method::Delete, "/session")
     }
 
-    /// `GET /api/settings`, answered with [`UserSettings`].
+    /// `GET /api/settings`, answered with a
+    /// [`SettingsResponse`](super::SettingsResponse): the [`UserSettings`]
+    /// and the settings version they reflect.
     #[must_use]
     pub fn settings() -> Self {
         Self::new(Method::Get, "/settings")
@@ -197,8 +199,16 @@ impl ApiRequest {
         Self::new(Method::Post, &format!("/undo/{id}"))
     }
 
-    /// `GET /api/snapshot`: every category, account, transaction, repeat and
-    /// reconciliation.
+    /// `GET /api/version`: the user's change counters, answered with
+    /// [`Versions`](super::Versions). Cheap; apps poll it every
+    /// [`POLL_INTERVAL`](crate::sync::POLL_INTERVAL).
+    #[must_use]
+    pub fn versions() -> Self {
+        Self::new(Method::Get, "/version")
+    }
+
+    /// `GET /api/snapshot`: every category, account, transaction, repeat,
+    /// reconciliation and budget, with the data version it reflects.
     #[must_use]
     pub fn snapshot() -> Self {
         Self::new(Method::Get, "/snapshot")

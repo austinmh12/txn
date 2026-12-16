@@ -481,7 +481,6 @@ mod settings {
 
     fn custom() -> UserSettings {
         UserSettings {
-            sync_minutes: 15,
             start_page: StartPage::Lookahead,
             pie_slices: 3,
             theme: Theme::Dark,
@@ -526,17 +525,39 @@ mod settings {
     }
 
     #[tokio::test]
-    async fn sync_minutes_are_clamped_when_saved() {
+    async fn pie_slices_are_clamped_when_saved() {
         let db = TestDb::new().await;
         let (_, alice) = db.user("alice").await;
         alice
             .save_settings(&UserSettings {
-                sync_minutes: 500,
+                pie_slices: 500,
                 ..UserSettings::default()
             })
             .await
             .unwrap();
-        assert_eq!(alice.settings().await.unwrap().sync_minutes, 60);
+        assert_eq!(alice.settings().await.unwrap().pie_slices, 8);
+    }
+
+    #[tokio::test]
+    async fn stored_sync_minutes_still_load() {
+        let db = TestDb::new().await;
+        let (alice_user, alice) = db.user("alice").await;
+        sqlx::query(
+            r#"INSERT INTO user_settings (user_id, settings)
+               VALUES ($1, '{"start_page": "lookahead", "sync_minutes": 15, "theme": "dark"}')"#,
+        )
+        .bind(alice_user.id)
+        .execute(db.store().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            alice.settings().await.unwrap(),
+            UserSettings {
+                start_page: StartPage::Lookahead,
+                theme: Theme::Dark,
+                ..UserSettings::default()
+            }
+        );
     }
 
     #[tokio::test]

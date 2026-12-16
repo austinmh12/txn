@@ -543,6 +543,7 @@ mod isolation {
 
 mod settings {
     use super::*;
+    use txn_core::api::SettingsResponse;
     use txn_core::{StartPage, Theme, UserSettings};
 
     #[tokio::test]
@@ -560,7 +561,6 @@ mod settings {
         let app = app(&db).await;
         let saved = UserSettings {
             start_page: StartPage::Lookahead,
-            sync_minutes: 5,
             theme: Theme::Dark,
             ..UserSettings::default()
         };
@@ -582,6 +582,209 @@ mod settings {
         let db = TestDb::new().await;
         let (status, _) = send(&router(db.store()), Method::GET, "/api/settings", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn carry_their_version() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let dark = UserSettings {
+            theme: Theme::Dark,
+            ..UserSettings::default()
+        };
+        send(
+            &app,
+            Method::PUT,
+            "/api/settings",
+            Some(serde_json::to_value(dark).unwrap()),
+        )
+        .await;
+        let loaded: SettingsResponse =
+            serde_json::from_value(get(&app, "/api/settings").await).unwrap();
+        assert_eq!(
+            loaded,
+            SettingsResponse {
+                settings: dark,
+                settings_version: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn never_saved_are_at_version_zero() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        assert_eq!(
+            get(&app, "/api/settings").await["settings_version"],
+            json!(0)
+        );
+    }
+}
+
+mod version {
+    use super::*;
+    use txn_core::UserSettings;
+    use txn_core::api::Versions;
+
+    async fn versions(app: &Router) -> Versions {
+        serde_json::from_value(get(app, "/api/version").await).unwrap()
+    }
+
+    async fn save_settings(app: &Router) {
+        let (status, _) = send(
+            app,
+            Method::PUT,
+            "/api/settings",
+            Some(serde_json::to_value(UserSettings::default()).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn starts_at_zero() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        assert_eq!(
+            get(&app, "/api/version").await,
+            json!({ "data": 0, "settings": 0 })
+        );
+    }
+
+    #[tokio::test]
+    async fn data_moves_on_data_writes() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_category(&app, "Gas").await;
+        create_transaction(&app, "Gas").await;
+        assert_eq!(
+            versions(&app).await,
+            Versions {
+                data: 2,
+                settings: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_move_on_settings_saves() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        save_settings(&app).await;
+        assert_eq!(
+            versions(&app).await,
+            Versions {
+                data: 0,
+                settings: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_moves_both() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let backup = get(&app, "/api/backup").await;
+        let (status, body) = restore(&app, TEST_PASSWORD, &backup).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            versions(&app).await,
+            Versions {
+                data: 1,
+                settings: 1,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_leave_both() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Other").await;
+        save_settings(&app).await;
+        let before = versions(&app).await;
+        for uri in [
+            "/api/snapshot",
+            "/api/settings",
+            "/api/categories",
+            "/api/transactions",
+            "/api/backup",
+            "/api/undo",
+        ] {
+            get(&app, uri).await;
+        }
+        assert_eq!(versions(&app).await, before);
+    }
+
+    #[tokio::test]
+    async fn snapshot_tops_up_repeats_without_moving_it() {
+        let db = TestDb::new().await;
+        let (_, alice) = db.user("alice").await;
+        let start = chrono::Local::now().date_naive() - chrono::Months::new(2);
+        let repeat = txn_core::RepeatDraft {
+            transaction: txn_core::TransactionDraft {
+                date: start,
+                memo: "Rent".into(),
+                amount: txn_core::Money::from_cents(100_000),
+                category: "Other".into(),
+                from_account: "Checking".into(),
+                to_account: "Landlord".into(),
+                from_cleared: false,
+                to_cleared: false,
+            },
+            rule: txn_core::schedule::Schedule {
+                every: 1,
+                interval: txn_core::schedule::Interval::Month,
+                until: None,
+            },
+        };
+        // Made a year ago, so the snapshot has months to top up.
+        alice
+            .create_repeat(&repeat, start - chrono::Months::new(12))
+            .await
+            .unwrap();
+        let app = router(db.store());
+        let app = with_token(app.clone(), &sign_in(&app, "alice").await);
+        let before = versions(&app).await;
+        let snapshot: txn_core::Snapshot =
+            serde_json::from_value(get(&app, "/api/snapshot").await).unwrap();
+        assert_eq!(
+            (versions(&app).await, snapshot.data_version),
+            (before, before.data)
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_the_data_version() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_transaction(&app, "Other").await;
+        assert_eq!(get(&app, "/api/snapshot").await["data_version"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn needs_a_session() {
+        let db = TestDb::new().await;
+        let (status, body) = send(&router(db.store()), Method::GET, "/api/version", None).await;
+        assert_eq!(
+            (status, body["error"].clone()),
+            (
+                StatusCode::UNAUTHORIZED,
+                json!(txn_core::messages::NOT_SIGNED_IN)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn is_per_user() {
+        let db = TestDb::new().await;
+        let alice = app(&db).await;
+        db.user("bob").await;
+        let bob = router(db.store());
+        let bob = with_token(bob.clone(), &sign_in(&bob, "bob").await);
+        create_transaction(&alice, "Other").await;
+        save_settings(&alice).await;
+        assert_eq!(versions(&bob).await, Versions::default());
     }
 }
 
@@ -1436,6 +1639,7 @@ mod snapshot {
                 "repeats": [],
                 "reconciliations": [],
                 "budgets": [],
+                "data_version": 1,
             })
         );
     }

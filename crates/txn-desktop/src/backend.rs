@@ -9,7 +9,7 @@ use std::future::Future;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use txn_client::{Client, ClientError};
-use txn_core::api::{DataReset, PasswordChange, RestoreSummary};
+use txn_core::api::{DataReset, PasswordChange, RestoreSummary, SettingsResponse, Versions};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{Backup, Snapshot, UserSettings};
 
@@ -43,6 +43,19 @@ impl Backend {
     pub fn load(&self) -> JoinHandle<Result<Snapshot, ClientError>> {
         let client = self.client.clone();
         spawn_on(&self.runtime, async move { client.snapshot().await })
+    }
+
+    /// Asks the server for the user's change counters in the background
+    /// (the 30-second poll).
+    pub fn versions(&self) -> JoinHandle<Result<Versions, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.versions().await })
+    }
+
+    /// Loads the user's settings and their version in the background.
+    pub fn load_settings(&self) -> JoinHandle<Result<SettingsResponse, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.settings().await })
     }
 
     /// Ends the session in the background (Sign out). Later loads and

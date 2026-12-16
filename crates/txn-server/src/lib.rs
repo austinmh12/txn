@@ -46,6 +46,7 @@ pub fn router_with(state: AppState) -> Router {
             get(routes::settings).put(routes::save_settings),
         )
         .route("/password", put(routes::change_password))
+        .route("/version", get(routes::versions))
         .route("/snapshot", get(routes::snapshot))
         .route("/data/reset", post(routes::reset_all))
         .route("/backup", get(routes::backup))

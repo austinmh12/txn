@@ -38,8 +38,6 @@ pub enum SettingsEdit {
     Theme(Theme),
     /// The page the app opens on.
     StartPage(Page),
-    /// Minutes between automatic syncs (already checked).
-    SyncMinutes(u32),
     /// How many categories or accounts the Details pies show (already checked).
     PieSlices(u32),
     /// A role's custom colour, or `None` for the theme default.
@@ -83,6 +81,17 @@ impl PieSlicesSetting {
     pub fn error_text(&self) -> Option<String> {
         self.error.map(|error| error.to_string())
     }
+
+    /// Follows a count that changed elsewhere (another device) unless the
+    /// input is being edited here, so typing is never overwritten. Returns
+    /// whether the input changed.
+    pub fn follow(&mut self, slices: u32, editing: bool) -> bool {
+        if editing || parse_pie_slices(&self.text).ok() == Some(slices) {
+            return false;
+        }
+        *self = Self::new(slices);
+        true
+    }
 }
 
 /// What committing the pie slices input (Enter, leaving it, the arrows) does.
@@ -111,7 +120,6 @@ pub fn edited(mut settings: UserSettings, edit: SettingsEdit) -> UserSettings {
         SettingsEdit::PieSlices(n) => settings.pie_slices = n,
         SettingsEdit::Theme(theme) => settings.theme = theme.into(),
         SettingsEdit::StartPage(page) => settings.start_page = page.into(),
-        SettingsEdit::SyncMinutes(minutes) => settings.sync_minutes = minutes,
         SettingsEdit::Color(role, color) => settings.colors.set(role, color),
     }
     settings

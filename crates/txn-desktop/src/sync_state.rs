@@ -1,17 +1,16 @@
-//! Window-free bookkeeping for syncing with the database: the automatic
-//! sync interval, whether a Sync is already loading, and which finished
-//! reload is newest.
+//! Window-free bookkeeping for syncing with the database: whether a Sync or
+//! a version poll is already running, and which finished reload is newest.
 //!
 //! Every reload (at startup, after a command, from the Sync button or from
-//! the automatic timer) takes a [`Ticket`] from [`SyncState::begin`] and
-//! hands its result to [`SyncState::finish`], which says whether to show the
-//! data, what to put in the status bar and whether to restart the countdown
-//! to the next automatic sync. Reloads can overlap, so a result older than
-//! the data already shown is dropped instead of replacing newer data.
+//! a poll that found changes) takes a [`Ticket`] from [`SyncState::begin`]
+//! and hands its result to [`SyncState::finish`], which says whether to show
+//! the data and what to put in the status bar. Reloads can overlap, so a
+//! result older than the data already shown is dropped instead of replacing
+//! newer data. The poll itself ([`SyncState::begin_poll`]) runs one at a
+//! time and never while a Sync is loading. What the poll's answer means is
+//! decided by `txn_core::sync::SyncTracker`.
 
-use std::time::Duration;
-
-use txn_core::sync::{SYNCED, interval};
+use txn_core::sync::SYNCED;
 
 /// Why data is being reloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +21,7 @@ pub enum Reason {
     Command,
     /// The user pressed Sync.
     Manual,
-    /// The automatic sync timer fired.
+    /// A poll found changes made elsewhere (silent unless it fails).
     Auto,
 }
 
@@ -39,6 +38,13 @@ impl Reason {
 pub struct Ticket {
     id: u64,
     reason: Reason,
+}
+
+impl Ticket {
+    /// Why this reload was started.
+    pub const fn reason(self) -> Reason {
+        self.reason
+    }
 }
 
 /// What the status bar should show once a reload finishes.
@@ -61,42 +67,51 @@ pub struct Finished<T> {
     pub data: Option<T>,
     /// The status bar update.
     pub report: Report,
-    /// Whether to restart the countdown to the next automatic sync (after
-    /// any successful reload).
-    pub restart_countdown: bool,
 }
 
 /// Sync bookkeeping kept by the app root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncState {
-    minutes: u32,
     /// Id of the last ticket handed out.
     issued: u64,
     /// Id of the newest reload whose data is shown.
     shown: u64,
     /// Id of the Sync that is loading, if any.
     syncing: Option<u64>,
+    /// A version poll is waiting for the server.
+    polling: bool,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SyncState {
-    /// Starts with automatic syncs every `minutes` and nothing loading.
-    pub const fn new(minutes: u32) -> Self {
+    /// Starts with nothing loading.
+    pub const fn new() -> Self {
         Self {
-            minutes,
             issued: 0,
             shown: 0,
             syncing: None,
+            polling: false,
         }
     }
 
-    /// Changes the minutes between automatic syncs.
-    pub const fn set_minutes(&mut self, minutes: u32) {
-        self.minutes = minutes;
+    /// Starts a version poll, or returns `false` while another poll or a
+    /// Sync is still running.
+    pub const fn begin_poll(&mut self) -> bool {
+        if self.polling || self.syncing.is_some() {
+            return false;
+        }
+        self.polling = true;
+        true
     }
 
-    /// Time between automatic syncs.
-    pub fn interval(&self) -> Duration {
-        interval(self.minutes)
+    /// The poll started by [`Self::begin_poll`] got its answer.
+    pub const fn end_poll(&mut self) {
+        self.polling = false;
     }
 
     /// Whether a Sync (manual or automatic) is loading.
@@ -140,13 +155,11 @@ impl SyncState {
                 Finished {
                     data: newest.then_some(data),
                     report,
-                    restart_countdown: true,
                 }
             }
             Err(message) => Finished {
                 data: None,
                 report: Report::Error(format!("Could not load data: {message}")),
-                restart_countdown: false,
             },
         }
     }
@@ -154,27 +167,47 @@ impl SyncState {
 
 #[cfg(test)]
 mod tests {
-    use txn_core::sync::DEFAULT_MINUTES;
-
     use super::*;
 
     fn state() -> SyncState {
-        SyncState::new(DEFAULT_MINUTES)
+        SyncState::new()
     }
 
-    mod interval {
+    mod poll {
         use super::*;
 
         #[test]
-        fn follows_the_minutes() {
-            assert_eq!(SyncState::new(5).interval(), Duration::from_secs(300));
+        fn the_first_poll_starts() {
+            assert!(state().begin_poll());
         }
 
         #[test]
-        fn changing_the_minutes_changes_it() {
+        fn a_second_poll_waits_for_the_first() {
             let mut sync = state();
-            sync.set_minutes(2);
-            assert_eq!(sync.interval(), Duration::from_secs(120));
+            sync.begin_poll();
+            assert!(!sync.begin_poll());
+        }
+
+        #[test]
+        fn a_poll_can_start_once_the_last_ended() {
+            let mut sync = state();
+            sync.begin_poll();
+            sync.end_poll();
+            assert!(sync.begin_poll());
+        }
+
+        #[test]
+        fn no_poll_starts_while_a_sync_loads() {
+            let mut sync = state();
+            sync.begin(Reason::Manual);
+            assert!(!sync.begin_poll());
+        }
+
+        #[test]
+        fn a_poll_does_not_block_a_sync() {
+            let mut sync = state();
+            sync.begin_poll();
+            assert!(sync.begin(Reason::Manual).is_some());
         }
     }
 
@@ -293,16 +326,6 @@ mod tests {
         #[test]
         fn success_shows_the_data() {
             assert_eq!(finished(Reason::Auto, Ok(7)).data, Some(7));
-        }
-
-        #[test]
-        fn success_restarts_the_countdown() {
-            assert!(finished(Reason::Command, Ok(7)).restart_countdown);
-        }
-
-        #[test]
-        fn failure_keeps_the_countdown() {
-            assert!(!finished(Reason::Auto, Err("x".into())).restart_countdown);
         }
 
         #[test]

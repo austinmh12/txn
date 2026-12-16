@@ -31,7 +31,7 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   session is gone: `Exit::SessionEnded` → `SignInScreen::session_ended` (server and username
   pre-filled, says `NOT_SIGNED_IN`). `BadLogin` (wrong current password) is just a status error.
 - User settings live on the server (`UserSettings`, shared with desktop/web). The Settings
-  page returns `Reaction::SetStartPage`/`SetSyncMinutes`; `App` turns them into
+  page returns `Reaction::SetStartPage`/`SetPieSlices`; `App` turns them into
   `Command::SaveSettings { settings, change }` with the **whole** `UserSettings` (theme and
   colours kept). `App::preferences` changes only when the save succeeds (`complete`).
   `Page` ↔ `txn_core::StartPage` via `From` in `app.rs`.
@@ -54,7 +54,6 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
 | `text.rs` | Text and date input editing (cursor stays at the end; Backspace; Ctrl+U clears) |
 | `prompt.rs` | One-line name prompt (add or rename a category, rename an account) |
 | `settings.rs` | Device-only `settings.toml` in `<config dir>/txn-tui/`: just `remember_server` / `remember_username` (the old `remember_host` is read as a fallback; old `start_page`/`sync_minutes` keys are ignored; never a password). Lenient `key = "value"` parser |
-| `autosync.rs` | `SyncTimer`: pure auto-sync scheduling (takes `now: Instant`); `main.rs` polls with `timer.wait(now)` and runs `Command::Reload` when due |
 | `draft.rs` | Import draft persistence, one file per server + username: `DraftStore::for_user(dir, &ServerUrl, username)` → `<config dir>/txn-tui/import-draft-<host>-<user>-<fnv1a hash>.json` (username lower-cased; the FNV-1a hash is stable across Rust versions, don't change it); an unreadable file is moved to `.json.bad`. `DraftStore::new(dir)` (plain `import-draft.json`) is test-only |
 | `ui/` | ratatui drawing, one file per page plus `form.rs` (transaction and repeat forms) and `signin.rs` (the sign-in screen, takes `&SignInScreen`). `ui/mod.rs` has the shared layout, tabs, status line and dialogs |
 | `test_support.rs` | Unit-test fixtures: `key`/`ch`/`ctrl`/`alt` key events, `today`, sample `data()` snapshot |
@@ -86,7 +85,7 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   shortcuts. Use `text::is_plain` and check whether a field is being edited before you
   treat a letter as a command.
 - Destructive actions go through `Reaction::Confirm`. Delete-all and Restore instead open a Settings dialog with a masked Password field (Enter only with a password typed, Esc cancels); a wrong password (`messages::WRONG_PASSWORD`) or a 429 comes back as an error status and the dialog stays open, a success closes it.
-- Back up/Restore (Settings page): `b` or Enter on "Back up…" opens a path prompt (suggested `suggested_file_name(today)`; Enter or Ctrl+S sends `Command::BackUp`, which fetches the backup; `App::complete` writes the file, relative to the current folder, reports `messages::backed_up` and closes the prompt, or shows the write error and leaves it open). `r` or Enter on "Restore…" opens a path prompt; Enter reads the file and parses it with `Backup::from_json` (errors go to the status, nothing is sent), then shows the confirmation (`messages::confirm_restore`, local date of `created_at`) with the Password box; Enter sends `Command::Restore`; success reloads the snapshot, applies the restored `UserSettings` (`preferences`, sync and pie inputs) and says `messages::restored`. In the delete dialog Ctrl+B (letters are typed into the password) opens the Back up… prompt on top; closing it returns to the delete dialog with the password kept. `SettingsPage::handle_key` takes the snapshot and today for these texts.
+- Back up/Restore (Settings page): `b` or Enter on "Back up…" opens a path prompt (suggested `suggested_file_name(today)`; Enter or Ctrl+S sends `Command::BackUp`, which fetches the backup; `App::complete` writes the file, relative to the current folder, reports `messages::backed_up` and closes the prompt, or shows the write error and leaves it open). `r` or Enter on "Restore…" opens a path prompt; Enter reads the file and parses it with `Backup::from_json` (errors go to the status, nothing is sent), then shows the confirmation (`messages::confirm_restore`, local date of `created_at`) with the Password box; Enter sends `Command::Restore`; success reloads the snapshot, applies the restored `UserSettings` (`preferences`, pie input) and says `messages::restored`. In the delete dialog Ctrl+B (letters are typed into the password) opens the Back up… prompt on top; closing it returns to the delete dialog with the password kept. `SettingsPage::handle_key` takes the snapshot and today for these texts.
 - Undo (Settings page, `u` or Enter on "Undo…"): `Command::LoadUndo` fetches `Client::undo_points`
   (no data reload; `Outcome::UndoPoints`), and `App::complete` opens `UndoDialog` with
   `Local::now()` (for `messages::undo_time`/`confirm_undo`). ↑↓/Home/End choose, Enter shows the
@@ -105,7 +104,7 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   while drawing since rendering takes `&App`) is moved the minimum needed to keep the selected item's title and
   note rows in view, and `▲`/`▼` scrollbar ends show only when the content is clipped.
 - Theme and colours are desktop and web only (but are preserved when saving settings). The
-  TUI settings page has the start page, Sync every N minutes, Pie charts show the top N categories or accounts (typed like the sync box), Change password (`p`, or Enter
+  TUI settings page has the start page, Pie charts show the top N categories or accounts (typed digits, Enter applies), a dim note that other devices' changes arrive within about 30 seconds and F12 syncs now, Change password (`p`, or Enter
   on the item), Back up… (`b`), Restore… (`r`), Undo… (`u`), Delete all data (`d`) and Sign out (`s`, or Enter on the item).
 - The Transactions table selects `txn_core::launch_row` (today's row) the first time it is shown
   with loaded data in a session (`App::scroll_to_today_once`, run from `set_data` and page
@@ -118,8 +117,9 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   draft appends it to the "Restored…" status. The preview shows History accounts and categories
   like the default account (cyan) plus a grey `messages::FROM_HISTORY` label.
 - F12 (`app::SYNC_KEY`) is checked before dialogs and pages and returns `Command::Sync`
-  (reports `txn_core::sync::SYNCED`). `Command::Reload` is the silent version used at
-  launch and for auto sync. A reload only calls `set_data`, which must never close forms
+  (reloads the snapshot and the settings, reports `txn_core::sync::SYNCED`; `Outcome::Synced`
+  carries the `SettingsResponse`, which `App::complete` applies). `Command::Reload` is the silent
+  version used at launch and by polls. A reload only calls `set_data`, which must never close forms
   or dialogs, only clamp selections.
 
 - Budgets: Categories page `b` opens `pages/budget.rs` `BudgetDialog` (Amount, From month with ←→ and `[ ]`,
@@ -130,6 +130,17 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   `Details::shows_budgets`, dropped below `BUDGET_TABLE_WIDTH` columns; the Jan-Dec grid colours a budgeted month's
   text green/red by `BudgetProgress::role` (also the Total row). Summary draws the Budgets panel (block bars) under
   the Accounts table only when it has room for a bar and the total line.
+
+- Change-detecting sync: `main.rs::run` waits for keys with the timeout left until the next poll
+  (`txn_core::sync::POLL_INTERVAL`, 30 s). `main::poll` calls `Client::versions`, then
+  `App::poll_succeeded(&versions, local_today)` (ends a failure streak, clears its error if still
+  showing, returns `SyncNeeds`, and moves `App::today` on a new day) and silently runs
+  `Command::Reload` and/or `client.settings()` then `App::apply_settings`. Failures go through
+  `App::poll_failed` (status shown once per streak); a 401 is `Exit::SessionEnded`. `App::sync` is the
+  `SyncTracker`: `set_data` records every snapshot's `data_version`; `apply_settings`,
+  `with_settings_version` and Restore record the settings version; `Outcome::SettingsSaved(change,
+  Some(version))` (settings are read back after the app's own save) records it too, so its own changes
+  don't cause a reload. `apply_settings` leaves the pie box alone while it is the selected Settings item.
 
 ## Tests
 

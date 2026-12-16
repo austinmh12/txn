@@ -6,12 +6,20 @@
 //! filters, months, open edits) apart from the snapshot, so a reload only
 //! refreshes the data they show.
 //!
-//! The interval is the user's `sync_minutes` setting, kept on the server.
+//! The poll asks `GET /api/version` every `POLL_INTERVAL` while the tab is
+//! visible; core's `SyncTracker` (here `VersionTracker`) says what to
+//! reload. [`LoadTracker`] only orders loads in flight.
 
 use std::fmt::Display;
 
-use txn_core::sync::{MinutesError, SYNCED, parse_minutes};
+use chrono::NaiveDate;
+use txn_core::api::Versions;
+use txn_core::messages;
+use txn_core::sync::{SYNCED, SyncNeeds};
 
+pub use txn_core::sync::SyncTracker as VersionTracker;
+
+use super::api::ApiError;
 use super::status::Status;
 
 /// Why the data is being reloaded.
@@ -19,7 +27,7 @@ use super::status::Status;
 pub enum SyncKind {
     /// The user pressed "Sync".
     Manual,
-    /// The automatic sync timer fired.
+    /// A silent reload: the first load or a poll found a change.
     Auto,
     /// Something was just saved (`Ctx::reload`).
     AfterSave,
@@ -27,25 +35,23 @@ pub enum SyncKind {
 
 /// Which reloads are in flight, and which result is the newest.
 ///
-/// Every load gets a ticket from [`SyncTracker::begin`] and hands it back to
-/// [`SyncTracker::finish`] when it completes.
+/// Every load gets a ticket from [`LoadTracker::begin`] and hands it back to
+/// [`LoadTracker::finish`] when it completes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SyncTracker {
+pub struct LoadTracker {
     /// Loads started but not finished.
     pending: u32,
     /// Ticket of the last load started.
     started: u64,
     /// Ticket of the newest load whose snapshot was used.
     applied: u64,
-    /// Loads finished, successful or not.
-    completed: u64,
 }
 
-/// Identifies one load handed out by [`SyncTracker::begin`].
+/// Identifies one load handed out by [`LoadTracker::begin`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncTicket(u64);
 
-impl SyncTracker {
+impl LoadTracker {
     /// Starts a load, or returns `None` when a manual or automatic sync
     /// would only repeat one already in flight. A reload after a save
     /// always starts: an in-flight load may predate the save.
@@ -62,7 +68,6 @@ impl SyncTracker {
     /// snapshot should be shown: `false` when a newer load already was.
     pub fn finish(&mut self, ticket: SyncTicket) -> bool {
         self.pending = self.pending.saturating_sub(1);
-        self.completed += 1;
         let newest = ticket.0 > self.applied;
         if newest {
             self.applied = ticket.0;
@@ -73,12 +78,6 @@ impl SyncTracker {
     /// Whether any load is in flight (the "Sync" button is disabled).
     pub const fn is_syncing(&self) -> bool {
         self.pending > 0
-    }
-
-    /// How many loads have finished; the automatic sync countdown restarts
-    /// whenever this changes.
-    pub const fn completed(&self) -> u64 {
-        self.completed
     }
 }
 
@@ -95,51 +94,50 @@ pub fn sync_status<E: Display>(kind: SyncKind, result: Result<(), &E>) -> Option
     }
 }
 
-/// The "Sync every [N] minutes" setting: what is typed, the minutes in use
-/// (the last valid input) and why the input was refused, if it was.
+/// What to do with the answer to a version poll.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncSetting {
-    /// What is in the input, exactly as typed.
-    pub text: String,
-    /// Minutes between automatic syncs.
-    pub minutes: u32,
-    /// Why the current input was refused, if it was.
-    pub error: Option<MinutesError>,
+pub struct PollOutcome {
+    /// What to reload.
+    pub needs: SyncNeeds,
+    /// A streak of failed polls just ended: clear the poll's error if the
+    /// status line still shows it.
+    pub clear_error: bool,
+    /// The error to show (the first failure of a streak only).
+    pub show: Option<Status>,
+    /// The session ended: go back to sign-in.
+    pub session_lost: bool,
 }
 
-impl SyncSetting {
-    /// The setting showing `minutes` (the user's saved interval).
-    pub fn new(minutes: u32) -> Self {
-        Self {
-            text: minutes.to_string(),
-            minutes,
-            error: None,
+/// Decides what a finished `GET /api/version` means for `tracker`.
+///
+/// A lost session goes to sign-in without counting as a failed poll; any
+/// other failure is shown once per streak; a success reports what changed.
+pub fn poll_outcome(
+    tracker: &mut VersionTracker,
+    result: Result<&Versions, &ApiError>,
+    today: NaiveDate,
+) -> PollOutcome {
+    let mut outcome = PollOutcome {
+        needs: SyncNeeds::default(),
+        clear_error: false,
+        show: None,
+        session_lost: false,
+    };
+    match result {
+        Ok(versions) => {
+            outcome.clear_error = tracker.poll_succeeded();
+            outcome.needs = tracker.check(versions, today);
+        }
+        Err(error) if error.is_unauthorized() => outcome.session_lost = true,
+        Err(error) => {
+            if tracker.poll_failed() {
+                outcome.show = Some(Status::error(&messages::sync_check_failed(
+                    &error.to_string(),
+                )));
+            }
         }
     }
-
-    /// Records new input text. Valid text is applied and returned so it can
-    /// be saved; invalid text keeps the previous minutes and records the
-    /// error.
-    pub fn set_text(&mut self, text: String) -> Option<u32> {
-        let parsed = parse_minutes(&text);
-        self.text = text;
-        match parsed {
-            Ok(minutes) => {
-                self.minutes = minutes;
-                self.error = None;
-                Some(minutes)
-            }
-            Err(error) => {
-                self.error = Some(error);
-                None
-            }
-        }
-    }
-
-    /// The message for refused input, shown beside it.
-    pub fn error_text(&self) -> Option<String> {
-        self.error.map(|error| error.to_string())
-    }
+    outcome
 }
 
 #[cfg(test)]

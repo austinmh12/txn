@@ -12,8 +12,10 @@ the server and the web app.
   `Authorization: Bearer <token>`.
 - `Client` is `Clone + Send + Sync` (an `Arc` inside). Clones share the session, and
   `sign_out(self)` ends it for all of them. `Debug` hides the token.
-- `username()`, `server()`; `settings()`, `save_settings(&UserSettings)`,
-  `change_password(current, new)`.
+- `username()`, `server()`; `settings() -> SettingsResponse` (the `UserSettings` plus
+  `settings_version`), `save_settings(&UserSettings)`, `change_password(current, new)`.
+- Sync: `versions() -> Versions` (`GET /api/version`, polled every `txn_core::sync::POLL_INTERVAL`
+  and fed to `txn_core::sync::SyncTracker`); `snapshot()` carries `Snapshot::data_version`.
 - Backup: `backup() -> Backup`, `restore(password, &Backup) -> RestoreSummary`,
   `reset_all(password) -> DataReset` (`POST /api/data/reset`). A wrong password is
   `ClientError::BadLogin` (show `messages::WRONG_PASSWORD` in the dialog; not signed out); 429

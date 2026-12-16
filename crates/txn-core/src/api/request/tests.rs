@@ -38,6 +38,19 @@ mod reads {
     }
 
     #[test]
+    fn versions_gets_version() {
+        assert_eq!(
+            route(&ApiRequest::versions()),
+            (Method::Get, "/api/version")
+        );
+    }
+
+    #[test]
+    fn versions_has_no_body() {
+        assert_eq!(ApiRequest::versions().body, None);
+    }
+
+    #[test]
     fn categories_gets_categories() {
         assert_eq!(
             route(&ApiRequest::categories()),
@@ -471,7 +484,6 @@ mod settings {
     fn save_settings_puts_the_settings() {
         let request = ApiRequest::save_settings(&UserSettings {
             start_page: StartPage::Repeats,
-            sync_minutes: 5,
             theme: Theme::Dark,
             ..UserSettings::default()
         })
@@ -482,7 +494,6 @@ mod settings {
                 (Method::Put, "/api/settings"),
                 json!({
                     "start_page": "repeats",
-                    "sync_minutes": 5,
                     "pie_slices": 5,
                     "theme": "dark",
                     "colors": {},

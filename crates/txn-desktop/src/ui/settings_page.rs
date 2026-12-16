@@ -1,16 +1,15 @@
 //! Settings page: the light, dark or system theme, the page shown after
-//! signing in, the minutes between automatic syncs and the
-//! accent/good/neutral/bad colours (the user's [`UserSettings`], saved on the
-//! server), changing the password, signing out, backing up, restoring and
-//! deleting all data.
+//! signing in and the accent/good/neutral/bad colours (the user's
+//! [`UserSettings`], saved on the server), changing the password, signing
+//! out, backing up, restoring and deleting all data.
 //!
 //! Each change applies at once and emits [`SettingsChanged`] with the whole
 //! settings; the app saves them on the server and reports the result.
 //!
-//! "Sync every" applies like the Lookahead page's Days box: on Enter or when
-//! the box loses focus, checked by [`txn_core::sync::parse_minutes`]. The
-//! "Pie charts show the top" box works the same with
-//! [`txn_core::details::parse_pie_slices`].
+//! The "Pie charts show the top" box applies like the Lookahead page's Days
+//! box: on Enter or when the box loses focus, checked by
+//! [`txn_core::details::parse_pie_slices`]. Settings arriving from another
+//! device ([`SettingsPage::apply_settings`]) leave it alone while it has focus.
 //!
 //! Back up… only asks the app to fetch and save a backup. Restore… reads
 //! and checks a backup file here, then (like Delete all data) opens a
@@ -30,9 +29,9 @@ use gpui_kit::component::{
     WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
-    div, px,
+    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    Styled as _, Subscription, Window, div, px,
 };
 use txn_core::api::PasswordChange;
 use txn_core::colors::{ColorRole, Palette, Rgb};
@@ -42,7 +41,6 @@ use txn_core::messages::pie_slices_set;
 use txn_core::messages::{
     BACK_UP_BUTTON, RESTORE_BUTTON, UNDO, UNDO_BUTTON, confirm_delete_all_data,
 };
-use txn_core::sync::{interval_set, parse_minutes};
 use txn_core::undo::UndoPoint;
 use txn_core::{
     Backup, OTHER_CATEGORY, START_CATEGORY, Snapshot, Theme, UserSettings, validate_new_password,
@@ -84,14 +82,10 @@ pub struct SettingsPage {
     start_page: Entity<PageSelect>,
     /// One picker per [`ColorRole::ALL`], in that order.
     pickers: Vec<(ColorRole, Entity<ColorPickerState>)>,
-    /// The "Sync every … minutes" box.
-    sync_input: Entity<InputState>,
-    /// The "Sync every" text last applied or rejected, so Enter followed by
-    /// the box losing focus acts (and reports an error) only once.
-    sync_committed: String,
     /// The "Pie charts show the top … categories or accounts" box.
     pie_input: Entity<InputState>,
-    /// The pie box text last applied or rejected (like `sync_committed`).
+    /// The pie box text last applied or rejected, so Enter followed by the
+    /// box losing focus acts (and reports an error) only once.
     pie_committed: String,
     /// Change password: the current password, the new one and its
     /// confirmation (all masked).
@@ -111,13 +105,6 @@ pub struct SettingsPage {
 }
 
 impl EventEmitter<PageEvent> for SettingsPage {}
-
-/// The user set a new number of minutes between automatic syncs; the app
-/// reschedules its timer straight away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SyncIntervalChanged(pub u32);
-
-impl EventEmitter<SyncIntervalChanged> for SettingsPage {}
 
 /// The user pressed Sign out; the app closes the connection and goes back
 /// to the sign-in page.
@@ -230,14 +217,6 @@ impl SettingsPage {
             ));
             pickers.push((role, picker));
         }
-        let sync_committed = settings.sync_minutes.to_string();
-        let sync_input = applying_box(
-            &sync_committed,
-            Self::apply_sync_minutes,
-            &mut subscriptions,
-            window,
-            cx,
-        );
         let pie_committed = settings.pie_slices.to_string();
         let pie_input = applying_box(
             &pie_committed,
@@ -266,8 +245,6 @@ impl SettingsPage {
         Self {
             data: Rc::default(),
             settings,
-            sync_input,
-            sync_committed,
             pie_input,
             pie_committed,
             start_page,
@@ -326,25 +303,6 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Applies the typed "Sync every" minutes: saves them and tells the app
-    /// to reschedule, or keeps the old value and reports why the text was
-    /// refused.
-    pub fn apply_sync_minutes(&mut self, cx: &mut Context<Self>) {
-        let text = self.sync_input.read(cx).value().to_string();
-        if text == self.sync_committed {
-            return;
-        }
-        self.sync_committed.clone_from(&text);
-        match parse_minutes(&text) {
-            Ok(minutes) => {
-                self.settings.sync_minutes = minutes;
-                cx.emit(SyncIntervalChanged(minutes));
-                self.save_and_report(interval_set(minutes), cx);
-            }
-            Err(error) => cx.emit(PageEvent::Error(error.to_string())),
-        }
-    }
-
     /// Applies the typed number of pie lines: saves it, or keeps the old
     /// value and reports why the text was refused. Does nothing when the
     /// text is as last applied or rejected.
@@ -363,8 +321,7 @@ impl SettingsPage {
         }
     }
 
-    /// The settings as last chosen.
-    #[cfg(test)]
+    /// The settings as last chosen or applied.
     pub fn settings(&self) -> &UserSettings {
         &self.settings
     }
@@ -448,8 +405,9 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Applies settings the server now holds (after a restore): theme,
-    /// colours, start page and the number boxes, without saving anything.
+    /// Applies settings the server now holds (after a restore, or saved by
+    /// another device): theme, colours, start page and the pie box (unless
+    /// the user is typing in it), without saving anything.
     pub fn apply_settings(
         &mut self,
         settings: UserSettings,
@@ -466,13 +424,14 @@ impl SettingsPage {
         self.start_page.update(cx, |select, cx| {
             select.set_selected_value(&page, window, cx);
         });
-        self.sync_committed = settings.sync_minutes.to_string();
-        self.pie_committed = settings.pie_slices.to_string();
-        let (sync, pie) = (self.sync_committed.clone(), self.pie_committed.clone());
-        self.sync_input
-            .update(cx, |input, cx| input.set_value(sync, window, cx));
-        self.pie_input
-            .update(cx, |input, cx| input.set_value(pie, window, cx));
+        // A box the user is typing in keeps its text; it applies (and is
+        // saved) when they finish.
+        if !self.pie_input.focus_handle(cx).is_focused(window) {
+            self.pie_committed = settings.pie_slices.to_string();
+            let pie = self.pie_committed.clone();
+            self.pie_input
+                .update(cx, |input, cx| input.set_value(pie, window, cx));
+        }
         cx.notify();
     }
 
@@ -744,31 +703,6 @@ impl SettingsPage {
         )
     }
 
-    fn render_sync(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        panel("Sync", cx).w(px(PANEL_WIDTH)).child(
-            v_flex()
-                .gap_2()
-                .p_2()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .child("Sync every"),
-                        )
-                        .child(div().w(px(70.)).child(Input::new(&self.sync_input).small()))
-                        .child(div().text_sm().child("minutes")),
-                )
-                .child(note(
-                    "Reloads data saved by the other apps (1 to 60 minutes). Applies on Enter or when \
-                     the box loses focus. The Sync button reloads straight away.",
-                    cx,
-                )),
-        )
-    }
-
     fn render_pies(&self, cx: &mut Context<Self>) -> impl IntoElement {
         panel("Details pie charts", cx).w(px(PANEL_WIDTH)).child(
             v_flex()
@@ -974,7 +908,6 @@ impl Render for SettingsPage {
                     .items_start()
                     .child(self.render_theme(cx))
                     .child(self.render_startup(cx))
-                    .child(self.render_sync(cx))
                     .child(self.render_pies(cx))
                     .child(self.render_colors(cx))
                     .child(self.render_password(cx))
@@ -1339,178 +1272,6 @@ mod tests {
         assert_eq!(notices(&seen), ["Accent colour reset to default"]);
     }
 
-    mod sync_every {
-        use gpui_kit::Focusable as _;
-
-        use super::*;
-
-        /// Listens for the page's sync interval changes.
-        fn intervals(
-            page: &Entity<SettingsPage>,
-            cx: &mut VisualTestContext,
-        ) -> Rc<RefCell<Vec<u32>>> {
-            let seen = Rc::new(RefCell::new(Vec::new()));
-            let sink = seen.clone();
-            cx.update(|_, cx| {
-                cx.subscribe(page, move |_, event: &SyncIntervalChanged, _| {
-                    sink.borrow_mut().push(event.0);
-                })
-                .detach();
-            });
-            seen
-        }
-
-        fn draw(cx: &mut VisualTestContext) {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-            cx.run_until_parked();
-        }
-
-        /// Focuses the "Sync every" box, replaces its text with `text`.
-        fn type_minutes(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, text: &str) {
-            let input = page.read_with(cx, |page, _| page.sync_input.clone());
-            cx.update(|window, _| window.activate_window());
-            // Focus and blur events are derived from a drawn frame.
-            draw(cx);
-            cx.update(|window, cx| input.focus_handle(cx).focus(window, cx));
-            draw(cx);
-            cx.simulate_keystrokes("ctrl-a backspace");
-            cx.simulate_input(text);
-            draw(cx);
-        }
-
-        fn press_enter(cx: &mut VisualTestContext) {
-            cx.simulate_keystrokes("enter");
-            draw(cx);
-        }
-
-        fn input_text(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String {
-            let input = page.read_with(cx, |page, _| page.sync_input.clone());
-            input.read_with(cx, |input, _| input.value().to_string())
-        }
-
-        fn every(minutes: u32) -> UserSettings {
-            UserSettings {
-                sync_minutes: minutes,
-                ..UserSettings::default()
-            }
-        }
-
-        #[gpui_kit::test]
-        fn shows_the_saved_minutes(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, every(15));
-            assert_eq!(input_text(&page, cx), "15");
-        }
-
-        #[gpui_kit::test]
-        fn typing_does_not_apply_until_enter(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, UserSettings::default());
-            let seen = intervals(&page, cx);
-            type_minutes(&page, cx, "5");
-            assert!(seen.borrow().is_empty());
-        }
-
-        #[gpui_kit::test]
-        fn enter_tells_the_app_at_once(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, UserSettings::default());
-            let seen = intervals(&page, cx);
-            type_minutes(&page, cx, "5");
-            press_enter(cx);
-            assert_eq!(seen.borrow().as_slice(), [5]);
-        }
-
-        #[gpui_kit::test]
-        fn enter_saves_the_minutes(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, UserSettings::default());
-            let seen = changes(&page, cx);
-            type_minutes(&page, cx, "15");
-            press_enter(cx);
-            assert_eq!(
-                last_saved(&seen).map(|settings| settings.sync_minutes),
-                Some(15)
-            );
-        }
-
-        #[gpui_kit::test]
-        fn enter_reports_the_change(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, UserSettings::default());
-            let seen = changes(&page, cx);
-            type_minutes(&page, cx, "15");
-            press_enter(cx);
-            assert_eq!(
-                notices(&seen),
-                ["Syncing with the database every 15 minutes"]
-            );
-        }
-
-        #[gpui_kit::test]
-        fn one_minute_is_singular(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, UserSettings::default());
-            let seen = changes(&page, cx);
-            type_minutes(&page, cx, "1");
-            press_enter(cx);
-            assert_eq!(notices(&seen), ["Syncing with the database every 1 minute"]);
-        }
-
-        #[gpui_kit::test]
-        fn blur_applies_too(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, UserSettings::default());
-            let seen = intervals(&page, cx);
-            type_minutes(&page, cx, "30");
-            page.update_in(cx, |page, _, cx| page.apply_sync_minutes(cx));
-            assert_eq!(seen.borrow().as_slice(), [30]);
-        }
-
-        #[gpui_kit::test]
-        fn invalid_minutes_are_reported(cx: &mut TestAppContext) {
-            let (page, events, cx) = mount(cx, UserSettings::default());
-            type_minutes(&page, cx, "61");
-            press_enter(cx);
-            assert_eq!(
-                events.borrow().as_slice(),
-                [PageEvent::Error(
-                    "Sync every must be a whole number of minutes from 1 to 60".into()
-                )]
-            );
-        }
-
-        #[gpui_kit::test]
-        fn invalid_minutes_keep_the_old_value(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, every(20));
-            let seen = intervals(&page, cx);
-            let saved = changes(&page, cx);
-            type_minutes(&page, cx, "0");
-            press_enter(cx);
-            let kept = page.read_with(cx, |page, _| page.settings().sync_minutes);
-            assert_eq!(
-                (kept, seen.borrow().len(), saved.borrow().len()),
-                (20, 0, 0)
-            );
-        }
-
-        #[gpui_kit::test]
-        fn enter_then_blur_reports_once(cx: &mut TestAppContext) {
-            let (page, events, cx) = mount(cx, UserSettings::default());
-            type_minutes(&page, cx, "abc");
-            press_enter(cx);
-            page.update_in(cx, |page, _, cx| page.apply_sync_minutes(cx));
-            assert_eq!(events.borrow().len(), 1);
-        }
-
-        #[gpui_kit::test]
-        fn reload_keeps_half_typed_minutes(cx: &mut TestAppContext) {
-            let (page, _, cx) = mount(cx, UserSettings::default());
-            type_minutes(&page, cx, "4");
-            page.update_in(cx, |page, window, cx| {
-                page.set_data(Rc::default(), window, cx);
-            });
-            assert_eq!(input_text(&page, cx), "4");
-        }
-    }
-
     mod pie_slices {
         use super::*;
 
@@ -1579,6 +1340,52 @@ mod tests {
             let seen = changes(&page, cx);
             page.update_in(cx, |page, _, cx| page.apply_pie_slices(cx));
             assert_eq!((events.borrow().len(), seen.borrow().len()), (0, 0));
+        }
+
+        /// Focuses the pie box and types `text` into it.
+        fn type_into(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, text: &str) {
+            use gpui_kit::Focusable as _;
+
+            let input = page.read_with(cx, |page, _| page.pie_input.clone());
+            let draw = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                cx.run_until_parked();
+            };
+            cx.update(|window, _| window.activate_window());
+            draw(cx);
+            cx.update(|window, cx| input.focus_handle(cx).focus(window, cx));
+            draw(cx);
+            cx.simulate_keystrokes("ctrl-a backspace");
+            cx.simulate_input(text);
+            draw(cx);
+        }
+
+        fn box_text(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String {
+            let input = page.read_with(cx, |page, _| page.pie_input.clone());
+            input.read_with(cx, |input, _| input.value().to_string())
+        }
+
+        #[gpui_kit::test]
+        fn settings_from_another_device_keep_a_box_being_typed_in(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, with(3));
+            type_into(&page, cx, "6");
+            page.update_in(cx, |page, window, cx| {
+                page.apply_settings(with(2), window, cx);
+            });
+            assert_eq!(box_text(&page, cx), "6");
+        }
+
+        #[gpui_kit::test]
+        fn settings_from_another_device_fill_the_box_when_not_typing(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, with(3));
+            page.update_in(cx, |page, window, cx| {
+                page.apply_settings(with(2), window, cx);
+            });
+            assert_eq!(box_text(&page, cx), "2");
         }
 
         #[gpui_kit::test]
@@ -2028,7 +1835,6 @@ mod tests {
             let (page, _, cx) = mount_root(cx);
             let restored = UserSettings {
                 theme: Theme::Dark,
-                sync_minutes: 17,
                 pie_slices: 3,
                 start_page: StartPage::Entry,
                 ..UserSettings::default()
@@ -2044,23 +1850,17 @@ mod tests {
         }
 
         #[gpui_kit::test]
-        fn restored_settings_fill_the_number_boxes(cx: &mut TestAppContext) {
+        fn restored_settings_fill_the_pie_box(cx: &mut TestAppContext) {
             let (page, _, cx) = mount_root(cx);
             let restored = UserSettings {
-                sync_minutes: 17,
                 pie_slices: 3,
                 ..UserSettings::default()
             };
             page.update_in(cx, |page, window, cx| {
                 page.apply_settings(restored, window, cx);
             });
-            let (sync, pie) = page.read_with(cx, |page, _| {
-                (page.sync_input.clone(), page.pie_input.clone())
-            });
-            let text = |input: &Entity<InputState>, cx: &mut VisualTestContext| {
-                input.read_with(cx, |input, _| input.value().to_string())
-            };
-            assert_eq!((text(&sync, cx), text(&pie, cx)), ("17".into(), "3".into()));
+            let pie = page.read_with(cx, |page, _| page.pie_input.clone());
+            assert_eq!(pie.read_with(cx, |input, _| input.value().to_string()), "3");
         }
 
         #[gpui_kit::test]

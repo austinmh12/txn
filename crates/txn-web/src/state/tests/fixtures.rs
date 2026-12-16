@@ -116,6 +116,7 @@ pub fn data() -> Snapshot {
         repeats: Vec::new(),
         reconciliations: Vec::new(),
         budgets: Vec::new(),
+        data_version: 0,
     }
 }
 

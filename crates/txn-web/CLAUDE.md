@@ -25,9 +25,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   checkbox (`RowScope`; both tables list `DetailsState::rows`); held in the page's `use_state`, so it
   survives syncs but resets on leaving the page, like the month; section header cells use core's
   `Details::first_column_heading`, e.g. "Debit · Category"), `lookahead`,
-  `settings` (`SettingsEdit` (incl. `PieSlices`) + `edited` on the user's `UserSettings`,
+  `settings` (`SettingsEdit` (`Theme`, `StartPage`, `PieSlices`, colours) + `edited` on the user's `UserSettings`,
   `save_message` (status after saving an edit: `pie_slices_set(n)` or `SETTINGS_SAVED`),
-  `PieSlicesSetting` (typed text + error of the "Pie charts show the top [N]" input) and
+  `PieSlicesSetting` (typed text + error of the "Pie charts show the top [N]" input; `follow(n, editing)` adopts a count changed on another device unless the input has focus) and
   `pie_slices_commit` (`Save`/`Unchanged`/`Invalid`), `appearance_cache`,
   `PasswordForm` for Change password with `PasswordOutcome`, `LEGACY_STORAGE_KEYS`),
   `budgets` (`BudgetDialog` over core's `BudgetForm` for the Categories page's Budget… dialog: `open` (None for "Start"), `set_amount`, `pick_month(MonthAction)`, `save()`/`call(change)` -> `BudgetCall { request, message }` (`ApiRequest::set_budget`, `messages::budget_saved`), `refuse`, `history(&Snapshot) -> HistoryRow { label, removal }`; `bar_style` for the Summary bars; `CategoryEditor::budgeting` holds it; `format::role_class` maps a `ColorRole` to the `pos`/`neg`/`flat` cell class),
@@ -37,8 +37,9 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   empty and `first_focus` replaces `first_empty_field`; `Screen` = sign-in page or app
   (`App { status, username, settings }`) with the transitions
   `signed_in`/`session_lost`/`after_sign_out`, remembered JSON),
-  `sync` (`SyncTracker` tickets so stale loads never overwrite newer data; `SyncKind`
-  Manual/Auto/AfterSave decides the status message; `SyncSetting`),
+  `sync` (`LoadTracker` tickets so stale loads never overwrite newer data; `SyncKind`
+  Manual/Auto/AfterSave decides the status message, Auto = silent reload; `poll_outcome(&mut VersionTracker, result, today) -> PollOutcome { needs, clear_error, show, session_lost }`
+  turns a `GET /api/version` answer into actions, `VersionTracker` is core's `SyncTracker`),
   `suggest` (`Suggest` open/highlight state and `Key` handling for the name
   suggestion list), `pie` (SVG geometry of the Details pies: `slice_path` annular sectors in a
   200x200 viewBox, clockwise from 12 o'clock, full ring = two circles with `evenodd`;
@@ -70,7 +71,7 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     line) or `on_preview` (apply only, used while a colour picker is open; its `change`
     event saves). Sign out (Settings) sends `DELETE /api/session`.
   - `ui/settings.rs`: the Settings page and `ChangePassword` (`PUT /api/password`).
-  - `ui/backup.rs`: `DataSection` (Back up and restore panel + Delete all data panel + their `Modal`). Back up = `GET /api/backup` then `download` (application/json). Restore… is a hidden-style `<input type=file accept=".json,application/json">` read with `http::read_text`, parsed with `read_backup` (errors go to the status line, nothing sent), then the password dialog; success reloads the snapshot and calls `on_restored`, which `SignedInApp` uses to re-fetch `GET /api/settings` (theme, colours, sync minutes apply). Delete all data uses the same dialog plus "Back up first" (runs Back up and keeps the dialog).
+  - `ui/backup.rs`: `DataSection` (Back up and restore panel + Delete all data panel + their `Modal`). Back up = `GET /api/backup` then `download` (application/json). Restore… is a hidden-style `<input type=file accept=".json,application/json">` read with `http::read_text`, parsed with `read_backup` (errors go to the status line, nothing sent), then the password dialog; success reloads the snapshot and calls `on_restored`, which `SignedInApp` uses to re-fetch `GET /api/settings` (theme, colours apply). Delete all data uses the same dialog plus "Back up first" (runs Back up and keeps the dialog).
     **Undo…** (next to Restore…) opens a `Modal`: the list is fetched (`GET /api/undo`) on every open (a generation counter drops a late answer after closing), each row has Undo, which shows `confirm_undo` with Undo / Cancel; success reloads the snapshot and shows `undone`. Time uses `Local::now().fixed_offset()`.
   - Undoable changes (account merge, Rename accounts, Rename descriptions, edit dialog's Also apply with matches, category delete, repeat edit/delete, non-empty import) wrap their status in `messages::with_undo_hint`. The import batch carries `file_name` (`ImportState::import_request`).
   - Transactions edit dialog: "Only this and later ones" checkbox under Also apply (disabled until it is ticked, reset on each Edit); `apply_label(state, data, scope)` and `save_with_matching_request(state, data, scope)` take a core `BulkScope`.
@@ -137,8 +138,19 @@ The user's settings live on the server; the browser keeps only these localStorag
 `txn-web.import-draft`) are removed when the app starts. Storage helpers (`stored`, `store`,
 `forget`, `cache_appearance`, `forget_legacy_storage`) are in `ui/settings.rs`.
 
-All loading in `ui/app.rs` goes through one `sync: Callback<SyncKind>` (`ctx.reload` is
-`AfterSave`). A `gloo_timers` `Timeout` restarts after every finished load. Page state
+All snapshot loading in `ui/app.rs` goes through one `sync: Callback<SyncKind>` (`ctx.reload` is
+`AfterSave`); the Sync button (`Manual`) also reloads the settings. Change detection: every
+`POLL_INTERVAL` (30 s, a `gloo_timers` `Interval`) a `poll` calls `GET /api/version` and
+`poll_outcome` says what to reload (snapshot silently via `sync(Auto)`, settings via
+`fetch_settings(apply)`). The poll runs only while `document.hidden` is false (a
+`visibilitychange` `EventListener` feeds a `visible` state; the effect keyed on it
+starts/drops the interval and polls at once on becoming visible again, but not on first
+mount). A core `SyncTracker` (`versions`) records the versions of every snapshot load (with
+the local date, kept in `today_state` so `Ctx::today` follows midnight) and settings load;
+after this app's own settings save, `fetch_settings(false)` re-reads only the version. A
+poll's error shows once per failure streak and is cleared when a later poll succeeds if the
+status line still shows it (`shown` mirrors the status). Sign-in carries the settings version
+(`SettingsResponse`) into `SignedInApp`. Page state
 lives in each component's `use_state` and must survive a new `ctx.data`: never reset it
 in an effect keyed on the snapshot. Storage may be missing or refused, so every
 access must fall back quietly to the default.
