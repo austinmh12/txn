@@ -55,6 +55,30 @@ pub fn text_on(background: Rgb) -> Rgb {
     })
 }
 
+/// Good text on a light window (dark green).
+const GOOD_TEXT_LIGHT: u32 = 0x0018_8038;
+/// Good text on a dark window (light green).
+const GOOD_TEXT_DARK: u32 = 0x0081_c995;
+/// Bad text on a light window (dark red).
+const BAD_TEXT_LIGHT: u32 = 0x00c5_221f;
+/// Bad text on a dark window (light red).
+const BAD_TEXT_DARK: u32 = 0x00f2_8b82;
+
+/// The colour of text meaning `role` on a light or `dark` window, or `None`
+/// for Neutral (draw it in the normal text colour). The user's colour is
+/// used when it reads on that window (dark on light, light on dark);
+/// otherwise, and when unset, a built-in green or red that does. The sheet
+/// defaults are pale fills, too light to be text.
+pub fn role_text(palette: &Palette, role: ColorRole, dark: bool) -> Option<Rgb> {
+    let (light_text, dark_text) = match role {
+        ColorRole::Good => (GOOD_TEXT_LIGHT, GOOD_TEXT_DARK),
+        ColorRole::Bad => (BAD_TEXT_LIGHT, BAD_TEXT_DARK),
+        ColorRole::Neutral | ColorRole::Accent => return None,
+    };
+    let own = palette.get(role).filter(|color| color.is_light() == dark);
+    Some(own.unwrap_or_else(|| Rgb::from_u32(if dark { dark_text } else { light_text })))
+}
+
 /// The role colouring a money cell: good when positive, bad when negative,
 /// none for zero.
 pub const fn tone_role(tone: Tone) -> Option<ColorRole> {
@@ -213,6 +237,69 @@ mod tests {
             assert_eq!(
                 cell_colors(&palette, ColorRole::Bad).text,
                 Rgb::from_u32(LIGHT_TEXT)
+            );
+        }
+    }
+
+    mod role_text {
+        use super::*;
+
+        const NAVY: Rgb = Rgb::from_u32(0x0000_0080);
+
+        #[test]
+        fn neutral_is_normal_text() {
+            assert_eq!(
+                role_text(&Palette::default(), ColorRole::Neutral, false),
+                None
+            );
+        }
+
+        #[test]
+        fn unset_good_is_dark_green_on_light() {
+            assert_eq!(
+                role_text(&Palette::default(), ColorRole::Good, false),
+                Some(Rgb::from_u32(GOOD_TEXT_LIGHT))
+            );
+        }
+
+        #[test]
+        fn unset_bad_is_light_red_on_dark() {
+            assert_eq!(
+                role_text(&Palette::default(), ColorRole::Bad, true),
+                Some(Rgb::from_u32(BAD_TEXT_DARK))
+            );
+        }
+
+        #[test]
+        fn a_dark_own_colour_is_used_on_light() {
+            let palette = Palette {
+                good: Some(NAVY),
+                ..Palette::default()
+            };
+            assert_eq!(role_text(&palette, ColorRole::Good, false), Some(NAVY));
+        }
+
+        #[test]
+        fn a_pale_own_colour_is_replaced_on_light() {
+            let palette = Palette {
+                good: Some(MINT),
+                ..Palette::default()
+            };
+            assert_eq!(
+                role_text(&palette, ColorRole::Good, false),
+                Some(Rgb::from_u32(GOOD_TEXT_LIGHT))
+            );
+        }
+
+        #[test]
+        fn a_dark_own_colour_is_replaced_on_dark() {
+            let palette = Palette {
+                bad: Some(MAROON),
+                ..Palette::default()
+            };
+            assert_eq!(
+                role_text(&palette, ColorRole::Bad, true),
+                Some(Rgb::from_u32(BAD_TEXT_DARK))
             );
         }
     }

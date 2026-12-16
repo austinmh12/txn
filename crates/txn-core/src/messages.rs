@@ -1071,13 +1071,178 @@ pub fn budget_amounts(spent: Money, budget: Money) -> String {
 /// $765.44 left`, or `… · $120.00 over`.
 #[must_use]
 pub fn budget_total(spent: Money, budget: Money) -> String {
-    let left = budget - spent;
-    let rest = if left.is_negative() {
+    format!(
+        "Spent {spent} of {budget} · {}",
+        left_or_over(budget - spent)
+    )
+}
+
+/// `"$304.83 left"`, or `"$45.00 over"` when `left` is negative.
+fn left_or_over(left: Money) -> String {
+    if left.is_negative() {
         format!("{} over", -left)
     } else {
         format!("{left} left")
+    }
+}
+
+/// A Left or YTD Left cell of the Summary month table: `"✓ $304.83"` within
+/// the budget (exactly 0 left included), `"✗ -$45.00"` over it.
+#[must_use]
+pub fn budget_left(left: Money) -> String {
+    let mark = if left.is_negative() { '✗' } else { '✓' };
+    format!("{mark} {left}")
+}
+
+/// Explanation of a month's Budget and Left cells: `"Budget $331.82 for Dec
+/// 2026 · spent $26.99 · $304.83 left"` (or `"… · $45.00 over"`).
+#[must_use]
+pub fn budget_month_explain(month: Month, budget: Money, spent: Money) -> String {
+    format!(
+        "Budget {budget} for {} · spent {spent} · {}",
+        short_month(month),
+        left_or_over(budget - spent)
+    )
+}
+
+/// The months marked in `months` (January first) as a short list with runs
+/// collapsed and the year at the end: `"Jan–Mar, May and Jul–Dec 2026"`,
+/// `"Jan and Mar 2026"`, `"Nov–Dec 2026"`. Empty when none is marked.
+#[must_use]
+pub fn month_list(year: i32, months: &[bool; 12]) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, _) in months.iter().enumerate().filter(|(_, marked)| **marked) {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == i => *end = i,
+            _ => runs.push((i, i)),
+        }
+    }
+    let items: Vec<String> = runs
+        .into_iter()
+        .map(|(start, end)| {
+            if start == end {
+                short_month_name(start).to_owned()
+            } else {
+                format!("{}–{}", short_month_name(start), short_month_name(end))
+            }
+        })
+        .collect();
+    match items.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!("{last} {year}"),
+        Some((last, rest)) => format!("{} and {last} {year}", rest.join(", ")),
+    }
+}
+
+/// `"Jan"` for index 0.
+fn short_month_name(index: usize) -> &'static str {
+    crate::summary::MONTH_NAMES
+        .get(index)
+        .and_then(|name| name.get(..3))
+        .unwrap_or_default()
+}
+
+/// Explanation of the YTD Budget and YTD Left cells for `month`: the
+/// budgets of the months marked in `budgeted` from January to `month`
+/// (later ones are ignored) against what was spent in those months.
+///
+/// `"Budgets of Jan and Mar–Dec 2026 (the months with one): $3,521.82 ·
+/// spent in those months $27.00 · $3,494.82 left"`; when every month so far
+/// has one, `"Budgets of Jan–Mar 2026: $300.00 · spent $400.00 · $100.00
+/// over"`; a single month says `"Budget of Jan 2026: …"` (or `"Budget of
+/// Mar 2026 (the only month with one): … · spent in that month …"`).
+#[must_use]
+pub fn budget_ytd_explain(
+    month: Month,
+    budgeted: &[bool; 12],
+    budget: Money,
+    spent: Money,
+) -> String {
+    let through = usize::try_from(month.number()).unwrap_or(12).min(12);
+    let mut months = [false; 12];
+    months[..through].copy_from_slice(&budgeted[..through]);
+    let count = months.iter().filter(|m| **m).count();
+    let every = count == through;
+    let noun = if count == 1 { "Budget" } else { "Budgets" };
+    let (note, spent_in) = match (every, count) {
+        (true, _) => ("", "spent"),
+        (false, 1) => (" (the only month with one)", "spent in that month"),
+        (false, _) => (" (the months with one)", "spent in those months"),
     };
-    format!("Spent {spent} of {budget} · {rest}")
+    format!(
+        "{noun} of {}{note}: {budget} · {spent_in} {spent} · {}",
+        month_list(month.year(), &months),
+        left_or_over(budget - spent)
+    )
+}
+
+// ---- summary comparisons --------------------------------------------------
+
+/// A comparison cell of the Summary month table, from the selected month's
+/// `amount` and the `compared` month's: `"▲ $120.00"` for a rise, `"▼
+/// $45.00"` for a fall, `"$0.00"` when both are the same non-zero amount and
+/// `"—"` when both are zero.
+#[must_use]
+pub fn change_text(amount: Money, compared: Money) -> String {
+    let change = amount - compared;
+    if change.is_positive() {
+        format!("▲ {change}")
+    } else if change.is_negative() {
+        format!("▼ {}", -change)
+    } else if amount == Money::ZERO {
+        "—".to_owned()
+    } else {
+        change.to_string()
+    }
+}
+
+/// `change` as a whole percentage of `base` (rounded half away from zero):
+/// `"+12%"`, `"−99%"` (a real minus sign), `"0%"` for no change, `"+0%"` for
+/// a rise too small to round up. Empty when `base` is zero.
+#[must_use]
+pub fn percent_change(change: Money, base: Money) -> String {
+    let base = i128::from(base.cents()).abs();
+    if base == 0 {
+        return String::new();
+    }
+    let size = i128::from(change.cents()).abs();
+    let percent = (size * 200 + base) / (base * 2);
+    let sign = match change.cents().signum() {
+        1 => "+",
+        -1 => "−",
+        _ => "",
+    };
+    format!("{sign}{percent}%")
+}
+
+/// Explanation of a comparison cell: `"Nov 2026 $2,526.99 → Dec 2026 $26.99
+/// (−99%)"`; `"Nov 2026 nothing → Dec 2026 $26.99"` when the compared month
+/// is zero (and `"… → Dec 2026 nothing (−100%)"` the other way round);
+/// `"Nothing in Nov 2026 or Dec 2026"` when both are.
+#[must_use]
+pub fn compare_explain(
+    compared: Month,
+    compared_amount: Money,
+    month: Month,
+    amount: Money,
+) -> String {
+    let (from, to) = (short_month(compared), short_month(month));
+    let figure = |m: Money| {
+        if m == Money::ZERO {
+            "nothing".to_owned()
+        } else {
+            m.to_string()
+        }
+    };
+    match (compared_amount == Money::ZERO, amount == Money::ZERO) {
+        (true, true) => format!("Nothing in {from} or {to}"),
+        (true, false) => format!("{from} nothing → {to} {amount}"),
+        (false, _) => format!(
+            "{from} {compared_amount} → {to} {} ({})",
+            figure(amount),
+            percent_change(amount - compared_amount, compared_amount)
+        ),
+    }
 }
 
 // ---- bulk edit ------------------------------------------------------------
@@ -1957,6 +2122,276 @@ mod tests {
             assert_eq!(
                 also_apply(1, true, false),
                 "Also apply to 1 other transaction with this description and amount"
+            );
+        }
+    }
+
+    mod comparisons {
+        use super::*;
+
+        fn m(c: i64) -> Money {
+            Money::from_cents(c)
+        }
+
+        fn month(y: i32, n: u32) -> Month {
+            Month::new(y, n).unwrap()
+        }
+
+        #[test]
+        fn change_up_has_an_up_arrow() {
+            assert_eq!(change_text(m(20_000), m(8_000)), "▲ $120.00");
+        }
+
+        #[test]
+        fn change_down_has_a_down_arrow_and_no_sign() {
+            assert_eq!(change_text(m(5_500), m(10_000)), "▼ $45.00");
+        }
+
+        #[test]
+        fn change_groups_thousands() {
+            assert_eq!(change_text(m(150_000), m(0)), "▲ $1,500.00");
+        }
+
+        #[test]
+        fn change_is_zero_when_equal_and_not_zero() {
+            assert_eq!(change_text(m(500), m(500)), "$0.00");
+        }
+
+        #[test]
+        fn change_is_a_dash_when_both_are_zero() {
+            assert_eq!(change_text(m(0), m(0)), "—");
+        }
+
+        #[test]
+        fn change_to_zero_is_down() {
+            assert_eq!(change_text(m(0), m(4_500)), "▼ $45.00");
+        }
+
+        #[test]
+        fn percent_of_a_rise() {
+            assert_eq!(percent_change(m(1_200), m(10_000)), "+12%");
+        }
+
+        #[test]
+        fn percent_of_a_fall_uses_a_minus_sign() {
+            assert_eq!(percent_change(m(-250_000), m(252_699)), "−99%");
+        }
+
+        #[test]
+        fn percent_rounds_half_up() {
+            assert_eq!(percent_change(m(125), m(1_000)), "+13%");
+        }
+
+        #[test]
+        fn percent_rounds_down_below_half() {
+            assert_eq!(percent_change(m(-124), m(1_000)), "−12%");
+        }
+
+        #[test]
+        fn percent_of_no_change_is_zero() {
+            assert_eq!(percent_change(m(0), m(1_000)), "0%");
+        }
+
+        #[test]
+        fn percent_of_a_tiny_change_keeps_its_sign() {
+            assert_eq!(percent_change(m(1), m(1_000_000)), "+0%");
+        }
+
+        #[test]
+        fn percent_can_pass_a_hundred() {
+            assert_eq!(percent_change(m(30_000), m(10_000)), "+300%");
+        }
+
+        #[test]
+        fn percent_without_a_base_is_empty() {
+            assert_eq!(percent_change(m(100), m(0)), "");
+        }
+
+        #[test]
+        fn explain_both_months() {
+            assert_eq!(
+                compare_explain(month(2026, 11), m(252_699), month(2026, 12), m(2_699)),
+                "Nov 2026 $2,526.99 → Dec 2026 $26.99 (−99%)"
+            );
+        }
+
+        #[test]
+        fn explain_a_rise() {
+            assert_eq!(
+                compare_explain(month(2025, 12), m(10_000), month(2026, 12), m(11_200)),
+                "Dec 2025 $100.00 → Dec 2026 $112.00 (+12%)"
+            );
+        }
+
+        #[test]
+        fn explain_when_the_compared_month_is_zero() {
+            assert_eq!(
+                compare_explain(month(2026, 11), m(0), month(2026, 12), m(2_699)),
+                "Nov 2026 nothing → Dec 2026 $26.99"
+            );
+        }
+
+        #[test]
+        fn explain_when_the_month_is_zero() {
+            assert_eq!(
+                compare_explain(month(2026, 11), m(5_000), month(2026, 12), m(0)),
+                "Nov 2026 $50.00 → Dec 2026 nothing (−100%)"
+            );
+        }
+
+        #[test]
+        fn explain_when_both_are_zero() {
+            assert_eq!(
+                compare_explain(month(2026, 11), m(0), month(2026, 12), m(0)),
+                "Nothing in Nov 2026 or Dec 2026"
+            );
+        }
+
+        #[test]
+        fn explain_january_against_december() {
+            assert_eq!(
+                compare_explain(month(2025, 12), m(1_000), month(2026, 1), m(1_000)),
+                "Dec 2025 $10.00 → Jan 2026 $10.00 (0%)"
+            );
+        }
+    }
+
+    mod budget_explanations {
+        use super::*;
+
+        fn m(c: i64) -> Money {
+            Money::from_cents(c)
+        }
+
+        fn month(y: i32, n: u32) -> Month {
+            Month::new(y, n).unwrap()
+        }
+
+        /// Budgeted months from their numbers (1 = January).
+        fn mask(numbers: &[usize]) -> [bool; 12] {
+            std::array::from_fn(|i| numbers.contains(&(i + 1)))
+        }
+
+        #[test]
+        fn left_within_budget_is_ticked() {
+            assert_eq!(budget_left(m(30_483)), "✓ $304.83");
+        }
+
+        #[test]
+        fn left_of_exactly_zero_is_ticked() {
+            assert_eq!(budget_left(m(0)), "✓ $0.00");
+        }
+
+        #[test]
+        fn left_over_budget_is_crossed() {
+            assert_eq!(budget_left(m(-4_500)), "✗ -$45.00");
+        }
+
+        #[test]
+        fn month_left() {
+            assert_eq!(
+                budget_month_explain(month(2026, 12), m(33_182), m(2_699)),
+                "Budget $331.82 for Dec 2026 · spent $26.99 · $304.83 left"
+            );
+        }
+
+        #[test]
+        fn month_over() {
+            assert_eq!(
+                budget_month_explain(month(2026, 12), m(10_000), m(14_500)),
+                "Budget $100.00 for Dec 2026 · spent $145.00 · $45.00 over"
+            );
+        }
+
+        #[test]
+        fn month_list_single() {
+            assert_eq!(month_list(2026, &mask(&[5])), "May 2026");
+        }
+
+        #[test]
+        fn month_list_two_singles() {
+            assert_eq!(month_list(2026, &mask(&[1, 3])), "Jan and Mar 2026");
+        }
+
+        #[test]
+        fn month_list_collapses_runs() {
+            assert_eq!(
+                month_list(2026, &mask(&[1, 2, 3, 5, 7, 8, 9, 10, 11, 12])),
+                "Jan–Mar, May and Jul–Dec 2026"
+            );
+        }
+
+        #[test]
+        fn month_list_single_then_run() {
+            assert_eq!(
+                month_list(2026, &mask(&[1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])),
+                "Jan and Mar–Dec 2026"
+            );
+        }
+
+        #[test]
+        fn month_list_run_of_two() {
+            assert_eq!(month_list(2026, &mask(&[11, 12])), "Nov–Dec 2026");
+        }
+
+        #[test]
+        fn month_list_whole_year() {
+            assert_eq!(month_list(2026, &[true; 12]), "Jan–Dec 2026");
+        }
+
+        #[test]
+        fn month_list_empty() {
+            assert_eq!(month_list(2026, &[false; 12]), "");
+        }
+
+        #[test]
+        fn year_to_date_with_gaps() {
+            let budgeted = mask(&[1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            assert_eq!(
+                budget_ytd_explain(month(2026, 12), &budgeted, m(352_182), m(2_700)),
+                "Budgets of Jan and Mar–Dec 2026 (the months with one): $3,521.82 · \
+                 spent in those months $27.00 · $3,494.82 left"
+            );
+        }
+
+        #[test]
+        fn year_to_date_every_month() {
+            assert_eq!(
+                budget_ytd_explain(month(2026, 3), &[true; 12], m(30_000), m(40_000)),
+                "Budgets of Jan–Mar 2026: $300.00 · spent $400.00 · $100.00 over"
+            );
+        }
+
+        #[test]
+        fn year_to_date_in_january() {
+            assert_eq!(
+                budget_ytd_explain(month(2026, 1), &[true; 12], m(10_000), m(2_500)),
+                "Budget of Jan 2026: $100.00 · spent $25.00 · $75.00 left"
+            );
+        }
+
+        #[test]
+        fn year_to_date_with_one_budgeted_month_of_several() {
+            assert_eq!(
+                budget_ytd_explain(month(2026, 4), &mask(&[3]), m(10_000), m(2_500)),
+                "Budget of Mar 2026 (the only month with one): $100.00 · \
+                 spent in that month $25.00 · $75.00 left"
+            );
+        }
+
+        #[test]
+        fn year_to_date_ignores_months_after_the_selected_one() {
+            assert_eq!(
+                budget_ytd_explain(month(2026, 2), &mask(&[1, 2, 5]), m(20_000), m(0)),
+                "Budgets of Jan–Feb 2026: $200.00 · spent $0.00 · $200.00 left"
+            );
+        }
+
+        #[test]
+        fn year_to_date_with_zero_budget_is_within() {
+            assert_eq!(
+                budget_ytd_explain(month(2026, 1), &mask(&[1]), m(0), m(0)),
+                "Budget of Jan 2026: $0.00 · spent $0.00 · $0.00 left"
             );
         }
     }

@@ -27,6 +27,7 @@ use crate::pages::accounts::AccountsPage;
 use crate::pages::import::{ClosePrompt, ImportFocus, ImportPage, RowTarget};
 use crate::pages::rename::{RenameDialog, RenameField};
 use crate::pages::settings::SettingsItem;
+use crate::pages::summary::SummaryPart;
 use crate::pages::transactions::TxnFocus;
 use crate::pages::{ListFilter, month_picker};
 
@@ -96,8 +97,14 @@ const SUMMARY_HINT: &str = concat!(
     " · Tab next part · ↑↓ account · Space chart · a largest · q quit"
 );
 
-/// Footer hint of the Summary page's month and year tables.
-const DETAILS_HINT: &str = concat!(
+/// Footer hint of the Summary page's month table.
+const MONTH_HINT: &str = concat!(
+    "←→ month · [ ] year · t this month · g go to month",
+    " · Tab next part · a category/account · s all rows · ↑↓ select row · q quit"
+);
+
+/// Footer hint of the Summary page's year table.
+const YEAR_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
     " · Tab next part · a category/account · s all rows · ↑↓ scroll · q quit"
 );
@@ -117,7 +124,8 @@ fn hints(app: &App) -> &'static str {
     }
     match app.page {
         Page::Summary if app.summary.picker.prompt.is_some() => month_picker::PROMPT_HINT,
-        Page::Summary if app.summary.part.is_table() => DETAILS_HINT,
+        Page::Summary if app.summary.part == SummaryPart::Month => MONTH_HINT,
+        Page::Summary if app.summary.part.is_table() => YEAR_HINT,
         Page::Summary => SUMMARY_HINT,
         Page::Entry => entry_hint(app.entry.focus),
         Page::Lookahead => LOOKAHEAD_HINT,
@@ -1094,19 +1102,157 @@ mod tests {
         fn more_spending_than_the_month_before_is_red() {
             let app = on_part(1);
             let buffer = draw(&app);
-            assert_eq!(fg_at(&buffer, "+$200.82"), Some(Color::Red));
+            assert_eq!(fg_at(&buffer, "▲ $200.82"), Some(Color::Red));
         }
 
         #[test]
         fn the_line_and_total_rows_have_comparison_cells() {
             let text = screen(&draw(&on_part(1)));
-            assert_eq!(text.matches("+$200.82").count(), 4, "{text}");
+            assert_eq!(text.matches("▲ $200.82").count(), 4, "{text}");
+        }
+
+        #[test]
+        fn the_month_footer_says_arrows_select_a_row() {
+            assert!(screen(&draw(&on_part(1))).contains("↑↓ select row"));
+        }
+
+        #[test]
+        fn the_year_footer_says_arrows_scroll() {
+            let text = screen(&draw(&on_part(2)));
+            assert!(text.contains("↑↓ scroll") && !text.contains("select row"));
+        }
+
+        /// Whether the cell right of `needle` (a border, then a row's first
+        /// cell; first on screen) is highlighted.
+        fn row_selected(buffer: &Buffer, needle: &str) -> bool {
+            let (x, y) = find(buffer, needle);
+            buffer[(x + 1, y)].modifier.contains(Modifier::REVERSED)
+        }
+
+        #[test]
+        fn the_first_row_is_selected_at_first() {
+            // Income has no lines in the fixture, so its Total is first.
+            let buffer = draw(&on_part(1));
+            assert!(row_selected(&buffer, "Total"));
+        }
+
+        #[test]
+        fn down_moves_the_highlight_to_the_next_row() {
+            let mut app = on_part(1);
+            app.handle_key(key(KeyCode::Down));
+            let buffer = draw(&app);
+            assert!(row_selected(&buffer, "│Groceries") && !row_selected(&buffer, "│Total"));
+        }
+
+        #[test]
+        fn the_selected_row_is_explained_under_the_table() {
+            let mut app = on_part(1);
+            app.handle_key(key(KeyCode::Down));
+            let details = app.data.details(month(), app.today, app.summary.view);
+            let line = &details.debit.lines[0];
+            let expected = Compare::PreviousMonth.explain(month(), &line.totals);
+            let text = screen(&draw(&app));
+            assert!(text.contains(&expected), "{expected}\n{text}");
+        }
+
+        #[test]
+        fn both_comparisons_are_explained() {
+            let mut app = on_part(1);
+            app.handle_key(key(KeyCode::Down));
+            let details = app.data.details(month(), app.today, app.summary.view);
+            let totals = &details.debit.lines[0].totals;
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains(&Compare::LastYear.explain(month(), totals)),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_total_row_is_selectable_and_explained() {
+            let mut app = on_part(1);
+            for _ in 0..2 {
+                app.handle_key(key(KeyCode::Down));
+            }
+            let details = app.data.details(month(), app.today, app.summary.view);
+            let expected = Compare::PreviousMonth.explain(month(), &details.debit.total);
+            assert!(screen(&draw(&app)).contains(&expected));
+        }
+
+        #[test]
+        fn a_budgeted_debit_row_explains_its_budget() {
+            let mut app = budgeted();
+            app.handle_key(key(KeyCode::Down));
+            let text = screen(&draw(&app));
+            assert!(text.contains("Budget $300.00 for Nov 2026"), "{text}");
+        }
+
+        #[test]
+        fn a_budgeted_row_explains_the_year_to_date_budget() {
+            let mut app = budgeted();
+            app.handle_key(key(KeyCode::Down));
+            let text = screen(&draw(&app));
+            assert!(text.contains("Budgets of Jan–Nov 2026"), "{text}");
+        }
+
+        #[test]
+        fn a_row_without_a_budget_has_no_budget_line() {
+            // The first row is the Income Total, which is not budgeted.
+            let app = budgeted();
+            assert!(!screen(&draw(&app)).contains("Budget $300.00 for"));
+        }
+
+        #[test]
+        fn the_table_scrolls_to_keep_the_selected_row_in_view() {
+            let mut app = on_part(1);
+            app.handle_key(ch('s'));
+            app.handle_key(key(KeyCode::End));
+            let buffer = draw_sized(&app, 100, 20);
+            let (x, y) = find(&buffer, "Transfers");
+            assert!(x < 100 && y < 20);
+            let total_rows: Vec<(u16, u16)> = lines(&buffer)
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.contains("Total"))
+                .map(|(y, _)| (0, u16::try_from(y).unwrap()))
+                .collect();
+            assert!(
+                total_rows
+                    .iter()
+                    .any(|&(_, y)| buffer[(3, y)].modifier.contains(Modifier::REVERSED)),
+                "{}",
+                screen(&buffer)
+            );
+        }
+
+        #[test]
+        fn the_selection_survives_a_sync() {
+            let mut app = on_part(1);
+            app.handle_key(key(KeyCode::Down));
+            let data = app.data.clone();
+            app.set_data(data);
+            assert_eq!(app.summary.selected, 1);
+        }
+
+        #[test]
+        fn left_cells_show_the_tick_text() {
+            let mut app = budgeted();
+            app.handle_key(key(KeyCode::Down));
+            assert!(screen(&draw(&app)).contains("✓ $99.18"));
+        }
+
+        #[test]
+        fn year_cells_use_the_flows_shade_colour_never_red() {
+            let mut app = on_part(2);
+            app.handle_key(key(KeyCode::Down));
+            let [r, g, b] = rgb_bytes(txn_core::details::Flow::Debit.shade_color());
+            assert_eq!(fg_at(&draw(&app), "200.82"), Some(Color::Rgb(r, g, b)));
         }
 
         #[test]
         fn comparison_columns_are_dropped_on_a_narrow_terminal() {
             let text = screen(&draw_sized(&on_part(1), 80, 24));
-            assert!(!text.contains("vs Oct") && text.contains("YTD"), "{text}");
+            assert!(!text.contains("vs Oct ") && text.contains("YTD"), "{text}");
         }
 
         #[test]
@@ -1116,9 +1262,24 @@ mod tests {
         }
 
         #[test]
-        fn comparison_columns_go_before_the_budget_columns() {
+        fn budget_columns_fit_from_111_columns() {
+            let text = screen(&draw_sized(&budgeted(), 111, 24));
+            assert!(
+                text.contains("YTD Left") && !text.contains("vs Oct "),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn budget_columns_are_dropped_below_111_columns() {
             let text = screen(&draw_sized(&budgeted(), 110, 24));
-            assert!(text.contains("Left") && !text.contains("vs Oct"), "{text}");
+            assert!(!text.contains("YTD Left"), "{text}");
+        }
+
+        #[test]
+        fn comparison_columns_go_before_the_budget_columns() {
+            let text = screen(&draw_sized(&budgeted(), 111, 24));
+            assert!(text.contains("Left") && !text.contains("vs Oct "), "{text}");
         }
 
         #[test]

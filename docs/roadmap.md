@@ -54,3 +54,34 @@ the ground rules in [CLAUDE.md](../CLAUDE.md). Tick an item off when it ships.
   stored repeat rules (item 2) and remembered import answers (item 3) exist, bills could become
   one or the other, removing a page and a table.
 - [x] **"Sync every N minutes"**, once sync detects changes itself.
+
+## Readability and ease of use
+
+Suggestions from a review on 2026-12-16, after Summary and Details were merged. Suggested order:
+1–4 first (small, and they make the Summary tables easier to read), then 5–7.
+
+- [x] **1. Red means bad only.** The Jan–Dec grid shades big months pink-red, while red also marks
+  an over-budget month, so the two are hard to tell apart. Shade by size in a neutral colour
+  (blue or grey) and keep red and green for good and bad.
+- [x] **2. Calmer comparison columns.** Every change gets a filled cell, so the table reads as a
+  patchwork. Colour the text instead of the cell, and only when the change matters (for example
+  over 10% and over $25; thresholds in core).
+- [x] **3. Arrows as well as colour.** Add ▲/▼ to the change and Left cells, so the direction
+  doesn't depend on colour alone (colour blindness, printouts).
+- [x] **4. Explain figures on hover.** A comparison cell shows "Nov $2,526.99 → Dec $26.99 (−99%)";
+  a YTD Budget or YTD Left cell says which budgeted months it counts. The text comes from core
+  `messages`; the terminal shows it in a line for the selected row.
+- [ ] **5. Collapsible Summary sections.** Balances, chart, budgets, month table and year grid can
+  each be folded away, and the app remembers which ones are folded (per user setting). Desktop and
+  web also get a small jump bar under the month picker (Balances · Budgets · Month · Year).
+- [ ] **6. A summary line per section.** Above each of Income, Debit and Transfers, for example
+  "Debit $748.46 · ▼ $5,250.95 vs Nov · $2,324.83 left", so the picture comes before the detail.
+- [ ] **7. First-run guidance.** A new account with no data shows a short checklist instead of empty
+  tables: add an account, set its starting balance (the built-in "Start" category and an untracked
+  "Opening Balance" account), then enter or import transactions.
+- [ ] **8. Empty states that say what to do next.** "No transactions yet" points to Entry or Import,
+  and an empty Budgets panel points to Categories → Budget….
+- [ ] **9. Terminal `?` help.** An overlay listing every key for the current page (and the focused
+  part of Summary), since the footer can't fit them all.
+- [ ] **10. Transactions as cards on phones.** On narrow screens the web Transactions page shows one
+  card per transaction instead of a table you scroll sideways.

@@ -36,6 +36,18 @@ pub const fn role_class(role: ColorRole) -> &'static str {
     }
 }
 
+/// CSS class colouring the **text** of a cell with a theme `role`, no fill:
+/// `"text-good"`, `"text-bad"`, `"text-accent"`, or none (normal text) for
+/// neutral.
+pub const fn text_class(role: ColorRole) -> &'static str {
+    match role {
+        ColorRole::Good => "text-good",
+        ColorRole::Bad => "text-bad",
+        ColorRole::Neutral => "",
+        ColorRole::Accent => "text-accent",
+    }
+}
+
 /// CSS colour of chart series `slot`: a custom property set for the current
 /// theme by [`super::theme::series_palette_css`], e.g. `var(--series-0)`.
 pub fn series_color(slot: usize) -> String {

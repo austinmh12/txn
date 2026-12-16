@@ -31,8 +31,80 @@ fn largest_cell_is_shaded_deepest() {
         .unwrap();
     assert_eq!(
         shade_style(&section, largest),
-        Some("background: rgba(224, 102, 102, 0.80)".into())
+        Some(
+            "--shade-light: 120, 144, 156; --shade-dark: 144, 164, 174; --shade-alpha: 0.80".into()
+        )
     );
+}
+
+#[test]
+fn shade_is_never_the_red_pie_colour() {
+    // Debit's pie colour is red; the grid uses its own blue-grey.
+    let style = shade_style(&debit(), Money::from_cents(1)).unwrap();
+    assert!(!style.contains("224, 102, 102"));
+}
+
+mod tips {
+    use super::*;
+    use crate::state::tests::fixtures::{budget, data};
+
+    fn november() -> Month {
+        Month::new(2026, 11).unwrap()
+    }
+
+    /// The Debit total's budget with $1,000 for "Subscription" from January.
+    fn budgeted() -> Option<txn_core::budgets::LineBudget> {
+        let mut data = data();
+        let category = data.categories[0].clone();
+        data.budgets = vec![budget(1, &category, date(2026, 1, 1), 100_000)];
+        let details = data.details(november(), date(2026, 11, 25), DetailsView::Category);
+        details.total_budget(&details.debit, &data.budgets)
+    }
+
+    #[test]
+    fn month_tip_is_cores_month_explanation() {
+        let budget = budgeted().unwrap();
+        assert_eq!(
+            budget_tip(Some(&budget), BudgetPeriod::Month, november()),
+            budget.explain_month(november())
+        );
+    }
+
+    #[test]
+    fn year_to_date_tip_is_cores_year_explanation() {
+        let budget = budgeted().unwrap();
+        assert_eq!(
+            budget_tip(Some(&budget), BudgetPeriod::YearToDate, november()),
+            budget.explain_year_to_date(november())
+        );
+    }
+
+    #[test]
+    fn no_budget_has_no_tip() {
+        assert_eq!(budget_tip(None, BudgetPeriod::Month, november()), None);
+    }
+
+    #[test]
+    fn tip_sits_above_the_cell_when_there_is_room() {
+        let place = tip_place(Rect::new(200.0, 300.0, 60.0, 20.0), 800.0);
+        assert_eq!((place.left, place.top, place.below), (230.0, 300.0, false));
+    }
+
+    #[test]
+    fn tip_drops_below_a_cell_near_the_top() {
+        let place = tip_place(Rect::new(200.0, 30.0, 60.0, 20.0), 800.0);
+        assert_eq!((place.top, place.below), (50.0, true));
+    }
+
+    #[test]
+    fn tip_stays_inside_the_screen_edges() {
+        let narrow = tip_place(Rect::new(0.0, 300.0, 20.0, 20.0), 360.0);
+        let wide = tip_place(Rect::new(340.0, 300.0, 20.0, 20.0), 360.0);
+        assert_eq!(
+            (narrow.left, wide.left),
+            (TIP_HALF_WIDTH, 360.0 - TIP_HALF_WIDTH)
+        );
+    }
 }
 
 mod state {

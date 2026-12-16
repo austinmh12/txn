@@ -4,6 +4,8 @@
 //! account for the month, its year to date and all time) and the year table
 //! (the same rows January to December).
 
+use std::cell::Cell;
+
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::Snapshot;
@@ -61,8 +63,35 @@ pub struct SummaryPage {
     /// Which rows the tables list: only those with money this month, or
     /// all. Kept like `view`, not saved.
     pub scope: RowScope,
-    /// First table row shown (rows scrolled off the top).
+    /// First Year table row shown (rows scrolled off the top).
     pub scroll: usize,
+    /// Selected Month table row: an index over the lines and Total rows
+    /// (section headings are not selectable), explained under the table.
+    pub selected: usize,
+    /// First Month table row shown. Set while drawing (rendering takes
+    /// `&App`) so the table scrolls only as far as keeping `selected` in view.
+    pub offset: Cell<usize>,
+}
+
+/// Selectable rows of the Month table: per section its lines and total.
+pub fn selectable_count(
+    data: &Snapshot,
+    picker: &MonthPicker,
+    view: DetailsView,
+    scope: RowScope,
+    today: NaiveDate,
+) -> usize {
+    let details = data.details(picker.month, today, view);
+    details
+        .sections()
+        .iter()
+        .map(|section| {
+            details
+                .rows(section, scope, &data.categories, &data.accounts)
+                .len()
+                + 1
+        })
+        .sum()
 }
 
 /// Table rows of a details view: per section a heading, its rows and a
@@ -98,6 +127,8 @@ impl SummaryPage {
             view: DetailsView::Category,
             scope: RowScope::Active,
             scroll: 0,
+            selected: 0,
+            offset: Cell::new(0),
         }
     }
 
@@ -110,8 +141,9 @@ impl SummaryPage {
     /// Handles a key: the [`MonthPicker`] keys in every part, Tab and
     /// Shift+Tab to change part, then the part's own keys. Balances: ↑↓ to
     /// pick an account, Space to show/hide it on the chart, `a` to plot the
-    /// largest accounts. Tables: ↑↓/PageUp/PageDown/Home/End scroll, `a`
-    /// toggles category/account rows and `s` active/all rows.
+    /// largest accounts. Tables: ↑↓/PageUp/PageDown/Home/End select a row of
+    /// the Month table (it is explained under the table) or scroll the Year
+    /// table, `a` toggles category/account rows and `s` active/all rows.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
         if let Some(reaction) = self.picker.handle_key(key, today) {
             return reaction;
@@ -119,6 +151,8 @@ impl SummaryPage {
         if is_plain(key) && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             self.part = self.part.cycled(key.code == KeyCode::Tab);
             self.scroll = 0;
+            self.selected = 0;
+            self.offset.set(0);
             return Reaction::Handled;
         }
         if self.part.is_table() {
@@ -147,9 +181,17 @@ impl SummaryPage {
     }
 
     fn handle_table_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
-        let rows = row_count(data, &self.picker, self.view, self.scope, today);
-        if move_selection(&mut self.scroll, rows, key) {
-            return Reaction::Handled;
+        if self.part == SummaryPart::Month {
+            let rows = selectable_count(data, &self.picker, self.view, self.scope, today);
+            self.selected = self.selected.min(rows.saturating_sub(1));
+            if move_selection(&mut self.selected, rows, key) {
+                return Reaction::Handled;
+            }
+        } else {
+            let rows = row_count(data, &self.picker, self.view, self.scope, today);
+            if move_selection(&mut self.scroll, rows, key) {
+                return Reaction::Handled;
+            }
         }
         if !is_plain(key) {
             return Reaction::Ignored;
@@ -162,6 +204,8 @@ impl SummaryPage {
         // The new rows can be fewer.
         let rows = row_count(data, &self.picker, self.view, self.scope, today);
         self.scroll = self.scroll.min(rows.saturating_sub(1));
+        let selectable = selectable_count(data, &self.picker, self.view, self.scope, today);
+        self.selected = self.selected.min(selectable.saturating_sub(1));
         Reaction::Handled
     }
 
@@ -351,9 +395,32 @@ mod tests {
     }
 
     #[test]
-    fn down_scrolls_a_table_not_the_account_row() {
+    fn down_selects_the_next_month_table_row_not_the_account_row() {
         let page = pressed(in_part(SummaryPart::Month), &[key(KeyCode::Down)]);
-        assert_eq!((page.scroll, page.row), (1, 0));
+        assert_eq!((page.selected, page.scroll, page.row), (1, 0, 0));
+    }
+
+    #[test]
+    fn down_scrolls_the_year_table() {
+        let page = pressed(in_part(SummaryPart::Year), &[key(KeyCode::Down)]);
+        assert_eq!((page.scroll, page.selected), (1, 0));
+    }
+
+    #[test]
+    fn tab_resets_the_selected_row() {
+        let page = pressed(
+            in_part(SummaryPart::Month),
+            &[key(KeyCode::Down), key(KeyCode::Tab)],
+        );
+        assert_eq!(page.selected, 0);
+    }
+
+    #[test]
+    fn a_selected_row_past_the_end_is_pulled_back_when_rows_shrink() {
+        let mut page = in_part(SummaryPart::Month);
+        page.selected = 40;
+        press(&mut page, &ch('a'));
+        assert!(page.selected < 40);
     }
 
     #[test]
@@ -411,18 +478,28 @@ mod tests {
     }
 
     #[test]
-    fn all_rows_extend_scrolling() {
-        let all = pressed(in_part(SummaryPart::Month), &[ch('s'), key(KeyCode::End)]).scroll;
-        let active = pressed(in_part(SummaryPart::Month), &[key(KeyCode::End)]).scroll;
+    fn all_rows_extend_selecting() {
+        let all = pressed(in_part(SummaryPart::Month), &[ch('s'), key(KeyCode::End)]).selected;
+        let active = pressed(in_part(SummaryPart::Month), &[key(KeyCode::End)]).selected;
         assert!(all > active);
     }
 
     #[test]
-    fn end_scrolls_to_last_row() {
+    fn end_selects_the_last_row() {
         // Fixture: Income has no categories, Debit and Transfers have
-        // Groceries: 2 + (1 + 2) + (1 + 2) rows, so the last row index is 7.
+        // Groceries: 1 + 2 + 2 selectable rows (lines and totals), so the
+        // last index is 4.
         assert_eq!(
-            pressed(in_part(SummaryPart::Month), &[key(KeyCode::End)]).scroll,
+            pressed(in_part(SummaryPart::Month), &[key(KeyCode::End)]).selected,
+            4
+        );
+    }
+
+    #[test]
+    fn end_scrolls_the_year_table_to_its_last_row() {
+        // 2 + (1 + 2) + (1 + 2) table rows, so the last row index is 7.
+        assert_eq!(
+            pressed(in_part(SummaryPart::Year), &[key(KeyCode::End)]).scroll,
             7
         );
     }

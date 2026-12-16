@@ -15,12 +15,12 @@ use gpui_kit::{
 };
 use txn_core::chart::{SERIES_COLORS_DARK, SERIES_COLORS_LIGHT};
 use txn_core::colors::Palette;
-use txn_core::details::{REST_COLOR_DARK, REST_COLOR_LIGHT};
+use txn_core::details::{Flow, REST_COLOR_DARK, REST_COLOR_LIGHT};
 use txn_core::{Money, Tone};
 
 use crate::grid::Align;
 use crate::ui::palette::{
-    CellColors, active_palette, cell_colors, change_role, to_hsla, tone_role,
+    CellColors, active_palette, cell_colors, change_role, from_hsla, text_on, to_hsla, tone_role,
 };
 
 /// Grey of header cells.
@@ -30,19 +30,33 @@ pub const SHEET_TEXT: u32 = 0x0020_2124;
 /// Dark green of success messages on a light background.
 const SUCCESS_TEXT: u32 = 0x0018_7a3d;
 
-/// `color` at `alpha` opacity laid over white, as an opaque colour, so a
-/// faint tint looks the same (and keeps [`SHEET_TEXT`] readable) on light
-/// and dark windows.
-pub fn tint(color: u32, alpha: f32) -> Hsla {
+/// `color` at `alpha` opacity laid over the opaque colour `base`, as an
+/// opaque colour.
+pub fn tint_over(color: u32, alpha: f32, base: Hsla) -> Hsla {
     let alpha = alpha.clamp(0.0, 1.0);
-    let base = rgb(color);
-    let over_white = |channel: f32| 1.0 - alpha * (1.0 - channel);
+    let color = rgb(color);
+    let base = Rgba::from(base);
+    let mix = |over: f32, under: f32| under + alpha * (over - under);
     Hsla::from(Rgba {
-        r: over_white(base.r),
-        g: over_white(base.g),
-        b: over_white(base.b),
+        r: mix(color.r, base.r),
+        g: mix(color.g, base.g),
+        b: mix(color.b, base.b),
         a: 1.0,
     })
+}
+
+/// Background and text of a Jan–Dec grid cell shaded `strength` (0 to 1,
+/// relative to the section's biggest month) in the section's own shade
+/// colour (`Flow::shade_color`, never red). `window` is the window's
+/// background, which the shade fades into; the text is picked to read on it.
+pub fn shade_colors(flow: Flow, strength: f32, dark: bool, window: Hsla) -> (Hsla, Hsla) {
+    let color = if dark {
+        flow.shade_color_dark()
+    } else {
+        flow.shade_color()
+    };
+    let background = tint_over(color, 0.12 + 0.68 * strength.clamp(0.0, 1.0), window);
+    (background, to_hsla(text_on(from_hsla(background))))
 }
 
 /// The colour of chart series `slot` (Summary chart lines, Details pie
@@ -314,17 +328,72 @@ mod tests {
 
         #[test]
         fn zero_alpha_is_white() {
-            assert_eq!(Rgba::from(tint(0x00ff_0000, 0.0)), rgb(0x00ff_ffff));
+            assert_eq!(
+                Rgba::from(tint_over(0x00ff_0000, 0.0, rgb(0x00ff_ffff).into())),
+                rgb(0x00ff_ffff)
+            );
         }
 
         #[test]
         fn full_alpha_is_the_colour() {
-            assert_eq!(Rgba::from(tint(0x0000_00ff, 1.0)), rgb(0x0000_00ff));
+            assert_eq!(
+                Rgba::from(tint_over(0x0000_00ff, 1.0, rgb(0x00ff_ffff).into())),
+                rgb(0x0000_00ff)
+            );
         }
 
         #[test]
         fn is_opaque() {
-            assert!((tint(0x0012_3456, 0.3).a - 1.0).abs() < f32::EPSILON);
+            assert!(
+                (tint_over(0x0012_3456, 0.3, rgb(0x00ff_ffff).into()).a - 1.0).abs() < f32::EPSILON
+            );
+        }
+    }
+
+    mod shade_colors {
+        use txn_core::colors::Rgb;
+
+        use super::*;
+
+        fn white() -> Hsla {
+            rgb(0x00ff_ffff).into()
+        }
+
+        fn black() -> Hsla {
+            rgb(0x0010_1010).into()
+        }
+
+        #[test]
+        fn light_shade_fades_into_a_white_window() {
+            let (bg, _) = shade_colors(Flow::Income, 0.0, false, white());
+            assert_eq!(bg, tint_over(Flow::Income.shade_color(), 0.12, white()));
+        }
+
+        #[test]
+        fn dark_shade_uses_the_dark_colour_over_the_window() {
+            let (bg, _) = shade_colors(Flow::Debit, 1.0, true, black());
+            assert_eq!(bg, tint_over(Flow::Debit.shade_color_dark(), 0.8, black()));
+        }
+
+        #[test]
+        fn a_faint_shade_on_a_dark_window_has_light_text() {
+            let (_, text) = shade_colors(Flow::Transfer, 0.0, true, black());
+            assert_eq!(text, to_hsla(Rgb::from_u32(crate::ui::palette::LIGHT_TEXT)));
+        }
+
+        #[test]
+        fn a_strong_light_shade_has_dark_text() {
+            let (_, text) = shade_colors(Flow::Debit, 1.0, true, black());
+            assert_eq!(text, rgb(SHEET_TEXT).into());
+        }
+
+        #[test]
+        fn the_shade_is_never_red_dominant() {
+            for flow in [Flow::Income, Flow::Debit, Flow::Transfer] {
+                let (bg, _) = shade_colors(flow, 1.0, false, white());
+                let c = Rgba::from(bg);
+                assert!(c.r <= c.b || c.r <= c.g, "{flow:?} looks red");
+            }
         }
     }
 

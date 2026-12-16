@@ -81,6 +81,10 @@
   color-scheme: dark;
 }
 
+:root[data-theme="dark"] td.shaded {
+  background: rgba(var(--shade-dark), var(--shade-alpha));
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #1b1c1e;
@@ -112,6 +116,10 @@
     --shadow: rgba(0, 0, 0, 0.5);
     --pie-rest: #5f6368; /* REST_COLOR_DARK */
     color-scheme: dark;
+  }
+
+  :root:not([data-theme="light"]) td.shaded {
+    background: rgba(var(--shade-dark), var(--shade-alpha));
   }
 }
 
@@ -361,6 +369,52 @@ td.flat {
 
 th.money {
   text-align: right;
+}
+
+/* Cell text coloured by a good/bad role, no fill (Details comparisons, Left
+   and budgeted grid months). --ok-text and --danger are legible on the page
+   in both themes; neutral cells use the normal text colour. */
+td.text-good {
+  color: var(--ok-text);
+}
+
+td.text-bad {
+  color: var(--danger);
+}
+
+td.text-accent {
+  color: var(--accent-text);
+}
+
+/* Year-grid month shaded in its section's own colour (never red): ui sets
+   --shade-light/-dark (r, g, b) and --shade-alpha inline. */
+td.shaded {
+  background: rgba(var(--shade-light), var(--shade-alpha));
+}
+
+td[data-tip] {
+  cursor: help;
+}
+
+/* Tooltip of the Details cells (ui/details.rs), placed in viewport pixels. */
+.cell-tip {
+  position: fixed;
+  z-index: 6;
+  transform: translate(-50%, calc(-100% - 6px));
+  width: max-content;
+  max-width: 320px;
+  pointer-events: none;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  box-shadow: 0 2px 6px var(--shadow);
+}
+
+.cell-tip.below {
+  transform: translate(-50%, 6px);
 }
 
 /* ---- budgets ---------------------------------------------------------- */

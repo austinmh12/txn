@@ -176,6 +176,14 @@ impl BudgetProgress {
         }
     }
 
+    /// A Left or YTD Left cell: `"✓ $304.83"` within the budget (exactly 0
+    /// left included), `"✗ -$45.00"` over it. Colour the text with
+    /// [`role`](Self::role).
+    #[must_use]
+    pub fn left_text(&self) -> String {
+        messages::budget_left(self.left)
+    }
+
     /// `"$123.45 / $600.00"`: spent and budget, as a Summary bar shows them.
     #[must_use]
     pub fn amounts(&self) -> String {
@@ -214,6 +222,31 @@ pub struct LineBudget {
 }
 
 impl LineBudget {
+    /// Explanation of the Budget and Left cells for the selected `month`:
+    /// `"Budget $331.82 for Dec 2026 · spent $26.99 · $304.83 left"` (or
+    /// `"… · $45.00 over"`). `None` when the month has no budget (blank
+    /// cells).
+    #[must_use]
+    pub fn explain_month(&self, month: Month) -> Option<String> {
+        self.month
+            .map(|p| messages::budget_month_explain(month, p.budget, p.spent))
+    }
+
+    /// Explanation of the YTD Budget and YTD Left cells for the selected
+    /// `month`, naming the budgeted months of January to `month`:
+    /// `"Budgets of Jan and Mar–Dec 2026 (the months with one): $3,521.82 ·
+    /// spent in those months $27.00 · $3,494.82 left"`, or `"Budgets of
+    /// Jan–Mar 2026: …"` when every month so far has one
+    /// ([`messages::budget_ytd_explain`]). For the section total a month
+    /// counts when any category is budgeted in it. `None` when no month so
+    /// far has a budget (blank cells).
+    #[must_use]
+    pub fn explain_year_to_date(&self, month: Month) -> Option<String> {
+        let budgeted = self.by_month.map(|p| p.is_some());
+        self.year_to_date
+            .map(|p| messages::budget_ytd_explain(month, &budgeted, p.budget, p.spent))
+    }
+
     /// The figures of a category with `totals`; `None` when it has no
     /// budget in any month of `month`'s year.
     fn of(budgets: &[Budget], category: CategoryId, totals: &Totals, month: Month) -> Option<Self> {
@@ -678,6 +711,30 @@ mod tests {
         }
 
         #[test]
+        fn left_text_within_budget_is_ticked() {
+            assert_eq!(
+                BudgetProgress::new(cents(33_182), cents(2_699)).left_text(),
+                "✓ $304.83"
+            );
+        }
+
+        #[test]
+        fn left_text_exactly_on_budget_is_ticked() {
+            assert_eq!(
+                BudgetProgress::new(cents(100), cents(100)).left_text(),
+                "✓ $0.00"
+            );
+        }
+
+        #[test]
+        fn left_text_over_budget_is_crossed() {
+            assert_eq!(
+                BudgetProgress::new(cents(10_000), cents(14_500)).left_text(),
+                "✗ -$45.00"
+            );
+        }
+
+        #[test]
         fn amounts_text() {
             assert_eq!(
                 BudgetProgress::new(cents(60_000), cents(12_345)).amounts(),
@@ -859,6 +916,115 @@ mod tests {
             assert_eq!(
                 total.month,
                 Some(BudgetProgress::new(cents(70_000), Money::ZERO))
+            );
+        }
+    }
+
+    mod explain {
+        use super::*;
+
+        fn groceries_in(d: &Details) -> LineBudget {
+            d.line_budget(&d.debit, row(d, "Groceries"), &budgets())
+                .unwrap()
+        }
+
+        fn in_month(m: Month) -> Details {
+            Details::build(&transactions(), m, today(), DetailsView::Category)
+        }
+
+        #[test]
+        fn month_over() {
+            assert_eq!(
+                groceries_in(&july()).explain_month(month(2026, 7)).unwrap(),
+                "Budget $600.00 for Jul 2026 · spent $720.00 · $120.00 over"
+            );
+        }
+
+        #[test]
+        fn month_left() {
+            let m = month(2026, 6);
+            assert_eq!(
+                groceries_in(&in_month(m)).explain_month(m).unwrap(),
+                "Budget $600.00 for Jun 2026 · spent $550.00 · $50.00 left"
+            );
+        }
+
+        #[test]
+        fn month_without_a_budget_has_none() {
+            let m = month(2026, 1);
+            let d = in_month(m);
+            let fuel = d.line_budget(&d.debit, row(&d, "Fuel"), &budgets());
+            // Fuel has budgets from March, so the row has figures but January none.
+            assert_eq!(fuel.map(|b| b.explain_month(m)), Some(None));
+        }
+
+        #[test]
+        fn month_with_a_zero_budget_has_none() {
+            let m = month(2026, 10);
+            assert_eq!(groceries_in(&in_month(m)).explain_month(m), None);
+        }
+
+        #[test]
+        fn year_to_date_when_every_month_has_one() {
+            assert_eq!(
+                groceries_in(&july())
+                    .explain_year_to_date(month(2026, 7))
+                    .unwrap(),
+                "Budgets of Jan–Jul 2026: $3,700.00 · spent $1,250.00 · $2,450.00 left"
+            );
+        }
+
+        #[test]
+        fn year_to_date_in_january() {
+            let m = month(2026, 1);
+            assert_eq!(
+                groceries_in(&in_month(m)).explain_year_to_date(m).unwrap(),
+                "Budget of Jan 2026: $500.00 · spent $0.00 · $500.00 left"
+            );
+        }
+
+        #[test]
+        fn year_to_date_without_budgeted_months_has_none() {
+            let m = month(2026, 2);
+            let d = in_month(m);
+            let fuel = d.line_budget(&d.debit, row(&d, "Fuel"), &budgets());
+            assert_eq!(fuel.map(|b| b.explain_year_to_date(m)), Some(None));
+        }
+
+        #[test]
+        fn year_to_date_names_only_budgeted_months() {
+            let gifts = category(12, "Gifts");
+            let budgets = vec![
+                budget(9, &gifts, date(2026, 1, 1), 10_000),
+                budget(10, &gifts, date(2026, 3, 1), 0),
+                budget(11, &gifts, date(2026, 7, 1), 10_000),
+            ];
+            let txns: Vec<Transaction> = (1..=7)
+                .map(|m| spend(30 + i64::from(m), date(2026, m, 2), 1_000, &gifts))
+                .collect();
+            let d = Details::build(&txns, month(2026, 7), today(), DetailsView::Category);
+            let b = d.line_budget(&d.debit, row(&d, "Gifts"), &budgets).unwrap();
+            assert_eq!(
+                b.explain_year_to_date(month(2026, 7)).unwrap(),
+                "Budgets of Jan–Feb and Jul 2026 (the months with one): $300.00 · \
+                 spent in those months $30.00 · $270.00 left"
+            );
+        }
+
+        #[test]
+        fn total_row_explains_too() {
+            let d = july();
+            let total = d.total_budget(&d.debit, &budgets()).unwrap();
+            assert_eq!(
+                (
+                    total.explain_month(month(2026, 7)).unwrap(),
+                    total.explain_year_to_date(month(2026, 7)).unwrap()
+                ),
+                (
+                    "Budget $700.00 for Jul 2026 · spent $760.00 · $60.00 over".to_owned(),
+                    "Budgets of Jan–Jul 2026: $4,200.00 · spent $1,290.00 · $2,910.00 left"
+                        .to_owned()
+                )
             );
         }
     }

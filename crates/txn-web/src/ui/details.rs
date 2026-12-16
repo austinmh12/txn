@@ -6,12 +6,15 @@
 use txn_core::budgets::{BudgetProgress, LineBudget};
 use txn_core::details::{Compare, Details, Flow, Line, Pie, RING_KEY, Section, Totals};
 use txn_core::{Budget, MONTH_NAMES, Money, Month, messages};
+use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use super::Ctx;
 use super::input_checked;
-use crate::state::details::{DetailsAction, DetailsState, shade_style};
-use crate::state::format::{role_class, slice_color};
+use crate::state::details::{
+    BudgetPeriod, DetailsAction, DetailsState, Rect, TipPlace, budget_tip, shade_style, tip_place,
+};
+use crate::state::format::{slice_color, text_class};
 use crate::state::pie;
 
 /// Props of the Details part.
@@ -37,9 +40,30 @@ pub fn DetailsSection(props: &DetailsProps) -> Html {
     let state = props.state;
     let on_action = &props.on_action;
     let details = state.details(&ctx.data, ctx.today, props.month);
+    let tip = use_state(|| None::<Tip>);
+    let show_tip = {
+        let tip = tip.clone();
+        Callback::from(move |event: PointerEvent| {
+            let next = tip_at(&event);
+            if *tip != next {
+                tip.set(next);
+            }
+        })
+    };
+    // A finger lifting off also "leaves"; keep a tapped cell's tooltip until
+    // the next tap.
+    let hide_tip = {
+        let tip = tip.clone();
+        Callback::from(move |event: PointerEvent| {
+            if event.pointer_type() != "touch" {
+                tip.set(None);
+            }
+        })
+    };
 
     html! {
-        <div class="details">
+        <div class="details" onpointerover={show_tip.clone()} onpointerdown={show_tip}
+            onpointerleave={hide_tip}>
             <div class="details-controls">
                 <div class="segmented" role="group" aria-label="Rows">
                     { for state.view_buttons().into_iter().map(|(label, view, pressed)| html! {
@@ -87,7 +111,50 @@ pub fn DetailsSection(props: &DetailsProps) -> Html {
             if details.income.lines.is_empty() && details.debit.lines.is_empty() {
                 <p class="empty-chart">{ "No transactions yet." }</p>
             }
+            if let Some(tip) = &*tip {
+                <div class={classes!("cell-tip", tip.place.below.then_some("below"))} role="tooltip"
+                    style={format!("left: {:.0}px; top: {:.0}px", tip.place.left, tip.place.top)}>
+                    { tip.text.clone() }
+                </div>
+            }
         </div>
+    }
+}
+
+/// The tooltip shown for a cell: its text and where it goes.
+#[derive(Clone, PartialEq)]
+struct Tip {
+    text: String,
+    place: TipPlace,
+}
+
+/// The tooltip of the cell under a pointer event, read from the nearest
+/// `data-tip` ancestor of its target (one handler on the whole part, because
+/// yew delegates events to the app root); `None` over anything else.
+fn tip_at(event: &PointerEvent) -> Option<Tip> {
+    let cell = event
+        .target()?
+        .dyn_into::<web_sys::Element>()
+        .ok()?
+        .closest("[data-tip]")
+        .ok()??;
+    let text = cell.get_attribute("data-tip")?;
+    let rect = cell.get_bounding_client_rect();
+    let width = web_sys::window()?.inner_width().ok()?.as_f64()?;
+    let place = tip_place(
+        Rect::new(rect.left(), rect.top(), rect.width(), rect.height()),
+        width,
+    );
+    Some(Tip { text, place })
+}
+
+/// A right-aligned cell. With `tip` it carries the tooltip text (shown on
+/// hover and tap by [`DetailsSection`]) and `aria-description` for screen readers.
+fn money_cell(class: Classes, tip: Option<String>, text: String) -> Html {
+    html! {
+        <td class={classes!("money", class)} data-tip={tip.clone()} aria-description={tip}>
+            { text }
+        </td>
     }
 }
 
@@ -110,11 +177,11 @@ fn month_section(details: &Details, section: &Section, rows: &[Line], budgets: &
         html! {
             <>
                 { amount(totals.month) }
-                { for Compare::ALL.map(|compare| compare_cell(compare, section.flow, totals)) }
+                { for Compare::ALL.map(|compare| compare_cell(compare, section.flow, totals, details.month)) }
                 { amount(totals.year_to_date) }
                 { amount(totals.all_time) }
-                { for show.then(|| budget_cells(budget.and_then(|b| b.month))) }
-                { for show.then(|| budget_cells(budget.and_then(|b| b.year_to_date))) }
+                { for show.then(|| budget_cells(budget.as_ref(), BudgetPeriod::Month, details.month)) }
+                { for show.then(|| budget_cells(budget.as_ref(), BudgetPeriod::YearToDate, details.month)) }
             </>
         }
     };
@@ -144,26 +211,33 @@ fn month_section(details: &Details, section: &Section, rows: &[Line], budgets: &
     }
 }
 
-/// A change cell: the signed difference to the compared month, coloured like
-/// a budget's Left (more spending is bad, less income is bad).
-fn compare_cell(compare: Compare, flow: Flow, totals: &Totals) -> Html {
-    html! {
-        <td class={classes!("money", role_class(compare.role(flow, totals)))}>
-            { compare.text(totals) }
-        </td>
-    }
+/// A change cell: the arrow and difference to the compared month, as text
+/// coloured only for a significant change (more spending is bad, less income
+/// is bad), with the two months' figures as its tooltip.
+fn compare_cell(compare: Compare, flow: Flow, totals: &Totals, month: Month) -> Html {
+    money_cell(
+        classes!(text_class(compare.role(flow, totals))),
+        Some(compare.explain(month, totals)),
+        compare.text(totals),
+    )
 }
 
-/// Budget and Left cells: blank without a budget; Left coloured by whether
-/// the spending is within it.
-fn budget_cells(progress: Option<BudgetProgress>) -> Html {
+/// Budget and Left cells of one period: blank without a budget; Left shows
+/// ✓/✗ coloured by whether the spending is within it. Both explain the
+/// budget in their tooltip.
+fn budget_cells(budget: Option<&LineBudget>, period: BudgetPeriod, month: Month) -> Html {
+    let progress = budget.and_then(|b| match period {
+        BudgetPeriod::Month => b.month,
+        BudgetPeriod::YearToDate => b.year_to_date,
+    });
     let Some(p) = progress else {
         return html! { <><td></td><td></td></> };
     };
+    let tip = budget_tip(budget, period, month);
     html! {
         <>
-            <td class="money">{ p.budget.to_string() }</td>
-            <td class={classes!("money", role_class(p.role()))}>{ p.left.to_string() }</td>
+            { money_cell(classes!(), tip.clone(), p.budget.to_string()) }
+            { money_cell(classes!(text_class(p.role())), tip, p.left_text()) }
         </>
     }
 }
@@ -272,15 +346,18 @@ fn PieFigure(props: &PieFigureProps) -> Html {
 }
 
 /// A section's rows of the year grid: header, rows, total. A month with a
-/// budget is coloured by whether spending was within it, instead of shaded.
+/// budget has green or red text (no fill) by whether spending was within it,
+/// instead of shading.
 fn year_section(details: &Details, section: &Section, rows: &[Line], budgets: &[Budget]) -> Html {
-    let cell = |value: Money, progress: Option<BudgetProgress>| match progress {
-        Some(p) => html! {
-            <td class={classes!("money", role_class(p.role()))}>{ text(value) }</td>
-        },
-        None => html! {
-            <td class="money" style={shade_style(section, value)}>{ text(value) }</td>
-        },
+    let cell = |value: Money, progress: Option<BudgetProgress>| {
+        if let Some(p) = progress {
+            return html! {
+                <td class={classes!("money", text_class(p.role()))}>{ text(value) }</td>
+            };
+        }
+        let style = shade_style(section, value);
+        let shaded = style.is_some().then_some("shaded");
+        html! { <td class={classes!("money", shaded)} {style}>{ text(value) }</td> }
     };
     let total = details.total_budget(section, budgets);
     html! {

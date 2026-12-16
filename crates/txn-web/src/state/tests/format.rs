@@ -119,3 +119,22 @@ mod role_class {
         assert_eq!(role_class(ColorRole::Bad), "neg");
     }
 }
+
+mod text_class {
+    use super::*;
+
+    #[test]
+    fn good_is_green_text() {
+        assert_eq!(text_class(ColorRole::Good), "text-good");
+    }
+
+    #[test]
+    fn bad_is_red_text() {
+        assert_eq!(text_class(ColorRole::Bad), "text-bad");
+    }
+
+    #[test]
+    fn neutral_keeps_normal_text() {
+        assert_eq!(text_class(ColorRole::Neutral), "");
+    }
+}

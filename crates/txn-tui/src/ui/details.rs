@@ -3,7 +3,7 @@
 //! across its year, one table at a time.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
@@ -18,14 +18,21 @@ use txn_core::{MONTH_NAMES, Money, Snapshot, messages};
 
 use crate::app::App;
 use crate::pages::summary::SummaryPart;
-use crate::ui::{panel, rgb_bytes, series_color};
+use crate::ui::{SELECTED, panel, rgb_bytes, series_color};
 
 const CATEGORY_WIDTH: u16 = 18;
 const MONEY_WIDTH: u16 = 13;
-/// Width of the Budget and Left columns of the month table.
+/// Width of the Budget and YTD Budget columns of the month table ("YTD
+/// Budget" just fits).
 const BUDGET_WIDTH: u16 = 10;
-/// Width of the comparison columns ("+$1,200.00", "vs Dec 2025").
+/// Width of the Left and YTD Left columns: "✗ -$1,200.00" is 12 characters.
+const LEFT_WIDTH: u16 = 12;
+/// Width of the comparison columns: "▲ $1,200.00" is 11 characters, and
+/// "vs Dec 2025" too.
 const COMPARE_WIDTH: u16 = 11;
+/// Rows under the month table for the selected row's explanations: the two
+/// comparisons and the month's and year to date's budget.
+const EXPLAIN_HEIGHT: u16 = 4;
 /// Width the pies need beside the month table.
 const PIES_WIDTH: u16 = 50;
 /// Rows the month table keeps when the pies go below it.
@@ -43,6 +50,15 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let details = app.data.details(page.picker.month, app.today, page.view);
     let active = page.picker.prompt.is_none();
     let limit = pie_limit(app);
+    let mut area = area;
+    let mut explain_area = None;
+    if page.part != SummaryPart::Year && area.height >= MIN_TABLE_HEIGHT + EXPLAIN_HEIGHT {
+        let [rest, explain] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(EXPLAIN_HEIGHT)]).areas(area);
+        area = rest;
+        explain_area = Some(explain);
+    }
+    let mut selected_row = None;
     let (table, table_area, pie_area) = match page.part {
         SummaryPart::Year => (
             year_table(&details, page.scope, &app.data, active),
@@ -58,15 +74,36 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             } else {
                 (area, None)
             };
-            (
-                month_table(&details, page.scope, &app.data, active, columns),
-                table_area,
-                pie_area,
-            )
+            let (table, row) = month_table(
+                &details,
+                page.scope,
+                &app.data,
+                active,
+                columns,
+                page.selected,
+            );
+            selected_row = row;
+            (table, table_area, pie_area)
         }
     };
-    let mut state = TableState::default().with_offset(page.scroll);
+    let mut state = if page.part == SummaryPart::Year {
+        TableState::default().with_offset(page.scroll)
+    } else {
+        TableState::default()
+            .with_offset(page.offset.get())
+            .with_selected(selected_row)
+    };
     frame.render_stateful_widget(table, table_area, &mut state);
+    if page.part != SummaryPart::Year {
+        page.offset.set(state.offset());
+    }
+    if let Some(explain_area) = explain_area {
+        let lines = explanation(&details, page.scope, &app.data, page.selected);
+        let text = Paragraph::new(lines)
+            .style(Style::new().fg(Color::Gray))
+            .wrap(Wrap { trim: true });
+        frame.render_widget(text, explain_area.inner(Margin::new(1, 0)));
+    }
     if let Some(pie_area) = pie_area {
         render_pies(frame, pie_area, &details, limit);
     }
@@ -126,7 +163,7 @@ impl Columns {
         }
         widths.extend([MONEY_WIDTH, MONEY_WIDTH + 1]);
         if self.budgets {
-            widths.extend([BUDGET_WIDTH; 4]);
+            widths.extend([BUDGET_WIDTH, LEFT_WIDTH, BUDGET_WIDTH, LEFT_WIDTH]);
         }
         widths
     }
@@ -187,14 +224,17 @@ fn view_toggle(active: DetailsView) -> Vec<Span<'static>> {
 
 /// Category (or Account) | Month | vs prev | vs last year | YTD | All Time,
 /// per section. With `columns.budgets`, Budget, Left, YTD Budget and YTD Left
-/// columns follow All Time (blank outside budgeted Debit rows).
+/// columns follow All Time (blank outside budgeted Debit rows). Also gives
+/// the table row (headings count) of the `selected` line or total, which
+/// is highlighted.
 fn month_table<'a>(
     details: &'a Details,
     scope: RowScope,
     data: &Snapshot,
     active: bool,
     columns: Columns,
-) -> Table<'a> {
+    selected: usize,
+) -> (Table<'a>, Option<usize>) {
     let mut labels = vec!["Month".to_owned()];
     if columns.compare {
         labels.extend(Compare::ALL.map(|compare| compare.heading(details.month)));
@@ -213,10 +253,16 @@ fn month_table<'a>(
     }
     let header = column_header(details.view, labels);
     let mut rows = Vec::new();
+    let mut selectable = 0;
+    let mut selected_row = None;
     for section in details.sections() {
         rows.push(section_header(details, section));
         for line in details.rows(section, scope, &data.categories, &data.accounts) {
             let figures = details.line_budget(section, &line, &data.budgets);
+            if selectable == selected {
+                selected_row = Some(rows.len());
+            }
+            selectable += 1;
             rows.push(Row::new(month_cells(
                 line.name,
                 section.flow,
@@ -226,6 +272,10 @@ fn month_table<'a>(
             )));
         }
         let figures = details.total_budget(section, &data.budgets);
+        if selectable == selected {
+            selected_row = Some(rows.len());
+        }
+        selectable += 1;
         rows.push(
             Row::new(month_cells(
                 "Total".to_owned(),
@@ -237,10 +287,70 @@ fn month_table<'a>(
             .style(Style::new().add_modifier(Modifier::BOLD)),
         );
     }
+    // A selection past the end (rows shrank) falls on the last row.
+    let selected_row = selected_row.or_else(|| rows.len().checked_sub(1));
     let widths = columns.widths().into_iter().map(Constraint::Length);
-    Table::new(rows, widths)
+    let table = Table::new(rows, widths)
         .header(header)
-        .block(panel(&format!("Month to Date · {}", details.month), active))
+        .row_highlight_style(SELECTED)
+        .block(panel(&format!("Month to Date · {}", details.month), active));
+    (table, selected_row)
+}
+
+/// What the selected Month table row's figures mean: both comparisons and,
+/// for a budgeted Debit line or total, the month's and year to date's budget.
+fn explanation(
+    details: &Details,
+    scope: RowScope,
+    data: &Snapshot,
+    selected: usize,
+) -> Vec<Line<'static>> {
+    let mut remaining = selected;
+    let mut last = None;
+    for section in details.sections() {
+        let lines = details.rows(section, scope, &data.categories, &data.accounts);
+        let entries = lines.into_iter().map(Some).chain(std::iter::once(None));
+        for line in entries {
+            last = Some((section, line.clone()));
+            if remaining == 0 {
+                return explain_row(details, section, line.as_ref(), data);
+            }
+            remaining -= 1;
+        }
+    }
+    // A selection past the end explains the last row.
+    last.map_or_else(Vec::new, |(section, line)| {
+        explain_row(details, section, line.as_ref(), data)
+    })
+}
+
+/// The explanation lines of one line (`Some`) or total (`None`) of `section`.
+fn explain_row(
+    details: &Details,
+    section: &Section,
+    line: Option<&txn_core::details::Line>,
+    data: &Snapshot,
+) -> Vec<Line<'static>> {
+    let totals = line.map_or(&section.total, |l| &l.totals);
+    let mut texts: Vec<String> = Compare::ALL
+        .into_iter()
+        .map(|compare| {
+            format!(
+                "{}: {}",
+                compare.heading(details.month),
+                compare.explain(details.month, totals)
+            )
+        })
+        .collect();
+    let figures = match line {
+        Some(line) => details.line_budget(section, line, &data.budgets),
+        None => details.total_budget(section, &data.budgets),
+    };
+    if let Some(figures) = figures {
+        texts.extend(figures.explain_month(details.month));
+        texts.extend(figures.explain_year_to_date(details.month));
+    }
+    texts.into_iter().map(Line::from).collect()
 }
 
 /// The cells of one month-table row. `budgets` is the month's and the year
@@ -268,13 +378,14 @@ fn month_cells(
     cells
 }
 
-/// The Budget and Left cells; Left is green within the budget and red over.
+/// The Budget and Left cells; Left reads "✓ $304.83" in green within the
+/// budget and "✗ -$45.00" in red over (text colour only, no fill).
 fn budget_cells(progress: Option<&BudgetProgress>) -> [Cell<'static>; 2] {
     match progress {
         Some(p) => [
             Cell::from(Line::from(p.budget.to_string()).right_aligned()),
             Cell::from(
-                Line::from(Span::styled(p.left.to_string(), role_style(p.role()))).right_aligned(),
+                Line::from(Span::styled(p.left_text(), role_style(p.role()))).right_aligned(),
             ),
         ],
         None => [Cell::default(), Cell::default()],
@@ -529,8 +640,10 @@ fn section_header(details: &Details, section: &Section) -> Row<'static> {
     )
 }
 
+/// Colour of the larger months of the Jan-Dec grid: the flow's shade
+/// (never red; red means bad only).
 fn section_color(section: &Section) -> Color {
-    let [r, g, b] = rgb_bytes(section.flow.color());
+    let [r, g, b] = rgb_bytes(section.flow.shade_color());
     Color::Rgb(r, g, b)
 }
 

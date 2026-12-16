@@ -9,16 +9,40 @@ use thiserror::Error;
 
 use crate::chart::MAX_SERIES;
 use crate::colors::ColorRole;
+use crate::messages;
 use crate::model::{Account, Category, Transaction};
 use crate::money::Money;
 use crate::summary::Month;
 
-/// Bar and shading colour of the Income section (`0xRRGGBB`), as in the sheet.
+/// Bar colour of the Income section (`0xRRGGBB`), as in the sheet.
 pub const INCOME_COLOR: u32 = 0x0057_bb8a;
-/// Bar and shading colour of the Debit section (`0xRRGGBB`), as in the sheet.
+/// Bar colour of the Debit section (`0xRRGGBB`), as in the sheet.
 pub const DEBIT_COLOR: u32 = 0x00e0_6666;
-/// Bar and shading colour of the Transfers section (`0xRRGGBB`).
+/// Bar colour of the Transfers section (`0xRRGGBB`).
 pub const TRANSFER_COLOR: u32 = 0x006d_9eeb;
+
+/// Jan–Dec grid shading of the Income section in light themes (`0xRRGGBB`):
+/// teal. Grid shades are never red, which means "bad" only.
+pub const INCOME_SHADE_LIGHT: u32 = 0x0026_a69a;
+/// Jan–Dec grid shading of the Income section in dark themes (`0xRRGGBB`).
+pub const INCOME_SHADE_DARK: u32 = 0x004d_b6ac;
+/// Jan–Dec grid shading of the Debit section in light themes (`0xRRGGBB`): a
+/// muted blue-grey.
+pub const DEBIT_SHADE_LIGHT: u32 = 0x0078_909c;
+/// Jan–Dec grid shading of the Debit section in dark themes (`0xRRGGBB`).
+pub const DEBIT_SHADE_DARK: u32 = 0x0090_a4ae;
+/// Jan–Dec grid shading of the Transfers section in light themes
+/// (`0xRRGGBB`): blue.
+pub const TRANSFER_SHADE_LIGHT: u32 = 0x0042_85f4;
+/// Jan–Dec grid shading of the Transfers section in dark themes (`0xRRGGBB`).
+pub const TRANSFER_SHADE_DARK: u32 = 0x008a_b4f8;
+
+/// Smallest change (either way) a comparison cell colours: smaller ones are
+/// plain text ([`Compare::significant`]).
+pub const MIN_CHANGE: Money = Money::from_cents(2_500);
+/// Smallest change, in percent of the compared month, a comparison cell
+/// colours (unless the compared month was zero; [`Compare::significant`]).
+pub const MIN_CHANGE_SHARE: i64 = 10;
 
 /// Fewest categories or accounts a pie may show.
 pub const MIN_PIE_SLICES: u32 = 1;
@@ -99,13 +123,35 @@ impl Flow {
         }
     }
 
-    /// Bar and shading colour (`0xRRGGBB`).
+    /// Bar and pie colour (`0xRRGGBB`).
     #[must_use]
     pub const fn color(self) -> u32 {
         match self {
             Self::Income => INCOME_COLOR,
             Self::Debit => DEBIT_COLOR,
             Self::Transfer => TRANSFER_COLOR,
+        }
+    }
+
+    /// Colour (`0xRRGGBB`) the Jan–Dec grid shades this section's cells with
+    /// in light themes (deeper for bigger months, see
+    /// [`Section::intensity`]): never red.
+    #[must_use]
+    pub const fn shade_color(self) -> u32 {
+        match self {
+            Self::Income => INCOME_SHADE_LIGHT,
+            Self::Debit => DEBIT_SHADE_LIGHT,
+            Self::Transfer => TRANSFER_SHADE_LIGHT,
+        }
+    }
+
+    /// [`Flow::shade_color`] for dark themes.
+    #[must_use]
+    pub const fn shade_color_dark(self) -> u32 {
+        match self {
+            Self::Income => INCOME_SHADE_DARK,
+            Self::Debit => DEBIT_SHADE_DARK,
+            Self::Transfer => TRANSFER_SHADE_DARK,
         }
     }
 }
@@ -277,32 +323,55 @@ impl Compare {
         totals.month - self.amount(totals)
     }
 
-    /// Cell text: `"+$120.00"` for a rise, `"-$45.00"` for a fall, `"$0.00"`
+    /// Cell text: `"▲ $120.00"` for a rise, `"▼ $45.00"` for a fall, `"$0.00"`
     /// when both months moved the same non-zero amount, and `"—"` when both
-    /// are zero (like the empty cells of Show all).
+    /// are zero (like the empty cells of Show all). The arrow shows whether or
+    /// not the change is [significant](Self::significant).
     #[must_use]
     pub fn text(self, totals: &Totals) -> String {
-        let change = self.change(totals);
-        if change.cents() > 0 {
-            format!("+{change}")
-        } else if change == Money::ZERO && totals.month == Money::ZERO {
-            "—".to_owned()
-        } else {
-            change.to_string()
-        }
+        messages::change_text(totals.month, self.amount(totals))
     }
 
-    /// Colour of the cell in a `flow` section: more spending is
+    /// Whether the change is big enough to colour: at least [`MIN_CHANGE`]
+    /// either way, and at least [`MIN_CHANGE_SHARE`] percent of the compared
+    /// month (any size when the compared month was zero).
+    #[must_use]
+    pub fn significant(self, totals: &Totals) -> bool {
+        let change = i128::from(self.change(totals).cents()).abs();
+        let compared = i128::from(self.amount(totals).cents()).abs();
+        change >= i128::from(MIN_CHANGE.cents())
+            && change * 100 >= i128::from(MIN_CHANGE_SHARE) * compared
+    }
+
+    /// Colour of the cell's **text** in a `flow` section: more spending is
     /// [`ColorRole::Bad`] and less [`ColorRole::Good`]; more income is good and
-    /// less bad; transfers and no change are [`ColorRole::Neutral`].
+    /// less bad; transfers, no change and changes that aren't
+    /// [significant](Self::significant) are [`ColorRole::Neutral`] (plain
+    /// text).
     #[must_use]
     pub fn role(self, flow: Flow, totals: &Totals) -> ColorRole {
-        let change = self.change(totals).cents();
-        match (flow, change.signum()) {
+        if !self.significant(totals) {
+            return ColorRole::Neutral;
+        }
+        match (flow, self.change(totals).cents().signum()) {
             (Flow::Debit, 1) | (Flow::Income, -1) => ColorRole::Bad,
             (Flow::Debit, -1) | (Flow::Income, 1) => ColorRole::Good,
             _ => ColorRole::Neutral,
         }
+    }
+
+    /// The cell's explanation (tooltip, terminal line) for the selected
+    /// `month`: `"Nov 2026 $2,526.99 → Dec 2026 $26.99 (−99%)"`, `"Nov 2026
+    /// nothing → Dec 2026 $26.99"` when the compared month is zero, `"Nothing
+    /// in Nov 2026 or Dec 2026"` when both are ([`messages::compare_explain`]).
+    #[must_use]
+    pub fn explain(self, month: Month, totals: &Totals) -> String {
+        messages::compare_explain(
+            self.compared(month),
+            self.amount(totals),
+            month,
+            totals.month,
+        )
     }
 }
 
@@ -2087,15 +2156,15 @@ mod tests {
         }
 
         #[test]
-        fn text_signs_a_rise() {
-            assert_eq!(Compare::LastYear.text(&totals(8_000, 0, 6_000)), "+$20.00");
+        fn text_has_an_up_arrow_for_a_rise() {
+            assert_eq!(Compare::LastYear.text(&totals(8_000, 0, 6_000)), "▲ $20.00");
         }
 
         #[test]
-        fn text_signs_a_fall() {
+        fn text_has_a_down_arrow_for_a_fall() {
             assert_eq!(
                 Compare::PreviousMonth.text(&totals(8_000, 9_000, 0)),
-                "-$10.00"
+                "▼ $10.00"
             );
         }
 
@@ -2103,7 +2172,7 @@ mod tests {
         fn text_groups_thousands() {
             assert_eq!(
                 Compare::PreviousMonth.text(&totals(150_000, 0, 0)),
-                "+$1,500.00"
+                "▲ $1,500.00"
             );
         }
 
@@ -2126,12 +2195,68 @@ mod tests {
         }
 
         #[test]
+        fn significant_when_both_thresholds_are_met() {
+            assert!(Compare::PreviousMonth.significant(&totals(27_500, 25_000, 0)));
+        }
+
+        #[test]
+        fn not_significant_below_the_minimum_change() {
+            assert!(!Compare::PreviousMonth.significant(&totals(2_499, 0, 0)));
+        }
+
+        #[test]
+        fn significant_at_exactly_the_minimum_change() {
+            assert!(Compare::PreviousMonth.significant(&totals(2_500, 0, 0)));
+        }
+
+        #[test]
+        fn significant_from_a_zero_month_once_big_enough() {
+            assert!(Compare::LastYear.significant(&totals(0, 0, 2_500)));
+        }
+
+        #[test]
+        fn not_significant_below_the_minimum_share() {
+            // $99 more on $1,000: 9.9%.
+            assert!(!Compare::PreviousMonth.significant(&totals(109_900, 100_000, 0)));
+        }
+
+        #[test]
+        fn significant_at_exactly_the_minimum_share() {
+            assert!(Compare::PreviousMonth.significant(&totals(110_000, 100_000, 0)));
+        }
+
+        #[test]
+        fn falls_are_significant_by_the_same_rules() {
+            assert_eq!(
+                (
+                    Compare::PreviousMonth.significant(&totals(90_000, 100_000, 0)),
+                    Compare::PreviousMonth.significant(&totals(90_100, 100_000, 0)),
+                    Compare::PreviousMonth.significant(&totals(0, 2_499, 0)),
+                ),
+                (true, false, false)
+            );
+        }
+
+        #[test]
+        fn no_change_is_not_significant() {
+            assert!(!Compare::PreviousMonth.significant(&totals(0, 0, 0)));
+        }
+
+        #[test]
+        fn thresholds() {
+            assert_eq!(
+                (MIN_CHANGE, MIN_CHANGE_SHARE),
+                (Money::from_cents(2_500), 10)
+            );
+        }
+
+        #[test]
         fn more_spending_is_bad_and_less_is_good() {
             let compare = Compare::PreviousMonth;
             assert_eq!(
                 (
-                    compare.role(Flow::Debit, &totals(200, 100, 0)),
-                    compare.role(Flow::Debit, &totals(100, 200, 0)),
+                    compare.role(Flow::Debit, &totals(20_000, 10_000, 0)),
+                    compare.role(Flow::Debit, &totals(10_000, 20_000, 0)),
                 ),
                 (ColorRole::Bad, ColorRole::Good)
             );
@@ -2142,10 +2267,22 @@ mod tests {
             let compare = Compare::LastYear;
             assert_eq!(
                 (
-                    compare.role(Flow::Income, &totals(200, 0, 100)),
-                    compare.role(Flow::Income, &totals(100, 0, 200)),
+                    compare.role(Flow::Income, &totals(20_000, 0, 10_000)),
+                    compare.role(Flow::Income, &totals(10_000, 0, 20_000)),
                 ),
                 (ColorRole::Good, ColorRole::Bad)
+            );
+        }
+
+        #[test]
+        fn small_changes_are_neutral() {
+            let compare = Compare::PreviousMonth;
+            assert_eq!(
+                [Flow::Income, Flow::Debit].map(|flow| (
+                    compare.role(flow, &totals(2_499, 0, 0)),
+                    compare.role(flow, &totals(109_900, 100_000, 0)),
+                )),
+                [(ColorRole::Neutral, ColorRole::Neutral); 2]
             );
         }
 
@@ -2154,8 +2291,8 @@ mod tests {
             let compare = Compare::PreviousMonth;
             assert_eq!(
                 (
-                    compare.role(Flow::Transfer, &totals(200, 100, 0)),
-                    compare.role(Flow::Transfer, &totals(100, 200, 0)),
+                    compare.role(Flow::Transfer, &totals(20_000, 10_000, 0)),
+                    compare.role(Flow::Transfer, &totals(10_000, 20_000, 0)),
                 ),
                 (ColorRole::Neutral, ColorRole::Neutral)
             );
@@ -2165,9 +2302,79 @@ mod tests {
         fn no_change_is_neutral() {
             assert_eq!(
                 [Flow::Income, Flow::Debit]
-                    .map(|flow| Compare::PreviousMonth.role(flow, &totals(100, 100, 0))),
+                    .map(|flow| Compare::PreviousMonth.role(flow, &totals(10_000, 10_000, 0))),
                 [ColorRole::Neutral, ColorRole::Neutral]
             );
+        }
+
+        #[test]
+        fn explain_against_the_previous_month() {
+            let month = Month::new(2026, 12).unwrap();
+            assert_eq!(
+                Compare::PreviousMonth.explain(month, &totals(2_699, 252_699, 0)),
+                "Nov 2026 $2,526.99 → Dec 2026 $26.99 (−99%)"
+            );
+        }
+
+        #[test]
+        fn explain_against_last_year() {
+            let month = Month::new(2026, 12).unwrap();
+            assert_eq!(
+                Compare::LastYear.explain(month, &totals(11_200, 0, 10_000)),
+                "Dec 2025 $100.00 → Dec 2026 $112.00 (+12%)"
+            );
+        }
+
+        #[test]
+        fn explain_in_january_names_december_of_the_year_before() {
+            let month = Month::new(2026, 1).unwrap();
+            assert_eq!(
+                Compare::PreviousMonth.explain(month, &totals(2_699, 0, 0)),
+                "Dec 2025 nothing → Jan 2026 $26.99"
+            );
+        }
+
+        #[test]
+        fn explain_when_both_months_are_zero() {
+            let month = Month::new(2026, 12).unwrap();
+            assert_eq!(
+                Compare::PreviousMonth.explain(month, &Totals::default()),
+                "Nothing in Nov 2026 or Dec 2026"
+            );
+        }
+    }
+
+    mod shade {
+        use super::*;
+
+        #[test]
+        fn no_section_shades_in_red() {
+            for color in [Flow::Income, Flow::Debit, Flow::Transfer]
+                .into_iter()
+                .flat_map(|f| [f.shade_color(), f.shade_color_dark()])
+            {
+                let [_, r, g, b] = color.to_be_bytes();
+                assert!(r <= g.max(b), "{color:06x} leans red");
+            }
+        }
+
+        #[test]
+        fn sections_shade_differently() {
+            let light = [Flow::Income, Flow::Debit, Flow::Transfer].map(Flow::shade_color);
+            let dark = [Flow::Income, Flow::Debit, Flow::Transfer].map(Flow::shade_color_dark);
+            assert!(
+                light[0] != light[1] && light[1] != light[2] && light[0] != light[2],
+                "{light:?}"
+            );
+            assert!(
+                dark[0] != dark[1] && dark[1] != dark[2] && dark[0] != dark[2],
+                "{dark:?}"
+            );
+        }
+
+        #[test]
+        fn pie_colours_are_unchanged() {
+            assert_eq!(Flow::Debit.color(), DEBIT_COLOR);
         }
     }
 }

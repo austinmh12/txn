@@ -1,8 +1,9 @@
 //! State of the Details part of the Summary page (Category | Account view and
-//! row scope; the month is the page's) and the inline style of its shaded
-//! year cells.
+//! row scope; the month is the page's), the inline style of its shaded year
+//! cells and its cell tooltips.
 
 use chrono::NaiveDate;
+use txn_core::budgets::LineBudget;
 use txn_core::details::{Details, DetailsView, Line, RowScope, Section};
 use txn_core::{Money, Month, Snapshot};
 
@@ -78,15 +79,107 @@ impl DetailsState {
     }
 }
 
-/// Background of a year-grid cell: the section's colour, deeper for larger
-/// amounts relative to the section's largest month; none for zero.
+/// Inline custom properties of a shaded year-grid cell: the section's shade
+/// colour for the light and dark themes (`Flow::shade_color`, never red) as
+/// `r, g, b`, and an opacity that is deeper for larger amounts relative to
+/// the section's largest month; none for zero. `td.shaded` in `style.css`
+/// turns them into the background for the current theme.
 pub fn shade_style(section: &Section, amount: Money) -> Option<String> {
     if !amount.is_positive() {
         return None;
     }
-    let [_, r, g, b] = section.flow.color().to_be_bytes();
+    let rgb = |color: u32| {
+        let [_, r, g, b] = color.to_be_bytes();
+        format!("{r}, {g}, {b}")
+    };
     let alpha = 0.12 + 0.68 * section.intensity(amount);
-    Some(format!("background: rgba({r}, {g}, {b}, {alpha:.2})"))
+    Some(format!(
+        "--shade-light: {}; --shade-dark: {}; --shade-alpha: {alpha:.2}",
+        rgb(section.flow.shade_color()),
+        rgb(section.flow.shade_color_dark()),
+    ))
+}
+
+/// Which budget figures a tooltip explains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPeriod {
+    /// The Budget and Left cells (the selected month).
+    Month,
+    /// The YTD Budget and YTD Left cells.
+    YearToDate,
+}
+
+/// The tooltip text of a budget cell pair for the selected `month`; `None`
+/// when the row has no budget for that period (the cells are blank).
+pub fn budget_tip(
+    budget: Option<&LineBudget>,
+    period: BudgetPeriod,
+    month: Month,
+) -> Option<String> {
+    let budget = budget?;
+    match period {
+        BudgetPeriod::Month => budget.explain_month(month),
+        BudgetPeriod::YearToDate => budget.explain_year_to_date(month),
+    }
+}
+
+/// Half the widest a tooltip may be (CSS px, `.cell-tip`'s `max-width` / 2).
+pub const TIP_HALF_WIDTH: f64 = 160.0;
+
+/// Room a tooltip above a cell needs; closer to the screen's top it opens below.
+const TIP_HEIGHT: f64 = 70.0;
+
+/// A cell's box in viewport pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    /// Left edge.
+    pub left: f64,
+    /// Top edge.
+    pub top: f64,
+    /// Width.
+    pub width: f64,
+    /// Height.
+    pub height: f64,
+}
+
+impl Rect {
+    /// A box from its edge and size.
+    pub const fn new(left: f64, top: f64, width: f64, height: f64) -> Self {
+        Self {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+}
+
+/// Where a tooltip goes, in viewport pixels (`position: fixed`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TipPlace {
+    /// Horizontal centre of the tooltip, kept `TIP_HALF_WIDTH` inside the screen.
+    pub left: f64,
+    /// The cell's top edge (tooltip above it) or bottom edge (below it).
+    pub top: f64,
+    /// Whether the tooltip hangs below the cell instead of above it.
+    pub below: bool,
+}
+
+/// Places a tooltip centred on `cell`, above it unless that would leave the
+/// screen, and inside a viewport `viewport_width` wide.
+pub fn tip_place(cell: Rect, viewport_width: f64) -> TipPlace {
+    let centre = cell.left + cell.width / 2.0;
+    let max = (viewport_width - TIP_HALF_WIDTH).max(TIP_HALF_WIDTH);
+    let below = cell.top < TIP_HEIGHT;
+    TipPlace {
+        left: centre.clamp(TIP_HALF_WIDTH, max),
+        top: if below {
+            cell.top + cell.height
+        } else {
+            cell.top
+        },
+        below,
+    }
 }
 
 #[cfg(test)]

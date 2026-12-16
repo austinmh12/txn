@@ -187,9 +187,18 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   survive. `TxnApp` sets the pie count through `SummaryPage::set_pie_slices`.
 - Month table columns: Name, Month, vs prev, vs last year, YTD, All Time, [Budget, Left,
   YTD Budget, YTD Left] (`budget_heading_texts`; the headings are `messages::BUDGET_COLUMN`,
-  `LEFT_COLUMN`, `YTD_BUDGET_COLUMN`, `YTD_LEFT_COLUMN`, each `BUDGET_WIDTH` wide). The two comparison columns use `Compare::ALL` (`heading(month)`, `text(&totals)`) and are
-  coloured by `Compare::role(flow, &totals)` through `cell_colors` (like Left cells); the Total row has
-  them too.
+  `LEFT_COLUMN`, `YTD_BUDGET_COLUMN`, `YTD_LEFT_COLUMN`, each `BUDGET_WIDTH` = 120 wide; comparison
+  columns `COMPARE_WIDTH` = 125, sized for "✗ -$12,345.00" / "▲ $123,456.00"). The comparison columns use
+  `Compare::ALL` (`heading(month)`, `text(&totals)` with the arrow). Change cells, Left and YTD Left
+  (`BudgetProgress::left_text()`, ✓/✗) are coloured **text only, never a fill**: `role_text_cell` uses
+  `Compare::role` / `BudgetProgress::role` and `palette::role_text(palette, role, dark)` (Neutral = normal
+  text colour; Good/Bad use the user's colour when it reads on the theme, dark on light and light on dark,
+  else a built-in green or red, since the default Good/Bad are pale cell fills). The Total row has them too.
+- **Tooltips** (`explained(cell, id, text)`: `.id(..).tooltip(..)` with gpui-component's `Tooltip`, the
+  ordinary gpui hover tooltip, not the pie's hand-made one): change cells show `Compare::explain(month,
+  &totals)`; Budget and Left show `LineBudget::explain_month(month)`; YTD Budget and YTD Left
+  `explain_year_to_date(month)` (rows via `Details::line_budget`, Total via `total_budget`). Ids come from
+  `MonthRow::key` (`month-<flow>-<row>` / `-total`). Budgeted Jan–Dec cells also show `explain_month`.
 - A "Details" label, then a Category | Account `ButtonGroup` and a "Show all categories/accounts"
   `Checkbox` (`RowScope::toggle_label`, checked = `RowScope::All`). The page holds a
   `DetailsView` and a `RowScope` that month changes and `set_data` keep and that aren't
@@ -224,9 +233,11 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   so the reloaded history shows it. Deleting the category closes it.
 - **Details:** when `details.shows_budgets(section, budgets)` the Debit month table gets Budget and
   Left (month) and YTD Budget and YTD Left (year to date) after All Time, from `line_budget(..)` / `total_budget(..)`;
-  Left is painted with the user's Good/Bad colours (`cell_colors(palette, p.role())`). In the
-  Jan–Dec grid a month with a budget (`by_month[i]`) is painted Good/Bad instead of the intensity
-  shading, total row included.
+  Left is `left_text()` in Good/Bad text colour. In the
+  Jan–Dec grid a month with a budget (`by_month[i]`) has Good/Bad coloured text and no fill (no size
+  shading), total row included; other months are shaded by size with `style::shade_colors` (the
+  section's `Flow::shade_color()` / `shade_color_dark()` blended over the window background, text picked
+  to read on it; never red).
 - **Summary:** `Snapshot::budgets_panel(month, today())` (None hides it) draws a Budgets panel under
   Accounts: name, bar (width `fill()`, colour `role()`), `amounts()`, and a coloured `total_line()`.
 
