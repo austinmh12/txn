@@ -5,17 +5,19 @@
 
 use txn_core::budgets::{BudgetProgress, LineBudget};
 use txn_core::details::{Compare, Details, Flow, Line, Pie, RING_KEY, Section, Totals};
-use txn_core::{Budget, MONTH_NAMES, Money, Month, messages};
+use txn_core::{Budget, MONTH_NAMES, Money, Month, SummarySection, UserSettings, messages};
 use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use super::Ctx;
 use super::input_checked;
+use super::widgets::{fold_heading, section_id};
 use crate::state::details::{
     BudgetPeriod, DetailsAction, DetailsState, Rect, TipPlace, budget_tip, shade_style, tip_place,
 };
 use crate::state::format::{slice_color, text_class};
 use crate::state::pie;
+use crate::state::settings::SettingsEdit;
 
 /// Props of the Details part.
 #[derive(Properties, Clone, PartialEq)]
@@ -30,6 +32,10 @@ pub struct DetailsProps {
     pub state: DetailsState,
     /// Receives the toggle and checkbox actions.
     pub on_action: Callback<DetailsAction>,
+    /// The user's settings: which of the Month and Year sections are folded.
+    pub settings: UserSettings,
+    /// Saves a fold toggle.
+    pub on_edit: Callback<SettingsEdit>,
 }
 
 /// The Details part of the Summary page, for the page's month.
@@ -40,6 +46,8 @@ pub fn DetailsSection(props: &DetailsProps) -> Html {
     let state = props.state;
     let on_action = &props.on_action;
     let details = state.details(&ctx.data, ctx.today, props.month);
+    let month_folded = props.settings.is_folded(SummarySection::Month);
+    let year_folded = props.settings.is_folded(SummarySection::Year);
     let tip = use_state(|| None::<Tip>);
     let show_tip = {
         let tip = tip.clone();
@@ -79,34 +87,43 @@ pub fn DetailsSection(props: &DetailsProps) -> Html {
                     { state.scope_label() }
                 </label>
             </div>
-            <section class="panel month-to-date">
-                <h2>{ format!("Month to Date · {}", details.month) }</h2>
-                { for details.sections().into_iter().map(|section| {
-                    let rows = state.rows(&details, section, &ctx.data);
-                    html! {
-                        <div class="month-block">
-                            <div class="table-scroll"><table class="sheet">
-                                { month_section(&details, section, &rows, &ctx.data.budgets) }
-                            </table></div>
-                            { pie_view(&details, section, limit) }
-                        </div>
-                    }
-                }) }
+            <section class={classes!("panel", "month-to-date", month_folded.then_some("folded"))}
+                id={section_id(SummarySection::Month)}>
+                { fold_heading(SummarySection::Month, month_folded,
+                    &format!("Month to Date · {}", details.month), html! {}, &props.on_edit) }
+                if !month_folded {
+                    { for details.sections().into_iter().map(|section| {
+                        let rows = state.rows(&details, section, &ctx.data);
+                        html! {
+                            <div class="month-block">
+                                { section_line(&details, section, &ctx.data.budgets) }
+                                <div class="table-scroll"><table class="sheet">
+                                    { month_section(&details, section, &rows, &ctx.data.budgets) }
+                                </table></div>
+                                { pie_view(&details, section, limit) }
+                            </div>
+                        }
+                    }) }
+                }
             </section>
-            <section class="panel">
-                <h2>{ format!("Year to Date · {}", details.month.year()) }</h2>
-                <div class="year-grid">
-                    <div class="table-scroll"><table class="sheet">
-                        { for details.sections().into_iter().map(|section| {
-                            year_section(
-                                &details,
-                                section,
-                                &state.rows(&details, section, &ctx.data),
-                                &ctx.data.budgets,
-                            )
-                        }) }
-                    </table></div>
-                </div>
+            <section class={classes!("panel", year_folded.then_some("folded"))}
+                id={section_id(SummarySection::Year)}>
+                { fold_heading(SummarySection::Year, year_folded,
+                    &format!("Year to Date · {}", details.month.year()), html! {}, &props.on_edit) }
+                if !year_folded {
+                    <div class="year-grid">
+                        <div class="table-scroll"><table class="sheet">
+                            { for details.sections().into_iter().map(|section| {
+                                year_section(
+                                    &details,
+                                    section,
+                                    &state.rows(&details, section, &ctx.data),
+                                    &ctx.data.budgets,
+                                )
+                            }) }
+                        </table></div>
+                    </div>
+                }
             </section>
             if details.income.lines.is_empty() && details.debit.lines.is_empty() {
                 <p class="empty-chart">{ "No transactions yet." }</p>
@@ -118,6 +135,23 @@ pub fn DetailsSection(props: &DetailsProps) -> Html {
                 </div>
             }
         </div>
+    }
+}
+
+/// The line above a section's month table: total, change and budget, the
+/// last two coloured as text like the table's cells.
+fn section_line(details: &Details, section: &Section, budgets: &[Budget]) -> Html {
+    let line = details.section_line(section, budgets);
+    let pieces = line.pieces();
+    html! {
+        <p class="section-line">
+            { for pieces.into_iter().enumerate().map(|(i, (text, role))| html! {
+                <>
+                    if i > 0 { { messages::SECTION_LINE_SEPARATOR } }
+                    <span class={classes!(text_class(role))}>{ text.to_owned() }</span>
+                </>
+            }) }
+        </p>
     }
 }
 

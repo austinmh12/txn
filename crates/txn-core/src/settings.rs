@@ -38,6 +38,15 @@ pub struct UserSettings {
     /// rules on load.
     #[serde(deserialize_with = "amount_words")]
     pub amount_words: Vec<String>,
+    /// The Summary page's folded sections, each once, in page order
+    /// ([`SummarySection::ALL`]). Default: none. Unknown keys are dropped on
+    /// load and repeats removed.
+    #[serde(deserialize_with = "folded")]
+    pub folded: Vec<SummarySection>,
+    /// Whether the user hid the Summary page's first-run checklist ("Hide
+    /// this"), for good. Default false.
+    #[serde(deserialize_with = "or_default")]
+    pub checklist_hidden: bool,
 }
 
 impl Default for UserSettings {
@@ -48,19 +57,23 @@ impl Default for UserSettings {
             theme: Theme::default(),
             colors: Palette::default(),
             amount_words: default_amount_words(),
+            folded: Vec::new(),
+            checklist_hidden: false,
         }
     }
 }
 
 impl UserSettings {
     /// These settings with `pie_slices` brought into its allowed range
-    /// ([`details::clamp_pie_slices`]) and `amount_words` cleaned
-    /// ([`bulk::clean_amount_words`]). The store saves this form.
+    /// ([`details::clamp_pie_slices`]), `amount_words` cleaned
+    /// ([`bulk::clean_amount_words`]) and `folded` deduplicated in page
+    /// order. The store saves this form.
     #[must_use]
     pub fn clamped(self) -> Self {
         Self {
             pie_slices: details::clamp_pie_slices(self.pie_slices),
             amount_words: bulk::clean_amount_words(&self.amount_words),
+            folded: clean_folded(&self.folded),
             ..self
         }
     }
@@ -69,6 +82,118 @@ impl UserSettings {
     #[must_use]
     pub fn amount_rule(&self) -> AmountRule {
         AmountRule::new(&self.amount_words)
+    }
+
+    /// Whether the Summary page's `section` is folded.
+    #[must_use]
+    pub fn is_folded(&self, section: SummarySection) -> bool {
+        self.folded.contains(&section)
+    }
+
+    /// Folds (`true`) or unfolds `section`, keeping `folded` deduplicated in
+    /// page order.
+    pub fn set_folded(&mut self, section: SummarySection, folded: bool) {
+        self.folded = SummarySection::ALL
+            .into_iter()
+            .filter(|&s| {
+                if s == section {
+                    folded
+                } else {
+                    self.is_folded(s)
+                }
+            })
+            .collect();
+    }
+
+    /// Folds `section` if it is unfolded, or unfolds it if folded.
+    pub fn toggle_folded(&mut self, section: SummarySection) {
+        self.set_folded(section, !self.is_folded(section));
+    }
+
+    /// Unfolds every Summary section.
+    pub fn unfold_all(&mut self) {
+        self.folded.clear();
+    }
+}
+
+/// `sections` each once, in page order.
+fn clean_folded(sections: &[SummarySection]) -> Vec<SummarySection> {
+    SummarySection::ALL
+        .into_iter()
+        .filter(|s| sections.contains(s))
+        .collect()
+}
+
+/// A part of the Summary page that can be folded (shown as just its
+/// heading), remembered in [`UserSettings::folded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SummarySection {
+    /// The start and end balances table.
+    Balances,
+    /// The balances chart.
+    Chart,
+    /// The Budgets panel (bars).
+    Budgets,
+    /// The Income, Debit and Transfers month tables (and their pies).
+    Month,
+    /// The Jan–Dec grid.
+    Year,
+}
+
+impl SummarySection {
+    /// Every section, in page order (also the jump bar's order).
+    pub const ALL: [Self; 5] = [
+        Self::Balances,
+        Self::Chart,
+        Self::Budgets,
+        Self::Month,
+        Self::Year,
+    ];
+
+    /// The stored name, e.g. `"chart"`.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Balances => "balances",
+            Self::Chart => "chart",
+            Self::Budgets => "budgets",
+            Self::Month => "month",
+            Self::Year => "year",
+        }
+    }
+
+    /// The section stored as `key` (exact, as written by
+    /// [`SummarySection::key`]).
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.key() == key)
+    }
+
+    /// The name shown to the user (headings, jump bar, Settings), e.g.
+    /// `"Chart"`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Balances => "Balances",
+            Self::Chart => "Chart",
+            Self::Budgets => "Budgets",
+            Self::Month => "Month",
+            Self::Year => "Year",
+        }
+    }
+}
+
+impl Serialize for SummarySection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for SummarySection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        Self::from_key(&key)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown summary section \"{key}\"")))
     }
 }
 
@@ -220,6 +345,18 @@ fn amount_words<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String
     ))
 }
 
+/// Reads `folded`: the known section keys, each once in page order; nothing
+/// folded when it isn't a list.
+fn folded<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SummarySection>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let keys: Vec<serde_json::Value> = Vec::deserialize(value).unwrap_or_default();
+    let sections: Vec<SummarySection> = keys
+        .iter()
+        .filter_map(|key| key.as_str().and_then(SummarySection::from_key))
+        .collect();
+    Ok(clean_folded(&sections))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -244,6 +381,8 @@ mod tests {
                     theme: Theme::System,
                     colors: Palette::default(),
                     amount_words: vec!["PayPal".into()],
+                    folded: Vec::new(),
+                    checklist_hidden: false,
                 }
             );
         }
@@ -407,6 +546,186 @@ mod tests {
         }
     }
 
+    mod folded {
+        use super::*;
+
+        fn folded(list: &[SummarySection]) -> UserSettings {
+            UserSettings {
+                folded: list.to_vec(),
+                ..UserSettings::default()
+            }
+        }
+
+        #[test]
+        fn missing_field_reads_as_nothing_folded() {
+            assert_eq!(
+                read(json!({ "theme": "dark" })).folded,
+                Vec::<SummarySection>::new()
+            );
+        }
+
+        #[test]
+        fn stored_keys_are_read() {
+            assert_eq!(
+                read(json!({ "folded": ["chart", "year"] })).folded,
+                [SummarySection::Chart, SummarySection::Year]
+            );
+        }
+
+        #[test]
+        fn unknown_keys_are_dropped() {
+            assert_eq!(
+                read(json!({ "folded": ["pies", "budgets", 7] })).folded,
+                [SummarySection::Budgets]
+            );
+        }
+
+        #[test]
+        fn duplicates_are_dropped() {
+            assert_eq!(
+                read(json!({ "folded": ["year", "chart", "year"] })).folded,
+                [SummarySection::Chart, SummarySection::Year]
+            );
+        }
+
+        #[test]
+        fn unreadable_reads_as_nothing_folded() {
+            assert_eq!(
+                read(json!({ "folded": "chart" })).folded,
+                Vec::<SummarySection>::new()
+            );
+        }
+
+        #[test]
+        fn are_written_as_keys() {
+            let json = serde_json::to_value(folded(&[SummarySection::Month])).unwrap();
+            assert_eq!(json["folded"], json!(["month"]));
+        }
+
+        #[test]
+        fn clamped_dedupes_and_orders_them() {
+            let settings = folded(&[
+                SummarySection::Year,
+                SummarySection::Balances,
+                SummarySection::Year,
+            ]);
+            assert_eq!(
+                settings.clamped().folded,
+                [SummarySection::Balances, SummarySection::Year]
+            );
+        }
+
+        #[test]
+        fn is_folded_reads_the_list() {
+            let settings = folded(&[SummarySection::Chart]);
+            assert_eq!(
+                SummarySection::ALL.map(|s| settings.is_folded(s)),
+                [false, true, false, false, false]
+            );
+        }
+
+        #[test]
+        fn set_folded_adds_once_in_page_order() {
+            let mut settings = folded(&[SummarySection::Year]);
+            settings.set_folded(SummarySection::Chart, true);
+            settings.set_folded(SummarySection::Chart, true);
+            assert_eq!(
+                settings.folded,
+                [SummarySection::Chart, SummarySection::Year]
+            );
+        }
+
+        #[test]
+        fn set_folded_false_removes() {
+            let mut settings = folded(&[SummarySection::Chart, SummarySection::Year]);
+            settings.set_folded(SummarySection::Chart, false);
+            assert_eq!(settings.folded, [SummarySection::Year]);
+        }
+
+        #[test]
+        fn toggle_folded_flips() {
+            let mut settings = folded(&[SummarySection::Chart]);
+            settings.toggle_folded(SummarySection::Chart);
+            settings.toggle_folded(SummarySection::Month);
+            assert_eq!(settings.folded, [SummarySection::Month]);
+        }
+
+        #[test]
+        fn unfold_all_empties_the_list() {
+            let mut settings = folded(&SummarySection::ALL);
+            settings.unfold_all();
+            assert_eq!(settings.folded, Vec::<SummarySection>::new());
+        }
+    }
+
+    mod checklist_hidden {
+        use super::*;
+
+        #[test]
+        fn missing_field_reads_as_shown() {
+            assert!(!read(json!({ "theme": "dark" })).checklist_hidden);
+        }
+
+        #[test]
+        fn stored_true_is_read() {
+            assert!(read(json!({ "checklist_hidden": true })).checklist_hidden);
+        }
+
+        #[test]
+        fn unreadable_reads_as_shown() {
+            assert!(!read(json!({ "checklist_hidden": "yes" })).checklist_hidden);
+        }
+    }
+
+    mod summary_section {
+        use super::*;
+
+        #[test]
+        fn all_is_in_page_order() {
+            assert_eq!(
+                SummarySection::ALL.map(SummarySection::key),
+                ["balances", "chart", "budgets", "month", "year"]
+            );
+        }
+
+        #[test]
+        fn labels_are_capitalised() {
+            assert_eq!(
+                SummarySection::ALL.map(SummarySection::label),
+                ["Balances", "Chart", "Budgets", "Month", "Year"]
+            );
+        }
+
+        #[test]
+        fn from_key_reads_every_key() {
+            assert!(
+                SummarySection::ALL
+                    .into_iter()
+                    .all(|s| SummarySection::from_key(s.key()) == Some(s))
+            );
+        }
+
+        #[test]
+        fn from_key_refuses_unknown() {
+            assert_eq!(SummarySection::from_key("pies"), None);
+        }
+    }
+
+    #[test]
+    fn old_json_without_the_new_keys_loads_the_defaults() {
+        let settings = read(json!({
+            "start_page": "entry",
+            "pie_slices": 4,
+            "theme": "light",
+            "colors": {},
+            "amount_words": ["Venmo"],
+        }));
+        assert_eq!(
+            (settings.folded, settings.checklist_hidden),
+            (Vec::new(), false)
+        );
+    }
+
     #[test]
     fn round_trips_through_json() {
         let settings = UserSettings {
@@ -418,6 +737,8 @@ mod tests {
                 ..Palette::default()
             },
             amount_words: vec!["Venmo".into(), "Square".into()],
+            folded: vec![SummarySection::Chart, SummarySection::Year],
+            checklist_hidden: true,
         };
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(read(json), settings);

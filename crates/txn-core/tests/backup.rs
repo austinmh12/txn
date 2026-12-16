@@ -12,8 +12,8 @@ use txn_core::colors::{Palette, Rgb};
 use txn_core::schedule::{Interval, Schedule};
 use txn_core::testing::TestDb;
 use txn_core::{
-    Money, OTHER_CATEGORY, RepeatDraft, START_CATEGORY, StartPage, StoreError, Theme,
-    TransactionDraft, UserSettings, UserStore, ValidationError,
+    Money, OTHER_CATEGORY, RepeatDraft, START_CATEGORY, StartPage, StoreError, SummarySection,
+    Theme, TransactionDraft, UserSettings, UserStore, ValidationError,
 };
 
 fn date(m: u32, d: u32) -> NaiveDate {
@@ -54,6 +54,8 @@ fn custom_settings() -> UserSettings {
             ..Palette::default()
         },
         amount_words: vec!["Venmo".into(), "Square".into()],
+        folded: vec![SummarySection::Budgets],
+        checklist_hidden: true,
     }
 }
 

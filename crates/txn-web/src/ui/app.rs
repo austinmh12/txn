@@ -50,7 +50,7 @@ use crate::state::api::{ApiError, ApiRequest};
 use crate::state::export::ExportState;
 use crate::state::import::{ImportState, draft_storage_key};
 use crate::state::pages::Page;
-use crate::state::settings::{SettingsEdit, edited, save_message};
+use crate::state::settings::{SettingsEdit, edited, save_message, saves_quietly};
 use crate::state::signin::Screen;
 use crate::state::status::Status;
 use crate::state::sync::{LoadTracker, SyncKind, VersionTracker, poll_outcome, sync_status};
@@ -60,7 +60,7 @@ use crate::state::theme::{Theme, series_palette_css};
 /// status line (or returning to sign-in if the session ended).
 fn save_settings(
     settings: &UserSettings,
-    saved: String,
+    saved: Option<String>,
     notify: Callback<Status>,
     session_lost: Callback<()>,
     on_saved: Callback<()>,
@@ -72,7 +72,9 @@ fn save_settings(
     spawn_local(async move {
         match http::execute(&request).await {
             Ok(()) => {
-                notify.emit(Status::success(saved));
+                if let Some(saved) = saved {
+                    notify.emit(Status::success(saved));
+                }
                 on_saved.emit(());
             }
             Err(error) if error.is_unauthorized() => session_lost.emit(()),
@@ -414,7 +416,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                 record_saved.clone(),
             );
             Callback::from(move |edit: SettingsEdit| {
-                let message = save_message(&edit);
+                let message = (!saves_quietly(&edit)).then(|| save_message(&edit));
                 let next = edited(current.borrow().clone(), edit);
                 *current.borrow_mut() = next.clone();
                 settings.set(next.clone());
@@ -471,7 +473,16 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         None => html! { <div class="status">{ "\u{a0}" }</div> },
     };
     let body = match *page {
-        Page::Summary => html! { <SummaryPage ctx={ctx} pie_slices={settings.pie_slices} /> },
+        Page::Summary => {
+            let on_go = {
+                let page = page.clone();
+                Callback::from(move |target: Page| page.set(target))
+            };
+            html! {
+                <SummaryPage ctx={ctx} pie_slices={settings.pie_slices}
+                    settings={(*settings).clone()} {on_edit} {on_go} />
+            }
+        }
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
         Page::Lookahead => html! { <LookaheadPage ctx={ctx} /> },
         Page::Repeats => html! { <RepeatsPage ctx={ctx} /> },

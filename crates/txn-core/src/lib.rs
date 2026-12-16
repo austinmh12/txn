@@ -17,6 +17,7 @@
 //! - [`lookahead`]: tracked accounts' balances for today and the next N days.
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
+//! - [`checklist`]: the Summary page's first-run "Getting started" checklist.
 //! - [`details`]: income and debit per category by month, year and all time, with changes
 //!   against the previous month and last year (the Details part of the Summary page).
 //! - [`budgets`]: monthly spending budgets per category (Categories, Details and
@@ -52,6 +53,7 @@ pub mod balances;
 pub mod budgets;
 pub mod bulk;
 pub mod chart;
+pub mod checklist;
 pub mod colors;
 pub mod dates;
 pub mod details;
@@ -91,7 +93,7 @@ pub use model::{
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};
-pub use settings::{StartPage, Theme, UserSettings};
+pub use settings::{StartPage, SummarySection, Theme, UserSettings};
 pub use signin::{
     Credentials, PasswordError, Remembered, ServerUrl, SignInError, SignInField, SignInFocus,
     SignInForm, validate_new_password,

@@ -8,10 +8,12 @@ use std::cell::Cell;
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::Snapshot;
 use txn_core::chart::ChartSelection;
+use txn_core::checklist::Checklist;
 use txn_core::details::{DetailsView, RowScope};
+use txn_core::{Snapshot, SummarySection, UserSettings};
 
+use crate::command::{Command, SettingChange};
 use crate::pages::month_picker::MonthPicker;
 use crate::pages::move_selection;
 use crate::reaction::Reaction;
@@ -44,6 +46,39 @@ impl SummaryPart {
     pub const fn is_table(self) -> bool {
         !matches!(self, Self::Balances)
     }
+
+    /// The saved section that folds this whole part.
+    pub const fn section(self) -> SummarySection {
+        match self {
+            Self::Balances => SummarySection::Balances,
+            Self::Month => SummarySection::Month,
+            Self::Year => SummarySection::Year,
+        }
+    }
+
+    /// Whether the user folded this part.
+    pub fn is_folded(self, settings: &UserSettings) -> bool {
+        settings.is_folded(self.section())
+    }
+
+    /// The next (`forward`) or previous part that is not folded, wrapping
+    /// around and ending on `self` when it is the only one open; `None` when
+    /// every part is folded.
+    pub fn next_open(self, forward: bool, settings: &UserSettings) -> Option<Self> {
+        let mut part = self;
+        for _ in 0..3 {
+            part = part.cycled(forward);
+            if !part.is_folded(settings) {
+                return Some(part);
+            }
+        }
+        None
+    }
+}
+
+/// A command that saves `settings` after `change`.
+fn save(settings: UserSettings, change: SettingChange) -> Reaction {
+    Reaction::Run(Command::SaveSettings { settings, change })
 }
 
 /// State of the Summary page.
@@ -138,27 +173,98 @@ impl SummaryPage {
         self.row = self.row.min(lines.saturating_sub(1));
     }
 
+    /// The part that has the focus: the one Tab chose unless it is folded
+    /// (by `f`, the Settings page or another device), then the next open
+    /// part; `None` when every part is folded.
+    pub fn focused(&self, settings: &UserSettings) -> Option<SummaryPart> {
+        if self.part.is_folded(settings) {
+            self.part.next_open(true, settings)
+        } else {
+            Some(self.part)
+        }
+    }
+
+    /// Moves the focus to `part`, starting its scrolling and selection over.
+    fn focus_on(&mut self, part: SummaryPart) {
+        self.part = part;
+        self.scroll = 0;
+        self.selected = 0;
+        self.offset.set(0);
+    }
+
     /// Handles a key: the [`MonthPicker`] keys in every part, Tab and
-    /// Shift+Tab to change part, then the part's own keys. Balances: ↑↓ to
+    /// Shift+Tab to change part (folded parts are skipped), `f` to fold the
+    /// focused part, `u` to unfold everything and `h` to hide the first-run
+    /// checklist while it shows (each saves the settings), then the part's
+    /// own keys. Balances: ↑↓ to
     /// pick an account, Space to show/hide it on the chart, `a` to plot the
     /// largest accounts. Tables: ↑↓/PageUp/PageDown/Home/End select a row of
     /// the Month table (it is explained under the table) or scroll the Year
     /// table, `a` toggles category/account rows and `s` active/all rows.
-    pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
+    pub fn handle_key(
+        &mut self,
+        key: &KeyEvent,
+        data: &Snapshot,
+        today: NaiveDate,
+        settings: &UserSettings,
+    ) -> Reaction {
         if let Some(reaction) = self.picker.handle_key(key, today) {
             return reaction;
         }
-        if is_plain(key) && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.part = self.part.cycled(key.code == KeyCode::Tab);
-            self.scroll = 0;
-            self.selected = 0;
-            self.offset.set(0);
-            return Reaction::Handled;
+        if is_plain(key)
+            && let Some(reaction) = self.handle_page_key(key.code, data, settings)
+        {
+            return reaction;
         }
+        let Some(part) = self.focused(settings) else {
+            return Reaction::Ignored;
+        };
+        self.part = part;
         if self.part.is_table() {
             self.handle_table_key(key, data, today)
         } else {
             self.handle_balances_key(key, data)
+        }
+    }
+
+    /// Tab, `f`, `u` and `h`, which work in every part.
+    fn handle_page_key(
+        &mut self,
+        code: KeyCode,
+        data: &Snapshot,
+        settings: &UserSettings,
+    ) -> Option<Reaction> {
+        let focus = self.focused(settings);
+        match (code, focus) {
+            (KeyCode::Tab | KeyCode::BackTab, Some(part)) => {
+                let next = part.next_open(code == KeyCode::Tab, settings)?;
+                self.focus_on(next);
+                Some(Reaction::Handled)
+            }
+            (KeyCode::Char('f'), Some(part)) => {
+                let mut folded = settings.clone();
+                folded.set_folded(part.section(), true);
+                if let Some(next) = part.next_open(true, &folded) {
+                    self.focus_on(next);
+                }
+                Some(save(folded, SettingChange::Folding))
+            }
+            (KeyCode::Char('u'), _) => {
+                if settings.folded.is_empty() {
+                    return Some(Reaction::Handled);
+                }
+                let mut open = settings.clone();
+                open.unfold_all();
+                Some(save(open, SettingChange::Folding))
+            }
+            (KeyCode::Char('h'), _) if Checklist::visible(data, settings) => {
+                let hidden = UserSettings {
+                    checklist_hidden: true,
+                    ..settings.clone()
+                };
+                Some(save(hidden, SettingChange::ChecklistHidden))
+            }
+            _ => None,
         }
     }
 
@@ -229,7 +335,7 @@ mod tests {
     use crate::test_support::{ch, data, key, today};
 
     fn press(page: &mut SummaryPage, key_event: &KeyEvent) -> Reaction {
-        page.handle_key(key_event, &data(), today())
+        page.handle_key(key_event, &data(), today(), &UserSettings::default())
     }
 
     fn after(keys: &[KeyEvent]) -> SummaryPage {
@@ -514,5 +620,241 @@ mod tests {
     fn q_is_ignored_in_a_table_so_it_quits() {
         let mut page = in_part(SummaryPart::Month);
         assert_eq!(press(&mut page, &ch('q')), Reaction::Ignored);
+    }
+
+    mod folding {
+        use super::*;
+
+        fn folded(sections: &[SummarySection]) -> UserSettings {
+            let mut settings = UserSettings::default();
+            for section in sections {
+                settings.set_folded(*section, true);
+            }
+            settings
+        }
+
+        fn press_with(page: &mut SummaryPage, k: &KeyEvent, settings: &UserSettings) -> Reaction {
+            page.handle_key(k, &data(), today(), settings)
+        }
+
+        /// The settings a `Reaction::Run(SaveSettings)` saves.
+        fn saved(reaction: Reaction) -> UserSettings {
+            match reaction {
+                Reaction::Run(Command::SaveSettings { settings, .. }) => settings,
+                other => panic!("not a settings save: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn f_folds_the_focused_part_and_saves() {
+            let mut page = SummaryPage::new(today());
+            let reaction = press_with(&mut page, &ch('f'), &UserSettings::default());
+            assert_eq!(saved(reaction).folded, [SummarySection::Balances]);
+        }
+
+        #[test]
+        fn f_moves_the_focus_to_the_next_open_part() {
+            let mut page = SummaryPage::new(today());
+            press_with(&mut page, &ch('f'), &UserSettings::default());
+            assert_eq!(page.part, SummaryPart::Month);
+        }
+
+        #[test]
+        fn f_skips_a_folded_part_when_moving_on() {
+            let mut page = SummaryPage::new(today());
+            press_with(&mut page, &ch('f'), &folded(&[SummarySection::Month]));
+            assert_eq!(page.part, SummaryPart::Year);
+        }
+
+        #[test]
+        fn f_in_the_month_part_folds_month() {
+            let mut page = in_part(SummaryPart::Month);
+            let reaction = press_with(&mut page, &ch('f'), &UserSettings::default());
+            assert_eq!(saved(reaction).folded, [SummarySection::Month]);
+        }
+
+        #[test]
+        fn f_keeps_other_folded_sections_and_other_settings() {
+            let mut page = in_part(SummaryPart::Year);
+            let mut settings = folded(&[SummarySection::Chart]);
+            settings.pie_slices = 3;
+            let saved = saved(press_with(&mut page, &ch('f'), &settings));
+            assert_eq!(
+                (saved.folded, saved.pie_slices),
+                (vec![SummarySection::Chart, SummarySection::Year], 3)
+            );
+        }
+
+        #[test]
+        fn f_saves_with_the_folding_change() {
+            let mut page = SummaryPage::new(today());
+            let reaction = press_with(&mut page, &ch('f'), &UserSettings::default());
+            assert!(matches!(
+                reaction,
+                Reaction::Run(Command::SaveSettings {
+                    change: SettingChange::Folding,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn tab_skips_a_folded_part() {
+            let mut page = SummaryPage::new(today());
+            press_with(
+                &mut page,
+                &key(KeyCode::Tab),
+                &folded(&[SummarySection::Month]),
+            );
+            assert_eq!(page.part, SummaryPart::Year);
+        }
+
+        #[test]
+        fn shift_tab_skips_a_folded_part() {
+            let mut page = SummaryPage::new(today());
+            press_with(
+                &mut page,
+                &key(KeyCode::BackTab),
+                &folded(&[SummarySection::Year]),
+            );
+            assert_eq!(page.part, SummaryPart::Month);
+        }
+
+        #[test]
+        fn tab_stays_when_it_is_the_only_open_part() {
+            let mut page = SummaryPage::new(today());
+            let settings = folded(&[SummarySection::Month, SummarySection::Year]);
+            press_with(&mut page, &key(KeyCode::Tab), &settings);
+            assert_eq!(page.part, SummaryPart::Balances);
+        }
+
+        #[test]
+        fn a_folded_focus_falls_to_the_next_open_part() {
+            let page = SummaryPage::new(today());
+            assert_eq!(
+                page.focused(&folded(&[SummarySection::Balances])),
+                Some(SummaryPart::Month)
+            );
+        }
+
+        #[test]
+        fn nothing_is_focused_when_every_part_is_folded() {
+            let page = SummaryPage::new(today());
+            let all = folded(&[
+                SummarySection::Balances,
+                SummarySection::Month,
+                SummarySection::Year,
+            ]);
+            assert_eq!(page.focused(&all), None);
+        }
+
+        #[test]
+        fn folding_chart_or_budgets_alone_keeps_every_part() {
+            let page = SummaryPage::new(today());
+            let settings = folded(&[SummarySection::Chart, SummarySection::Budgets]);
+            assert_eq!(page.focused(&settings), Some(SummaryPart::Balances));
+        }
+
+        #[test]
+        fn u_unfolds_every_section_and_saves() {
+            let mut page = SummaryPage::new(today());
+            let settings = folded(&[SummarySection::Chart, SummarySection::Year]);
+            let reaction = press_with(&mut page, &ch('u'), &settings);
+            assert_eq!(saved(reaction).folded, Vec::<SummarySection>::new());
+        }
+
+        #[test]
+        fn u_works_when_every_part_is_folded() {
+            let mut page = SummaryPage::new(today());
+            let all = folded(&[
+                SummarySection::Balances,
+                SummarySection::Month,
+                SummarySection::Year,
+            ]);
+            assert_eq!(
+                saved(press_with(&mut page, &ch('u'), &all)).folded,
+                Vec::<SummarySection>::new()
+            );
+        }
+
+        #[test]
+        fn u_with_nothing_folded_saves_nothing() {
+            let mut page = SummaryPage::new(today());
+            assert_eq!(
+                press_with(&mut page, &ch('u'), &UserSettings::default()),
+                Reaction::Handled
+            );
+        }
+
+        #[test]
+        fn f_does_nothing_when_every_part_is_folded() {
+            let mut page = SummaryPage::new(today());
+            let all = folded(&[
+                SummarySection::Balances,
+                SummarySection::Month,
+                SummarySection::Year,
+            ]);
+            assert_eq!(press_with(&mut page, &ch('f'), &all), Reaction::Ignored);
+        }
+
+        #[test]
+        fn q_still_quits_when_every_part_is_folded() {
+            let mut page = SummaryPage::new(today());
+            let all = folded(&[
+                SummarySection::Balances,
+                SummarySection::Month,
+                SummarySection::Year,
+            ]);
+            assert_eq!(press_with(&mut page, &ch('q'), &all), Reaction::Ignored);
+        }
+
+        #[test]
+        fn f_typed_into_the_month_prompt_does_not_fold() {
+            let mut page = SummaryPage::new(today());
+            press_with(&mut page, &ch('g'), &UserSettings::default());
+            let reaction = press_with(&mut page, &ch('f'), &UserSettings::default());
+            assert_eq!(reaction, Reaction::Handled);
+        }
+
+        #[test]
+        fn h_hides_the_checklist_for_good() {
+            let mut page = SummaryPage::new(today());
+            let reaction = page.handle_key(
+                &ch('h'),
+                &Snapshot::default(),
+                today(),
+                &UserSettings::default(),
+            );
+            assert!(saved(reaction).checklist_hidden);
+        }
+
+        #[test]
+        fn h_saves_with_the_checklist_change() {
+            let mut page = SummaryPage::new(today());
+            let reaction = page.handle_key(
+                &ch('h'),
+                &Snapshot::default(),
+                today(),
+                &UserSettings::default(),
+            );
+            assert!(matches!(
+                reaction,
+                Reaction::Run(Command::SaveSettings {
+                    change: SettingChange::ChecklistHidden,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn h_is_ignored_once_the_checklist_is_hidden() {
+            let mut page = SummaryPage::new(today());
+            let hidden = UserSettings {
+                checklist_hidden: true,
+                ..UserSettings::default()
+            };
+            let reaction = page.handle_key(&ch('h'), &Snapshot::default(), today(), &hidden);
+            assert_eq!(reaction, Reaction::Ignored);
+        }
     }
 }

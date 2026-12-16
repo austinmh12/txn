@@ -16,7 +16,7 @@ use txn_core::details::{PieSlicesError, parse_pie_slices};
 use txn_core::messages::{
     BAD_LOGIN, PASSWORD_CHANGED, SETTINGS_SAVED, amount_words_set, pie_slices_set,
 };
-use txn_core::settings::UserSettings;
+use txn_core::settings::{SummarySection, UserSettings};
 use txn_core::{PasswordError, validate_new_password};
 
 use super::api::ApiError;
@@ -47,6 +47,19 @@ pub enum SettingsEdit {
     AmountWords(Vec<String>),
     /// A role's custom colour, or `None` for the theme default.
     Color(ColorRole, Option<Rgb>),
+    /// Fold (`true`) or unfold a Summary section.
+    Fold(SummarySection, bool),
+    /// Hide (`true`) or show the Getting started checklist.
+    ChecklistHidden(bool),
+}
+
+/// Whether saving `edit` says nothing in the status line (only an error
+/// would show): folding and hiding the checklist happen at once, on a click.
+pub const fn saves_quietly(edit: &SettingsEdit) -> bool {
+    matches!(
+        edit,
+        SettingsEdit::Fold(..) | SettingsEdit::ChecklistHidden(_)
+    )
 }
 
 /// The status line after `edit` was saved.
@@ -190,6 +203,8 @@ pub fn edited(mut settings: UserSettings, edit: SettingsEdit) -> UserSettings {
         SettingsEdit::Theme(theme) => settings.theme = theme.into(),
         SettingsEdit::StartPage(page) => settings.start_page = page.into(),
         SettingsEdit::Color(role, color) => settings.colors.set(role, color),
+        SettingsEdit::Fold(section, folded) => settings.set_folded(section, folded),
+        SettingsEdit::ChecklistHidden(hidden) => settings.checklist_hidden = hidden,
     }
     settings
 }

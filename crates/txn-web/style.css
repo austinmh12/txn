@@ -374,15 +374,15 @@ th.money {
 /* Cell text coloured by a good/bad role, no fill (Details comparisons, Left
    and budgeted grid months). --ok-text and --danger are legible on the page
    in both themes; neutral cells use the normal text colour. */
-td.text-good {
+.text-good {
   color: var(--ok-text);
 }
 
-td.text-bad {
+.text-bad {
   color: var(--danger);
 }
 
-td.text-accent {
+.text-accent {
   color: var(--accent-text);
 }
 
@@ -520,6 +520,88 @@ td[data-tip] {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+
+.panel.folded h2 {
+  margin-bottom: -8px;
+  border-bottom: none;
+}
+
+.panel {
+  scroll-margin-top: 4px;
+}
+
+h2 button.fold {
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: bold;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.fold-mark {
+  display: inline-block;
+  width: 1.2em;
+}
+
+.jump-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin: 8px 0;
+}
+
+.jump-label {
+  color: var(--muted);
+}
+
+.section-line {
+  margin: 8px 0 4px;
+  font-weight: bold;
+  font-variant-numeric: tabular-nums;
+}
+
+.checklist {
+  margin-bottom: 12px;
+}
+
+.checklist-steps {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+}
+
+.checklist-steps li {
+  display: flex;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.checklist-steps li.done strong {
+  color: var(--muted);
+}
+
+.checklist-steps .check {
+  flex: 0 0 1.4em;
+}
+
+.checklist-steps p {
+  margin: 2px 0 4px;
+  overflow-wrap: anywhere;
+}
+
+.step-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.step-text {
+  min-width: 0;
 }
 
 button.link {

@@ -8,11 +8,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Points};
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use txn_core::budgets::BudgetProgress;
 use txn_core::colors::ColorRole;
 use txn_core::details::{
-    Compare, Details, DetailsView, Flow, Pie, REST_COLOR_DARK, RING_KEY, RowScope, Section, Totals,
+    Compare, Details, DetailsView, Flow, Pie, REST_COLOR_DARK, RING_KEY, RowScope, Section,
+    SectionLine, Totals,
 };
 use txn_core::{MONTH_NAMES, Money, Snapshot, messages};
 
@@ -43,23 +44,24 @@ const MIN_PIES_HEIGHT: u16 = 10;
 const YEAR_CATEGORY_WIDTH: u16 = 14;
 const YEAR_MONEY_WIDTH: u16 = 10;
 
-/// Draws the focused table part of the Summary page (month or year) in
+/// Draws the table `part` of the Summary page (month or year) in
 /// `area`; the month, part line and controls are drawn by the page.
-pub fn render(app: &App, frame: &mut Frame, area: Rect) {
+pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
     let page = &app.summary;
     let details = app.data.details(page.picker.month, app.today, page.view);
     let active = page.picker.prompt.is_none();
     let limit = pie_limit(app);
     let mut area = area;
     let mut explain_area = None;
-    if page.part != SummaryPart::Year && area.height >= MIN_TABLE_HEIGHT + EXPLAIN_HEIGHT {
+    if part != SummaryPart::Year && area.height >= MIN_TABLE_HEIGHT + EXPLAIN_HEIGHT {
         let [rest, explain] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(EXPLAIN_HEIGHT)]).areas(area);
         area = rest;
         explain_area = Some(explain);
     }
     let mut selected_row = None;
-    let (table, table_area, pie_area) = match page.part {
+    let mut section_rows = Vec::new();
+    let (table, table_area, pie_area) = match part {
         SummaryPart::Year => (
             year_table(&details, page.scope, &app.data, active),
             area,
@@ -74,7 +76,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             } else {
                 (area, None)
             };
-            let (table, row) = month_table(
+            let (table, row, headings) = month_table(
                 &details,
                 page.scope,
                 &app.data,
@@ -83,10 +85,11 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
                 page.selected,
             );
             selected_row = row;
+            section_rows = headings;
             (table, table_area, pie_area)
         }
     };
-    let mut state = if page.part == SummaryPart::Year {
+    let mut state = if part == SummaryPart::Year {
         TableState::default().with_offset(page.scroll)
     } else {
         TableState::default()
@@ -94,8 +97,16 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
             .with_selected(selected_row)
     };
     frame.render_stateful_widget(table, table_area, &mut state);
-    if page.part != SummaryPart::Year {
+    if part != SummaryPart::Year {
         page.offset.set(state.offset());
+        render_section_lines(
+            frame,
+            table_area,
+            state.offset(),
+            &section_rows,
+            &details,
+            &app.data,
+        );
     }
     if let Some(explain_area) = explain_area {
         let lines = explanation(&details, page.scope, &app.data, page.selected);
@@ -234,7 +245,7 @@ fn month_table<'a>(
     active: bool,
     columns: Columns,
     selected: usize,
-) -> (Table<'a>, Option<usize>) {
+) -> (Table<'a>, Option<usize>, Vec<usize>) {
     let mut labels = vec!["Month".to_owned()];
     if columns.compare {
         labels.extend(Compare::ALL.map(|compare| compare.heading(details.month)));
@@ -255,7 +266,9 @@ fn month_table<'a>(
     let mut rows = Vec::new();
     let mut selectable = 0;
     let mut selected_row = None;
+    let mut headings = Vec::new();
     for section in details.sections() {
+        headings.push(rows.len());
         rows.push(section_header(details, section));
         for line in details.rows(section, scope, &data.categories, &data.accounts) {
             let figures = details.line_budget(section, &line, &data.budgets);
@@ -294,7 +307,58 @@ fn month_table<'a>(
         .header(header)
         .row_highlight_style(SELECTED)
         .block(panel(&format!("Month to Date · {}", details.month), active));
-    (table, selected_row)
+    (table, selected_row, headings)
+}
+
+/// Draws each visible section's summary line over its heading row of the
+/// month table in `table_area` (`headings` are the heading rows' indexes,
+/// `offset` the first row shown). The heading cell is only as wide as the
+/// first column, so the line goes over the whole row.
+fn render_section_lines(
+    frame: &mut Frame,
+    table_area: Rect,
+    offset: usize,
+    headings: &[usize],
+    details: &Details,
+    data: &Snapshot,
+) {
+    let inner = Block::bordered().inner(table_area);
+    for (section, &row) in details.sections().into_iter().zip(headings) {
+        // One header row sits above the body rows.
+        let Some(y) = row
+            .checked_sub(offset)
+            .and_then(|n| u16::try_from(n).ok())
+            .and_then(|n| n.checked_add(inner.y + 1))
+            .filter(|y| *y < inner.bottom())
+        else {
+            continue;
+        };
+        let line = section_line_spans(&details.section_line(section, &data.budgets));
+        let rect = Rect::new(inner.x, y, inner.width, 1);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(Paragraph::new(line).style(section_band()), rect);
+    }
+}
+
+/// The grey band behind a section heading.
+fn section_band() -> Style {
+    Style::new()
+        .add_modifier(Modifier::BOLD)
+        .bg(Color::DarkGray)
+        .fg(Color::White)
+}
+
+/// A section line as spans: the total plain, the change and budget pieces
+/// coloured by their role like the change and Left cells, joined by " · ".
+fn section_line_spans(line: &SectionLine) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (i, (text, role)) in line.pieces().into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(messages::SECTION_LINE_SEPARATOR));
+        }
+        spans.push(Span::styled(text.to_owned(), role_style(role)));
+    }
+    Line::from(spans)
 }
 
 /// What the selected Month table row's figures mean: both comparisons and,

@@ -17,8 +17,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, Bounds, Context, Div, FontWeight, InteractiveElement as _, IntoElement, MouseMoveEvent,
-    ParentElement as _, Pixels, Point, Render, SharedString, Stateful,
+    App, Bounds, Context, Div, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
+    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
     prelude::FluentBuilder as _, px,
 };
@@ -26,18 +26,19 @@ use txn_core::budgets::{BudgetProgress, LineBudget};
 use txn_core::colors::ColorRole;
 use txn_core::details::{
     Compare, DEFAULT_PIE_SLICES, Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope,
-    Section, Slice, Totals,
+    Section, SectionLine, Slice, Totals,
 };
-use txn_core::messages::{BUDGET_COLUMN, LEFT_COLUMN, YTD_BUDGET_COLUMN, YTD_LEFT_COLUMN};
-use txn_core::{Budget, MONTH_NAMES, Money, Month, Snapshot};
+use txn_core::messages::{
+    BUDGET_COLUMN, LEFT_COLUMN, SECTION_LINE_SEPARATOR, YTD_BUDGET_COLUMN, YTD_LEFT_COLUMN,
+};
+use txn_core::{Budget, MONTH_NAMES, Money, Month, Snapshot, SummarySection};
 
 use crate::dates::today;
 use crate::grid::Align;
+use crate::ui::fold::{FoldToggled, SectionMarks, fold_panel};
 use crate::ui::palette::{active_palette, role_text, to_hsla};
 use crate::ui::row_id;
-use crate::ui::style::{
-    header_cell, panel, pie_color, shade_colors, sheet_row, swatch_of, text_cell,
-};
+use crate::ui::style::{header_cell, pie_color, shade_colors, sheet_row, swatch_of, text_cell};
 
 const CATEGORY_WIDTH: f32 = 170.;
 const MONEY_WIDTH: f32 = 115.;
@@ -65,7 +66,14 @@ pub struct DetailsPage {
     /// How many lines each pie shows before "Everything else" (the user's
     /// `pie_slices` setting).
     pie_slices: usize,
+    /// The folded Summary sections (the user's `folded` setting); this view
+    /// folds `Month` and `Year`.
+    folded: Vec<SummarySection>,
+    /// Where the section panels are, for the Summary page's jump bar.
+    marks: SectionMarks,
 }
+
+impl EventEmitter<FoldToggled> for DetailsPage {}
 
 impl DetailsPage {
     /// Creates the view showing the current month.
@@ -77,7 +85,34 @@ impl DetailsPage {
             scope: RowScope::default(),
             hovered: None,
             pie_slices: DEFAULT_PIE_SLICES as usize,
+            folded: Vec::new(),
+            marks: SectionMarks::default(),
         }
+    }
+
+    /// Shows the sections of `folded` folded (the user's setting).
+    pub fn set_folded(&mut self, folded: &[SummarySection], cx: &mut Context<Self>) {
+        if self.folded != folded {
+            self.folded = folded.to_vec();
+            self.hovered = None;
+            cx.notify();
+        }
+    }
+
+    /// Shares the Summary page's section marks (for jumps).
+    pub fn set_marks(&mut self, marks: SectionMarks) {
+        self.marks = marks;
+    }
+
+    /// Whether `section` is folded here.
+    #[cfg(test)]
+    pub fn is_folded(&self, section: SummarySection) -> bool {
+        self.folded.contains(&section)
+    }
+
+    /// Asks the app to fold or unfold `section`.
+    fn toggle(section: SummarySection, cx: &mut Context<Self>) {
+        cx.emit(FoldToggled(section));
     }
 
     /// Shows the top `slices` lines in each pie (the user's setting) and
@@ -425,6 +460,19 @@ fn role_text_cell(cell: Div, role: ColorRole, cx: &App) -> Div {
     cell.when_some(color, |cell, color| cell.text_color(to_hsla(color)))
 }
 
+/// A section's summary line above its month table: the total, then the
+/// change and the budget in the colours of the change and Left cells.
+fn section_line_view(line: &SectionLine, cx: &App) -> Div {
+    let mut view = h_flex().flex_wrap().text_sm().px_1();
+    for (i, (text, role)) in line.pieces().into_iter().enumerate() {
+        if i > 0 {
+            view = view.child(SECTION_LINE_SEPARATOR);
+        }
+        view = view.child(role_text_cell(div().child(text.to_owned()), role, cx));
+    }
+    view
+}
+
 /// `cell` with an id, and `explanation` as its tooltip when there is one.
 fn explained(cell: Div, id: SharedString, explanation: Option<String>) -> Stateful<Div> {
     cell.id(id).when_some(explanation, |cell, text| {
@@ -723,20 +771,25 @@ impl Render for DetailsPage {
         let rows = details
             .sections()
             .map(|section| self.rows(&details, section));
+        let month_folded = self.folded.contains(&SummarySection::Month);
+        let year_folded = self.folded.contains(&SummarySection::Year);
         // Each pie sits right of its table when there is room, else wraps below it.
         let month_sections = details
             .sections()
             .into_iter()
             .zip(&rows)
             .map(|(section, rows)| {
-                h_flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap_4()
-                    .child(month_table(&details, section, rows, &self.data.budgets, cx))
-                    .when_some(self.pie(section), |row, pie| {
-                        row.child(pie_block(section, pie, self.hover_in(section.flow), cx))
-                    })
+                let line = details.section_line(section, &self.data.budgets);
+                v_flex().gap_1().child(section_line_view(&line, cx)).child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_start()
+                        .gap_4()
+                        .child(month_table(&details, section, rows, &self.data.budgets, cx))
+                        .when_some(self.pie(section), |row, pie| {
+                            row.child(pie_block(section, pie, self.hover_in(section.flow), cx))
+                        }),
+                )
             });
         let month_sections: Vec<Div> = month_sections.collect();
         div().id("details-section").w_full().child(
@@ -760,17 +813,36 @@ impl Render for DetailsPage {
                         ),
                 )
                 .child(
-                    panel(format!("Month to Date · {}", details.month), cx)
-                        .child(v_flex().gap_4().children(month_sections)),
+                    fold_panel(
+                        SummarySection::Month,
+                        format!("Month to Date · {}", details.month),
+                        month_folded,
+                        &self.marks,
+                        cx.listener(|_, _, _, cx| Self::toggle(SummarySection::Month, cx)),
+                        cx,
+                    )
+                    .when(!month_folded, |panel| {
+                        panel.child(v_flex().gap_4().children(month_sections))
+                    }),
                 )
                 .child(
-                    panel(format!("Year to Date · {}", details.month.year()), cx).child(
-                        div()
-                            .id("year-grid")
-                            .w_full()
-                            .overflow_x_scrollbar()
-                            .child(year_table(&details, &rows, &self.data.budgets, cx)),
-                    ),
+                    fold_panel(
+                        SummarySection::Year,
+                        format!("Year to Date · {}", details.month.year()),
+                        year_folded,
+                        &self.marks,
+                        cx.listener(|_, _, _, cx| Self::toggle(SummarySection::Year, cx)),
+                        cx,
+                    )
+                    .when(!year_folded, |panel| {
+                        panel.child(
+                            div()
+                                .id("year-grid")
+                                .w_full()
+                                .overflow_x_scrollbar()
+                                .child(year_table(&details, &rows, &self.data.budgets, cx)),
+                        )
+                    }),
                 ),
         )
     }

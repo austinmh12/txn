@@ -4,15 +4,20 @@
 
 use txn_core::budgets::BudgetsPanel;
 use txn_core::chart::{Axis, ChartSeries};
-use txn_core::{MonthSummary, Movement, messages};
+use txn_core::checklist::Checklist;
+use txn_core::{MonthSummary, Movement, SummarySection, UserSettings, messages};
+use web_sys::{ScrollIntoViewOptions, ScrollLogicalPosition};
 use yew::prelude::*;
 
 use super::Ctx;
 use super::details::DetailsSection;
 use super::month_picker::MonthPicker;
+use super::widgets::{fold_heading, section_id};
 use crate::state::budgets::bar_style;
 use crate::state::chart::{BOTTOM, ChartGeometry, HEIGHT, LEFT, RIGHT, TOP, WIDTH};
 use crate::state::format::{change_class, role_class, series_color};
+use crate::state::pages::Page;
+use crate::state::settings::SettingsEdit;
 use crate::state::status::Status;
 use crate::state::summary::{SummaryAction, SummaryState};
 
@@ -23,12 +28,21 @@ pub struct SummaryProps {
     pub ctx: Ctx,
     /// How many categories or accounts each Details pie shows (the user's setting).
     pub pie_slices: u32,
+    /// The user's settings: folded sections and the hidden checklist.
+    pub settings: UserSettings,
+    /// Saves a settings change (folding, hiding the checklist).
+    pub on_edit: Callback<SettingsEdit>,
+    /// Switches to a page (the checklist's buttons).
+    pub on_go: Callback<Page>,
 }
 
 /// The Summary page.
 #[component]
 pub fn SummaryPage(props: &SummaryProps) -> Html {
     let ctx = &props.ctx;
+    let settings = &props.settings;
+    let on_edit = &props.on_edit;
+    let folded = |section: SummarySection| settings.is_folded(section);
     let state = use_state(|| SummaryState::new(ctx.today));
     let send = {
         let state = state.clone();
@@ -71,52 +85,159 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
         }
     });
 
+    let balances_folded = folded(SummarySection::Balances);
+    let chart_folded = folded(SummarySection::Chart);
+    let reset_chart = (!state.chart.is_automatic() && !chart_folded).then(|| {
+        html! {
+            <button class="link" onclick={click(SummaryAction::ResetChart)}>
+                { "Largest accounts" }
+            </button>
+        }
+    });
+
     html! {
         <div class="summary">
+            if Checklist::visible(&ctx.data, settings) {
+                { checklist_panel(&ctx.data, &props.on_go, on_edit) }
+            }
             <MonthPicker month={state.month} today={ctx.today}
                 on_action={send.reform(SummaryAction::Month)} />
+            { jump_bar(settings, on_edit) }
             <div class="summary-grid">
-                <section class="panel">
-                    <h2>{ format!("Accounts · {}", summary.month) }</h2>
-                    <div class="table-scroll"><table class="sheet">
-                        <tr>
-                            <th title="Shown on chart">{ "Chart" }</th>
-                            <th>{ "Account" }</th>
-                            <th class="money">{ "Start" }</th>
-                            <th class="money">{ "End" }</th>
-                        </tr>
-                        <tr class="total"><td></td>{ movement_cells("Total", summary.total) }</tr>
-                        { for rows }
-                        if summary.lines.is_empty() {
-                            <tr><td colspan="4" class="empty">{ "No tracked accounts" }</td></tr>
-                        }
-                    </table></div>
+                <section class={classes!("panel", balances_folded.then_some("folded"))}
+                    id={section_id(SummarySection::Balances)}>
+                    { fold_heading(SummarySection::Balances, balances_folded,
+                        &format!("Accounts · {}", summary.month), html! {}, on_edit) }
+                    if !balances_folded {
+                        <div class="table-scroll"><table class="sheet">
+                            <tr>
+                                <th title="Shown on chart">{ "Chart" }</th>
+                                <th>{ "Account" }</th>
+                                <th class="money">{ "Start" }</th>
+                                <th class="money">{ "End" }</th>
+                            </tr>
+                            <tr class="total"><td></td>{ movement_cells("Total", summary.total) }</tr>
+                            { for rows }
+                            if summary.lines.is_empty() {
+                                <tr><td colspan="4" class="empty">{ "No tracked accounts" }</td></tr>
+                            }
+                        </table></div>
+                    }
                 </section>
-                <section class="panel chart-panel">
-                    <h2>
-                        { format!("Balances · {}", summary.month) }
-                        if !state.chart.is_automatic() {
-                            <button class="link" onclick={click(SummaryAction::ResetChart)}>
-                                { "Largest accounts" }
-                            </button>
-                        }
-                    </h2>
-                    <BalanceChart summary={summary.clone()} series={owned(&series)} />
+                <section class={classes!("panel", "chart-panel", chart_folded.then_some("folded"))}
+                    id={section_id(SummarySection::Chart)}>
+                    { fold_heading(SummarySection::Chart, chart_folded,
+                        &format!("Balances · {}", summary.month),
+                        reset_chart.unwrap_or_default(), on_edit) }
+                    if !chart_folded {
+                        <BalanceChart summary={summary.clone()} series={owned(&series)} />
+                    }
                 </section>
             </div>
-            { for ctx.data.budgets_panel(state.month, ctx.today).map(|panel| budgets_panel(&panel)) }
+            { for ctx.data.budgets_panel(state.month, ctx.today).map(|panel| {
+                budgets_panel(&panel, folded(SummarySection::Budgets), on_edit)
+            }) }
             <DetailsSection ctx={ctx.clone()} pie_slices={props.pie_slices} month={state.month}
-                state={state.details} on_action={send.reform(SummaryAction::Details)} />
+                state={state.details} on_action={send.reform(SummaryAction::Details)}
+                settings={settings.clone()} on_edit={on_edit.clone()} />
         </div>
+    }
+}
+
+/// The jump bar under the month picker: a button per section that unfolds it
+/// if folded and scrolls to it (below the sticky tab bar, see `scroll-padding-top`).
+fn jump_bar(settings: &UserSettings, on_edit: &Callback<SettingsEdit>) -> Html {
+    html! {
+        <div class="jump-bar" role="group" aria-label={messages::JUMP_TO}>
+            <span class="jump-label">{ messages::JUMP_TO }</span>
+            { for SummarySection::ALL.into_iter().map(|section| {
+                let was_folded = settings.is_folded(section);
+                let on_edit = on_edit.clone();
+                let onclick = Callback::from(move |_: MouseEvent| {
+                    if was_folded {
+                        on_edit.emit(SettingsEdit::Fold(section, false));
+                    }
+                    scroll_to(section);
+                });
+                html! { <button class="link" {onclick}>{ section.label() }</button> }
+            }) }
+        </div>
+    }
+}
+
+/// Scrolls a section's panel to the top of the page, if it is drawn.
+fn scroll_to(section: SummarySection) {
+    let target = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id(&section_id(section)));
+    if let Some(target) = target {
+        let options = ScrollIntoViewOptions::new();
+        options.set_block(ScrollLogicalPosition::Start);
+        target.scroll_into_view_with_scroll_into_view_options(&options);
+    }
+}
+
+/// The "Getting started" panel: the steps ticked from the data, each with
+/// buttons to the pages it needs, and Hide this.
+fn checklist_panel(
+    data: &txn_core::Snapshot,
+    on_go: &Callback<Page>,
+    on_edit: &Callback<SettingsEdit>,
+) -> Html {
+    let checklist = Checklist::build(data);
+    let hide = on_edit.reform(|_: MouseEvent| SettingsEdit::ChecklistHidden(true));
+    html! {
+        <section class="panel checklist">
+            <h2>
+                <span>{ messages::CHECKLIST_TITLE }</span>
+                <span class="checklist-progress">{ checklist.progress() }</span>
+            </h2>
+            <ul class="checklist-steps">
+                { for checklist.steps().into_iter().map(|step| {
+                    let (mark, label) = if step.done { ("\u{2713}", "Done") } else { ("\u{2610}", "Not done yet") };
+                    html! {
+                        <li class={classes!(step.done.then_some("done"))}>
+                            <span class="check" role="img" aria-label={label}>{ mark }</span>
+                            <div class="step-text">
+                                <strong>{ step.title }</strong>
+                                <p>{ step.help }</p>
+                                <div class="step-pages">
+                                    { for step.pages().iter().map(|&start| {
+                                        let page = Page::from(start);
+                                        html! {
+                                            <button onclick={on_go.reform(move |_: MouseEvent| page)}>
+                                                { messages::checklist_go(start) }
+                                            </button>
+                                        }
+                                    }) }
+                                </div>
+                            </div>
+                        </li>
+                    }
+                }) }
+            </ul>
+            <button class="link" onclick={hide}>{ messages::HIDE_CHECKLIST }</button>
+        </section>
     }
 }
 
 /// The Budgets panel: a bar per budgeted category and the total line. The
 /// bars are plain CSS, so they shrink to a phone's width.
-fn budgets_panel(panel: &BudgetsPanel) -> Html {
+fn budgets_panel(panel: &BudgetsPanel, folded: bool, on_edit: &Callback<SettingsEdit>) -> Html {
+    let heading = fold_heading(
+        SummarySection::Budgets,
+        folded,
+        &format!("{} · {}", messages::BUDGETS_TITLE, panel.month),
+        html! {},
+        on_edit,
+    );
+    let id = section_id(SummarySection::Budgets);
+    if folded {
+        return html! { <section class="panel budgets-panel folded" {id}>{ heading }</section> };
+    }
     html! {
-        <section class="panel budgets-panel">
-            <h2>{ format!("{} · {}", messages::BUDGETS_TITLE, panel.month) }</h2>
+        <section class="panel budgets-panel" {id}>
+            { heading }
             <ul class="budget-bars">
                 { for panel.bars.iter().map(|bar| html! {
                     <li>

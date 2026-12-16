@@ -14,6 +14,7 @@ use crate::model::{
 };
 use crate::money::Money;
 use crate::schedule::{Schedule, ScheduleError};
+use crate::settings::{StartPage, SummarySection};
 use crate::snapshot::{CategoryUsage, Snapshot};
 use crate::summary::Month;
 use crate::undo::UndoPoint;
@@ -1243,6 +1244,148 @@ pub fn compare_explain(
             percent_change(amount - compared_amount, compared_amount)
         ),
     }
+}
+
+// ---- summary section lines ------------------------------------------------
+
+/// Joins the pieces of a section line: `" · "`.
+pub const SECTION_LINE_SEPARATOR: &str = " · ";
+
+/// A section line's first piece: the section `heading` and the month's
+/// total, e.g. `"Debit $748.46"`, `"Transfers out $400.00"`.
+#[must_use]
+pub fn section_total(heading: &str, amount: Money) -> String {
+    format!("{heading} {amount}")
+}
+
+/// A section line's change against the compared month, whose column
+/// heading is `vs` (`"vs Nov"`, [`Compare::heading`](crate::details::Compare::heading)):
+/// `"▼ $5,250.95 vs Nov"`, `"▲ $200.00 vs Dec 2025"`, `"no change vs Nov"`
+/// when both months moved the same non-zero amount. `None` when both are
+/// zero.
+#[must_use]
+pub fn section_change(vs: &str, amount: Money, compared: Money) -> Option<String> {
+    if amount == compared {
+        return (amount != Money::ZERO).then(|| format!("no change {vs}"));
+    }
+    Some(format!("{} {vs}", change_text(amount, compared)))
+}
+
+/// A section line's budget piece: `"$2,324.83 left of $2,351.82"`, or
+/// `"$45.00 over $2,351.82"` when more was spent than budgeted.
+#[must_use]
+pub fn section_budget(budget: Money, spent: Money) -> String {
+    let left = budget - spent;
+    if left.is_negative() {
+        format!("{} over {budget}", -left)
+    } else {
+        format!("{left} left of {budget}")
+    }
+}
+
+// ---- summary folding ------------------------------------------------------
+
+/// Tooltip / accessible label of a Summary section heading's ▾/▸ toggle:
+/// `"Fold this section"` when it is open, `"Unfold this section"` when
+/// folded.
+#[must_use]
+pub const fn fold_toggle(folded: bool) -> &'static str {
+    if folded {
+        "Unfold this section"
+    } else {
+        "Fold this section"
+    }
+}
+
+/// The ▾ mark of an open section heading.
+pub const UNFOLDED_MARK: &str = "▾";
+
+/// The ▸ mark of a folded section heading.
+pub const FOLDED_MARK: &str = "▸";
+
+/// Label before the Summary jump bar (Balances · Chart · Budgets · Month ·
+/// Year, from [`SummarySection::label`]).
+pub const JUMP_TO: &str = "Jump to";
+
+/// Terminal Summary key hint for folding: `"f fold · u unfold all"`.
+pub const FOLD_KEYS: &str = "f fold · u unfold all";
+
+/// Terminal Summary page when every part (Balances, Month and Year) is
+/// folded.
+pub const ALL_PARTS_FOLDED: &str =
+    "Every part of this page is folded. Press u to unfold them all (f folds the part in focus).";
+
+/// Settings item listing the Summary sections to fold or unfold.
+pub const FOLDED_SECTIONS_LABEL: &str = "Folded Summary sections";
+
+/// Hint under the Settings item (terminal).
+pub const FOLDED_SECTIONS_HINT: &str = "Space folds or unfolds the selected section";
+
+/// Summary of the folded sections, in page order: `"None"`, `"Chart"`,
+/// `"Chart and Year"`, `"Balances, Chart and Year"`.
+#[must_use]
+pub fn folded_sections(folded: &[SummarySection]) -> String {
+    let labels: Vec<&str> = SummarySection::ALL
+        .into_iter()
+        .filter(|s| folded.contains(s))
+        .map(SummarySection::label)
+        .collect();
+    match labels.split_last() {
+        None => "None".to_owned(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+// ---- first-run checklist --------------------------------------------------
+
+/// Title of the Summary page's first-run checklist.
+pub const CHECKLIST_TITLE: &str = "Getting started";
+
+/// Button (terminal: key hint) that hides the checklist for good.
+pub const HIDE_CHECKLIST: &str = "Hide this";
+
+/// Step 1's title.
+pub const CHECKLIST_ACCOUNT_TITLE: &str = "Add an account you track";
+
+/// Step 1's help.
+pub const CHECKLIST_ACCOUNT_HELP: &str = "An account such as \"Checking\" is made the first time \
+     a transaction on the Entry page names it (the starting balance below does that). Keep the \
+     accounts whose balance you follow tracked on the Accounts page; payees and \
+     \"Opening Balance\" can be untracked.";
+
+/// Step 2's title.
+pub const CHECKLIST_START_TITLE: &str = "Set its starting balance";
+
+/// Step 2's help.
+pub const CHECKLIST_START_HELP: &str = "On the Entry page, enter the balance as one transaction \
+     from an untracked account such as \"Opening Balance\" to your account, in the category \
+     Start.";
+
+/// Step 3's title.
+pub const CHECKLIST_TRANSACTIONS_TITLE: &str = "Enter or import transactions";
+
+/// Step 3's help.
+pub const CHECKLIST_TRANSACTIONS_HELP: &str =
+    "Type them on the Entry page, or import a CSV file from your bank on the Import page.";
+
+/// The checklist's progress: `"1 of 3 done"`.
+#[must_use]
+pub fn checklist_progress(done: usize, total: usize) -> String {
+    format!("{done} of {total} done")
+}
+
+/// A step's button to a page: `"Go to Accounts"`.
+#[must_use]
+pub fn checklist_go(page: StartPage) -> String {
+    format!("Go to {}", page.label())
+}
+
+/// A step's page in the terminal, with the key that opens it: `"Go to
+/// Accounts (F6)"`.
+#[must_use]
+pub fn checklist_go_key(page: StartPage, key: &str) -> String {
+    format!("Go to {} ({key})", page.label())
 }
 
 // ---- bulk edit ------------------------------------------------------------
@@ -2495,6 +2638,73 @@ mod tests {
                 "Permanently delete all data? This removes 0 transactions, 0 repeats, \
                  0 accounts, 1 category and 1 budget, and cannot be undone. The built-in \
                  \"Other\" and \"Start\" categories are kept. Enter your password to confirm."
+            );
+        }
+    }
+
+    mod summary_readability {
+        use super::*;
+
+        #[test]
+        fn section_budget_exactly_spent_is_zero_left() {
+            assert_eq!(
+                section_budget(Money::from_cents(5_000), Money::from_cents(5_000)),
+                "$0.00 left of $50.00"
+            );
+        }
+
+        #[test]
+        fn section_change_falls() {
+            assert_eq!(
+                section_change("vs Nov", Money::from_cents(100), Money::from_cents(600)),
+                Some("▼ $5.00 vs Nov".to_owned())
+            );
+        }
+
+        #[test]
+        fn fold_toggle_names_what_a_click_does() {
+            assert_eq!(
+                (fold_toggle(false), fold_toggle(true)),
+                ("Fold this section", "Unfold this section")
+            );
+        }
+
+        #[test]
+        fn folded_sections_lists_in_page_order() {
+            assert_eq!(
+                folded_sections(&[
+                    SummarySection::Year,
+                    SummarySection::Balances,
+                    SummarySection::Chart
+                ]),
+                "Balances, Chart and Year"
+            );
+        }
+
+        #[test]
+        fn folded_sections_two_and_none() {
+            assert_eq!(
+                (
+                    folded_sections(&[SummarySection::Month, SummarySection::Chart]),
+                    folded_sections(&[])
+                ),
+                ("Chart and Month".to_owned(), "None".to_owned())
+            );
+        }
+
+        #[test]
+        fn all_parts_folded_names_the_keys() {
+            assert!(ALL_PARTS_FOLDED.contains("Press u") && ALL_PARTS_FOLDED.contains("f folds"));
+        }
+
+        #[test]
+        fn checklist_buttons_name_the_page() {
+            assert_eq!(
+                (
+                    checklist_go(StartPage::Accounts),
+                    checklist_go_key(StartPage::Import, "F8")
+                ),
+                ("Go to Accounts".to_owned(), "Go to Import (F8)".to_owned())
             );
         }
     }

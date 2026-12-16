@@ -5,6 +5,13 @@
 //! that, the same month's Details (`DetailsPage`): income, debit and
 //! transfers per category or account with comparisons, pies and the
 //! Jan-Dec grid. The whole page scrolls.
+//!
+//! Each of the five sections (Balances, Chart, Budgets, Month, Year) has a
+//! heading that folds it; which are folded is the user's `folded` setting
+//! (the page only asks the app to toggle one, `FoldToggled`, and is told the
+//! result by `set_settings`). A jump bar under the month picker scrolls to a
+//! section, unfolding it first. While any "Getting started" step is open
+//! and the user hasn't hidden it, a checklist tops the page.
 
 use std::rc::Rc;
 
@@ -13,19 +20,25 @@ use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    px, relative, transparent_black,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    Styled as _, Subscription, Window, div, px, relative, transparent_black,
 };
 use txn_core::budgets::{BudgetBar, BudgetsPanel};
 use txn_core::chart::{Axis, ChartSelection, ChartSeries, compact_dollars};
-use txn_core::messages::BUDGETS_TITLE;
-use txn_core::{AccountId, Money, Month, MonthSummary, Movement, Snapshot};
+use txn_core::checklist::{Checklist, Step};
+use txn_core::messages::{BUDGETS_TITLE, CHECKLIST_TITLE, HIDE_CHECKLIST, JUMP_TO, checklist_go};
+use txn_core::{
+    AccountId, Money, Month, MonthSummary, Movement, Snapshot, StartPage, SummarySection,
+    UserSettings,
+};
 
 use crate::dates::today;
 use crate::grid::Align;
 use crate::ui::details_page::DetailsPage;
+use crate::ui::fold::{FoldToggled, SectionMarks, fold_panel};
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
 use crate::ui::palette::{active_palette, cell_colors, to_hsla};
 use crate::ui::style::{
@@ -42,6 +55,13 @@ pub struct SummaryPage {
     data: Rc<Snapshot>,
     month: Month,
     chart: ChartSelection,
+    /// The user's folded sections and whether they hid the checklist.
+    settings: UserSettings,
+    /// Whether data has arrived (so the checklist doesn't flash for a
+    /// user whose data is still loading).
+    loaded: bool,
+    /// Where the sections are, for the jump bar.
+    marks: SectionMarks,
     picker: Entity<MonthPicker>,
     /// The Details section below the balances; follows `month`.
     details: Entity<DetailsPage>,
@@ -50,6 +70,26 @@ pub struct SummaryPage {
 
 impl EventEmitter<PageEvent> for SummaryPage {}
 
+/// The user clicked a section heading or jumped to a folded one: the app
+/// should toggle it in the settings and save them.
+impl EventEmitter<FoldToggled> for SummaryPage {}
+
+/// The user pressed "Hide this" on the checklist: the app should save
+/// `checklist_hidden`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HideChecklist;
+
+impl EventEmitter<HideChecklist> for SummaryPage {}
+
+/// The user pressed a checklist button: the app should show this page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoToPage(pub StartPage);
+
+impl EventEmitter<GoToPage> for SummaryPage {}
+
+/// Element id of the page's scroll area (and its scroll handle's state).
+const SCROLL_ID: &str = "summary-scroll";
+
 impl SummaryPage {
     /// Creates the page showing the current month.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -57,16 +97,24 @@ impl SummaryPage {
         let details = cx.new(DetailsPage::new);
         let month = picker.read(cx).month();
         details.update(cx, |details, cx| details.set_month(month, cx));
-        let subscriptions = vec![cx.subscribe(&picker, |this, _, event: &MonthChanged, cx| {
-            this.month = event.0;
-            this.details
-                .update(cx, |details, cx| details.set_month(event.0, cx));
-            cx.notify();
-        })];
+        let marks = SectionMarks::default();
+        details.update(cx, |details, _| details.set_marks(marks.clone()));
+        let subscriptions = vec![
+            cx.subscribe(&picker, |this, _, event: &MonthChanged, cx| {
+                this.month = event.0;
+                this.details
+                    .update(cx, |details, cx| details.set_month(event.0, cx));
+                cx.notify();
+            }),
+            cx.subscribe(&details, |_, _, event: &FoldToggled, cx| cx.emit(*event)),
+        ];
         Self {
             data: Rc::default(),
             month,
             chart: ChartSelection::default(),
+            settings: UserSettings::default(),
+            loaded: false,
+            marks,
             picker,
             details,
             _subscriptions: subscriptions,
@@ -80,7 +128,58 @@ impl SummaryPage {
         self.details
             .update(cx, |details, cx| details.set_data(Rc::clone(&data), cx));
         self.data = data;
+        self.loaded = true;
         cx.notify();
+    }
+
+    /// Applies the user's settings that matter here: the folded sections and
+    /// whether the checklist is hidden. Called at start, after every
+    /// settings change of this app and when another device's arrive.
+    pub fn set_settings(&mut self, settings: &UserSettings, cx: &mut Context<Self>) {
+        self.settings.folded.clone_from(&settings.folded);
+        self.settings.checklist_hidden = settings.checklist_hidden;
+        self.details
+            .update(cx, |details, cx| details.set_folded(&settings.folded, cx));
+        cx.notify();
+    }
+
+    /// Whether `section` is folded.
+    pub fn is_folded(&self, section: SummarySection) -> bool {
+        self.settings.is_folded(section)
+    }
+
+    /// Asks the app to fold `section`, or unfold it if folded.
+    pub fn toggle_fold(section: SummarySection, cx: &mut Context<Self>) {
+        cx.emit(FoldToggled(section));
+    }
+
+    /// The jump bar: scrolls to `section`, asking the app to unfold it first
+    /// when it is folded. Nothing happens for a Budgets panel that isn't
+    /// shown.
+    pub fn jump_to(&mut self, section: SummarySection, cx: &mut Context<Self>) {
+        if section == SummarySection::Budgets && self.budgets_panel().is_none() {
+            return;
+        }
+        if self.is_folded(section) {
+            cx.emit(FoldToggled(section));
+        }
+        self.marks.request(section);
+        cx.notify();
+    }
+
+    /// Whether the "Getting started" checklist is shown.
+    pub fn checklist_visible(&self) -> bool {
+        self.loaded && Checklist::visible(&self.data, &self.settings)
+    }
+
+    /// The checklist's "Hide this" button.
+    pub fn hide_checklist(cx: &mut Context<Self>) {
+        cx.emit(HideChecklist);
+    }
+
+    /// A checklist button: asks the app to show `page`.
+    pub fn go_to(page: StartPage, cx: &mut Context<Self>) {
+        cx.emit(GoToPage(page));
     }
 
     /// Shows the top `slices` lines in each Details pie (the user's setting).
@@ -295,35 +394,121 @@ fn bar_fill(progress: &txn_core::budgets::BudgetProgress) -> f32 {
 }
 
 /// The Budgets panel: a bar per budgeted category and the total line.
-fn budgets_panel_view(panel_data: &BudgetsPanel, cx: &App) -> Div {
+fn budgets_panel_view(panel_data: &BudgetsPanel, folded: bool, shell: Div, cx: &App) -> Div {
     let total = panel_data.total;
     let colors = cell_colors(&active_palette(cx), total.role());
-    panel(format!("{BUDGETS_TITLE} · {}", panel_data.month), cx)
-        .child(
-            v_flex()
-                .py_1()
-                .children(panel_data.bars.iter().map(|bar| budget_bar(bar, cx))),
-        )
-        .child(
-            div()
-                .mx_2()
-                .mb_2()
-                .px_2()
-                .py_1()
-                .text_sm()
-                .font_weight(FontWeight::BOLD)
-                .rounded_sm()
-                .bg(to_hsla(colors.background))
-                .text_color(to_hsla(colors.text))
-                .child(panel_data.total_line()),
-        )
+    shell.when(!folded, |panel| {
+        panel
+            .child(
+                v_flex()
+                    .py_1()
+                    .children(panel_data.bars.iter().map(|bar| budget_bar(bar, cx))),
+            )
+            .child(
+                div()
+                    .mx_2()
+                    .mb_2()
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .rounded_sm()
+                    .bg(to_hsla(colors.background))
+                    .text_color(to_hsla(colors.text))
+                    .child(panel_data.total_line()),
+            )
+    })
 }
 
-impl Render for SummaryPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let summary = self.summary();
-        let series = self.chart.series(&summary);
-        let budgets = self.budgets_panel();
+/// The "Getting started" panel: progress, each step with its help and a
+/// button per page that helps, and "Hide this".
+fn checklist_view(checklist: &Checklist, cx: &mut Context<SummaryPage>) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let step_view = |step: Step, cx: &mut Context<SummaryPage>| {
+        let mark = if step.done { "✓" } else { "☐" };
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .font_weight(FontWeight::BOLD)
+                    .child(mark)
+                    .child(step.title),
+            )
+            .child(div().pl_6().text_sm().text_color(muted).child(step.help))
+            .when(!step.done, |view| {
+                view.child(
+                    h_flex()
+                        .pl_6()
+                        .gap_2()
+                        .children(step.pages().iter().map(|&page| {
+                            Button::new(row_id("checklist-go", format!("{:?}-{page:?}", step.kind)))
+                                .label(checklist_go(page))
+                                .xsmall()
+                                .on_click(
+                                    cx.listener(move |_, _, _, cx| SummaryPage::go_to(page, cx)),
+                                )
+                        })),
+                )
+            })
+    };
+    let steps: Vec<Div> = checklist
+        .steps()
+        .into_iter()
+        .map(|step| step_view(step, cx))
+        .collect();
+    panel(format!("{CHECKLIST_TITLE} · {}", checklist.progress()), cx).child(
+        v_flex()
+            .id("checklist")
+            .gap_2()
+            .p_2()
+            .children(steps)
+            .child(
+                h_flex().child(
+                    Button::new("hide-checklist")
+                        .label(HIDE_CHECKLIST)
+                        .xsmall()
+                        .on_click(cx.listener(|_, _, _, cx| SummaryPage::hide_checklist(cx))),
+                ),
+            ),
+    )
+}
+
+/// The click handler of `section`'s heading.
+fn toggler(
+    section: SummarySection,
+    cx: &mut Context<SummaryPage>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |_, _, _, cx| SummaryPage::toggle_fold(section, cx))
+}
+
+/// The jump bar: "Jump to" and a button per section.
+fn jump_bar(cx: &mut Context<SummaryPage>) -> Div {
+    h_flex()
+        .gap_2()
+        .items_center()
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(JUMP_TO),
+        )
+        .children(SummarySection::ALL.map(|section| {
+            Button::new(row_id("jump", section.key()))
+                .label(section.label())
+                .xsmall()
+                .outline()
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to(section, cx)))
+        }))
+}
+
+impl SummaryPage {
+    /// The balances table: a chart tick box, name, start and end per tracked account.
+    fn accounts_table(
+        summary: &MonthSummary,
+        series: &[ChartSeries<'_>],
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut table = v_flex()
             .child(
                 sheet_row(cx)
@@ -363,21 +548,79 @@ impl Render for SummaryPage {
                 cx,
             )));
         }
+        table
+    }
+}
+
+impl Render for SummaryPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll = window
+            .use_keyed_state(SCROLL_ID, cx, |_, _| ScrollHandle::default())
+            .read(cx)
+            .clone();
+        self.marks.track(scroll);
+        let summary = self.summary();
+        let series = self.chart.series(&summary);
+        let budgets = self.budgets_panel();
+        let table = Self::accounts_table(&summary, &series, cx);
         let reset = (!self.chart.is_automatic()).then(|| {
             Button::new("largest-accounts")
                 .label("Largest accounts")
                 .xsmall()
                 .on_click(cx.listener(|this, _, _, cx| this.reset_chart(cx)))
         });
+        let folded = |section| self.is_folded(section);
+        let balances = fold_panel(
+            SummarySection::Balances,
+            format!("Balances · {}", summary.month),
+            folded(SummarySection::Balances),
+            &self.marks,
+            toggler(SummarySection::Balances, cx),
+            cx,
+        )
+        .when(!folded(SummarySection::Balances), |panel| {
+            panel.child(table)
+        });
+        let budgets_view = budgets.as_ref().map(|data| {
+            let shell = fold_panel(
+                SummarySection::Budgets,
+                format!("{BUDGETS_TITLE} · {}", data.month),
+                folded(SummarySection::Budgets),
+                &self.marks,
+                toggler(SummarySection::Budgets, cx),
+                cx,
+            );
+            budgets_panel_view(data, folded(SummarySection::Budgets), shell, cx)
+        });
+        let chart_folded = folded(SummarySection::Chart);
+        let chart = fold_panel(
+            SummarySection::Chart,
+            format!("Chart · {}", summary.month),
+            chart_folded,
+            &self.marks,
+            toggler(SummarySection::Chart, cx),
+            cx,
+        )
+        .flex_1()
+        .min_w(px(360.))
+        .when(!chart_folded, |panel| {
+            panel.child(balance_chart(&summary, &series, cx).children(reset))
+        });
+        let checklist = self
+            .checklist_visible()
+            .then(|| checklist_view(&Checklist::build(&self.data), cx));
         div()
             .id("summary-page")
             .size_full()
             .overflow_y_scrollbar()
+            .id(SCROLL_ID)
             .child(
                 v_flex()
                     .gap_3()
                     .p_3()
+                    .children(checklist)
                     .child(self.picker.clone())
+                    .child(jump_bar(cx))
                     .child(
                         h_flex()
                             .items_start()
@@ -387,20 +630,10 @@ impl Render for SummaryPage {
                                     .w(px(560.))
                                     .flex_shrink_0()
                                     .gap_3()
-                                    .child(
-                                        panel(format!("Accounts · {}", summary.month), cx)
-                                            .child(table),
-                                    )
-                                    .children(
-                                        budgets.as_ref().map(|panel| budgets_panel_view(panel, cx)),
-                                    ),
+                                    .child(balances)
+                                    .children(budgets_view),
                             )
-                            .child(
-                                panel(format!("Balances · {}", summary.month), cx)
-                                    .flex_1()
-                                    .min_w(px(360.))
-                                    .child(balance_chart(&summary, &series, cx).children(reset)),
-                            ),
+                            .child(chart),
                     )
                     .child(self.details.clone()),
             )
@@ -689,6 +922,187 @@ mod tests {
                 bar_fill(&page.budgets_panel().unwrap().bars[0].progress)
             });
             assert!((fill - 0.25).abs() < 1e-6);
+        }
+    }
+
+    mod folding_and_checklist {
+        use super::*;
+
+        fn settings(folded: &[SummarySection], hidden: bool) -> UserSettings {
+            UserSettings {
+                folded: folded.to_vec(),
+                checklist_hidden: hidden,
+                ..UserSettings::default()
+            }
+        }
+
+        fn apply(page: &Entity<SummaryPage>, cx: &mut VisualTestContext, s: &UserSettings) {
+            page.update(cx, |page, cx| page.set_settings(s, cx));
+        }
+
+        fn toggles(
+            page: &Entity<SummaryPage>,
+            cx: &mut VisualTestContext,
+        ) -> Rc<RefCell<Vec<SummarySection>>> {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(page, move |_, event: &FoldToggled, _| {
+                    sink.borrow_mut().push(event.0);
+                })
+                .detach();
+            });
+            seen
+        }
+
+        #[gpui_kit::test]
+        fn nothing_is_folded_at_first(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let folded =
+                page.read_with(cx, |page, _| SummarySection::ALL.map(|s| page.is_folded(s)));
+            assert_eq!(folded, [false; 5]);
+        }
+
+        #[gpui_kit::test]
+        fn settings_fold_the_listed_sections_including_the_details_ones(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            apply(
+                &page,
+                cx,
+                &settings(&[SummarySection::Chart, SummarySection::Year], false),
+            );
+            let (chart, month_folded, year, details_year) = page.read_with(cx, |page, cx| {
+                (
+                    page.is_folded(SummarySection::Chart),
+                    page.is_folded(SummarySection::Month),
+                    page.is_folded(SummarySection::Year),
+                    page.details.read(cx).is_folded(SummarySection::Year),
+                )
+            });
+            assert_eq!(
+                (chart, month_folded, year, details_year),
+                (true, false, true, true)
+            );
+        }
+
+        #[gpui_kit::test]
+        fn settings_from_another_device_unfold_again(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            apply(&page, cx, &settings(&[SummarySection::Budgets], false));
+            apply(&page, cx, &settings(&[], false));
+            assert!(!page.read_with(cx, |page, _| page.is_folded(SummarySection::Budgets)));
+        }
+
+        #[gpui_kit::test]
+        fn clicking_a_heading_asks_the_app_to_toggle_it(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let seen = toggles(&page, cx);
+            page.update(cx, |_, cx| {
+                SummaryPage::toggle_fold(SummarySection::Chart, cx);
+            });
+            assert_eq!(*seen.borrow(), [SummarySection::Chart]);
+        }
+
+        #[gpui_kit::test]
+        fn the_details_headings_reach_the_app_too(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let seen = toggles(&page, cx);
+            let details = page.read_with(cx, |page, _| page.details.clone());
+            details.update(cx, |_, cx| cx.emit(FoldToggled(SummarySection::Month)));
+            assert_eq!(*seen.borrow(), [SummarySection::Month]);
+        }
+
+        #[gpui_kit::test]
+        fn jumping_to_an_open_section_only_scrolls(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let seen = toggles(&page, cx);
+            page.update(cx, |page, cx| page.jump_to(SummarySection::Year, cx));
+            let pending = page.read_with(cx, |page, _| page.marks.pending());
+            assert_eq!(
+                (seen.borrow().len(), pending),
+                (0, Some(SummarySection::Year))
+            );
+        }
+
+        #[gpui_kit::test]
+        fn jumping_to_a_folded_section_unfolds_it(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            apply(&page, cx, &settings(&[SummarySection::Month], false));
+            let seen = toggles(&page, cx);
+            page.update(cx, |page, cx| page.jump_to(SummarySection::Month, cx));
+            let pending = page.read_with(cx, |page, _| page.marks.pending());
+            assert_eq!(
+                (seen.borrow().clone(), pending),
+                (vec![SummarySection::Month], Some(SummarySection::Month))
+            );
+        }
+
+        #[gpui_kit::test]
+        fn jumping_to_budgets_without_a_panel_does_nothing(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            page.update(cx, |page, cx| page.jump_to(SummarySection::Budgets, cx));
+            assert_eq!(page.read_with(cx, |page, _| page.marks.pending()), None);
+        }
+
+        #[gpui_kit::test]
+        fn the_page_draws_folded_and_with_the_jump_bar(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            apply(
+                &page,
+                cx,
+                &SummarySection::ALL
+                    .iter()
+                    .fold(UserSettings::default(), |mut s, x| {
+                        s.set_folded(*x, true);
+                        s
+                    }),
+            );
+            cx.run_until_parked();
+            assert!(page.read_with(cx, |page, _| {
+                SummarySection::ALL.iter().all(|s| page.is_folded(*s))
+            }));
+        }
+
+        #[gpui_kit::test]
+        fn the_checklist_shows_while_a_step_is_open(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            assert!(page.read_with(cx, |page, _| page.checklist_visible()));
+        }
+
+        #[gpui_kit::test]
+        fn the_checklist_waits_for_data(cx: &mut TestAppContext) {
+            cx.update(gpui_kit::init);
+            let (page, cx) = cx.add_window_view(SummaryPage::new);
+            assert!(!page.read_with(cx, |page, _| page.checklist_visible()));
+        }
+
+        #[gpui_kit::test]
+        fn hiding_the_checklist_in_settings_removes_it(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            apply(&page, cx, &settings(&[], true));
+            assert!(!page.read_with(cx, |page, _| page.checklist_visible()));
+        }
+
+        #[gpui_kit::test]
+        fn hide_this_and_the_buttons_ask_the_app(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            let hidden = Rc::new(RefCell::new(0));
+            let went = Rc::new(RefCell::new(Vec::new()));
+            let (h, w) = (hidden.clone(), went.clone());
+            cx.update(|_, cx| {
+                cx.subscribe(&page, move |_, _: &HideChecklist, _| *h.borrow_mut() += 1)
+                    .detach();
+                cx.subscribe(&page, move |_, e: &GoToPage, _| w.borrow_mut().push(e.0))
+                    .detach();
+            });
+            page.update(cx, |_, cx| {
+                SummaryPage::hide_checklist(cx);
+                SummaryPage::go_to(StartPage::Import, cx);
+            });
+            assert_eq!(
+                (*hidden.borrow(), went.borrow().clone()),
+                (1, vec![StartPage::Import])
+            );
         }
     }
 }

@@ -71,12 +71,12 @@ Suggestions from a review on 2026-12-16, after Summary and Details were merged. 
 - [x] **4. Explain figures on hover.** A comparison cell shows "Nov $2,526.99 → Dec $26.99 (−99%)";
   a YTD Budget or YTD Left cell says which budgeted months it counts. The text comes from core
   `messages`; the terminal shows it in a line for the selected row.
-- [ ] **5. Collapsible Summary sections.** Balances, chart, budgets, month table and year grid can
+- [x] **5. Collapsible Summary sections.** Balances, chart, budgets, month table and year grid can
   each be folded away, and the app remembers which ones are folded (per user setting). Desktop and
   web also get a small jump bar under the month picker (Balances · Budgets · Month · Year).
-- [ ] **6. A summary line per section.** Above each of Income, Debit and Transfers, for example
+- [x] **6. A summary line per section.** Above each of Income, Debit and Transfers, for example
   "Debit $748.46 · ▼ $5,250.95 vs Nov · $2,324.83 left", so the picture comes before the detail.
-- [ ] **7. First-run guidance.** A new account with no data shows a short checklist instead of empty
+- [x] **7. First-run guidance.** A new account with no data shows a short checklist instead of empty
   tables: add an account, set its starting balance (the built-in "Start" category and an untracked
   "Opening Balance" account), then enter or import transactions.
 - [ ] **8. Empty states that say what to do next.** "No transactions yet" points to Entry or Import,

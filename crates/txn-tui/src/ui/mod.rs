@@ -94,20 +94,24 @@ pub fn render(app: &App, frame: &mut Frame) {
 /// Footer hint of the Summary page's balances part.
 const SUMMARY_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
-    " · Tab next part · ↑↓ account · Space chart · a largest · q quit"
+    " · Tab next part · ↑↓ account · Space chart · a largest · f fold · u unfold all · q quit"
 );
 
 /// Footer hint of the Summary page's month table.
 const MONTH_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
-    " · Tab next part · a category/account · s all rows · ↑↓ select row · q quit"
+    " · Tab next part · a category/account · s all rows · ↑↓ select row · f fold · u unfold all · q quit"
 );
 
 /// Footer hint of the Summary page's year table.
 const YEAR_HINT: &str = concat!(
     "←→ month · [ ] year · t this month · g go to month",
-    " · Tab next part · a category/account · s all rows · ↑↓ scroll · q quit"
+    " · Tab next part · a category/account · s all rows · ↑↓ scroll · f fold · u unfold all · q quit"
 );
+
+/// Footer hint of the Summary page when every part is folded.
+const FOLDED_HINT: &str =
+    "←→ month · [ ] year · t this month · g go to month · u unfold all · q quit";
 
 /// Footer hint of the Lookahead page.
 const LOOKAHEAD_HINT: &str =
@@ -124,9 +128,12 @@ fn hints(app: &App) -> &'static str {
     }
     match app.page {
         Page::Summary if app.summary.picker.prompt.is_some() => month_picker::PROMPT_HINT,
-        Page::Summary if app.summary.part == SummaryPart::Month => MONTH_HINT,
-        Page::Summary if app.summary.part.is_table() => YEAR_HINT,
-        Page::Summary => SUMMARY_HINT,
+        Page::Summary => match app.summary.focused(&app.preferences) {
+            None => FOLDED_HINT,
+            Some(SummaryPart::Month) => MONTH_HINT,
+            Some(SummaryPart::Year) => YEAR_HINT,
+            Some(SummaryPart::Balances) => SUMMARY_HINT,
+        },
         Page::Entry => entry_hint(app.entry.focus),
         Page::Lookahead => LOOKAHEAD_HINT,
         Page::Repeats if app.repeats.editor.is_some() => FORM,
@@ -208,6 +215,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         }
         SettingsItem::AmountWords => {
             "Type words separated by commas (blank for none) · Enter apply · Esc undo typing · ↑↓ select · Ctrl+C quit"
+        }
+        SettingsItem::FoldedSections => {
+            "←→ pick a section · Space/Enter fold or unfold · ↑↓ select · p password · s sign out · q quit"
         }
         SettingsItem::ChangePassword => {
             "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
@@ -962,6 +972,9 @@ mod tests {
         fn on_part(tabs: usize) -> App {
             let mut app = loaded();
             app.page = Page::Summary;
+            // The fixture has no starting balance, so the first-run
+            // checklist would show; it has its own tests below.
+            app.preferences.checklist_hidden = true;
             for _ in 0..tabs {
                 app.handle_key(key(KeyCode::Tab));
             }
@@ -982,6 +995,311 @@ mod tests {
 
         fn month() -> txn_core::Month {
             txn_core::Month::new(2026, 11).unwrap()
+        }
+
+        /// The month table's column heading line.
+        fn header_line(text: &str) -> &str {
+            text.lines()
+                .find(|l| l.contains("Category") && l.contains("Month"))
+                .unwrap_or("")
+        }
+
+        fn all_folded(app: &mut App) {
+            for section in txn_core::SummarySection::ALL {
+                app.preferences.set_folded(section, true);
+            }
+        }
+
+        fn folded(sections: &[txn_core::SummarySection]) -> App {
+            let mut app = on_part(0);
+            for section in sections {
+                app.preferences.set_folded(*section, true);
+            }
+            app
+        }
+
+        /// The first-run checklist shows: the fixture has no starting balance.
+        fn with_checklist() -> App {
+            let mut app = on_part(0);
+            app.preferences.checklist_hidden = false;
+            app
+        }
+
+        #[test]
+        fn the_section_line_heads_each_section() {
+            let text = screen(&draw(&on_part(1)));
+            assert!(text.contains("Debit $200.82 · ▲ $200.82 vs Oct"), "{text}");
+        }
+
+        #[test]
+        fn the_section_line_has_the_budget_piece() {
+            let text = screen(&draw_sized(&budgeted(), 160, 24));
+            assert!(text.contains("$99.18 left of $300.00"), "{text}");
+        }
+
+        #[test]
+        fn the_change_piece_is_coloured_like_the_change_cells() {
+            let buffer = draw_sized(&budgeted(), 160, 24);
+            assert_eq!(fg_at(&buffer, "▲ $200.82 vs Oct"), Some(Color::Red));
+        }
+
+        #[test]
+        fn the_budget_piece_is_coloured_like_the_left_cell() {
+            let buffer = draw_sized(&budgeted(), 160, 24);
+            assert_eq!(fg_at(&buffer, "$99.18 left"), Some(Color::Green));
+        }
+
+        #[test]
+        fn the_total_piece_is_plain() {
+            let buffer = draw_sized(&budgeted(), 160, 24);
+            assert_eq!(fg_at(&buffer, "Debit $200.82"), Some(Color::White));
+        }
+
+        #[test]
+        fn the_section_line_stays_with_its_section_when_the_table_scrolls() {
+            let mut app = on_part(1);
+            app.summary.selected = 4;
+            let text = screen(&draw_sized(&app, 160, 12));
+            assert!(text.contains("Transfers $1,000.00"), "{text}");
+        }
+
+        #[test]
+        fn a_folded_part_is_marked_in_the_parts_line() {
+            let app = folded(&[txn_core::SummarySection::Month]);
+            let text = screen(&draw(&app));
+            assert!(text.contains("Balances | ▸ Month | Year (Tab)"), "{text}");
+        }
+
+        #[test]
+        fn tab_skips_a_folded_part() {
+            let mut app = folded(&[txn_core::SummarySection::Month]);
+            app.handle_key(key(KeyCode::Tab));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Year to Date") && !text.contains("Month to Date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_folded_focused_part_is_not_drawn() {
+            let app = folded(&[txn_core::SummarySection::Balances]);
+            let text = screen(&draw(&app));
+            assert!(
+                !text.contains("┌ Accounts") && text.contains("Month to Date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_tall_layout_leaves_out_a_folded_balances_part() {
+            let mut app = on_part(1);
+            app.preferences
+                .set_folded(txn_core::SummarySection::Balances, true);
+            let text = screen(&draw_sized(&app, 160, 41));
+            assert!(
+                !text.contains("┌ Accounts") && text.contains("Month to Date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_folded_chart_is_not_drawn() {
+            let app = folded(&[txn_core::SummarySection::Chart]);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("┌ Accounts") && !text.contains("Balances · November"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_chart_shows_when_not_folded() {
+            let text = screen(&draw(&on_part(0)));
+            assert!(text.contains("Balances · November"), "{text}");
+        }
+
+        #[test]
+        fn a_folded_budgets_panel_is_not_drawn() {
+            let mut app = budgeted();
+            app.page = Page::Summary;
+            app.summary.part = crate::pages::summary::SummaryPart::Balances;
+            let shown = screen(&draw(&app));
+            app.preferences
+                .set_folded(txn_core::SummarySection::Budgets, true);
+            let hidden = screen(&draw(&app));
+            assert!(
+                shown.contains(txn_core::messages::BUDGETS_TITLE)
+                    && !hidden.contains(txn_core::messages::BUDGETS_TITLE),
+                "{shown}"
+            );
+        }
+
+        #[test]
+        fn every_part_folded_shows_one_line() {
+            let mut app = on_part(0);
+            all_folded(&mut app);
+            let text = screen(&draw_sized(&app, 160, 24));
+            assert!(
+                text.contains(txn_core::messages::ALL_PARTS_FOLDED),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn every_part_folded_draws_no_table() {
+            let mut app = on_part(0);
+            all_folded(&mut app);
+            let text = screen(&draw_sized(&app, 160, 24));
+            assert!(
+                !text.contains("┌ Accounts") && !text.contains("Month to Date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_footer_lists_the_fold_keys() {
+            let text = screen(&draw_sized(&on_part(0), 220, 24));
+            assert!(text.contains(txn_core::messages::FOLD_KEYS), "{text}");
+        }
+
+        #[test]
+        fn the_footer_names_u_when_every_part_is_folded() {
+            let mut app = on_part(0);
+            all_folded(&mut app);
+            assert!(screen(&draw(&app)).contains("u unfold all"));
+        }
+
+        #[test]
+        fn folding_from_another_device_changes_the_page() {
+            let mut app = on_part(0);
+            app.apply_settings(txn_core::api::SettingsResponse {
+                settings: txn_core::UserSettings {
+                    folded: vec![txn_core::SummarySection::Balances],
+                    ..txn_core::UserSettings::default()
+                },
+                settings_version: 2,
+            });
+            let text = screen(&draw(&app));
+            assert!(
+                !text.contains("┌ Accounts") && text.contains("Month to Date"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_checklist_shows_the_title_and_progress() {
+            let text = screen(&draw_sized(&with_checklist(), 160, 40));
+            assert!(text.contains("Getting started · 2 of 3 done"), "{text}");
+        }
+
+        #[test]
+        fn the_checklist_marks_done_and_open_steps() {
+            let text = screen(&draw_sized(&with_checklist(), 160, 40));
+            assert!(
+                text.contains("✓ Add an account you track")
+                    && text.contains("☐ Set its starting balance"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_checklist_wraps_the_help_of_an_open_step() {
+            let text = screen(&draw_sized(&with_checklist(), 60, 40));
+            assert!(text.contains("category Start."), "{text}");
+        }
+
+        #[test]
+        fn the_checklist_names_the_page_keys() {
+            let text = screen(&draw_sized(&with_checklist(), 160, 40));
+            assert!(text.contains("Go to Entry (F2)"), "{text}");
+        }
+
+        #[test]
+        fn the_checklist_names_the_hide_key() {
+            let text = screen(&draw_sized(&with_checklist(), 160, 40));
+            assert!(
+                text.contains(&format!("h {}", txn_core::messages::HIDE_CHECKLIST)),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_short_terminal_gets_only_the_step_titles() {
+            let text = screen(&draw_sized(&with_checklist(), 160, 26));
+            assert!(
+                text.contains("☐ Set its starting balance") && !text.contains("Go to Entry"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_very_short_terminal_has_no_checklist() {
+            let text = screen(&draw_sized(&with_checklist(), 160, 12));
+            assert!(!text.contains("Getting started"), "{text}");
+        }
+
+        #[test]
+        fn the_checklist_shows_above_every_part() {
+            let mut app = with_checklist();
+            app.handle_key(key(KeyCode::Tab));
+            assert!(screen(&draw_sized(&app, 160, 40)).contains("Getting started"));
+        }
+
+        #[test]
+        fn a_hidden_checklist_is_gone() {
+            let mut app = with_checklist();
+            app.preferences.checklist_hidden = true;
+            assert!(!screen(&draw_sized(&app, 160, 40)).contains("Getting started"));
+        }
+
+        #[test]
+        fn h_hides_it_through_a_settings_save() {
+            let mut app = with_checklist();
+            let command = app.handle_key(ch('h'));
+            assert!(matches!(
+                command,
+                Some(crate::command::Command::SaveSettings { ref settings, .. }) if settings.checklist_hidden
+            ));
+        }
+
+        #[test]
+        fn it_is_gone_after_the_save_completes() {
+            let mut app = with_checklist();
+            let command = app.handle_key(ch('h')).unwrap();
+            app.complete(
+                &command,
+                Ok(crate::command::Completion {
+                    data: None,
+                    outcome: crate::command::Outcome::SettingsSaved(
+                        crate::command::SettingChange::ChecklistHidden,
+                        Some(2),
+                    ),
+                }),
+            );
+            assert!(!screen(&draw_sized(&app, 160, 40)).contains("Getting started"));
+        }
+
+        #[test]
+        fn folding_saves_without_a_status_message() {
+            let mut app = on_part(0);
+            let command = app.handle_key(ch('f')).unwrap();
+            app.complete(
+                &command,
+                Ok(crate::command::Completion {
+                    data: None,
+                    outcome: crate::command::Outcome::SettingsSaved(
+                        crate::command::SettingChange::Folding,
+                        Some(2),
+                    ),
+                }),
+            );
+            assert!(
+                app.status.is_none()
+                    && app
+                        .preferences
+                        .is_folded(txn_core::SummarySection::Balances)
+            );
         }
 
         #[test]
@@ -1108,7 +1426,8 @@ mod tests {
         #[test]
         fn the_line_and_total_rows_have_comparison_cells() {
             let text = screen(&draw(&on_part(1)));
-            assert_eq!(text.matches("▲ $200.82").count(), 4, "{text}");
+            // Two cells on the line and two on the total, and the section line.
+            assert_eq!(text.matches("▲ $200.82").count(), 5, "{text}");
         }
 
         #[test]
@@ -1252,7 +1571,10 @@ mod tests {
         #[test]
         fn comparison_columns_are_dropped_on_a_narrow_terminal() {
             let text = screen(&draw_sized(&on_part(1), 80, 24));
-            assert!(!text.contains("vs Oct ") && text.contains("YTD"), "{text}");
+            assert!(
+                !header_line(&text).contains("vs Nov 2025") && text.contains("YTD"),
+                "{text}"
+            );
         }
 
         #[test]
@@ -1265,7 +1587,7 @@ mod tests {
         fn budget_columns_fit_from_111_columns() {
             let text = screen(&draw_sized(&budgeted(), 111, 24));
             assert!(
-                text.contains("YTD Left") && !text.contains("vs Oct "),
+                text.contains("YTD Left") && !header_line(&text).contains("vs Nov 2025"),
                 "{text}"
             );
         }
@@ -1279,7 +1601,10 @@ mod tests {
         #[test]
         fn comparison_columns_go_before_the_budget_columns() {
             let text = screen(&draw_sized(&budgeted(), 111, 24));
-            assert!(text.contains("Left") && !text.contains("vs Oct "), "{text}");
+            assert!(
+                text.contains("Left") && !header_line(&text).contains("vs Nov 2025"),
+                "{text}"
+            );
         }
 
         #[test]
@@ -2313,12 +2638,12 @@ soon,PAYROLL,1500
 
         #[test]
         fn delete_all_action_is_listed() {
-            assert!(screen(&draw(&on_page())).contains("Delete all data"));
+            assert!(screen(&draw_sized(&on_page(), 160, 48)).contains("Delete all data"));
         }
 
         #[test]
         fn page_shows_what_would_be_deleted() {
-            let text = screen(&draw(&on_page()));
+            let text = screen(&draw_sized(&on_page(), 160, 48));
             assert!(text.contains("3 transactions"), "{text}");
         }
 
@@ -2343,6 +2668,13 @@ soon,PAYROLL,1500
 
         /// Settings page with "Change password" selected.
         fn on_change_password() -> App {
+            let mut app = on_folded_sections();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// Settings page with the folded sections item selected.
+        fn on_folded_sections() -> App {
             let mut app = on_amount_words();
             app.handle_key(key(KeyCode::Down));
             app
@@ -2480,7 +2812,7 @@ soon,PAYROLL,1500
 
         /// The screen row containing `needle`.
         fn row_with(app: &App, needle: &str) -> String {
-            lines(&draw(app))
+            lines(&draw_sized(app, 160, 48))
                 .into_iter()
                 .find(|line| line.contains(needle))
                 .unwrap_or_else(|| panic!("`{needle}` not on screen"))

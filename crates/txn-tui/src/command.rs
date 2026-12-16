@@ -33,6 +33,10 @@ pub enum SettingChange {
     PieSlices(u32),
     /// Descriptions with these words now need the same amount to match.
     AmountWords(Vec<String>),
+    /// A Summary section was folded or unfolded (no status message).
+    Folding,
+    /// The first-run checklist was hidden for good (no status message).
+    ChecklistHidden,
 }
 
 /// An action for the event loop.
@@ -379,6 +383,9 @@ impl Outcome {
             }
             Self::SettingsSaved(SettingChange::AmountWords(words), _) => {
                 messages::amount_words_set(words)
+            }
+            Self::SettingsSaved(SettingChange::Folding | SettingChange::ChecklistHidden, _) => {
+                return None;
             }
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
             Self::Undone(summary) => messages::undone(&summary.point),

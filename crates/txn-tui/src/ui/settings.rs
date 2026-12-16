@@ -7,6 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 use std::cell::Cell;
+use txn_core::SummarySection;
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::messages::{self, plural, signed_in};
 use txn_core::signin::MIN_PASSWORD_LENGTH;
@@ -61,6 +62,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Line::default(),
     ];
     lines.extend(amount_words_lines(app));
+    lines.extend(folded_sections_lines(app));
     lines.extend([
         item_line(
             selected == SettingsItem::ChangePassword,
@@ -241,6 +243,45 @@ fn render_password_dialog(frame: &mut Frame, area: Rect, dialog: &PasswordDialog
     if row < inner.height && column < inner.width {
         frame.set_cursor_position((inner.x + column, inner.y + row));
     }
+}
+
+/// The folded sections item: the summary, a row of check boxes (`[x]` =
+/// folded, the pointed one highlighted while the item is selected) and the
+/// hint, then a blank line.
+fn folded_sections_lines(app: &App) -> Vec<Line<'static>> {
+    let selected = app.settings.selected == SettingsItem::FoldedSections;
+    let mut boxes = vec![Span::raw("    ")];
+    for (index, section) in SummarySection::ALL.into_iter().enumerate() {
+        let mark = if app.preferences.is_folded(section) {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let style = if selected && index == app.settings.fold_cursor {
+            SELECTED
+        } else {
+            Style::new()
+        };
+        boxes.push(Span::styled(format!("{mark} {}", section.label()), style));
+        boxes.push(Span::raw("  "));
+    }
+    vec![
+        item_line(
+            selected,
+            format!(
+                "{}: {}",
+                messages::FOLDED_SECTIONS_LABEL,
+                messages::folded_sections(&app.preferences.folded)
+            ),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(boxes),
+        Line::from(Span::styled(
+            format!("    ←→ pick one · {}", messages::FOLDED_SECTIONS_HINT),
+            Style::new().fg(Color::DarkGray),
+        )),
+        Line::default(),
+    ]
 }
 
 /// The line under the pie item: the allowed range, or that typed digits

@@ -45,7 +45,8 @@ use txn_core::messages::{
 };
 use txn_core::undo::UndoPoint;
 use txn_core::{
-    Backup, OTHER_CATEGORY, START_CATEGORY, Snapshot, Theme, UserSettings, validate_new_password,
+    Backup, OTHER_CATEGORY, START_CATEGORY, Snapshot, SummarySection, Theme, UserSettings,
+    validate_new_password,
 };
 
 use crate::backup_flow::{ProtectedAction, read_backup, restore_prompt};
@@ -429,6 +430,20 @@ impl SettingsPage {
         if let Some((_, picker)) = self.pickers.iter().find(|(r, _)| *r == role) {
             picker.update(cx, |picker, cx| picker.set_value(shown, window, cx));
         }
+    }
+
+    /// Folds `section` of the Summary page, or unfolds it if folded, and
+    /// saves that (no status text: the change is visible).
+    pub fn toggle_summary_section(&mut self, section: SummarySection, cx: &mut Context<Self>) {
+        self.settings.toggle_folded(section);
+        self.save_and_report(String::new(), cx);
+    }
+
+    /// Hides the Summary page's "Getting started" checklist for good and
+    /// saves that.
+    pub fn hide_checklist(&mut self, cx: &mut Context<Self>) {
+        self.settings.checklist_hidden = true;
+        self.save_and_report(String::new(), cx);
     }
 
     /// Asks the app to save the settings and then report `notice`.
@@ -2038,5 +2053,39 @@ mod tests {
             cx.run_until_parked();
             assert!(seen.borrow().is_empty());
         }
+    }
+
+    #[gpui_kit::test]
+    fn folding_a_summary_section_saves_without_a_notice(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
+        page.update(cx, |page, cx| {
+            page.toggle_summary_section(SummarySection::Chart, cx);
+        });
+        let saved = last_saved(&seen).expect("a save");
+        assert_eq!(
+            (saved.folded, notices(&seen)),
+            (vec![SummarySection::Chart], vec![String::new()])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn toggling_again_unfolds_and_keeps_the_other_settings(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx, dark());
+        let seen = changes(&page, cx);
+        page.update(cx, |page, cx| {
+            page.toggle_summary_section(SummarySection::Year, cx);
+            page.toggle_summary_section(SummarySection::Year, cx);
+        });
+        let saved = last_saved(&seen).expect("a save");
+        assert_eq!((saved.folded.len(), saved.theme), (0, dark().theme));
+    }
+
+    #[gpui_kit::test]
+    fn hiding_the_checklist_saves_it(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
+        page.update(cx, SettingsPage::hide_checklist);
+        assert!(last_saved(&seen).is_some_and(|s| s.checklist_hidden));
     }
 }

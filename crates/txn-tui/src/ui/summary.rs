@@ -8,13 +8,16 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{
+    Axis, Cell, Chart, Dataset, GraphType, Paragraph, Row, Table, TableState, Wrap,
+};
 use txn_core::budgets::{BudgetBar, BudgetProgress, BudgetsPanel};
 use txn_core::chart::{self, ChartSeries};
+use txn_core::checklist::{Checklist, Step};
 use txn_core::colors::ColorRole;
-use txn_core::{Money, MonthSummary, Movement, messages};
+use txn_core::{Money, MonthSummary, Movement, SummarySection, messages};
 
-use crate::app::App;
+use crate::app::{App, Page};
 use crate::pages::month_picker;
 use crate::pages::summary::SummaryPart;
 use crate::ui::{SELECTED, change_style, details, header_row, panel, render_prompt, series_color};
@@ -41,12 +44,43 @@ const PARTS: [(SummaryPart, &str); 3] = [
     (SummaryPart::Year, "Year"),
 ];
 
-/// Draws the Summary page: the month and the parts line, then the focused
-/// part. With room (`BALANCES_ABOVE_HEIGHT` rows) a focused table has the
-/// balances above it; otherwise only the focused part shows.
+/// Terminals shorter than this get the compact checklist (titles only).
+const COMPACT_CHECKLIST_BELOW: u16 = 30;
+/// Terminals shorter than this don't get the checklist at all, so the page
+/// itself keeps its room.
+const NO_CHECKLIST_BELOW: u16 = 14;
+
+/// Draws the Summary page: the "Getting started" checklist while it shows,
+/// the month and the parts line, then the focused part. With room
+/// (`BALANCES_ABOVE_HEIGHT` rows) a focused table has the balances above it
+/// (unless folded); otherwise only the focused part shows. Folded parts are
+/// marked in the parts line and left out; with every part folded one line
+/// says so.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let page = &app.summary;
-    let [head, body] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
+    let settings = &app.preferences;
+    let focus = page.focused(settings);
+    let checklist = checklist_lines(app, area);
+    let checklist_height = checklist.as_ref().map_or(0, |lines| {
+        u16::try_from(lines.len() + 2).unwrap_or(u16::MAX)
+    });
+    let [checklist_area, head, body] = Layout::vertical([
+        Constraint::Length(checklist_height),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    if let Some(lines) = checklist {
+        let block = panel(
+            &format!(
+                "{} · {}",
+                messages::CHECKLIST_TITLE,
+                Checklist::build(&app.data).progress()
+            ),
+            false,
+        );
+        frame.render_widget(Paragraph::new(lines).block(block), checklist_area);
+    }
     let hint = Style::new().fg(Color::DarkGray);
     let mut first = vec![
         Span::raw(" "),
@@ -60,7 +94,14 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         if i > 0 {
             first.push(Span::styled(" | ", hint));
         }
-        let style = if part == page.part {
+        if part.is_folded(settings) {
+            first.push(Span::styled(
+                format!("{} {label}", messages::FOLDED_MARK),
+                hint,
+            ));
+            continue;
+        }
+        let style = if Some(part) == focus {
             Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
             hint
@@ -68,23 +109,31 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         first.push(Span::styled(label, style));
     }
     first.push(Span::styled(" (Tab)", hint));
-    let second = if page.part.is_table() {
-        details::controls(app)
-    } else {
-        Line::default()
+    let second = match focus {
+        Some(part) if part.is_table() => details::controls(app),
+        _ => Line::default(),
     };
     frame.render_widget(Paragraph::new(vec![Line::from(first), second]), head);
 
-    if !page.part.is_table() {
-        render_balances(app, frame, body);
-    } else if body.height >= BALANCES_ABOVE_HEIGHT {
-        let [top, table] =
-            Layout::vertical([Constraint::Length(BALANCES_HEIGHT), Constraint::Fill(1)])
-                .areas(body);
-        render_balances(app, frame, top);
-        details::render(app, frame, table);
-    } else {
-        details::render(app, frame, body);
+    match focus {
+        None => frame.render_widget(
+            Paragraph::new(messages::ALL_PARTS_FOLDED)
+                .wrap(Wrap { trim: true })
+                .style(hint),
+            body.inner(Margin::new(1, 0)),
+        ),
+        Some(SummaryPart::Balances) => render_balances(app, frame, body, true),
+        Some(part) => {
+            if body.height >= BALANCES_ABOVE_HEIGHT && !SummaryPart::Balances.is_folded(settings) {
+                let [top, table] =
+                    Layout::vertical([Constraint::Length(BALANCES_HEIGHT), Constraint::Fill(1)])
+                        .areas(body);
+                render_balances(app, frame, top, false);
+                details::render(app, frame, table, part);
+            } else {
+                details::render(app, frame, body, part);
+            }
+        }
     }
 
     if let Some(prompt) = &page.picker.prompt {
@@ -92,8 +141,80 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     }
 }
 
-/// The balances part: accounts table, Budgets panel and chart.
-fn render_balances(app: &App, frame: &mut Frame, body: Rect) {
+/// The first-run checklist's lines, or `None` when it is hidden, finished or
+/// the terminal is too short for it. Tall terminals show each unfinished
+/// step's help and where to go; short ones just the steps. The last line is
+/// the key that hides it.
+fn checklist_lines(app: &App, area: Rect) -> Option<Vec<Line<'static>>> {
+    if area.height < NO_CHECKLIST_BELOW || !Checklist::visible(&app.data, &app.preferences) {
+        return None;
+    }
+    let compact = area.height < COMPACT_CHECKLIST_BELOW;
+    let dim = Style::new().fg(Color::DarkGray);
+    let width = usize::from(area.width.saturating_sub(6)).max(10);
+    let mut lines = Vec::new();
+    for step in Checklist::build(&app.data).steps() {
+        let (mark, style) = if step.done {
+            ("✓", Style::new().fg(Color::Green))
+        } else {
+            ("☐", Style::new().add_modifier(Modifier::BOLD))
+        };
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(format!("{mark} {}", step.title), style),
+        ]));
+        if step.done || compact {
+            continue;
+        }
+        lines.extend(
+            wrap_words(step.help, width)
+                .into_iter()
+                .map(|row| Line::from(Span::styled(format!("     {row}"), dim))),
+        );
+        lines.push(Line::from(Span::styled(
+            format!("     {}", go_hints(&step)),
+            Style::new().fg(Color::Cyan),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(" h {}", messages::HIDE_CHECKLIST),
+        dim,
+    )));
+    Some(lines)
+}
+
+/// "Go to Entry (F2) · Go to Accounts (F6)": where a step is done, with the
+/// app's page keys.
+fn go_hints(step: &Step) -> String {
+    step.pages()
+        .iter()
+        .map(|&start| {
+            let page = Page::from(start);
+            messages::checklist_go_key(start, &format!("F{}", page.index() + 1))
+        })
+        .collect::<Vec<_>>()
+        .join(messages::SECTION_LINE_SEPARATOR)
+}
+
+/// `text` broken at spaces into rows of at most `width` characters (a longer
+/// word gets its own row).
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match rows.last_mut() {
+            Some(row) if row.chars().count() + 1 + word.chars().count() <= width => {
+                row.push(' ');
+                row.push_str(word);
+            }
+            _ => rows.push(word.to_owned()),
+        }
+    }
+    rows
+}
+
+/// The balances part: accounts table, Budgets panel and chart (each of the
+/// last two only unless folded). `focused` is whether it has the focus.
+fn render_balances(app: &App, frame: &mut Frame, body: Rect, focused: bool) {
     let page = &app.summary;
     let summary = app.data.month_summary(page.picker.month);
     let series = page.chart.series(&summary);
@@ -108,11 +229,15 @@ fn render_balances(app: &App, frame: &mut Frame, body: Rect) {
     let [table_area, budgets_area] =
         Layout::vertical([Constraint::Max(height), Constraint::Fill(1)]).areas(table_area);
 
-    render_table(app, &summary, &series, frame, table_area);
-    if let Some(panel) = app.data.budgets_panel(summary.month, app.today) {
+    render_table(app, &summary, &series, frame, table_area, focused);
+    if !app.preferences.is_folded(SummarySection::Budgets)
+        && let Some(panel) = app.data.budgets_panel(summary.month, app.today)
+    {
         render_budgets(&panel, frame, budgets_area);
     }
-    render_chart(&summary, &series, frame, chart_area);
+    if !app.preferences.is_folded(SummarySection::Chart) {
+        render_chart(&summary, &series, frame, chart_area);
+    }
 }
 
 /// The Budgets panel under the accounts table: a bar per budgeted category
@@ -189,6 +314,7 @@ fn render_table(
     series: &[ChartSeries<'_>],
     frame: &mut Frame,
     area: Rect,
+    focused: bool,
 ) {
     let page = &app.summary;
     let total = movement_row(Cell::from(""), Cell::from("Total"), summary.total)
@@ -215,10 +341,7 @@ fn render_table(
     )
     .header(header_row(["", "Account", "Start", "End"]))
     .row_highlight_style(SELECTED)
-    .block(panel(
-        "Accounts",
-        page.part == SummaryPart::Balances && page.picker.prompt.is_none(),
-    ));
+    .block(panel("Accounts", focused && page.picker.prompt.is_none()));
     // Row 0 is Total; the highlighted account is one below its line index.
     let selected = (!summary.lines.is_empty()).then_some(page.row + 1);
     let mut state = TableState::default().with_selected(selected);

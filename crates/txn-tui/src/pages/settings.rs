@@ -14,10 +14,10 @@ use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::details::{self, parse_pie_slices};
 use txn_core::signin::{PasswordError, validate_new_password};
 use txn_core::undo::UndoPoint;
-use txn_core::{Backup, BackupCounts, Snapshot, StartPage, UserSettings, messages};
+use txn_core::{Backup, BackupCounts, Snapshot, StartPage, SummarySection, UserSettings, messages};
 
 use crate::app::Page;
-use crate::command::Command;
+use crate::command::{Command, SettingChange};
 use crate::pages::backup::{
     DeleteDialog, DeleteKey, PathKey, PathPrompt, RestoreDialog, RestoreKey,
 };
@@ -35,6 +35,8 @@ pub enum SettingsItem {
     PieSlices,
     /// The words that make a description match only the same amount.
     AmountWords,
+    /// The Summary sections shown as just their heading.
+    FoldedSections,
     /// Changing the password.
     ChangePassword,
     /// Writing all data to a backup file.
@@ -51,10 +53,11 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::StartPage,
         Self::PieSlices,
         Self::AmountWords,
+        Self::FoldedSections,
         Self::ChangePassword,
         Self::BackUp,
         Self::Restore,
@@ -214,6 +217,9 @@ pub struct SettingsPage {
     pub pie_input: String,
     /// Text of the "Match the amount too …" input as typed.
     pub amount_words_input: String,
+    /// The section (index into [`SummarySection::ALL`]) the folded sections
+    /// item points at.
+    pub fold_cursor: usize,
     /// First visible content row when the page is taller than its area.
     /// Drawing keeps the selected item in view, so it updates the offset
     /// through a `Cell`.
@@ -232,6 +238,7 @@ impl Default for SettingsPage {
             undo: None,
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
             amount_words_input: format_amount_words(&UserSettings::default().amount_words),
+            fold_cursor: 0,
             scroll: Cell::new(0),
         }
     }
@@ -257,6 +264,8 @@ impl SettingsPage {
     /// Enter on "Change password", opens the password dialog; `b`, or Enter
     /// on "Back up…", asks for the file to write; `r`, or Enter on
     /// "Restore…", asks for the file to read, then for the password;
+    /// on the folded sections item ←/→ pick a Summary section and Space or
+    /// Enter folds or unfolds it (saved at once);
     /// `u`, or Enter on "Undo…", fetches the restore points (the list opens
     /// when they arrive);
     /// `d`/Delete, or Enter on "Delete all data", opens the delete dialog
@@ -323,6 +332,22 @@ impl SettingsPage {
             }
             (KeyCode::Left, SettingsItem::StartPage) => {
                 Reaction::SetStartPage(cycled_start_page(start_page, false))
+            }
+            (KeyCode::Left, SettingsItem::FoldedSections) => {
+                self.fold_cursor = self.fold_cursor.saturating_sub(1);
+                Reaction::Handled
+            }
+            (KeyCode::Right, SettingsItem::FoldedSections) => {
+                self.fold_cursor = (self.fold_cursor + 1).min(SummarySection::ALL.len() - 1);
+                Reaction::Handled
+            }
+            (KeyCode::Char(' ') | KeyCode::Enter, SettingsItem::FoldedSections) => {
+                let mut settings = preferences.clone();
+                settings.toggle_folded(SummarySection::ALL[self.fold_cursor]);
+                Reaction::Run(Command::SaveSettings {
+                    settings,
+                    change: SettingChange::Folding,
+                })
             }
             _ => Reaction::Ignored,
         }
@@ -593,9 +618,16 @@ mod tests {
         page
     }
 
+    /// Page with the folded sections item selected.
+    fn on_folded_sections() -> SettingsPage {
+        let mut page = on_amount_words();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Change password" selected.
     fn on_change_password() -> SettingsPage {
-        let mut page = on_amount_words();
+        let mut page = on_folded_sections();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -846,7 +878,12 @@ mod tests {
         }
 
         #[test]
-        fn down_from_the_amount_words_selects_change_password() {
+        fn down_from_the_amount_words_selects_the_folded_sections() {
+            assert_eq!(on_folded_sections().selected, SettingsItem::FoldedSections);
+        }
+
+        #[test]
+        fn down_from_the_folded_sections_selects_change_password() {
             assert_eq!(on_change_password().selected, SettingsItem::ChangePassword);
         }
 
@@ -1648,6 +1685,92 @@ mod tests {
             press(&mut page, &key(KeyCode::Enter));
             page.restore_done();
             assert_eq!(page.restore, None);
+        }
+    }
+
+    mod folded_sections {
+        use super::*;
+
+        fn saved(reaction: Reaction) -> UserSettings {
+            match reaction {
+                Reaction::Run(Command::SaveSettings { settings, change }) => {
+                    assert_eq!(change, SettingChange::Folding);
+                    settings
+                }
+                other => panic!("not a settings save: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn the_cursor_starts_on_balances() {
+            assert_eq!(on_folded_sections().fold_cursor, 0);
+        }
+
+        #[test]
+        fn space_folds_the_section_under_the_cursor() {
+            let mut page = on_folded_sections();
+            let settings = saved(press(&mut page, &ch(' ')));
+            assert_eq!(settings.folded, [SummarySection::Balances]);
+        }
+
+        #[test]
+        fn enter_toggles_too() {
+            let mut page = on_folded_sections();
+            let settings = saved(press(&mut page, &key(KeyCode::Enter)));
+            assert_eq!(settings.folded, [SummarySection::Balances]);
+        }
+
+        #[test]
+        fn right_moves_to_the_next_section() {
+            let mut page = on_folded_sections();
+            press(&mut page, &key(KeyCode::Right));
+            press(&mut page, &key(KeyCode::Right));
+            let settings = saved(press(&mut page, &ch(' ')));
+            assert_eq!(settings.folded, [SummarySection::Budgets]);
+        }
+
+        #[test]
+        fn right_stops_at_the_last_section() {
+            let mut page = on_folded_sections();
+            for _ in 0..9 {
+                press(&mut page, &key(KeyCode::Right));
+            }
+            assert_eq!(page.fold_cursor, 4);
+        }
+
+        #[test]
+        fn left_stops_at_the_first_section() {
+            let mut page = on_folded_sections();
+            press(&mut page, &key(KeyCode::Left));
+            assert_eq!(page.fold_cursor, 0);
+        }
+
+        #[test]
+        fn space_unfolds_a_folded_section() {
+            let mut page = on_folded_sections();
+            let mut preferences = UserSettings::default();
+            preferences.set_folded(SummarySection::Balances, true);
+            preferences.set_folded(SummarySection::Year, true);
+            let reaction = page.handle_key(&ch(' '), &preferences, &data(), today());
+            assert_eq!(saved(reaction).folded, [SummarySection::Year]);
+        }
+
+        #[test]
+        fn toggling_keeps_the_other_settings() {
+            let mut page = on_folded_sections();
+            let preferences = UserSettings {
+                pie_slices: 3,
+                ..UserSettings::default()
+            };
+            let reaction = page.handle_key(&ch(' '), &preferences, &data(), today());
+            assert_eq!(saved(reaction).pie_slices, 3);
+        }
+
+        #[test]
+        fn letters_still_work_as_shortcuts() {
+            let mut page = on_folded_sections();
+            press(&mut page, &ch('p'));
+            assert!(page.password.is_some());
         }
     }
 }

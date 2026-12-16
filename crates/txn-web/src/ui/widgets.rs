@@ -3,8 +3,8 @@
 use chrono::NaiveDate;
 use txn_core::schedule::Interval;
 use txn_core::{
-    Category, CategoryId, Money, Named, Transaction, account_cell, completions, format_date,
-    messages,
+    Category, CategoryId, Money, Named, SummarySection, Transaction, account_cell, completions,
+    format_date, messages,
 };
 use web_sys::HtmlElement;
 use web_sys::wasm_bindgen::JsCast;
@@ -14,6 +14,7 @@ use super::{Ctx, on_input, on_select};
 use crate::state::entry::{EntryAction, EntryState};
 use crate::state::format::{date_input_value, money_class};
 use crate::state::rename::Rename;
+use crate::state::settings::SettingsEdit;
 use crate::state::suggest::{Key, Suggest};
 
 /// Props of [`Modal`].
@@ -489,5 +490,38 @@ pub fn TransactionForm(props: &TransactionFormProps) -> Html {
                 { save_hint(form.save_hint()) }
             </div>
         </form>
+    }
+}
+
+/// The element id of a Summary section, the target of the jump bar.
+pub fn section_id(section: SummarySection) -> String {
+    format!("summary-{}", section.key())
+}
+
+/// A Summary section's heading with its fold button (`aria-expanded`, the
+/// mark and the title). Clicking it saves the toggled fold through `on_edit`.
+/// `extra` sits at the heading's right edge.
+pub fn fold_heading(
+    section: SummarySection,
+    folded: bool,
+    title: &str,
+    extra: Html,
+    on_edit: &Callback<SettingsEdit>,
+) -> Html {
+    let mark = if folded {
+        messages::FOLDED_MARK
+    } else {
+        messages::UNFOLDED_MARK
+    };
+    let onclick = on_edit.reform(move |_: MouseEvent| SettingsEdit::Fold(section, !folded));
+    html! {
+        <h2>
+            <button class="fold" aria-expanded={(!folded).to_string()}
+                aria-controls={section_id(section)} title={messages::fold_toggle(folded)} {onclick}>
+                <span class="fold-mark" aria-hidden="true">{ mark }</span>
+                { title.to_owned() }
+            </button>
+            { extra }
+        </h2>
     }
 }

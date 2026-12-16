@@ -502,3 +502,65 @@ mod password {
         );
     }
 }
+
+mod folding {
+    use txn_core::SummarySection;
+
+    use super::*;
+
+    #[test]
+    fn folding_a_section_adds_it() {
+        let next = edited(
+            UserSettings::default(),
+            SettingsEdit::Fold(SummarySection::Chart, true),
+        );
+        assert_eq!(next.folded, vec![SummarySection::Chart]);
+    }
+
+    #[test]
+    fn unfolding_a_section_removes_it() {
+        let folded = edited(
+            UserSettings::default(),
+            SettingsEdit::Fold(SummarySection::Year, true),
+        );
+        let next = edited(folded, SettingsEdit::Fold(SummarySection::Year, false));
+        assert!(next.folded.is_empty());
+    }
+
+    #[test]
+    fn folding_keeps_page_order() {
+        let first = edited(
+            UserSettings::default(),
+            SettingsEdit::Fold(SummarySection::Year, true),
+        );
+        let next = edited(first, SettingsEdit::Fold(SummarySection::Balances, true));
+        assert_eq!(
+            next.folded,
+            vec![SummarySection::Balances, SummarySection::Year]
+        );
+    }
+
+    #[test]
+    fn folding_saves_without_a_status_message() {
+        assert!(saves_quietly(&SettingsEdit::Fold(
+            SummarySection::Chart,
+            true
+        )));
+    }
+
+    #[test]
+    fn other_edits_report_saved() {
+        assert!(!saves_quietly(&SettingsEdit::PieSlices(3)));
+    }
+
+    #[test]
+    fn hiding_the_checklist_is_saved() {
+        let next = edited(UserSettings::default(), SettingsEdit::ChecklistHidden(true));
+        assert!(next.checklist_hidden);
+    }
+
+    #[test]
+    fn hiding_the_checklist_is_quiet() {
+        assert!(saves_quietly(&SettingsEdit::ChecklistHidden(true)));
+    }
+}

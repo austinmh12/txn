@@ -49,6 +49,7 @@ use crate::ui::accounts_page::AccountsPage;
 use crate::ui::categories_page::CategoriesPage;
 use crate::ui::countdown::repeat_every;
 use crate::ui::entry_page::EntryPage;
+use crate::ui::fold::FoldToggled;
 use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
 use crate::ui::repeats_page::RepeatsPage;
@@ -57,7 +58,7 @@ use crate::ui::settings_page::{
     SignOutRequested, UndoListRequested, UndoRequested,
 };
 use crate::ui::style::success_color;
-use crate::ui::summary_page::SummaryPage;
+use crate::ui::summary_page::{GoToPage, HideChecklist, SummaryPage};
 use crate::ui::transactions_page::TransactionsPage;
 
 /// The pages, in tab order.
@@ -232,12 +233,13 @@ impl TxnApp {
         tracker.loaded_settings(settings_version);
         let pie_slices = settings.pie_slices;
         let amount_rule = settings.amount_rule();
-        let settings = cx.new(|cx| SettingsPage::new(settings, window, cx));
         let summary = cx.new(|cx| {
             let mut page = SummaryPage::new(window, cx);
             page.set_pie_slices(pie_slices, cx);
+            page.set_settings(&settings, cx);
             page
         });
+        let settings = cx.new(|cx| SettingsPage::new(settings, window, cx));
         let entry = cx.new(|cx| EntryPage::new(window, cx));
         let lookahead = cx.new(|cx| LookaheadPage::new(window, cx));
         let repeats = cx.new(|cx| RepeatsPage::new(window, cx));
@@ -299,6 +301,7 @@ impl TxnApp {
             ),
         ];
         subscriptions.extend(Self::subscribe_undo(&settings, window, cx));
+        subscriptions.extend(Self::subscribe_summary(&summary, &settings, cx));
         let mut this = Self {
             backend,
             page: start_page,
@@ -389,7 +392,9 @@ impl TxnApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(()) => {
-                        this.status = Status::Success(change.notice);
+                        if !change.notice.is_empty() {
+                            this.status = Status::Success(change.notice);
+                        }
                         cx.emit(SettingsSaved(change.settings.clone()));
                     }
                     Err(Failure::SessionEnded) => return this.session_ended(cx),
@@ -555,6 +560,29 @@ impl TxnApp {
         cx.notify();
     }
 
+    /// Listens for the Summary page's fold, hide-checklist and go-to-page requests; the
+    /// first two change the settings through the Settings page, which saves them.
+    fn subscribe_summary(
+        summary: &Entity<SummaryPage>,
+        settings: &Entity<SettingsPage>,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 3] {
+        let fold_target = settings.clone();
+        let hide_target = settings.clone();
+        [
+            cx.subscribe(summary, move |_, _, event: &FoldToggled, cx| {
+                fold_target.update(cx, |page, cx| page.toggle_summary_section(event.0, cx));
+            }),
+            cx.subscribe(summary, move |_, _, _: &HideChecklist, cx| {
+                hide_target.update(cx, SettingsPage::hide_checklist);
+            }),
+            cx.subscribe(summary, |this, _, event: &GoToPage, cx| {
+                this.page = Page::from(event.0);
+                cx.notify();
+            }),
+        ]
+    }
+
     /// Listens for the Settings page's Undo… requests.
     fn subscribe_undo(
         settings: &Entity<SettingsPage>,
@@ -646,6 +674,8 @@ impl TxnApp {
     fn apply_derived_settings(&mut self, settings: &UserSettings, cx: &mut Context<Self>) {
         self.summary
             .update(cx, |page, cx| page.set_pie_slices(settings.pie_slices, cx));
+        self.summary
+            .update(cx, |page, cx| page.set_settings(settings, cx));
         let rule = settings.amount_rule();
         self.transactions
             .update(cx, |page, cx| page.set_amount_rule(rule.clone(), cx));

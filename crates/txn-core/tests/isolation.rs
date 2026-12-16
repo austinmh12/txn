@@ -12,7 +12,8 @@ use txn_core::colors::{Palette, Rgb};
 use txn_core::import::ImportBatch;
 use txn_core::testing::TestDb;
 use txn_core::{
-    Money, StartPage, StoreError, Theme, Transaction, TransactionDraft, UserSettings, UserStore,
+    Money, StartPage, StoreError, SummarySection, Theme, Transaction, TransactionDraft,
+    UserSettings, UserStore,
 };
 
 fn draft(memo: &str) -> TransactionDraft {
@@ -489,6 +490,8 @@ mod settings {
                 ..Palette::default()
             },
             amount_words: vec!["Venmo".into(), "Square".into()],
+            folded: vec![SummarySection::Chart, SummarySection::Year],
+            checklist_hidden: true,
         }
     }
 
@@ -574,6 +577,64 @@ mod settings {
         .await
         .unwrap();
         assert_eq!(alice.settings().await.unwrap().amount_words, ["PayPal"]);
+    }
+
+    #[tokio::test]
+    async fn stored_settings_without_folded_or_checklist_load_the_defaults() {
+        let db = TestDb::new().await;
+        let (alice_user, alice) = db.user("alice").await;
+        sqlx::query(
+            r#"INSERT INTO user_settings (user_id, settings)
+               VALUES ($1, '{"start_page": "lookahead", "amount_words": ["Venmo"]}')"#,
+        )
+        .bind(alice_user.id)
+        .execute(db.store().pool())
+        .await
+        .unwrap();
+        let settings = alice.settings().await.unwrap();
+        assert_eq!(
+            (settings.folded, settings.checklist_hidden),
+            (Vec::new(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn stored_folded_drops_unknown_and_repeated_sections() {
+        let db = TestDb::new().await;
+        let (alice_user, alice) = db.user("alice").await;
+        sqlx::query(
+            r#"INSERT INTO user_settings (user_id, settings)
+               VALUES ($1, '{"folded": ["year", "pies", "chart", "year"]}')"#,
+        )
+        .bind(alice_user.id)
+        .execute(db.store().pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            alice.settings().await.unwrap().folded,
+            [SummarySection::Chart, SummarySection::Year]
+        );
+    }
+
+    #[tokio::test]
+    async fn folded_is_deduplicated_when_saved() {
+        let db = TestDb::new().await;
+        let (_, alice) = db.user("alice").await;
+        alice
+            .save_settings(&UserSettings {
+                folded: vec![
+                    SummarySection::Year,
+                    SummarySection::Month,
+                    SummarySection::Year,
+                ],
+                ..UserSettings::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            alice.settings().await.unwrap().folded,
+            [SummarySection::Month, SummarySection::Year]
+        );
     }
 
     #[tokio::test]

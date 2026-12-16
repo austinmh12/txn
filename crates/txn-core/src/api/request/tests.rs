@@ -498,6 +498,8 @@ mod settings {
                     "theme": "dark",
                     "colors": {},
                     "amount_words": ["PayPal"],
+                    "folded": [],
+                    "checklist_hidden": false,
                 })
             )
         );

@@ -397,7 +397,10 @@ impl App {
             return None;
         }
         let reaction = match self.page {
-            Page::Summary => self.summary.handle_key(&key, &self.data, self.today),
+            Page::Summary => {
+                self.summary
+                    .handle_key(&key, &self.data, self.today, &self.preferences)
+            }
             Page::Entry if is_clear_key(&key) => {
                 self.entry.clear(self.today);
                 Reaction::Handled

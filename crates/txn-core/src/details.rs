@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::chart::MAX_SERIES;
 use crate::colors::ColorRole;
 use crate::messages;
-use crate::model::{Account, Category, Transaction};
+use crate::model::{Account, Budget, Category, Transaction};
 use crate::money::Money;
 use crate::summary::Month;
 
@@ -521,6 +521,93 @@ impl Details {
     #[must_use]
     pub fn first_column_heading(&self, section: &Section) -> String {
         format!("{} · {}", self.heading(section), self.view.label())
+    }
+}
+
+/// A piece of text and the user colour to draw it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    /// The text.
+    pub text: String,
+    /// Its colour ([`ColorRole::Neutral`] = plain text).
+    pub role: ColorRole,
+}
+
+/// The summary line above a section's month table, in pieces so a UI can
+/// colour each: `"Debit $748.46 · ▼ $5,250.95 vs Nov · $2,324.83 left of
+/// $2,351.82"` ([`Details::section_line`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionLine {
+    /// The heading and the month's total: `"Debit $748.46"`,
+    /// `"Transfers out $400.00"` (plain text).
+    pub total: String,
+    /// The change against the previous month, coloured like the "vs" cell
+    /// of the total row ([`Compare::role`]): `"▼ $5,250.95 vs Nov"`, `"no
+    /// change vs Nov"`. `None` when both months had nothing.
+    pub change: Option<Piece>,
+    /// The month's budget (Debit, Category view, when some category has a
+    /// budget that month), coloured like the Left cell
+    /// ([`BudgetProgress::role`](crate::budgets::BudgetProgress::role)):
+    /// `"$2,324.83 left of $2,351.82"` or `"$45.00 over $2,351.82"`.
+    pub budget: Option<Piece>,
+}
+
+impl SectionLine {
+    /// Every piece in order, the total first (in [`ColorRole::Neutral`]).
+    /// Join them with [`messages::SECTION_LINE_SEPARATOR`].
+    #[must_use]
+    pub fn pieces(&self) -> Vec<(&str, ColorRole)> {
+        std::iter::once((self.total.as_str(), ColorRole::Neutral))
+            .chain(
+                [&self.change, &self.budget]
+                    .into_iter()
+                    .flatten()
+                    .map(|p| (p.text.as_str(), p.role)),
+            )
+            .collect()
+    }
+
+    /// The whole line as plain text, pieces joined with `" · "`.
+    #[must_use]
+    pub fn full_text(&self) -> String {
+        self.pieces()
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+            .join(messages::SECTION_LINE_SEPARATOR)
+    }
+}
+
+impl Details {
+    /// The line above `section`'s month table: its [heading](Self::heading)
+    /// and month total, the change against the previous month, and (Debit,
+    /// Category view) the month's budget of the budgeted categories, from
+    /// [`Details::total_budget`].
+    #[must_use]
+    pub fn section_line(&self, section: &Section, budgets: &[Budget]) -> SectionLine {
+        let totals = &section.total;
+        let compare = Compare::PreviousMonth;
+        let change = messages::section_change(
+            &compare.heading(self.month),
+            totals.month,
+            compare.amount(totals),
+        )
+        .map(|text| Piece {
+            text,
+            role: compare.role(section.flow, totals),
+        });
+        let budget = self
+            .total_budget(section, budgets)
+            .and_then(|b| b.month)
+            .map(|progress| Piece {
+                text: messages::section_budget(progress.budget, progress.spent),
+                role: progress.role(),
+            });
+        SectionLine {
+            total: messages::section_total(self.heading(section), totals.month),
+            change,
+            budget,
+        }
     }
 }
 
@@ -2340,6 +2427,177 @@ mod tests {
             assert_eq!(
                 Compare::PreviousMonth.explain(month, &Totals::default()),
                 "Nothing in Nov 2026 or Dec 2026"
+            );
+        }
+    }
+
+    mod section_line {
+        use super::*;
+        use crate::model::fixtures::budget;
+
+        /// Groceries (id 11) budgeted `cents` a month from `start` (2026).
+        fn groceries_budget(start_month: u32, cents: i64) -> Vec<Budget> {
+            vec![budget(
+                1,
+                &category(11, "Groceries"),
+                date(2026, start_month, 1),
+                cents,
+            )]
+        }
+
+        #[test]
+        fn income_has_total_and_change() {
+            let details = november();
+            assert_eq!(
+                details.section_line(&details.income, &[]).full_text(),
+                "Income $4,000.00 · ▲ $4,000.00 vs Oct"
+            );
+        }
+
+        #[test]
+        fn change_is_coloured_like_the_change_cell() {
+            let details = november();
+            let line = details.section_line(&details.debit, &[]);
+            assert_eq!(
+                line.change.map(|p| p.role),
+                Some(Compare::PreviousMonth.role(Flow::Debit, &details.debit.total))
+            );
+        }
+
+        #[test]
+        fn more_spending_is_bad() {
+            let details = november();
+            let line = details.section_line(&details.debit, &[]);
+            assert_eq!(line.change.map(|p| p.role), Some(ColorRole::Bad));
+        }
+
+        #[test]
+        fn transfers_are_neutral() {
+            let details = november();
+            let line = details.section_line(&details.transfers, &[]);
+            assert_eq!(
+                (line.full_text(), line.change.map(|p| p.role)),
+                (
+                    "Transfers $400.00 · ▲ $400.00 vs Oct".to_owned(),
+                    Some(ColorRole::Neutral)
+                )
+            );
+        }
+
+        #[test]
+        fn debit_without_budgets_has_no_budget_part() {
+            let details = november();
+            assert_eq!(details.section_line(&details.debit, &[]).budget, None);
+        }
+
+        #[test]
+        fn debit_with_budgets_shows_what_is_left() {
+            let details = november();
+            let line = details.section_line(&details.debit, &groceries_budget(1, 20_000));
+            assert_eq!(
+                (line.full_text(), line.budget.map(|p| p.role)),
+                (
+                    "Debit $100.00 · ▲ $100.00 vs Oct · $120.00 left of $200.00".to_owned(),
+                    Some(ColorRole::Good)
+                )
+            );
+        }
+
+        #[test]
+        fn over_budget_says_over() {
+            let details = november();
+            let line = details.section_line(&details.debit, &groceries_budget(1, 5_000));
+            assert_eq!(
+                line.budget,
+                Some(Piece {
+                    text: "$30.00 over $50.00".to_owned(),
+                    role: ColorRole::Bad
+                })
+            );
+        }
+
+        #[test]
+        fn no_budget_part_when_the_month_has_none() {
+            let details = november();
+            let line = details.section_line(&details.debit, &groceries_budget(12, 5_000));
+            assert_eq!(line.budget, None);
+        }
+
+        #[test]
+        fn income_never_has_a_budget_part() {
+            let details = november();
+            let line = details.section_line(&details.income, &groceries_budget(1, 5_000));
+            assert_eq!(line.budget, None);
+        }
+
+        #[test]
+        fn account_view_uses_its_headings_and_no_budget() {
+            let details = by_account();
+            let line = details.section_line(&details.transfers, &groceries_budget(1, 5_000));
+            assert_eq!(
+                (line.total, line.budget),
+                ("Transfers out $400.00".to_owned(), None)
+            );
+        }
+
+        #[test]
+        fn nothing_in_either_month_has_no_change_part() {
+            let details = empty();
+            let line = details.section_line(&details.income, &[]);
+            assert_eq!(
+                (line.full_text(), line.change),
+                ("Income $0.00".to_owned(), None)
+            );
+        }
+
+        #[test]
+        fn the_same_amount_reads_no_change() {
+            let (employer, checking) = (untracked(3, "Employer"), account(1, "Checking"));
+            let txns = [
+                txn(1, (2026, 10, 1), 10_000, &employer, &checking, "Paycheck"),
+                txn(2, (2026, 11, 1), 10_000, &employer, &checking, "Paycheck"),
+            ];
+            let details = Details::build(
+                &txns,
+                Month::new(2026, 11).unwrap(),
+                today(),
+                DetailsView::Category,
+            );
+            let line = details.section_line(&details.income, &[]);
+            assert_eq!(
+                line.change,
+                Some(Piece {
+                    text: "no change vs Oct".to_owned(),
+                    role: ColorRole::Neutral
+                })
+            );
+        }
+
+        #[test]
+        fn january_names_the_year_of_december() {
+            let details = Details::build(
+                &transactions(),
+                Month::new(2026, 1).unwrap(),
+                today(),
+                DetailsView::Category,
+            );
+            assert_eq!(
+                details.section_line(&details.income, &[]).full_text(),
+                "Income $0.00 · ▼ $1,000.00 vs Dec 2025"
+            );
+        }
+
+        #[test]
+        fn pieces_put_the_total_first_in_neutral() {
+            let details = november();
+            let line = details.section_line(&details.debit, &groceries_budget(1, 20_000));
+            assert_eq!(
+                line.pieces(),
+                [
+                    ("Debit $100.00", ColorRole::Neutral),
+                    ("▲ $100.00 vs Oct", ColorRole::Bad),
+                    ("$120.00 left of $200.00", ColorRole::Good),
+                ]
             );
         }
     }

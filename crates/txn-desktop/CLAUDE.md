@@ -114,6 +114,7 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `ui/palette.rs` | User `Palette` as gpui colours, stored in a gpui `Global`. Pure functions plus thin `App` helpers |
 | `ui/name_input.rs` | Text input with autocomplete for account and category names |
 | `ui/countdown.rs` | `repeat_every(period, …) -> Task`: the 30-second poll timer; replacing the stored `Task` restarts it |
+| `ui/fold.rs` | Summary section folding: `fold_panel` (bordered panel whose title bar is the clickable `▾`/`▸` heading, `fold_toggle` tooltip, emits nothing itself), `FoldToggled(SummarySection)`, `SectionMarks` (shared jump request + page `ScrollHandle`) and the pure `scroll_target` |
 | `ui/month_picker.rs` | ◀ Month Year ▶ / "This month", one picker on the Summary page for both its parts |
 | `ui/choice.rs` | Item types for `Select` dropdowns |
 
@@ -177,6 +178,34 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   `ImportFlow::set_amount_rule` after `load_rows`/`from_draft`, as drafts don't keep it).
   `UserSettings` is no longer `Copy`.
 - Import sets `ImportBatch::with_file_name` so the undo label names the file.
+
+### Folding, jump bar, checklist (`ui/fold.rs`, `ui/summary_page.rs`, `ui/details_page.rs`, `ui/app.rs`)
+
+- The five `SummarySection`s are panels from `fold_panel`: Balances (accounts table), Chart, Budgets
+  (all in `SummaryPage`), Month ("Month to Date") and Year ("Year to Date") (in `DetailsPage`).
+  Folded = only the heading bar (`▸`); the body is simply not added. Clicking the bar emits
+  `FoldToggled(section)` (`DetailsPage`'s is re-emitted by `SummaryPage`). `TxnApp::subscribe_summary`
+  turns it into `SettingsPage::toggle_summary_section`, which flips `UserSettings::folded` and emits
+  `SettingsChanged` with an **empty notice** (so the normal save path runs and `send_settings` leaves
+  the status bar alone on success; errors still show "Settings not saved: …"). Every `SettingsChanged`
+  and `apply_server_settings` (restore, other device) calls `apply_derived_settings`, which gives
+  `SummaryPage::set_settings` the folded list and `checklist_hidden` (the page keeps no state of its own).
+- **Jump bar** ("Jump to" + a button per `SummarySection::ALL`): `jump_to` emits `FoldToggled` first when
+  the section is folded, then `SectionMarks::request`. Each `fold_panel` has an absolute `canvas` filling
+  it; while it is prepainted and its section is the requested one it sets the page's `ScrollHandle`
+  offset (`scroll_target`: current offset minus the panel's top relative to the scroll area, clamped to
+  `0..=-max_offset`) and calls `window.refresh()`. It applies for 2 frames so an unfolded section's
+  extra height is in the clamp. The handle is the `Scrollable`'s own: `SummaryPage::render` fetches it
+  with `window.use_keyed_state(SCROLL_ID, ..)` (the same key `Scrollable::id(SCROLL_ID)` uses).
+  Budgets does nothing when the panel isn't shown.
+- **Section line:** `section_line_view` in `details_page.rs` draws `Details::section_line(section,
+  budgets)` pieces above each section's month table, joined by `SECTION_LINE_SEPARATOR`, coloured by
+  `role_text_cell` like the change and Left cells.
+- **Checklist:** `SummaryPage::checklist_visible` = data has arrived (`loaded`, so it doesn't flash
+  while loading) and `Checklist::visible`. `checklist_view`: "Getting started · 1 of 3 done", each step
+  (`✓`/`☐`, title, help, and for open steps a `checklist_go(page)` button per `step.pages()`), and
+  "Hide this". Buttons emit `GoToPage(StartPage)` (`TxnApp` switches page); Hide emits `HideChecklist`
+  (`SettingsPage::hide_checklist` saves `checklist_hidden = true`).
 
 ### Details section of the Summary page (`ui/details_page.rs`)
 
