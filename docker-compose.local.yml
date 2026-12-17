@@ -1,0 +1,88 @@
+# LOCAL INSTALL ONLY: Postgres, a one-shot setup (migrate + default user) and
+# txn-server (which also serves the web app), with built-in default passwords.
+# Never use this file for a real deployment; that is docker-compose.yml with
+# your own secrets in `.env` (docker/README.md).
+#
+#   docker compose -f docker-compose.local.yml up -d --build
+#   → http://127.0.0.1:3000, sign in as `local` / `local-password`
+#
+# Or use the wrappers: docker/local/local.ps1 (Windows) or docker/local/local.sh.
+# Steps and options: docker/README.md, "Local install".
+#
+# This is a separate compose project (`txn-local`) with its own volume, so it
+# never touches the deploy stack's data. Every port is bound to 127.0.0.1, so
+# nothing outside this machine can reach it. Each value below can be changed by
+# setting the TXN_LOCAL_* variable in your shell (or in `.env`; the deploy
+# variables there are not used by this file).
+
+name: txn-local
+
+services:
+  db:
+    build:
+      context: ./docker/postgres
+    environment:
+      # LOCAL-ONLY default passwords.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${TXN_LOCAL_POSTGRES_PASSWORD:-local-postgres-password}
+      POSTGRES_DB: transactions
+      TXN_APP_PASSWORD: ${TXN_LOCAL_APP_PASSWORD:-local-app-password}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    # Loopback only. 5434, so it clashes neither with a Postgres installed on
+    # the host (5432) nor with the deploy stack (5433).
+    ports:
+      - "127.0.0.1:${TXN_LOCAL_DB_PORT:-5434}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d transactions"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Runs `txn-admin migrate`, then `txn-admin add-user` for the default user
+  # unless it already exists (docker/local/setup.sh). Runs on every `up` and
+  # exits; the server waits for it to succeed.
+  setup:
+    # The image `server` builds; compose builds it before starting anything.
+    image: txn-local-server
+    pull_policy: never
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TXN_ADMIN_DATABASE_URL: postgres://postgres:${TXN_LOCAL_POSTGRES_PASSWORD:-local-postgres-password}@db:5432/transactions
+      # LOCAL-ONLY default sign-in.
+      TXN_LOCAL_USER: ${TXN_LOCAL_USER:-local}
+      TXN_LOCAL_PASSWORD: ${TXN_LOCAL_PASSWORD:-local-password}
+    volumes:
+      - ./docker/local/setup.sh:/opt/txn-local/setup.sh:ro
+    entrypoint: ["bash", "/opt/txn-local/setup.sh"]
+    restart: "no"
+
+  server:
+    image: txn-local-server
+    # Always built here (layer cache makes an unchanged rebuild quick), never
+    # pulled: there is no published image.
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: docker/server/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+      setup:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://txn_app:${TXN_LOCAL_APP_PASSWORD:-local-app-password}@db:5432/transactions
+      TXN_SECURE_COOKIES: "false"
+      TXN_TRUST_PROXY: "false"
+      # Optional: a key from `txn-admin gen-key` to try two-factor sign-in.
+      TXN_SECRET_KEY: ${TXN_LOCAL_SECRET_KEY:-}
+      RUST_LOG: ${TXN_LOCAL_RUST_LOG:-info}
+    ports:
+      - "127.0.0.1:${TXN_LOCAL_PORT:-3000}:3000"
+    restart: unless-stopped
+
+volumes:
+  db-data:

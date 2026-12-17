@@ -64,3 +64,10 @@ cargo clippy -p txn-admin --all-targets -- -D warnings
 Deployment steps are in `docker/README.md`. The server image also contains `txn-admin`,
 so `docker compose run --rm server txn-admin …` works without a Rust toolchain on the
 host. Shell scripts must keep LF line endings (`.gitattributes`: `*.sh text eol=lf`).
+
+The local install (`docker-compose.local.yml`, `docker/local/`: `setup.sh` plus the
+`local.ps1`/`local.sh` wrappers) is a separate compose project, `txn-local`, with
+local-only default credentials. Its `setup` service runs `setup.sh` in the server image:
+`migrate`, then `add-user` under `script` (which gives it a pseudo-terminal, because
+passwords are read from the terminal, never stdin) unless `list-users` already has the
+name. If `add-user`'s prompts change, check that script still works.
