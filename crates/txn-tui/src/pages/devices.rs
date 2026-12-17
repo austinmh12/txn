@@ -7,8 +7,6 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::api::SignedInDevice;
 use txn_core::{messages, sessions};
 
-use crate::command::Command;
-
 /// What a key did to the [`DevicesDialog`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevicesKey {
@@ -16,8 +14,8 @@ pub enum DevicesKey {
     Handled,
     /// Esc on the list: close the dialog.
     Close,
-    /// Run this command (the dialog stays open).
-    Run(Command),
+    /// `y` on the confirmation: sign out the other devices.
+    SignOutOthers,
     /// Nothing to do; show this note in the status line.
     Notice(String),
 }
@@ -70,7 +68,7 @@ impl DevicesDialog {
             return match key.code {
                 KeyCode::Char('y' | 'Y') => {
                     self.confirming = false;
-                    DevicesKey::Run(Command::SignOutOtherDevices)
+                    DevicesKey::SignOutOthers
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
                     self.confirming = false;
@@ -146,10 +144,7 @@ mod tests {
     fn y_signs_out_the_others() {
         let mut dialog = with_others();
         dialog.handle_key(&ch('o'));
-        assert_eq!(
-            dialog.handle_key(&ch('y')),
-            DevicesKey::Run(Command::SignOutOtherDevices)
-        );
+        assert_eq!(dialog.handle_key(&ch('y')), DevicesKey::SignOutOthers);
     }
 
     #[test]

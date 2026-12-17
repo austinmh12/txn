@@ -414,7 +414,7 @@ impl SettingsPage {
                     self.devices = None;
                     Reaction::Handled
                 }
-                DevicesKey::Run(command) => Reaction::Run(command),
+                DevicesKey::SignOutOthers => Reaction::Run(Command::SignOutOtherDevices),
                 DevicesKey::Notice(text) => Reaction::Notice(text),
             });
         }
