@@ -60,7 +60,20 @@ sign-in and import drafts in `%APPDATA%\txn-desktop`. Bump `version` in the root
 
 CI builds the same installer on every push to `trunk` (`.github/workflows/desktop-installer.yml`,
 also runnable by hand from the Actions tab). Download it from that run's
-`transactions-desktop-<version>-windows-x64-<commit>` artifact.
+`transactions-desktop-<version>-windows-x64-<commit>` artifact; GitHub deletes artifacts after
+their retention period.
+
+To keep an installer, release it: bump `version` in the root `Cargo.toml`, merge, then push a
+matching tag from that commit:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The workflow then builds the installer and attaches it to a GitHub Release named after the tag,
+with generated release notes. It fails without publishing anything if the tag isn't
+`v<version>` for the version in `Cargo.toml`. Re-running it for a tag replaces that release's
+installer.
 
 ## Test and lint
 

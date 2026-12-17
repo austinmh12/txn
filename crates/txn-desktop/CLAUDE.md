@@ -20,7 +20,8 @@ install) into `target/release/`. The config is `[package.metadata.packager]` in 
 
 The `Desktop installer` workflow (`.github/workflows/desktop-installer.yml`) runs the same
 command on `windows-latest` for every push to `trunk` (and on manual dispatch) and uploads
-the `setup.exe` as an artifact. Keep the output path (`target/release/*-setup.exe`) in step
+the `setup.exe` as an artifact. A pushed `v<version>` tag also attaches it to a GitHub Release
+(the tag must match the workspace `version`, or the run fails). Keep the output path (`target/release/*-setup.exe`) in step
 with it if the packager config changes.
 
 - `build.rs` embeds `assets/icon.ico` as icon resource **id 1** (gpui's Windows backend

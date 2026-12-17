@@ -2,11 +2,15 @@ name: Desktop installer
 
 # Builds the Windows setup.exe for txn-desktop (cargo-packager, NSIS) whenever
 # trunk moves, i.e. on every merge, and on demand from the Actions tab. The
-# installer is uploaded as a workflow artifact. See "Desktop installer
-# (Windows)" in README.md for the local equivalent.
+# installer is uploaded as a workflow artifact, which GitHub deletes after its
+# retention period. A version tag (v<version>, matching the workspace version
+# in Cargo.toml) also publishes a GitHub Release with the installer attached,
+# which is kept. See "Desktop installer (Windows)" in README.md for the local
+# equivalent.
 on:
   push:
     branches: [trunk]
+    tags: ['v*']
   workflow_dispatch:
 
 # A newer merge supersedes an installer still being built for an older one.
@@ -28,6 +32,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Read the version
+        id: version
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "txn-desktop") | .version')
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      # The installer only upgrades an older install when its version is
+      # higher, so a release tag must name the version actually being built.
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v${VERSION}" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the Cargo.toml version ${VERSION} (expected v${VERSION}). Bump the version or fix the tag."
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@v2
         with:
           key: desktop-installer
@@ -41,12 +64,39 @@ jobs:
       - name: Name the artifact
         id: meta
         shell: bash
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "txn-desktop") | .version')
-          echo "name=transactions-desktop-${version}-windows-x64-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: echo "name=transactions-desktop-${VERSION}-windows-x64-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.meta.outputs.name }}
           path: target/release/*-setup.exe
           if-no-files-found: error
+    outputs:
+      artifact: ${{ steps.meta.outputs.name }}
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.windows.outputs.artifact }}
+          path: installer
+      # Creates the release for the tag, or, when the workflow is re-run for a
+      # tag that already has one, replaces its installer.
+      - name: Publish the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" installer/*-setup.exe --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" installer/*-setup.exe \
+              --verify-tag --title "Transactions $GITHUB_REF_NAME" --generate-notes
+          fi
