@@ -12,7 +12,7 @@ use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
     AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest, RecoveryCodes,
-    SettingsResponse, TwoFactorSetup, TwoFactorStatus,
+    SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
 };
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
@@ -161,6 +161,10 @@ pub enum Command {
     LoadUndo,
     /// Fetch the two-factor status and remembered devices.
     LoadTwoFactor,
+    /// Fetch the signed-in devices (the user's sessions).
+    LoadDevices,
+    /// Sign out every other device, then fetch the list again.
+    SignOutOtherDevices,
     /// Start setting up two-factor sign-in: asks for a new (pending) key
     /// after the server checks the password.
     StartTwoFactorSetup {
@@ -359,6 +363,15 @@ pub enum Outcome {
     Undone(UndoSummary),
     /// The two-factor status and devices.
     TwoFactor(TwoFactorStatus),
+    /// The signed-in devices, this one first.
+    Devices(Vec<SignedInDevice>),
+    /// Other devices were signed out: how many, and the list afterwards.
+    OtherDevicesSignedOut {
+        /// How many sessions ended.
+        ended: u64,
+        /// The signed-in devices now.
+        devices: Vec<SignedInDevice>,
+    },
     /// A new pending key to confirm.
     TwoFactorSetup(TwoFactorSetup),
     /// Two-factor sign-in was turned on; these are the recovery codes.
@@ -384,6 +397,7 @@ impl Outcome {
             | Self::BackedUp(_)
             | Self::UndoPoints(_)
             | Self::TwoFactor(_)
+            | Self::Devices(_)
             | Self::TwoFactorSetup(_)
             | Self::RecoveryCodesToSave => return None,
             Self::TwoFactorEnabled(_) => messages::TWO_FACTOR_ENABLED.to_owned(),
@@ -391,6 +405,7 @@ impl Outcome {
             Self::RecoveryCodesReplaced(_) => messages::RECOVERY_CODES_REPLACED.to_owned(),
             Self::DeviceForgotten(label) => messages::device_forgotten(label),
             Self::AllDevicesForgotten => messages::ALL_DEVICES_FORGOTTEN.to_owned(),
+            Self::OtherDevicesSignedOut { ended, .. } => messages::signed_out_others(*ended),
             Self::Synced(_) => sync::SYNCED.to_owned(),
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
             Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
@@ -523,6 +538,8 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         | Command::BackUp { .. }
         | Command::LoadUndo
         | Command::LoadTwoFactor
+        | Command::LoadDevices
+        | Command::SignOutOtherDevices
         | Command::StartTwoFactorSetup { .. }
         | Command::EnableTwoFactor { .. }
         | Command::DisableTwoFactor { .. }
@@ -703,6 +720,14 @@ async fn execute_account(
         Command::BackUp { .. } => Outcome::BackedUp(Box::new(client.backup().await?)),
         Command::LoadUndo => Outcome::UndoPoints(client.undo_points().await?),
         Command::LoadTwoFactor => Outcome::TwoFactor(client.two_factor().await?),
+        Command::LoadDevices => Outcome::Devices(client.signed_in_devices().await?),
+        Command::SignOutOtherDevices => {
+            let ended = client.sign_out_other_devices().await?;
+            Outcome::OtherDevicesSignedOut {
+                ended,
+                devices: client.signed_in_devices().await?,
+            }
+        }
         Command::StartTwoFactorSetup { password } => {
             Outcome::TwoFactorSetup(client.start_two_factor_setup(password.as_str()).await?)
         }
@@ -1056,6 +1081,24 @@ mod tests {
             outcome.message(),
             Some("Deleted all data: 12 transactions, 4 accounts and 0 categories".into())
         );
+    }
+
+    mod devices {
+        use super::*;
+
+        #[test]
+        fn loading_the_list_says_nothing() {
+            assert_eq!(Outcome::Devices(vec![]).message(), None);
+        }
+
+        #[test]
+        fn signing_out_the_others_counts_them() {
+            let outcome = Outcome::OtherDevicesSignedOut {
+                ended: 2,
+                devices: vec![],
+            };
+            assert_eq!(outcome.message(), Some(messages::signed_out_others(2)));
+        }
     }
 
     mod two_factor {

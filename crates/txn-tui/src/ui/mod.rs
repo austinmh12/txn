@@ -202,6 +202,10 @@ fn dialog_hint(app: &App) -> &'static str {
             .two_factor_dialog
             .as_ref()
             .map_or("", two_factor::hint),
+        Page::Settings if app.settings.devices.as_ref().is_some_and(|d| d.confirming) => {
+            "y sign them out · n/Esc back to the list"
+        }
+        Page::Settings if app.settings.devices.is_some() => "o sign out other devices · Esc close",
         Page::Settings if app.settings.password.is_some() => {
             "Type passwords · Tab/Shift-Tab or ↑↓ box · Enter change password · Esc cancel"
         }
@@ -253,6 +257,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         }
         SettingsItem::TwoFactor => {
             "↑↓ select · Enter/t two-factor sign-in · p password · b back up · s sign out · q quit"
+        }
+        SettingsItem::Devices => {
+            "↑↓ select · Enter/v signed-in devices · p password · t two-factor · s sign out · q quit"
         }
         SettingsItem::BackUp => {
             "↑↓ select · Enter/b back up all data · r restore · d delete all data · q quit"
@@ -3132,8 +3139,9 @@ soon,PAYROLL,1500
         /// Settings page with "Delete all data" selected.
         fn on_delete_all() -> App {
             let mut app = on_change_password();
-            // Two-factor sign-in, Back up, Restore, Undo, Delete all data.
-            for _ in 0..5 {
+            // Two-factor sign-in, Signed-in devices, Back up, Restore, Undo,
+            // Delete all data.
+            for _ in 0..6 {
                 app.handle_key(key(KeyCode::Down));
             }
             app
@@ -3535,6 +3543,33 @@ soon,PAYROLL,1500
         }
 
         #[test]
+        fn signed_in_devices_are_listed() {
+            let text = screen(&draw_sized(&on_page(), 160, 45));
+            assert!(text.contains(messages::SIGNED_IN_DEVICES_TITLE), "{text}");
+        }
+
+        #[test]
+        fn devices_dialog_lists_this_device_and_the_key() {
+            let mut app = on_page();
+            app.handle_key(ch('v'));
+            let now = chrono::Utc::now();
+            app.settings
+                .devices_loaded(vec![txn_core::api::SignedInDevice {
+                    label: "Terminal (txn-tui)".into(),
+                    created_at: now,
+                    last_used_at: now,
+                    current: true,
+                }]);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Terminal (txn-tui) (this device)")
+                    && text.contains(messages::NO_OTHER_DEVICES)
+                    && text.contains("o sign out other devices"),
+                "{text}"
+            );
+        }
+
+        #[test]
         fn footer_explains_sign_out() {
             assert!(screen(&draw(&on_sign_out())).contains("Enter/s sign out"));
         }
@@ -3550,7 +3585,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn back_up_and_restore_are_listed() {
-            let text = screen(&draw(&on_page()));
+            let text = screen(&draw_sized(&on_page(), 160, 45));
             assert!(
                 text.contains("Back up…") && text.contains("Restore…"),
                 "{text}"

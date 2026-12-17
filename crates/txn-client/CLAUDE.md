@@ -21,6 +21,8 @@ the server and the web app.
   -> TwoFactorSetup`, `enable_two_factor(code) -> Vec<String>` (recovery codes),
   `disable_two_factor(password)`, `new_recovery_codes(password) -> Vec<String>`,
   `forget_device(DeviceId)`, `forget_all_devices()`. Wrong password → `BadLogin`.
+  Signed-in devices: `signed_in_devices() -> Vec<SignedInDevice>` (`GET /api/sessions`, this one first) and
+  `sign_out_other_devices() -> u64` (`DELETE /api/sessions`, how many were signed out).
   `DeviceToken` is re-exported from `txn_core::two_factor`.
 - `Client` is `Clone + Send + Sync` (an `Arc` inside). Clones share the session, and
   `sign_out(self)` ends it for all of them. `Debug` hides the token.
