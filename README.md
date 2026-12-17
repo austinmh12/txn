@@ -111,6 +111,15 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy -p txn-web --target wasm32-unknown-unknown -- -D warnings
 ```
 
+Browser tests of the web app (Playwright, Chromium) live in `crates/txn-web/e2e`. They build
+the app, start `txn-server` on a throwaway `txn_e2e_*` database and drop it afterwards; see
+[crates/txn-web/e2e/README.md](crates/txn-web/e2e/README.md) for setup (on Windows a one-time
+template database) and running them:
+
+```sh
+cd crates/txn-web/e2e && npm install && npx playwright test
+```
+
 ## Behaviour notes
 
 - Every interface opens on a sign-in page for your own account (accounts are created by the admin with `txn-admin add-user`; there is no sign-up). Terminal and desktop ask for Server (the `txn-server` address, e.g. `https://budget.example.com` or `localhost:3000`; e.g. `http://192.168.1.78:3000` on a home network; with no scheme, localhost and private-network IP addresses such as `192.168.x.x` or `10.x.x.x` use http, and host names and public addresses use https), Username, Password and Remember me; the web app signs in to the server that served it, so it asks only for Username, Password and Remember me. While connecting it shows "Signing in…"; a failure says why ("Wrong username or password", the server couldn't be reached, or a missing field) and moves the cursor to the field to fix. The cursor starts in the first empty field, or in Password when the server and username are remembered. Remember me keeps the server and username on this device, never the password (terminal and desktop: `remember_server` / `remember_username` in `<config dir>/txn-tui|txn-desktop/settings.toml`; web: the username in browser storage `txn-web.sign-in`); signing in with it unticked forgets them. After signing in, the status says "Signed in as alice" and the app opens your startup tab. Terminal: Tab/↓ and Shift+Tab/↑ move, Space ticks Remember me, Enter signs in from any field, Esc or Ctrl+C quits. Desktop: the password has a show/hide toggle, and the sign-in page uses the last signed-in user's theme and colours (kept on this computer).

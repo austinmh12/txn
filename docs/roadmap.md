@@ -99,7 +99,7 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
 - [ ] **2. Continuous integration.** ([#2](https://github.com/austinmh12/txn/issues/2)) Run fmt, `cargo test`, clippy and the desktop and web checks
   (`cargo test -p txn-desktop`, `-p txn-web`, the wasm clippy, `trunk build`) on every push, with a
   Postgres service for the DB tests. A plain `cargo test` skips desktop and web today.
-- [ ] **3. Browser tests for the web app.** ([#3](https://github.com/austinmh12/txn/issues/3)) A few Playwright tests (sign in, add a transaction,
+- [x] **3. Browser tests for the web app.** ([#3](https://github.com/austinmh12/txn/issues/3)) A few Playwright tests (sign in, add a transaction,
   Summary at phone width, a tooltip) to catch layout breaks such as the year-grid sticky header bug.
 
 ### Less work every month

@@ -90,3 +90,52 @@ jobs:
       - name: trunk build
         working-directory: crates/txn-web
         run: trunk build
+
+  e2e:
+    name: web browser tests (Playwright)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: transactionsTest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: crates/txn-web/e2e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/txn-web/e2e/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      # global-setup.ts builds the server, admin and web app, makes the
+      # template and throwaway databases, starts the server and seeds data.
+      - run: npx playwright test
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            crates/txn-web/e2e/playwright-report
+            crates/txn-web/e2e/test-results
+            crates/txn-web/e2e/server.log
+          retention-days: 7

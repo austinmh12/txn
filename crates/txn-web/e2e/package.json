@@ -1,0 +1,12 @@
+{
+  "name": "txn-web-e2e",
+  "private": true,
+  "description": "Browser tests (Playwright) for the txn web app. See README.md.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "pg": "8.13.1"
+  }
+}
