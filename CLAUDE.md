@@ -77,6 +77,7 @@ cargo clippy --all-targets -- -D warnings
 cargo clippy -p txn-desktop --all-targets -- -D warnings
 cargo clippy -p txn-web --target wasm32-unknown-unknown -- -D warnings
 cargo fmt --all
+cd crates/txn-web/e2e && npx playwright test # browser tests (see its README; builds and starts everything)
 
 # local dev against the test server (never a real `transactions` database):
 cargo run -p txn-admin -- --database-url postgres://postgres:postgres@localhost:5432/txn_dev migrate   # creates txn_dev

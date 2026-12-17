@@ -11,7 +11,15 @@ cargo test -p txn-web                                        # host tests of src
 cargo clippy -p txn-web --target wasm32-unknown-unknown -- -D warnings
 cd crates/txn-web && trunk build                             # → dist/, served by txn-server
 cd crates/txn-web && trunk serve                             # dev on :8080, proxies /api → :3000
+cd crates/txn-web/e2e && npx playwright test                 # browser tests, see e2e/README.md
 ```
+
+`e2e/` holds Playwright tests (TypeScript, own `package.json`): sign in, add a transaction,
+Summary and every page at desktop and phone width (no sideways scroll, every `table.sheet`
+header on its table), and the Details tooltip. `global-setup.ts` builds, copies the
+`txn_e2e_template` database into a throwaway one, starts `txn-server` on :3100 and seeds data
+(`seed.ts`). When you add a page or a scrolling box, these catch a header left out of the
+`top: 0` list in `style.css`; run them after layout changes.
 
 ## Architecture: `state` (pure) vs `ui` (yew) vs `http`
 
