@@ -9,8 +9,7 @@ use crate::dates::format_date;
 pub const SIGNED_IN_DEVICES_TITLE: &str = "Signed-in devices";
 
 /// Hint under the heading.
-pub const SIGNED_IN_DEVICES_HINT: &str =
-    "Every app and browser signed in to your account. A device signs out by itself after 30 days unused.";
+pub const SIGNED_IN_DEVICES_HINT: &str = "Every app and browser signed in to your account. A device signs out by itself after 30 days unused.";
 
 /// Button that signs out every session but this one.
 pub const SIGN_OUT_OTHERS_BUTTON: &str = "Sign out other devices";

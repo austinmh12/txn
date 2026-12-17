@@ -1060,3 +1060,49 @@ mod two_factor {
         );
     }
 }
+
+mod signed_in_devices {
+    use super::*;
+
+    #[tokio::test]
+    async fn lists_this_device_first_with_its_label() {
+        let server = Server::start().await;
+        let _other = server.sign_in("alice").await;
+        let client = Client::sign_in(
+            &server.url,
+            &credentials("alice", TEST_PASSWORD),
+            SignInOptions {
+                user_agent: "txn-desktop/test",
+                ..SignInOptions::default()
+            },
+        )
+        .await
+        .and_then(SignIn::into_client)
+        .unwrap();
+        let devices = client.signed_in_devices().await.unwrap();
+        let rows: Vec<_> = devices
+            .iter()
+            .map(|d| (d.label.as_str(), d.current))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Desktop (txn-desktop)", true),
+                (txn_client::DEFAULT_USER_AGENT, false)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_out_the_others_ends_their_sessions() {
+        let server = Server::start().await;
+        let other = server.sign_in("alice").await;
+        let client = server.sign_in("alice").await;
+        let ended = client.sign_out_other_devices().await.unwrap();
+        let lost = other.signed_in_devices().await.unwrap_err();
+        assert_eq!(
+            (ended, matches!(lost, ClientError::Unauthorized)),
+            (1, true)
+        );
+    }
+}

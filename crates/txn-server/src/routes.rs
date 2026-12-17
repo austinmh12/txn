@@ -11,8 +11,8 @@ use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, CodeRequest, DataReset, DeleteCategoryResponse,
     ImportResponse, MergeRequest, NameRequest, PasswordChange, PasswordRequest, RecoveryCodes,
     RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest, RestoreSummary, SessionResponse,
-    SettingsResponse, SignInRequest, SignInResponse, TrackedResponse, TwoFactorSetup,
-    TwoFactorStatus, TwoFactorVerify, Versions,
+    SessionsEnded, SettingsResponse, SignInRequest, SignInResponse, SignedInDevice,
+    TrackedResponse, TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
@@ -124,10 +124,8 @@ pub async fn verify_two_factor(
     };
     let mut device = None;
     if request.remember {
-        let agent = headers
-            .get(header::USER_AGENT)
-            .and_then(|value| value.to_str().ok());
-        let (id, token) = store.remember_device(user.id, &device_label(agent)).await?;
+        let label = device_label(user_agent(&headers));
+        let (id, token) = store.remember_device(user.id, &label).await?;
         device = Some(id);
         extra.device = Some(token.as_str().to_owned());
     }
@@ -146,8 +144,9 @@ async fn start_session(
     extra: SessionResponse,
 ) -> ApiResult<Response> {
     let store = state.store();
+    let label = device_label(user_agent(headers));
     let token = store
-        .create_session_on(user.id, device)
+        .create_session_with(user.id, device, Some(&label))
         .await?
         .into_string();
     let cookie = session::set_cookie(&token, state.secure_cookies()).map_err(internal)?;
@@ -174,6 +173,30 @@ async fn start_session(
             .append(header::SET_COOKIE, device_cookie);
     }
     Ok(response)
+}
+
+/// The request's `User-Agent`, if it is readable text.
+fn user_agent(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+}
+
+/// The user's signed-in devices (live sessions), this one first.
+pub async fn signed_in_devices(
+    Session { store, token, .. }: Session,
+) -> ApiResult<Json<Vec<SignedInDevice>>> {
+    Ok(Json(store.signed_in_devices(&token).await?))
+}
+
+/// Signs out every other session of the user ("Sign out other devices").
+pub async fn sign_out_other_devices(
+    State(state): State<AppState>,
+    Session { user, token, .. }: Session,
+) -> ApiResult<Json<SessionsEnded>> {
+    let ended = state.store().delete_other_sessions(user.id, &token).await?;
+    tracing::info!(username = %user.username, ended, "signed out other devices");
+    Ok(Json(SessionsEnded { ended }))
 }
 
 /// Signs out: deletes the request's session (if any) and clears the cookie.

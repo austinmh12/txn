@@ -2989,3 +2989,110 @@ mod this_and_later {
         );
     }
 }
+
+mod signed_in_devices {
+    use super::*;
+
+    /// Signs "alice" in with `agent` as the `User-Agent` and returns the token.
+    async fn sign_in_as(app: &Router, agent: &str) -> String {
+        let response = respond_with(
+            app,
+            Method::POST,
+            "/api/session",
+            Some(credentials("alice", TEST_PASSWORD)),
+            &[(header::USER_AGENT, agent)],
+        )
+        .await;
+        let (status, body) = json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "sign in failed: {body}");
+        body["token"].as_str().unwrap().to_owned()
+    }
+
+    async fn list(app: &Router, token: &str) -> (StatusCode, Value) {
+        json_body(respond_bearer(app, Method::GET, "/api/sessions", None, token).await).await
+    }
+
+    #[tokio::test]
+    async fn lists_each_session_labelled_from_its_user_agent() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        sign_in_as(&app, "txn-tui/0.1.0").await;
+        let token = sign_in_as(
+            &app,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+        )
+        .await;
+        let (_, body) = list(&app, &token).await;
+        let rows: Vec<(String, bool)> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["label"].as_str().unwrap().to_owned(),
+                    row["current"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Firefox on Windows".to_owned(), true),
+                ("Terminal (txn-tui)".to_owned(), false)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_needs_a_session() {
+        let db = TestDb::new().await;
+        let app = router(db.store());
+        let (status, _) = send(&app, Method::GET, "/api/sessions", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn signing_out_the_others_keeps_this_one() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let app = router(db.store());
+        let other = sign_in_as(&app, "txn-tui/0.1.0").await;
+        let current = sign_in_as(&app, "txn-desktop/0.1.0").await;
+        let (status, body) =
+            json_body(respond_bearer(&app, Method::DELETE, "/api/sessions", None, &current).await)
+                .await;
+        let (other_status, _) = list(&app, &other).await;
+        let (current_status, _) = list(&app, &current).await;
+        assert_eq!(
+            (status, body, other_status, current_status),
+            (
+                StatusCode::OK,
+                json!({ "ended": 1 }),
+                StatusCode::UNAUTHORIZED,
+                StatusCode::OK
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_out_the_others_leaves_other_users_alone() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        db.user("bob").await;
+        let app = router(db.store());
+        let bobs = sign_in(&app, "bob").await;
+        let current = sign_in_as(&app, "txn-tui/0.1.0").await;
+        respond_bearer(&app, Method::DELETE, "/api/sessions", None, &current).await;
+        let (status, _) = list(&app, &bobs).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn signing_out_the_others_needs_a_session() {
+        let db = TestDb::new().await;
+        let app = router(db.store());
+        let (status, _) = send(&app, Method::DELETE, "/api/sessions", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}

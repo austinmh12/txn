@@ -45,8 +45,8 @@ use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
     PasswordChange, RecoveryCodes, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse,
-    SettingsResponse, SignInResponse, TrackedResponse, TwoFactorSetup, TwoFactorStatus,
-    TwoFactorVerify, Versions,
+    SessionsEnded, SettingsResponse, SignInResponse, SignedInDevice, TrackedResponse,
+    TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
@@ -386,6 +386,29 @@ impl Client {
     /// See [`ClientError`].
     pub async fn forget_all_devices(&self) -> Result<()> {
         self.call_empty(ApiRequest::forget_all_devices()).await
+    }
+
+    // ---- signed-in devices ---------------------------------------------------
+
+    /// The user's signed-in devices (`GET /api/sessions`), this one first,
+    /// then the most recently used.
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`]; [`ClientError::Unauthorized`] means sign in again.
+    pub async fn signed_in_devices(&self) -> Result<Vec<SignedInDevice>> {
+        self.call(ApiRequest::signed_in_devices()).await
+    }
+
+    /// Signs out every other device of the user (`DELETE /api/sessions`);
+    /// this one stays signed in. Returns how many were signed out.
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`].
+    pub async fn sign_out_other_devices(&self) -> Result<u64> {
+        let ended: SessionsEnded = self.call(ApiRequest::sign_out_other_devices()).await?;
+        Ok(ended.ended)
     }
 
     // ---- everything at once -------------------------------------------------
