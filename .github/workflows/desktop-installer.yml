@@ -1,0 +1,52 @@
+name: Desktop installer
+
+# Builds the Windows setup.exe for txn-desktop (cargo-packager, NSIS) whenever
+# trunk moves, i.e. on every merge, and on demand from the Actions tab. The
+# installer is uploaded as a workflow artifact. See "Desktop installer
+# (Windows)" in README.md for the local equivalent.
+on:
+  push:
+    branches: [trunk]
+  workflow_dispatch:
+
+# A newer merge supersedes an installer still being built for an older one.
+concurrency:
+  group: desktop-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows:
+    name: Windows installer (NSIS)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-installer
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-packager
+      # Runs the crate's beforePackagingCommand (a release build of
+      # txn-desktop), then writes target/release/txn-desktop_<version>_x64-setup.exe.
+      - name: Build installer
+        run: cargo packager -p txn-desktop --release
+      - name: Name the artifact
+        id: meta
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "txn-desktop") | .version')
+          echo "name=transactions-desktop-${version}-windows-x64-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          path: target/release/*-setup.exe
+          if-no-files-found: error

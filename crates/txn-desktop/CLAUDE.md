@@ -18,6 +18,11 @@ install) into `target/release/`. The config is `[package.metadata.packager]` in 
 `Cargo.toml`; it uses cargo-packager's camelCase keys (careful: the kebab-case alias for
 `installMode` is `installer-mode`).
 
+The `Desktop installer` workflow (`.github/workflows/desktop-installer.yml`) runs the same
+command on `windows-latest` for every push to `trunk` (and on manual dispatch) and uploads
+the `setup.exe` as an artifact. Keep the output path (`target/release/*-setup.exe`) in step
+with it if the packager config changes.
+
 - `build.rs` embeds `assets/icon.ico` as icon resource **id 1** (gpui's Windows backend
   loads that id for the window and taskbar icon) plus version info, via `winresource`.
   Other targets skip it.

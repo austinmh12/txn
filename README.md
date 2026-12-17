@@ -58,6 +58,10 @@ the app signs in to whichever `txn-server` you enter. Uninstalling leaves the re
 sign-in and import drafts in `%APPDATA%\txn-desktop`. Bump `version` in the root
 `Cargo.toml` before building a new release, so the installer upgrades the old one.
 
+CI builds the same installer on every push to `trunk` (`.github/workflows/desktop-installer.yml`,
+also runnable by hand from the Actions tab). Download it from that run's
+`transactions-desktop-<version>-windows-x64-<commit>` artifact.
+
 ## Test and lint
 
 DB tests create a throwaway `txn_test_*` database per test on the local test server
