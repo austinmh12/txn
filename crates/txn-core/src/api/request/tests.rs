@@ -732,3 +732,23 @@ mod two_factor {
         );
     }
 }
+
+mod signed_in_devices {
+    use super::*;
+
+    #[test]
+    fn listing_gets_the_sessions() {
+        assert_eq!(
+            route(&ApiRequest::signed_in_devices()),
+            (Method::Get, "/api/sessions")
+        );
+    }
+
+    #[test]
+    fn signing_out_the_others_deletes_the_sessions() {
+        assert_eq!(
+            route(&ApiRequest::sign_out_other_devices()),
+            (Method::Delete, "/api/sessions")
+        );
+    }
+}

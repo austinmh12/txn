@@ -21,6 +21,7 @@ pub mod pie;
 pub mod reconcile;
 pub mod rename;
 pub mod repeats;
+pub mod sessions;
 pub mod settings;
 pub mod signin;
 pub mod status;

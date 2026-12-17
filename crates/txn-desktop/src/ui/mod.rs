@@ -19,6 +19,7 @@ pub mod password_dialog;
 pub mod reconcile_dialog;
 pub mod repeat_editor;
 pub mod repeats_page;
+pub mod sessions_panel;
 pub mod settings_page;
 pub mod shell;
 pub mod sign_in;

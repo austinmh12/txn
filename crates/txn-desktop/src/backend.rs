@@ -10,8 +10,8 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use txn_client::{Client, ClientError};
 use txn_core::api::{
-    DataReset, PasswordChange, RestoreSummary, SettingsResponse, TwoFactorSetup, TwoFactorStatus,
-    Versions,
+    DataReset, PasswordChange, RestoreSummary, SettingsResponse, SignedInDevice, TwoFactorSetup,
+    TwoFactorStatus, Versions,
 };
 use txn_core::model::DeviceId;
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
@@ -105,6 +105,23 @@ impl Backend {
             &self.runtime,
             async move { client.forget_all_devices().await },
         )
+    }
+
+    /// Loads the signed-in devices (this one first) in the background.
+    pub fn signed_in_devices(&self) -> JoinHandle<Result<Vec<SignedInDevice>, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(
+            &self.runtime,
+            async move { client.signed_in_devices().await },
+        )
+    }
+
+    /// Signs out every other device; gives how many were signed out.
+    pub fn sign_out_other_devices(&self) -> JoinHandle<Result<u64, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.sign_out_other_devices().await
+        })
     }
 
     /// Loads a fresh [`Snapshot`] in the background.

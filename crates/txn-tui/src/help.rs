@@ -258,6 +258,7 @@ const SETTINGS: &[Key] = &[
     ),
     k("p", "Change password"),
     k("t", "Two-factor sign-in: set up, turn off, devices"),
+    k("v", "Signed-in devices: list, sign out the others"),
     k("b", "Back up all data to a file"),
     k("r", "Restore from a backup file"),
     k("u", "Undo a recent bulk change"),

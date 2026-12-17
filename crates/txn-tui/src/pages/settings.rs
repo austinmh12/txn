@@ -9,7 +9,9 @@ use std::fmt;
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::api::{PasswordChange, RecoveryCodes, TwoFactorSetup, TwoFactorStatus};
+use txn_core::api::{
+    PasswordChange, RecoveryCodes, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
+};
 use txn_core::backup::suggested_file_name;
 use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::details::{self, parse_pie_slices};
@@ -22,6 +24,7 @@ use crate::command::{Command, SettingChange};
 use crate::pages::backup::{
     DeleteDialog, DeleteKey, PathKey, PathPrompt, RestoreDialog, RestoreKey,
 };
+use crate::pages::devices::{DevicesDialog, DevicesKey};
 use crate::pages::two_factor::{DialogKey, TwoFactorDialog};
 use crate::pages::undo::{UndoDialog, UndoKey};
 use crate::reaction::Reaction;
@@ -43,6 +46,8 @@ pub enum SettingsItem {
     ChangePassword,
     /// Two-factor sign-in: status, set up, turn off, devices.
     TwoFactor,
+    /// The signed-in devices (sessions) and "Sign out other devices".
+    Devices,
     /// Writing all data to a backup file.
     BackUp,
     /// Replacing all data with a backup file.
@@ -57,13 +62,14 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::StartPage,
         Self::PieSlices,
         Self::AmountWords,
         Self::FoldedSections,
         Self::ChangePassword,
         Self::TwoFactor,
+        Self::Devices,
         Self::BackUp,
         Self::Restore,
         Self::Undo,
@@ -223,6 +229,8 @@ pub struct SettingsPage {
     pub two_factor: Option<TwoFactorStatus>,
     /// Open Two-factor sign-in dialog.
     pub two_factor_dialog: Option<TwoFactorDialog>,
+    /// Open Signed-in devices dialog.
+    pub devices: Option<DevicesDialog>,
     /// Text of the "Pie charts show the top … " input as typed.
     pub pie_input: String,
     /// Text of the "Match the amount too …" input as typed.
@@ -248,6 +256,7 @@ impl Default for SettingsPage {
             undo: None,
             two_factor: None,
             two_factor_dialog: None,
+            devices: None,
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
             amount_words_input: format_amount_words(&UserSettings::default().amount_words),
             fold_cursor: 0,
@@ -266,6 +275,7 @@ impl SettingsPage {
             || self.restore.is_some()
             || self.undo.is_some()
             || self.two_factor_dialog.is_some()
+            || self.devices.is_some()
     }
 
     /// Handles a key given the saved `preferences`, the loaded `data` (for
@@ -281,6 +291,8 @@ impl SettingsPage {
     /// Enter folds or unfolds it (saved at once);
     /// `t`, or Enter on "Two-factor sign-in", opens its dialog (and fetches
     /// the status);
+    /// `v`, or Enter on "Signed-in devices", opens their dialog (and
+    /// fetches the list);
     /// `u`, or Enter on "Undo…", fetches the restore points (the list opens
     /// when they arrive);
     /// `d`/Delete, or Enter on "Delete all data", opens the delete dialog
@@ -334,6 +346,10 @@ impl SettingsPage {
             (KeyCode::Char('t'), _) | (KeyCode::Enter, SettingsItem::TwoFactor) => {
                 self.two_factor_dialog = Some(TwoFactorDialog::default());
                 Reaction::Run(Command::LoadTwoFactor)
+            }
+            (KeyCode::Char('v'), _) | (KeyCode::Enter, SettingsItem::Devices) => {
+                self.devices = Some(DevicesDialog::default());
+                Reaction::Run(Command::LoadDevices)
             }
             (KeyCode::Char('s'), _) | (KeyCode::Enter, SettingsItem::SignOut) => {
                 Reaction::Run(Command::SignOut)
@@ -389,6 +405,17 @@ impl SettingsPage {
                 }
                 DialogKey::Run(command) => Reaction::Run(command),
                 DialogKey::Error(message) => Reaction::Error(message),
+            });
+        }
+        if let Some(dialog) = &mut self.devices {
+            return Some(match dialog.handle_key(key) {
+                DevicesKey::Handled => Reaction::Handled,
+                DevicesKey::Close => {
+                    self.devices = None;
+                    Reaction::Handled
+                }
+                DevicesKey::SignOutOthers => Reaction::Run(Command::SignOutOtherDevices),
+                DevicesKey::Notice(text) => Reaction::Notice(text),
             });
         }
         if let Some(dialog) = &mut self.undo {
@@ -572,6 +599,14 @@ impl SettingsPage {
         self.backup = None;
     }
 
+    /// Shows the signed-in `devices` in the open dialog (ignored when it
+    /// was closed meanwhile).
+    pub fn devices_loaded(&mut self, devices: Vec<SignedInDevice>) {
+        if let Some(dialog) = &mut self.devices {
+            dialog.loaded(devices);
+        }
+    }
+
     /// Opens the Undo… list of `points` (newest first), at `now`.
     pub fn open_undo(&mut self, points: Vec<UndoPoint>, now: DateTime<FixedOffset>) {
         self.undo = Some(UndoDialog::new(points, now));
@@ -737,9 +772,16 @@ mod tests {
         page
     }
 
+    /// Page with "Signed-in devices" selected.
+    fn on_devices() -> SettingsPage {
+        let mut page = on_two_factor();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Back up…" selected.
     fn on_back_up() -> SettingsPage {
-        let mut page = on_two_factor();
+        let mut page = on_devices();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -922,8 +964,15 @@ mod tests {
         }
 
         #[test]
-        fn up_from_back_up_selects_two_factor() {
+        fn up_from_back_up_selects_devices() {
             let mut page = on_back_up();
+            press(&mut page, &key(KeyCode::Up));
+            assert_eq!(page.selected, SettingsItem::Devices);
+        }
+
+        #[test]
+        fn up_from_devices_selects_two_factor() {
+            let mut page = on_devices();
             press(&mut page, &key(KeyCode::Up));
             assert_eq!(page.selected, SettingsItem::TwoFactor);
         }
@@ -1876,6 +1925,63 @@ mod tests {
             let mut page = on_folded_sections();
             press(&mut page, &ch('p'));
             assert!(page.password.is_some());
+        }
+    }
+
+    mod devices {
+        use super::*;
+
+        #[test]
+        fn v_opens_the_dialog_and_fetches_the_list() {
+            let mut page = SettingsPage::default();
+            assert_eq!(
+                (press(&mut page, &ch('v')), page.devices.is_some()),
+                (Reaction::Run(Command::LoadDevices), true)
+            );
+        }
+
+        #[test]
+        fn enter_on_the_item_opens_it() {
+            let mut page = on_devices();
+            assert_eq!(
+                press(&mut page, &key(KeyCode::Enter)),
+                Reaction::Run(Command::LoadDevices)
+            );
+        }
+
+        #[test]
+        fn the_item_sits_between_two_factor_and_back_up() {
+            assert_eq!(on_devices().selected, SettingsItem::Devices);
+        }
+
+        #[test]
+        fn the_open_dialog_counts_as_a_dialog() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('v'));
+            assert!(page.dialog_open());
+        }
+
+        #[test]
+        fn esc_closes_it() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('v'));
+            press(&mut page, &key(KeyCode::Esc));
+            assert_eq!(page.devices, None);
+        }
+
+        #[test]
+        fn s_in_the_dialog_does_not_sign_out() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('v'));
+            assert_eq!(press(&mut page, &ch('s')), Reaction::Handled);
+        }
+
+        #[test]
+        fn loaded_devices_fill_the_open_dialog() {
+            let mut page = SettingsPage::default();
+            press(&mut page, &ch('v'));
+            page.devices_loaded(vec![]);
+            assert_eq!(page.devices.and_then(|d| d.devices), Some(vec![]));
         }
     }
 }

@@ -9,6 +9,7 @@ mod data;
 mod error;
 mod rows;
 mod secrets;
+mod sessions;
 mod two_factor;
 
 use std::time::Duration;
@@ -312,13 +313,33 @@ impl Store {
         user: UserId,
         device: Option<DeviceId>,
     ) -> Result<SessionToken> {
+        self.create_session_with(user, device, None).await
+    }
+
+    /// Starts a session for `user` on remembered device `device` (if any),
+    /// labelled `label` (what it signed in from, e.g. `"Firefox on
+    /// Windows"`) for the signed-in devices list
+    /// ([`UserStore::signed_in_devices`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::create_session`].
+    pub async fn create_session_with(
+        &self,
+        user: UserId,
+        device: Option<DeviceId>,
+        label: Option<&str>,
+    ) -> Result<SessionToken> {
         let token = SessionToken::generate()?;
-        sqlx::query("INSERT INTO sessions (token_hash, user_id, device_id) VALUES ($1, $2, $3)")
-            .bind(secrets::token_hash(token.as_str()))
-            .bind(user)
-            .bind(device)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, device_id, label) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(secrets::token_hash(token.as_str()))
+        .bind(user)
+        .bind(device)
+        .bind(label)
+        .execute(&self.pool)
+        .await?;
         Ok(token)
     }
 
@@ -363,7 +384,7 @@ impl Store {
     }
 
     /// Ends every session of `user` except the one of `keep` (after a
-    /// password change). Returns how many were ended.
+    /// password change, or "Sign out other devices"). Returns how many were ended.
     ///
     /// # Errors
     ///

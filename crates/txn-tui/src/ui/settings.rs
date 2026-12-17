@@ -10,10 +10,12 @@ use std::cell::Cell;
 use txn_core::SummarySection;
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::messages::{self, plural, signed_in};
+use txn_core::sessions;
 use txn_core::signin::MIN_PASSWORD_LENGTH;
 
 use crate::app::{App, Page};
 use crate::pages::backup::{Password, PathPrompt};
+use crate::pages::devices::DevicesDialog;
 use crate::pages::settings::{PasswordDialog, PasswordField, SettingsItem};
 use crate::pages::undo::UndoDialog;
 use crate::ui::{SELECTED, panel, popup};
@@ -73,6 +75,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Line::default(),
     ]);
     lines.extend(two_factor_lines(app));
+    lines.extend(devices_lines(app.settings.selected));
     lines.extend(data_item_lines(selected));
     lines.extend([
         item_line(
@@ -148,6 +151,65 @@ fn two_factor_lines(app: &App) -> Vec<Line<'static>> {
         )),
         Line::default(),
     ]
+}
+
+/// The signed-in devices item (title, key hint) and a blank line.
+fn devices_lines(selected: SettingsItem) -> Vec<Line<'static>> {
+    vec![
+        item_line(
+            selected == SettingsItem::Devices,
+            messages::SIGNED_IN_DEVICES_TITLE.to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            "    press v (or Enter) to see them or sign out the others",
+            Style::new().fg(Color::DarkGray),
+        )),
+        Line::default(),
+    ]
+}
+
+/// The Signed-in devices dialog: the hint, one line per device (this one
+/// first), or the confirmation for signing out the others.
+fn render_devices_dialog(frame: &mut Frame, area: Rect, dialog: &DevicesDialog) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let (mut lines, hint) = if let Some(text) = dialog.confirm_text() {
+        (
+            vec![Line::from(text)],
+            "y sign them out · n or Esc back to the list",
+        )
+    } else if dialog.devices.is_none() {
+        (vec![Line::from(Span::styled("Loading…", dim))], "Esc close")
+    } else {
+        let mut rows = vec![
+            Line::from(Span::styled(messages::SIGNED_IN_DEVICES_HINT, dim)),
+            Line::default(),
+        ];
+        rows.extend(dialog.lines().into_iter().map(Line::from));
+        if dialog
+            .devices
+            .as_deref()
+            .is_some_and(|devices| sessions::other_count(devices) == 0)
+        {
+            rows.push(Line::from(Span::styled(messages::NO_OTHER_DEVICES, dim)));
+        }
+        let hint = "o sign out other devices · Esc close";
+        (rows, hint)
+    };
+    // The rows (the hint and a confirmation may wrap), a blank, the key
+    // hint and the borders.
+    let content_rows = lines.len() + 2;
+    let height = u16::try_from(content_rows + 4).unwrap_or(u16::MAX);
+    let rect = popup(area, DIALOG_WIDTH + 2, height);
+    frame.render_widget(Clear, rect);
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(hint, dim)));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(panel(messages::SIGNED_IN_DEVICES_TITLE, true)),
+        rect,
+    );
 }
 
 /// The rows of the selected item: its title and the note under it.
@@ -471,6 +533,9 @@ fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
     }
     if let Some(dialog) = &settings.undo {
         render_undo_dialog(frame, area, dialog);
+    }
+    if let Some(dialog) = &settings.devices {
+        render_devices_dialog(frame, area, dialog);
     }
     if let Some(dialog) = &settings.two_factor_dialog {
         crate::ui::two_factor::render(frame, area, dialog, settings.two_factor.as_ref());

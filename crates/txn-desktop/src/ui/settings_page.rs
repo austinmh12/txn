@@ -22,6 +22,9 @@
 //! backend; its status-bar texts become [`PageEvent`]s and a lost session or
 //! forgotten device token are re-emitted as [`SessionEnded`] and
 //! [`LocalDeviceForgotten`].
+//!
+//! The "Signed-in devices" panel ([`SessionsPanel`]) works the same way: it
+//! lists the user's sessions and signs out the others after a confirmation.
 
 use std::rc::Rc;
 
@@ -62,6 +65,7 @@ use crate::ui::app::Page;
 use crate::ui::choice::{Choice, page_choices};
 use crate::ui::palette::{apply_accent, from_hsla, set_active_palette, to_hsla};
 use crate::ui::password_dialog::{PasswordDialog, PasswordEvent, PasswordPrompt};
+use crate::ui::sessions_panel::{SessionsEvent, SessionsPanel};
 use crate::ui::style::panel;
 use crate::ui::two_factor_panel::{TwoFactorEvent, TwoFactorPanel};
 use crate::ui::undo_dialog::{UndoDialog, UndoEvent};
@@ -118,6 +122,8 @@ pub struct SettingsPage {
     undo: Option<OpenUndo>,
     /// The "Two-factor sign-in" panel.
     two_factor: Entity<TwoFactorPanel>,
+    /// The "Signed-in devices" panel.
+    sessions: Entity<SessionsPanel>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -231,22 +237,7 @@ impl SettingsPage {
                 },
             ),
         ];
-        let mut pickers = Vec::with_capacity(ColorRole::ALL.len());
-        for role in ColorRole::ALL {
-            let shown = shown_color(&settings.colors, role, cx);
-            let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(shown));
-            subscriptions.push(cx.subscribe_in(
-                &picker,
-                window,
-                move |this, _, event: &ColorPickerEvent, window, cx| {
-                    let ColorPickerEvent::Change(Some(color)) = event else {
-                        return;
-                    };
-                    this.set_color(role, Some(from_hsla(*color)), window, cx);
-                },
-            ));
-            pickers.push((role, picker));
-        }
+        let pickers = color_pickers(&settings.colors, &mut subscriptions, window, cx);
         let pie_committed = settings.pie_slices.to_string();
         let pie_input = applying_box(
             &pie_committed,
@@ -297,12 +288,17 @@ impl SettingsPage {
             return_to_delete: false,
             undo: None,
             two_factor: two_factor_panel(&mut subscriptions, cx),
+            sessions: sessions_panel(&mut subscriptions, cx),
             _subscriptions: subscriptions,
         }
     }
 
-    /// Connects the Two-factor sign-in panel to the server.
+    /// Connects the Two-factor sign-in and Signed-in devices panels to the
+    /// server.
     pub fn set_backend(&mut self, backend: Backend, window: &mut Window, cx: &mut Context<Self>) {
+        self.sessions.update(cx, |panel, cx| {
+            panel.set_backend(backend.clone(), window, cx);
+        });
         self.two_factor
             .update(cx, |panel, cx| panel.set_backend(backend, window, cx));
     }
@@ -1015,6 +1011,7 @@ impl Render for SettingsPage {
                     .child(self.render_colors(cx))
                     .child(self.render_password(cx))
                     .child(self.two_factor.clone())
+                    .child(self.sessions.clone())
                     .child(Self::render_account(cx))
                     .child(Self::render_danger(cx)),
             )
@@ -1034,6 +1031,49 @@ fn two_factor_panel(
             TwoFactorEvent::Error(text) => cx.emit(PageEvent::Error(text.clone())),
             TwoFactorEvent::SessionEnded => cx.emit(SessionEnded),
             TwoFactorEvent::DeviceForgotten => cx.emit(LocalDeviceForgotten),
+        }),
+    );
+    panel
+}
+
+/// One colour picker per role, showing `colors`; picking a colour calls
+/// [`SettingsPage::set_color`]. Their subscriptions go into `subscriptions`.
+fn color_pickers(
+    colors: &Palette,
+    subscriptions: &mut Vec<Subscription>,
+    window: &mut Window,
+    cx: &mut Context<SettingsPage>,
+) -> Vec<(ColorRole, Entity<ColorPickerState>)> {
+    let mut pickers = Vec::with_capacity(ColorRole::ALL.len());
+    for role in ColorRole::ALL {
+        let shown = shown_color(colors, role, cx);
+        let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(shown));
+        subscriptions.push(cx.subscribe_in(
+            &picker,
+            window,
+            move |this, _, event: &ColorPickerEvent, window, cx| {
+                let ColorPickerEvent::Change(Some(color)) = event else {
+                    return;
+                };
+                this.set_color(role, Some(from_hsla(*color)), window, cx);
+            },
+        ));
+        pickers.push((role, picker));
+    }
+    pickers
+}
+
+/// The Signed-in devices panel; its events become this page's.
+fn sessions_panel(
+    subscriptions: &mut Vec<Subscription>,
+    cx: &mut Context<SettingsPage>,
+) -> Entity<SessionsPanel> {
+    let panel = cx.new(|_| SessionsPanel::new());
+    subscriptions.push(
+        cx.subscribe(&panel, |_, _, event: &SessionsEvent, cx| match event {
+            SessionsEvent::Notice(text) => cx.emit(PageEvent::Notice(text.clone())),
+            SessionsEvent::Error(text) => cx.emit(PageEvent::Error(text.clone())),
+            SessionsEvent::SessionEnded => cx.emit(SessionEnded),
         }),
     );
     panel

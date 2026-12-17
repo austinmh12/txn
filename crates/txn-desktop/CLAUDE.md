@@ -55,6 +55,8 @@ Shell: sign_in sends the remembered device token (settings.devices) ──► Si
 SettingsPage ⊃ TwoFactorPanel ──Backend (own)──► two_factor / setup / enable / disable / ... ;
        ──TwoFactorEvent──► SettingsPage ──PageEvent / SessionEnded / LocalDeviceForgotten──► TxnApp
        ──DeviceForgotten──► Shell (forgets the local token)
+SettingsPage ⊃ SessionsPanel ──Backend (own)──► signed_in_devices / sign_out_other_devices ;
+       ──SessionsEvent──► SettingsPage ──PageEvent / SessionEnded──► TxnApp
 
 TxnApp poll_timer (every POLL_INTERVAL, 30 s) ──Backend::versions──► SyncTracker::check
        ──► snapshot reload (Reason::Auto, silent) and/or settings reload (apply_server_settings)
@@ -100,8 +102,10 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | File | Purpose |
 |---|---|
 | `main.rs` | tokio runtime, settings load, opens the 1440×900 window on `Shell` |
-| `backend.rs` | `Backend` (tokio handle + `Client`): `load`, `versions`, `load_settings`, `run`, `save_settings`, `change_password`, `sign_out`, `username` and the two-factor calls (`two_factor`, `start_two_factor_setup`, `enable_two_factor`, `disable_two_factor`, `new_recovery_codes`, `forget_device`, `forget_all_devices`) |
+| `backend.rs` | `Backend` (tokio handle + `Client`): `load`, `versions`, `load_settings`, `run`, `save_settings`, `change_password`, `sign_out`, `username` and the two-factor calls (`two_factor`, `start_two_factor_setup`, `enable_two_factor`, `disable_two_factor`, `new_recovery_codes`, `forget_device`, `forget_all_devices`) and the signed-in devices calls (`signed_in_devices`, `sign_out_other_devices`) |
 | `two_factor_flow.rs` | Window-free two-factor helpers: `qr_rows` (`QrMatrix` as run-length rows inside a 4-module light border, so the view draws one box per run), `status_text`, `device_rows` (`messages::device_line`, local dates), `is_current`, `setup_code` (six digits only), `codes_text`, `write_codes` (`messages::recovery_codes_file`), and the few texts core lacks (`TURN_ON_BUTTON`, `NEW_CODES_PROMPT`, `MAKE_CODES_BUTTON`, `CODES_COPIED`) |
+| `sessions_flow.rs` | Window-free Signed-in devices helpers over core's `sessions`: `device_lines` (`sessions::line`, local dates), `has_others`, `confirmation` (`confirm_sign_out_others`, `None` when alone) |
+| `ui/sessions_panel.rs` | `SessionsPanel` (Settings → "Signed-in devices", after Two-factor sign-in: `SIGNED_IN_DEVICES_HINT`, one line per session (this one first, marked), `NO_OTHER_DEVICES` when alone, and **Sign out other devices** (danger, disabled when alone or busy) which opens an alert with `confirm_sign_out_others` and then calls `Backend::sign_out_other_devices`; the status bar shows `signed_out_others(n)` and the list reloads). Loads on `set_backend`; emits `SessionsEvent` (`Notice`, `Error`, `SessionEnded`), which `SettingsPage` turns into `PageEvent`s / `SessionEnded` |
 | `ui/two_factor_panel.rs` | `TwoFactorPanel` (Settings → "Two-factor sign-in": status, Set up… / Turn off… / New recovery codes…, remembered devices with Forget / Forget all; calls the server through its own `Backend`, emits `TwoFactorEvent`), `SetupDialog` (QR boxes + `format_secret` key + code box, emits `SetupEvent::Confirm`), `CodesDialog` (recovery codes shown once: Copy, Save to file…, "I've saved them"). Passwords use `PasswordDialog`. Each open dialog has an id so an older dialog's `on_close` never clears a newer one |
 | `command.rs` | `Command` (data changes) with `Command::execute(&Client)`; `Outcome` with `message()` for the status bar |
 | `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next; `is_busy()` |

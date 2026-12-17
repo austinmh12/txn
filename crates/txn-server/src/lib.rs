@@ -42,6 +42,10 @@ pub fn router_with(state: AppState) -> Router {
     let api = Router::new()
         .route("/session", post(routes::sign_in).delete(routes::sign_out))
         .route("/session/two-factor", post(routes::verify_two_factor))
+        .route(
+            "/sessions",
+            get(routes::signed_in_devices).delete(routes::sign_out_other_devices),
+        )
         .route("/two-factor", get(routes::two_factor_status))
         .route("/two-factor/setup", post(routes::start_two_factor_setup))
         .route("/two-factor/enable", post(routes::enable_two_factor))

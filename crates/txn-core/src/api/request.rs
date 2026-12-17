@@ -236,6 +236,20 @@ impl ApiRequest {
         Self::new(Method::Delete, "/two-factor/devices")
     }
 
+    /// `GET /api/sessions`: the user's signed-in devices, answered with
+    /// `Vec<`[`SignedInDevice`](super::SignedInDevice)`>` (this one first).
+    #[must_use]
+    pub fn signed_in_devices() -> Self {
+        Self::new(Method::Get, "/sessions")
+    }
+
+    /// `DELETE /api/sessions`: signs out every other device of the user,
+    /// answered with [`SessionsEnded`](super::SessionsEnded).
+    #[must_use]
+    pub fn sign_out_other_devices() -> Self {
+        Self::new(Method::Delete, "/sessions")
+    }
+
     /// `DELETE /api/session`: signs out, deleting the session.
     #[must_use]
     pub fn sign_out() -> Self {

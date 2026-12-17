@@ -561,6 +561,12 @@ impl App {
                 }
             }
             Command::Undo(_) => self.settings.undo_done(),
+            Command::LoadDevices | Command::SignOutOtherDevices => match completion.outcome {
+                Outcome::Devices(devices) | Outcome::OtherDevicesSignedOut { devices, .. } => {
+                    self.settings.devices_loaded(devices);
+                }
+                _ => {}
+            },
             Command::LoadTwoFactor
             | Command::StartTwoFactorSetup { .. }
             | Command::EnableTwoFactor { .. }
@@ -2646,6 +2652,79 @@ mod tests {
                         .settings
                         .two_factor_dialog
                         .is_some_and(|d| matches!(d.step, Step::Codes(c) if c.save.is_some()))
+            );
+        }
+    }
+
+    mod devices {
+        use txn_core::api::SignedInDevice;
+
+        use super::*;
+
+        fn device(label: &str, current: bool) -> SignedInDevice {
+            SignedInDevice {
+                label: label.into(),
+                created_at: chrono::DateTime::UNIX_EPOCH,
+                last_used_at: chrono::DateTime::UNIX_EPOCH,
+                current,
+            }
+        }
+
+        fn opened() -> App {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            assert_eq!(app.handle_key(ch('v')), Some(Command::LoadDevices));
+            app.complete(
+                &Command::LoadDevices,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::Devices(vec![device("Here", true), device("There", false)]),
+                }),
+            );
+            app
+        }
+
+        #[test]
+        fn the_list_fills_the_dialog() {
+            let app = opened();
+            assert_eq!(
+                app.settings
+                    .devices
+                    .and_then(|d| d.devices)
+                    .map(|d| d.len()),
+                Some(2)
+            );
+        }
+
+        #[test]
+        fn o_then_y_signs_out_the_others() {
+            let mut app = opened();
+            app.handle_key(ch('o'));
+            assert_eq!(app.handle_key(ch('y')), Some(Command::SignOutOtherDevices));
+        }
+
+        #[test]
+        fn signing_out_reports_and_shows_the_new_list() {
+            let mut app = opened();
+            app.complete(
+                &Command::SignOutOtherDevices,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::OtherDevicesSignedOut {
+                        ended: 1,
+                        devices: vec![device("Here", true)],
+                    },
+                }),
+            );
+            assert_eq!(
+                (
+                    app.status,
+                    app.settings
+                        .devices
+                        .and_then(|d| d.devices)
+                        .map(|d| d.len())
+                ),
+                (Some(Status::info(messages::signed_out_others(1))), Some(1))
             );
         }
     }

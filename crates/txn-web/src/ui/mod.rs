@@ -12,6 +12,7 @@ pub mod lookahead;
 pub mod month_picker;
 pub mod reconcile;
 pub mod repeats;
+pub mod sessions;
 pub mod settings;
 pub mod signin;
 pub mod summary;

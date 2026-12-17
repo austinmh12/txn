@@ -48,6 +48,10 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   `scan()` (`Scan { key, qr: Result<QrImage, String> }`; `qr_image` makes one SVG path from core's `QrMatrix`
   with a 4-module border), `codes()`/`copy_text`/`file_text`; `status_line`, `device_rows`, `forget_request`,
   `forget_all_request`, `forgot_status`),
+  `sessions` (Settings' Signed-in devices panel over core's `txn_core::sessions`: `device_rows(devices, offset) -> DeviceRow { line, current }`
+  (`sessions::line`, dates at the given `FixedOffset`; the UI passes the browser's local offset), `list_request` (`GET /api/sessions`),
+  `sign_out_others_request` (`DELETE /api/sessions`), `can_sign_out_others`, `confirm_text` (`confirm_sign_out_others`, `None` when alone),
+  `signed_out_status(ended)` (`signed_out_others`)),
   `sync` (`LoadTracker` tickets so stale loads never overwrite newer data; `SyncKind`
   Manual/Auto/AfterSave decides the status message, Auto = silent reload; `poll_outcome(&mut VersionTracker, result, today) -> PollOutcome { needs, clear_error, show, session_lost }`
   turns a `GET /api/version` answer into actions, `VersionTracker` is core's `SyncTracker`),
@@ -83,6 +87,12 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
     drawn by `qr_view`) + `format_secret` key + code -> the recovery codes (Copy via
     `navigator.clipboard`, Save to file… via `download`, "I've saved them"); Esc/Cancel can't
     close the codes step. The status is fetched on mount and after each change (`refresh` counter).
+  - `ui/sessions.rs`: `SessionsSection`, the Settings "Signed-in devices" panel (after Two-factor sign-in, before Sign
+    out): `SIGNED_IN_DEVICES_HINT`, one `device-row` per live session (this browser first, marked "this device"; rows stack
+    on phones like the remembered devices), `NO_OTHER_DEVICES` when alone, and **Sign out other devices** (danger,
+    disabled when alone or while busy): browser `confirm` with `confirm_sign_out_others`, then `DELETE /api/sessions`, the
+    status line shows `signed_out_others(n)` and the list is fetched again. Fetched on mount (`refresh` counter); any 401
+    goes to `ctx.failed` (lost session).
   - `ui/app.rs`: `App` holds the `Screen`: the sign-in page until signed in, then
     `SignedInApp`, the app shell (navigation, status line, loads `Snapshot`, applies the
     theme and palette, holds Import and Export state so they survive switching pages).

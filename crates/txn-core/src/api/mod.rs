@@ -14,6 +14,8 @@
 //! | `POST /two-factor/recovery-codes` | [`PasswordRequest`] | [`RecoveryCodes`] (the old ones stop working) |
 //! | `DELETE /two-factor/devices/{id}` | | 204 (404 for a missing or another user's device) |
 //! | `DELETE /two-factor/devices` | | 204; forgets every remembered device |
+//! | `GET /sessions` | | `Vec<`[`SignedInDevice`]`>`: live sessions, this one first, then most recently used |
+//! | `DELETE /sessions` | | [`SessionsEnded`]; signs out every other session of the user |
 //! | `GET /settings` | | [`SettingsResponse`] (the settings' fields plus `settings_version`) |
 //! | `PUT /settings` | [`UserSettings`](crate::settings::UserSettings) | 204; moves the settings version |
 //! | `GET /version` | | [`Versions`] (`data`, `settings`) |
@@ -348,6 +350,29 @@ pub struct RememberedDevice {
     pub expires_at: DateTime<Utc>,
     /// Whether the session asking signed in on (or remembered) this device.
     pub current: bool,
+}
+
+/// One signed-in device (a live session) in `GET /sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "db", derive(sqlx::FromRow))]
+pub struct SignedInDevice {
+    /// From the sign-in's `User-Agent`, e.g. `"Firefox on Windows"`
+    /// ([`device_label`](crate::two_factor::device_label)); `"Unknown device"`
+    /// for sessions from before labels were kept.
+    pub label: String,
+    /// When it signed in.
+    pub created_at: DateTime<Utc>,
+    /// When it last used the API (to the minute).
+    pub last_used_at: DateTime<Utc>,
+    /// Whether this is the session asking.
+    pub current: bool,
+}
+
+/// Answer to `DELETE /sessions` (sign out the other devices).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsEnded {
+    /// How many other sessions were signed out.
+    pub ended: u64,
 }
 
 /// Body of `PUT /password`: the current password and the new one. `Debug`
