@@ -510,6 +510,117 @@ mod sessions {
     }
 }
 
+mod signed_in_devices {
+    use super::*;
+
+    #[tokio::test]
+    async fn lists_the_users_live_sessions_with_their_labels() {
+        let db = TestDb::new().await;
+        let (alice, data) = db.user("alice").await;
+        let store = db.store();
+        let current = store
+            .create_session_with(alice.id, None, Some("Firefox on Windows"))
+            .await
+            .unwrap();
+        store
+            .create_session_with(alice.id, None, Some("Terminal (txn-tui)"))
+            .await
+            .unwrap();
+        let devices = data.signed_in_devices(current.as_str()).await.unwrap();
+        let labels: Vec<_> = devices
+            .iter()
+            .map(|d| (d.label.as_str(), d.current))
+            .collect();
+        assert_eq!(
+            labels,
+            [("Firefox on Windows", true), ("Terminal (txn-tui)", false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_current_session_comes_first_then_the_most_recently_used() {
+        let db = TestDb::new().await;
+        let (alice, data) = db.user("alice").await;
+        let store = db.store();
+        store
+            .create_session_with(alice.id, None, Some("Old"))
+            .await
+            .unwrap();
+        store
+            .create_session_with(alice.id, None, Some("Newer"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE sessions SET last_used_at = now() - interval '3 days' WHERE label = 'Old'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let current = store
+            .create_session_with(alice.id, None, Some("Current"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE sessions SET last_used_at = now() - interval '5 days' WHERE label = 'Current'",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let devices = data.signed_in_devices(current.as_str()).await.unwrap();
+        let labels: Vec<_> = devices.iter().map(|d| d.label.as_str()).collect();
+        assert_eq!(labels, ["Current", "Newer", "Old"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_label_is_an_unknown_device() {
+        let db = TestDb::new().await;
+        let (alice, data) = db.user("alice").await;
+        let current = db.store().create_session(alice.id).await.unwrap();
+        let devices = data.signed_in_devices(current.as_str()).await.unwrap();
+        assert_eq!(devices[0].label, "Unknown device");
+    }
+
+    #[tokio::test]
+    async fn leaves_out_expired_sessions() {
+        let db = TestDb::new().await;
+        let (alice, data) = db.user("alice").await;
+        let store = db.store();
+        store.create_session(alice.id).await.unwrap();
+        age_sessions(&store, txn_core::SESSION_IDLE_DAYS).await;
+        let current = store.create_session(alice.id).await.unwrap();
+        let devices = data.signed_in_devices(current.as_str()).await.unwrap();
+        assert_eq!(devices.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn leaves_out_other_users_sessions() {
+        let db = TestDb::new().await;
+        let (alice, data) = db.user("alice").await;
+        let (bob, _) = db.user("bob").await;
+        let store = db.store();
+        let current = store.create_session(alice.id).await.unwrap();
+        store.create_session(bob.id).await.unwrap();
+        let devices = data.signed_in_devices(current.as_str()).await.unwrap();
+        assert_eq!(devices.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn signing_out_the_others_leaves_only_this_one() {
+        let db = TestDb::new().await;
+        let (alice, data) = db.user("alice").await;
+        let store = db.store();
+        store.create_session(alice.id).await.unwrap();
+        store.create_session(alice.id).await.unwrap();
+        let current = store.create_session(alice.id).await.unwrap();
+        let ended = store
+            .delete_other_sessions(alice.id, current.as_str())
+            .await
+            .unwrap();
+        let left = data.signed_in_devices(current.as_str()).await.unwrap();
+        assert_eq!((ended, left.len(), left[0].current), (2, 1, true));
+    }
+}
+
 mod migrations {
     use super::*;
 

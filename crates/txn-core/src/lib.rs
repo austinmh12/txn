@@ -9,6 +9,8 @@
 //!   page's balance check.
 //! - [`schedule`]: repeats (every N days, weeks, months or years), generated
 //!   12 months ahead.
+//! - [`sessions`]: Settings' signed-in devices list and "Sign out other
+//!   devices".
 //! - [`matching`]: case-insensitive lookup, autocomplete and list filters.
 //! - [`table`]: sorting and (regex) filtering of the transactions and repeats
 //!   tables.
@@ -70,6 +72,7 @@ pub mod model;
 pub mod money;
 pub mod reconcile;
 pub mod schedule;
+pub mod sessions;
 pub mod settings;
 pub mod signin;
 pub mod snapshot;
