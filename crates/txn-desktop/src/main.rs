@@ -19,6 +19,7 @@ mod grid;
 mod import_draft;
 mod import_flow;
 mod save_queue;
+mod sessions_flow;
 mod settings;
 mod sync_state;
 mod two_factor_flow;
