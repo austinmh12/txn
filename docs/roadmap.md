@@ -93,40 +93,40 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
 
 ### Make sure what's built works
 
-- [ ] **1. Review on screen, then merge `revamp`.** Much of the branch's visual work (tooltips,
+- [ ] **1. Review on screen, then merge `revamp`.** ([#1](https://github.com/austinmh12/txn/issues/1)) Much of the branch's visual work (tooltips,
   folding, jump bars, phone cards, empty-state buttons) is covered only by "it draws" tests. Walk
   through each app, fix what turns up, then open a PR into `trunk`.
-- [ ] **2. Continuous integration.** Run fmt, `cargo test`, clippy and the desktop and web checks
+- [ ] **2. Continuous integration.** ([#2](https://github.com/austinmh12/txn/issues/2)) Run fmt, `cargo test`, clippy and the desktop and web checks
   (`cargo test -p txn-desktop`, `-p txn-web`, the wasm clippy, `trunk build`) on every push, with a
   Postgres service for the DB tests. A plain `cargo test` skips desktop and web today.
-- [ ] **3. Browser tests for the web app.** A few Playwright tests (sign in, add a transaction,
+- [ ] **3. Browser tests for the web app.** ([#3](https://github.com/austinmh12/txn/issues/3)) A few Playwright tests (sign in, add a transaction,
   Summary at phone width, a tooltip) to catch layout breaks such as the year-grid sticky header bug.
 
 ### Less work every month
 
-- [ ] **4. Import profiles per bank.** Save the column mapping, rows to skip and default account as
+- [ ] **4. Import profiles per bank.** ([#4](https://github.com/austinmh12/txn/issues/4)) Save the column mapping, rows to skip and default account as
   a named profile ("Chase checking") and pick it when loading a file, so a monthly import is one step.
-- [ ] **5. Match transfers across files.** A card payment appears in both the checking CSV and the
+- [ ] **5. Match transfers across files.** ([#5](https://github.com/austinmh12/txn/issues/5)) A card payment appears in both the checking CSV and the
   card CSV. On import, find the pair (same amount, a few days apart, opposite accounts) and offer to
   keep one transfer instead of two transactions.
-- [ ] **6. Suggest repeats from history.** When the same description and amount recur monthly (rent,
+- [ ] **6. Suggest repeats from history.** ([#6](https://github.com/austinmh12/txn/issues/6)) When the same description and amount recur monthly (rent,
   subscriptions), offer to turn them into a repeat with one click.
-- [ ] **7. Low-balance warnings.** Lookahead already projects balances: flag the first day a tracked
+- [ ] **7. Low-balance warnings.** ([#7](https://github.com/austinmh12/txn/issues/7)) Lookahead already projects balances: flag the first day a tracked
   account would drop below a limit you set, and show a warning on Summary when it falls inside the
   Lookahead window.
 
 ### The bigger picture
 
-- [ ] **8. Net worth over time.** A chart of the tracked accounts' total, month by month for the
+- [ ] **8. Net worth over time.** ([#8](https://github.com/austinmh12/txn/issues/8)) A chart of the tracked accounts' total, month by month for the
   last year or two (the month-end balances already exist).
-- [ ] **9. Category groups.** Categories can sit under a group (Food → Groceries, Restaurants);
+- [ ] **9. Category groups.** ([#9](https://github.com/austinmh12/txn/issues/9)) Categories can sit under a group (Food → Groceries, Restaurants);
   Summary totals groups (expandable) and budgets can be set per group.
 
 ### Safety and housekeeping
 
-- [ ] **10. Automatic server backups.** A daily backup per user, keeping the last 14, so an accident
+- [ ] **10. Automatic server backups.** ([#10](https://github.com/austinmh12/txn/issues/10)) A daily backup per user, keeping the last 14, so an accident
   between manual Back ups can be undone.
-- [ ] **11. Signed-in devices.** Settings lists your sessions (device, last used) and can sign out
+- [ ] **11. Signed-in devices.** ([#11](https://github.com/austinmh12/txn/issues/11)) Settings lists your sessions (device, last used) and can sign out
   the others (`Store::delete_other_sessions` already exists).
 - [x] **12. Two-factor sign-in, with "remember this device".** Optional per user: an authenticator
   app (TOTP, RFC 6238) set up from Settings with a QR code, confirmed with a code, plus one-time
@@ -137,5 +137,5 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
   TOTP secret. Settings lists remembered devices and can forget them; changing the password or
   turning 2FA off forgets all. Code attempts count toward the existing sign-in limits; the admin CLI
   can turn 2FA off for a locked-out user.
-- [ ] **13. Split `messages.rs`.** It is well over 2,000 lines; one file per area (budgets, sync,
+- [ ] **13. Split `messages.rs`.** ([#12](https://github.com/austinmh12/txn/issues/12)) It is well over 2,000 lines; one file per area (budgets, sync,
   import, …) behind the same `messages::` paths.
