@@ -22,12 +22,14 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use sqlx::migrate::MigrateDatabase;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, PgPool, Postgres};
 use tokio::sync::OnceCell;
 
-use crate::{Store, User, UserStore};
+use crate::store::SecretKey;
+use crate::{Store, User, UserId, UserStore};
 
 /// The test server, user and password, without a database.
 pub const TEST_SERVER_URL: &str = "postgres://postgres:postgres@localhost:5432";
@@ -41,6 +43,46 @@ pub const TEST_PASSWORD: &str = "password123";
 
 /// Prefix of every per-test database name, so leftovers are easy to spot.
 pub const DB_PREFIX: &str = "txn_test_";
+
+/// A fixed `TXN_SECRET_KEY` for tests (32 bytes of `0x2a`, base64).
+pub const TEST_SECRET_KEY: &str = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
+
+/// [`TEST_SECRET_KEY`] parsed.
+///
+/// # Panics
+///
+/// Never: the constant is valid.
+#[must_use]
+pub fn test_secret_key() -> SecretKey {
+    SecretKey::from_base64(TEST_SECRET_KEY).expect("TEST_SECRET_KEY is valid")
+}
+
+/// The authenticator code for `secret` (base32, as
+/// [`TwoFactorSetup::secret`](crate::api::TwoFactorSetup::secret)) at `now`.
+#[must_use]
+pub fn totp_code(secret: &str, now: DateTime<Utc>) -> String {
+    crate::store::two_factor_code_at(secret, now)
+}
+
+/// When [`TestDb::enable_two_factor`] confirms the key: long ago, so codes
+/// for the real clock are never a reused step.
+///
+/// # Panics
+///
+/// Never: the time is valid.
+#[must_use]
+pub fn two_factor_setup_time() -> DateTime<Utc> {
+    DateTime::from_timestamp(1_767_225_600, 0).expect("valid time") // 2026-01-01
+}
+
+/// A user's two-factor sign-in as set up by [`TestDb::enable_two_factor`].
+#[derive(Debug, Clone)]
+pub struct TwoFactorFixture {
+    /// The key in base32 (feed it to [`totp_code`]).
+    pub secret: String,
+    /// The 10 recovery codes, formatted `abcd-efgh-jk`.
+    pub recovery_codes: Vec<String>,
+}
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 static ADMIN_DB_READY: OnceCell<()> = OnceCell::const_new();
@@ -118,6 +160,30 @@ impl TestDb {
             .expect("cannot create test user");
         let data = store.for_user(user.id);
         (user, data)
+    }
+
+    /// Turns two-factor sign-in on for `user` with [`test_secret_key`],
+    /// confirmed at [`two_factor_setup_time`].
+    ///
+    /// # Panics
+    ///
+    /// If setting it up fails.
+    pub async fn enable_two_factor(&self, user: UserId) -> TwoFactorFixture {
+        let key = test_secret_key();
+        let store = self.store().for_user(user);
+        let setup = store
+            .start_two_factor_setup(Some(&key))
+            .await
+            .expect("cannot start two-factor setup");
+        let now = two_factor_setup_time();
+        let codes = store
+            .enable_two_factor(Some(&key), &totp_code(&setup.secret, now), now)
+            .await
+            .expect("cannot enable two-factor sign-in");
+        TwoFactorFixture {
+            secret: setup.secret,
+            recovery_codes: codes.recovery_codes,
+        }
     }
 
     /// Name of the database, e.g. `txn_test_1234_1700000000_0`.

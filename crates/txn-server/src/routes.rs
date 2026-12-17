@@ -8,16 +8,19 @@ use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
-    MergeRequest, NameRequest, PasswordChange, RepeatDeleted, RepeatSaved, ResetRequest,
-    RestoreRequest, RestoreSummary, SessionResponse, SettingsResponse, TrackedResponse, Versions,
+    AccountUpdate, BudgetChange, BudgetSaved, CodeRequest, DataReset, DeleteCategoryResponse,
+    ImportResponse, MergeRequest, NameRequest, PasswordChange, PasswordRequest, RecoveryCodes,
+    RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest, RestoreSummary, SessionResponse,
+    SettingsResponse, SignInRequest, SignInResponse, TrackedResponse, TwoFactorSetup,
+    TwoFactorStatus, TwoFactorVerify, Versions,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
+use txn_core::two_factor::{TwoFactorError, device_label};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, Credentials, RepeatDraft, RepeatId, Snapshot,
+    Account, AccountId, Category, CategoryId, DeviceId, RepeatDraft, RepeatId, Snapshot,
     StoreError, Transaction, TransactionDraft, TransactionId, User, UserSettings,
 };
 
@@ -30,45 +33,147 @@ type Created<T> = (StatusCode, Json<T>);
 
 // ---- session --------------------------------------------------------------
 
-/// Signs in: checks the username and password, starts a session and returns
-/// its token (also set as the session cookie). A session the request already
-/// carried is ended once the new one exists. Expired sessions are purged on
+/// Signs in: checks the username and password. Without two-factor sign-in,
+/// or with a valid remembered device token of that user (body `device` or
+/// the device cookie), starts a session and returns its token (also set as
+/// the session cookie). Otherwise answers a two-factor challenge for
+/// [`verify_two_factor`]; the sign-in limits' counts are only cleared once
+/// the code is right. Expired sessions, challenges and devices are purged on
 /// the way.
 pub async fn sign_in(
     State(state): State<AppState>,
     headers: HeaderMap,
     extensions: Extensions,
-    ApiJson(credentials): ApiJson<Credentials>,
+    ApiJson(request): ApiJson<SignInRequest>,
 ) -> ApiResult<Response> {
     let store = state.store();
     store.delete_expired_sessions().await?;
-    let keys = limit_keys(&state, &headers, &extensions, &credentials.username);
+    let keys = limit_keys(&state, &headers, &extensions, &request.username);
     refuse_if_locked(&state, &keys)?;
     let user = match store
-        .authenticate(&credentials.username, &credentials.password)
+        .authenticate(&request.username, &request.password)
         .await
     {
         Ok(user) => user,
         Err(error) => {
-            tracing::warn!(username = %credentials.username, "sign-in refused");
+            tracing::warn!(username = %request.username, "sign-in refused");
             if matches!(error, StoreError::BadLogin) {
                 record_failure(&state, &keys);
             }
             return Err(error.into());
         }
     };
+    let mut device = None;
+    if store.two_factor_enabled(user.id).await? {
+        let token = request
+            .device
+            .as_deref()
+            .or_else(|| session::device_cookie(&headers));
+        if let Some(token) = token {
+            device = store.device_sign_in(user.id, token).await?;
+        }
+        if device.is_none() {
+            let two_factor = store.create_challenge(user.id, state.secret_key()).await?;
+            tracing::info!(username = %user.username, "asked for a two-factor code");
+            return Ok(Json(SignInResponse::TwoFactor { two_factor }).into_response());
+        }
+    }
     state.limits().succeeded(&keys);
-    let token = store.create_session(user.id).await?.into_string();
+    start_session(&state, &headers, &user, device, SessionResponse::default()).await
+}
+
+/// Answers a two-factor challenge: checks the code (limited like a
+/// password: 429 while the user or address is locked, a wrong code counts),
+/// then starts the session, remembering this device when asked.
+pub async fn verify_two_factor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    ApiJson(request): ApiJson<TwoFactorVerify>,
+) -> ApiResult<Response> {
+    let store = state.store();
+    let user = store
+        .challenge_user(&request.challenge)
+        .await?
+        .ok_or(StoreError::TwoFactor(TwoFactorError::SignInAgain))?;
+    let keys = limit_keys(&state, &headers, &extensions, &user.username);
+    refuse_if_locked(&state, &keys)?;
+    let verified = match store
+        .verify_challenge(
+            &request.challenge,
+            &request.code,
+            state.secret_key(),
+            chrono::Utc::now(),
+        )
+        .await
+    {
+        Ok(verified) => verified,
+        Err(error) => {
+            if matches!(error, StoreError::TwoFactor(TwoFactorError::WrongCode)) {
+                tracing::warn!(username = %user.username, "wrong two-factor code");
+                record_failure(&state, &keys);
+            }
+            return Err(error.into());
+        }
+    };
+    state.limits().succeeded(&keys);
+    let user = verified.user;
+    let mut extra = SessionResponse {
+        recovery_codes_left: verified.recovery_codes_left,
+        ..SessionResponse::default()
+    };
+    let mut device = None;
+    if request.remember {
+        let agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok());
+        let (id, token) = store.remember_device(user.id, &device_label(agent)).await?;
+        device = Some(id);
+        extra.device = Some(token.as_str().to_owned());
+    }
+    start_session(&state, &headers, &user, device, extra).await
+}
+
+/// Starts a session for `user` (on `device`, if any), sets the session
+/// cookie (and the device cookie for a new device in `extra.device`), ends
+/// the session the request carried and answers `extra` with the token and
+/// username filled in.
+async fn start_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: &User,
+    device: Option<DeviceId>,
+    extra: SessionResponse,
+) -> ApiResult<Response> {
+    let store = state.store();
+    let token = store
+        .create_session_on(user.id, device)
+        .await?
+        .into_string();
     let cookie = session::set_cookie(&token, state.secure_cookies()).map_err(internal)?;
-    if let Some(old) = session::session_token(&headers) {
+    let device_cookie = extra
+        .device
+        .as_deref()
+        .map(|device| session::set_device_cookie(device, state.secure_cookies()))
+        .transpose()
+        .map_err(internal)?;
+    if let Some(old) = session::session_token(headers) {
         store.delete_session(old).await?;
     }
-    tracing::info!(username = %user.username, "signed in");
+    tracing::info!(username = %user.username, remembered_device = device.is_some(), "signed in");
     let body = SessionResponse {
         token,
-        username: user.username,
+        username: user.username.clone(),
+        ..extra
     };
-    Ok(([(header::SET_COOKIE, cookie)], Json(body)).into_response())
+    let mut response = Json(body).into_response();
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    if let Some(device_cookie) = device_cookie {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, device_cookie);
+    }
+    Ok(response)
 }
 
 /// Signs out: deletes the request's session (if any) and clears the cookie.
@@ -142,8 +247,9 @@ pub async fn save_settings(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Changes the signed-in user's password and ends their other sessions; the
-/// one making the change stays signed in.
+/// Changes the signed-in user's password, ends their other sessions and
+/// forgets their remembered devices; the one making the change stays signed
+/// in.
 pub async fn change_password(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -255,6 +361,95 @@ pub async fn restore(
     let summary = store.restore(&request.backup).await?;
     tracing::info!(username = %user.username, "restored a backup");
     Ok(Json(summary))
+}
+
+// ---- two-factor sign-in ---------------------------------------------------
+
+/// Whether two-factor sign-in is on, recovery codes left and the remembered
+/// devices (the one this session signed in on marked `current`).
+pub async fn two_factor_status(
+    State(state): State<AppState>,
+    Session { store, token, .. }: Session,
+) -> ApiResult<Json<TwoFactorStatus>> {
+    let current = state.store().session_device(&token).await?;
+    Ok(Json(store.two_factor_status(current).await?))
+}
+
+/// Makes a new pending key after checking the password again.
+pub async fn start_two_factor_setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Session { user, store, .. }: Session,
+    ApiJson(request): ApiJson<PasswordRequest>,
+) -> ApiResult<Json<TwoFactorSetup>> {
+    check_password(&state, &headers, &extensions, &user, &request.password).await?;
+    Ok(Json(
+        store.start_two_factor_setup(state.secret_key()).await?,
+    ))
+}
+
+/// Turns two-factor sign-in on once the code matches the pending key.
+pub async fn enable_two_factor(
+    State(state): State<AppState>,
+    Session { user, store, .. }: Session,
+    ApiJson(request): ApiJson<CodeRequest>,
+) -> ApiResult<Json<RecoveryCodes>> {
+    let codes = store
+        .enable_two_factor(state.secret_key(), &request.code, chrono::Utc::now())
+        .await?;
+    tracing::info!(username = %user.username, "turned on two-factor sign-in");
+    Ok(Json(codes))
+}
+
+/// Turns two-factor sign-in off after checking the password again; clears
+/// this browser's device cookie.
+pub async fn disable_two_factor(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Session { user, store, .. }: Session,
+    ApiJson(request): ApiJson<PasswordRequest>,
+) -> ApiResult<Response> {
+    check_password(&state, &headers, &extensions, &user, &request.password).await?;
+    store.disable_two_factor().await?;
+    tracing::info!(username = %user.username, "turned off two-factor sign-in");
+    Ok(no_content_clearing_device())
+}
+
+/// Replaces the recovery codes after checking the password again.
+pub async fn new_recovery_codes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+    Session { user, store, .. }: Session,
+    ApiJson(request): ApiJson<PasswordRequest>,
+) -> ApiResult<Json<RecoveryCodes>> {
+    check_password(&state, &headers, &extensions, &user, &request.password).await?;
+    Ok(Json(store.new_recovery_codes().await?))
+}
+
+/// Forgets one remembered device (404 for a missing or another user's).
+pub async fn forget_device(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<DeviceId>,
+) -> ApiResult<StatusCode> {
+    store.forget_device(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Forgets every remembered device; clears this browser's device cookie.
+pub async fn forget_all_devices(Session { store, .. }: Session) -> ApiResult<Response> {
+    store.forget_all_devices().await?;
+    Ok(no_content_clearing_device())
+}
+
+fn no_content_clearing_device() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, session::clear_device_cookie())],
+    )
+        .into_response()
 }
 
 // ---- undo -----------------------------------------------------------------

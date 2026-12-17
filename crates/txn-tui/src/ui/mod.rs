@@ -12,6 +12,7 @@ mod settings;
 pub mod signin;
 mod summary;
 mod transactions;
+mod two_factor;
 
 use std::borrow::Cow;
 
@@ -196,6 +197,11 @@ fn dialog_hint(app: &App) -> &'static str {
         Page::Transactions if app.transactions.focus != TxnFocus::Table => {
             "Tab/Shift-Tab filter · ←→ choose · type to filter · Esc/Enter back to table"
         }
+        Page::Settings if app.settings.two_factor_dialog.is_some() => app
+            .settings
+            .two_factor_dialog
+            .as_ref()
+            .map_or("", two_factor::hint),
         Page::Settings if app.settings.password.is_some() => {
             "Type passwords · Tab/Shift-Tab or ↑↓ box · Enter change password · Esc cancel"
         }
@@ -244,6 +250,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         }
         SettingsItem::ChangePassword => {
             "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
+        }
+        SettingsItem::TwoFactor => {
+            "↑↓ select · Enter/t two-factor sign-in · p password · b back up · s sign out · q quit"
         }
         SettingsItem::BackUp => {
             "↑↓ select · Enter/b back up all data · r restore · d delete all data · q quit"
@@ -3123,10 +3132,10 @@ soon,PAYROLL,1500
         /// Settings page with "Delete all data" selected.
         fn on_delete_all() -> App {
             let mut app = on_change_password();
-            app.handle_key(key(KeyCode::Down));
-            app.handle_key(key(KeyCode::Down));
-            app.handle_key(key(KeyCode::Down));
-            app.handle_key(key(KeyCode::Down));
+            // Two-factor sign-in, Back up, Restore, Undo, Delete all data.
+            for _ in 0..5 {
+                app.handle_key(key(KeyCode::Down));
+            }
             app
         }
 
@@ -3278,6 +3287,220 @@ soon,PAYROLL,1500
             );
             // 32 rows is too short for the whole page; selecting Sign out scrolls to it.
             assert!(screen(&draw(&app)).contains("Signed in as me on https://budget.example.com"));
+        }
+
+        fn two_factor_status() -> txn_core::api::TwoFactorStatus {
+            use chrono::TimeZone;
+            let at = chrono::Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+            txn_core::api::TwoFactorStatus {
+                enabled: true,
+                recovery_codes_left: 8,
+                devices: vec![
+                    txn_core::api::RememberedDevice {
+                        id: txn_core::DeviceId(1),
+                        label: "Terminal (txn-tui)".into(),
+                        created_at: at,
+                        last_used_at: at,
+                        expires_at: at + chrono::Duration::days(30),
+                        current: true,
+                    },
+                    txn_core::api::RememberedDevice {
+                        id: txn_core::DeviceId(2),
+                        label: "Firefox on Windows".into(),
+                        created_at: at,
+                        last_used_at: at,
+                        expires_at: at + chrono::Duration::days(30),
+                        current: false,
+                    },
+                ],
+            }
+        }
+
+        /// Settings page with the Two-factor dialog open and the status loaded.
+        fn two_factor_open() -> App {
+            let mut app = on_page();
+            app.handle_key(ch('t'));
+            app.settings.two_factor_loaded(two_factor_status());
+            app
+        }
+
+        /// The dialog on its setup step for a real-looking key.
+        fn two_factor_setup() -> App {
+            let mut app = two_factor_open();
+            app.settings
+                .two_factor_setup_started(&txn_core::api::TwoFactorSetup {
+                    secret: "JBSWY3DPEHPK3PXP".into(),
+                    uri:
+                        "otpauth://totp/Transactions:me?secret=JBSWY3DPEHPK3PXP&issuer=Transactions"
+                            .into(),
+                });
+            app
+        }
+
+        #[test]
+        fn two_factor_item_is_listed_with_its_key() {
+            let text = screen(&draw_sized(&on_page(), 160, 60));
+            assert!(
+                text.contains("Two-factor sign-in") && text.contains("press t (or Enter)"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_item_shows_the_status_once_loaded() {
+            let mut app = on_page();
+            app.settings.two_factor_loaded(two_factor_status());
+            let text = screen(&draw_sized(&app, 160, 60));
+            assert!(
+                text.contains("Two-factor sign-in: On · 8 recovery codes left"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_dialog_lists_the_devices_marking_this_one() {
+            let text = screen(&draw(&two_factor_open()));
+            assert!(
+                text.contains("Terminal (txn-tui)")
+                    && text.contains(messages::THIS_DEVICE)
+                    && text.contains("Firefox on Windows"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_dialog_marks_the_selected_device() {
+            let mut app = two_factor_open();
+            app.handle_key(key(KeyCode::Down));
+            let buffer = draw(&app);
+            let row = lines(&buffer)
+                .into_iter()
+                .find(|line| line.contains("Firefox on Windows"))
+                .unwrap();
+            assert!(row.contains('▸'), "{row}");
+        }
+
+        #[test]
+        fn two_factor_dialog_says_when_there_are_no_devices() {
+            let mut app = two_factor_open();
+            app.settings
+                .two_factor_loaded(txn_core::api::TwoFactorStatus::default());
+            assert!(screen(&draw(&app)).contains(messages::NO_REMEMBERED_DEVICES));
+        }
+
+        #[test]
+        fn two_factor_dialog_says_off() {
+            let mut app = two_factor_open();
+            app.settings
+                .two_factor_loaded(txn_core::api::TwoFactorStatus::default());
+            assert!(screen(&draw(&app)).contains("Status: Off"));
+        }
+
+        #[test]
+        fn two_factor_dialog_lists_its_keys_in_the_footer() {
+            assert!(screen(&draw(&two_factor_open())).contains("F forget all"));
+        }
+
+        #[test]
+        fn two_factor_password_step_names_the_purpose() {
+            let mut app = two_factor_open();
+            app.handle_key(ch('o'));
+            assert!(screen(&draw(&app)).contains("Turn off two-factor sign-in?"));
+        }
+
+        #[test]
+        fn two_factor_password_step_masks_what_is_typed() {
+            let mut app = two_factor_open();
+            app.handle_key(ch('s'));
+            for c in "hunter2".chars() {
+                app.handle_key(ch(c));
+            }
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("•••••••") && !text.contains("hunter2"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_setup_draws_the_qr_code_and_the_key() {
+            let text = screen(&draw_sized(&two_factor_setup(), 100, 60));
+            assert!(
+                text.contains('█') && text.contains("Key: JBSW Y3DP EHPK 3PXP"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_setup_draws_the_qr_code_dark_on_light() {
+            let buffer = draw_sized(&two_factor_setup(), 100, 60);
+            let (x, y) = find(&buffer, "█");
+            let cell = &buffer[(x, y)];
+            assert_eq!((cell.fg, cell.bg), (Color::Black, Color::White));
+        }
+
+        #[test]
+        fn two_factor_setup_in_a_small_terminal_says_so_and_still_shows_the_key() {
+            let text = screen(&draw_sized(&two_factor_setup(), 100, 24));
+            assert!(
+                text.contains("too small for the QR code") && text.contains("Key: JBSW Y3DP"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_setup_in_a_small_terminal_draws_no_blocks() {
+            let text = screen(&draw_sized(&two_factor_setup(), 100, 24));
+            // (The scrollbar behind the dialog draws full blocks.)
+            assert!(!text.contains('▀') && !text.contains('▄'), "{text}");
+        }
+
+        #[test]
+        fn two_factor_setup_shows_the_code_box() {
+            let mut app = two_factor_setup();
+            for c in "123456".chars() {
+                app.handle_key(ch(c));
+            }
+            let text = screen(&draw_sized(&app, 100, 60));
+            assert!(
+                text.contains(messages::CODE_LABEL) && text.contains("123456"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_codes_are_shown_with_the_save_keys() {
+            let mut app = two_factor_open();
+            app.settings
+                .two_factor_enabled(txn_core::api::RecoveryCodes {
+                    recovery_codes: vec!["abcd-efgh-jk".into(), "mnpq-rstv-wx".into()],
+                });
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("abcd-efgh-jk")
+                    && text.contains("mnpq-rstv-wx")
+                    && text.contains(messages::SAVED_CODES_BUTTON)
+                    && text.contains(messages::SAVE_CODES_BUTTON),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn two_factor_codes_save_prompt_suggests_the_file_name() {
+            let mut app = two_factor_open();
+            app.settings
+                .two_factor_enabled(txn_core::api::RecoveryCodes {
+                    recovery_codes: vec!["abcd-efgh-jk".into()],
+                });
+            app.handle_key(ch('s'));
+            assert!(screen(&draw(&app)).contains(messages::RECOVERY_CODES_FILE_NAME));
+        }
+
+        #[test]
+        fn two_factor_item_footer_names_t() {
+            let mut app = on_page();
+            app.settings.selected = SettingsItem::TwoFactor;
+            assert!(screen(&draw(&app)).contains("Enter/t two-factor sign-in"));
         }
 
         #[test]

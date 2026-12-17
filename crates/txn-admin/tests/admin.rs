@@ -377,3 +377,78 @@ mod ensure_database {
         assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
     }
 }
+
+mod disable_2fa {
+    use super::*;
+
+    fn disable(name: &str) -> Command {
+        Command::Disable2fa { name: name.into() }
+    }
+
+    #[tokio::test]
+    async fn turns_it_off_and_says_so() {
+        let db = TestDb::new().await;
+        let (alice, _) = db.user("alice").await;
+        db.enable_two_factor(alice.id).await;
+        let (result, out) = exec(&db, disable("ALICE"), &mut Scripted::default()).await;
+        result.unwrap();
+        assert!(
+            out.contains("turned off for alice")
+                && !db.store().two_factor_enabled(alice.id).await.unwrap(),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forgets_remembered_devices() {
+        let db = TestDb::new().await;
+        let (alice, _) = db.user("alice").await;
+        db.enable_two_factor(alice.id).await;
+        let (_, token) = db.store().remember_device(alice.id, "Phone").await.unwrap();
+        exec(&db, disable("alice"), &mut Scripted::default())
+            .await
+            .0
+            .unwrap();
+        assert_eq!(
+            db.store()
+                .device_sign_in(alice.id, token.as_str())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn says_when_it_was_off() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        let (result, out) = exec(&db, disable("alice"), &mut Scripted::default()).await;
+        result.unwrap();
+        assert!(out.contains("didn't have two-factor sign-in on"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn refuses_an_unknown_user() {
+        let db = TestDb::new().await;
+        let (result, _) = exec(&db, disable("nobody"), &mut Scripted::default()).await;
+        assert!(
+            matches!(
+                result,
+                Err(AdminError::Store(StoreError::UserNotFound { .. }))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+mod gen_key {
+    use super::*;
+
+    #[tokio::test]
+    async fn needs_no_migrated_database() {
+        let db = TestDb::unmigrated().await;
+        let (result, out) = exec(&db, Command::GenKey, &mut Scripted::default()).await;
+        result.unwrap();
+        assert!(txn_core::SecretKey::from_base64(&out).is_ok(), "{out}");
+    }
+}

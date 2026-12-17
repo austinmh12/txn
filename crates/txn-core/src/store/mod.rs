@@ -9,6 +9,7 @@ mod data;
 mod error;
 mod rows;
 mod secrets;
+mod two_factor;
 
 use std::time::Duration;
 
@@ -18,7 +19,10 @@ use sqlx::postgres::PgPoolOptions;
 pub use self::data::UserStore;
 pub use self::error::StoreError;
 pub use self::secrets::SessionToken;
-use crate::model::{User, UserId, require_name};
+#[cfg(feature = "testing")]
+pub(crate) use self::two_factor::two_factor_code_at;
+pub use self::two_factor::{SecretKey, SecretKeyError, Verified};
+use crate::model::{DeviceId, User, UserId, require_name};
 use crate::signin::validate_new_password;
 
 /// Days a session stays valid without being used.
@@ -175,7 +179,8 @@ impl Store {
             })
     }
 
-    /// Sets `username`'s password (admin) and signs them out everywhere.
+    /// Sets `username`'s password (admin), signs them out everywhere and
+    /// forgets their remembered devices.
     ///
     /// # Errors
     ///
@@ -194,6 +199,10 @@ impl Store {
         .await?;
         let user = user.ok_or_else(|| user_not_found(username))?;
         sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM remembered_devices WHERE user_id = $1")
             .bind(user)
             .execute(&mut *tx)
             .await?;
@@ -243,8 +252,8 @@ impl Store {
         }
     }
 
-    /// Changes a signed-in user's own password. Sessions are left alone
-    /// (see [`Store::delete_other_sessions`]).
+    /// Changes a signed-in user's own password and forgets their remembered
+    /// devices. Sessions are left alone (see [`Store::delete_other_sessions`]).
     ///
     /// # Errors
     ///
@@ -265,11 +274,17 @@ impl Store {
             return Err(StoreError::BadLogin);
         }
         let hash = secrets::hash_password(new).await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
             .bind(id)
             .bind(hash)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM remembered_devices WHERE user_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -282,10 +297,26 @@ impl Store {
     /// [`StoreError::Database`] (e.g. no such user) or
     /// [`StoreError::Crypto`] if no random bytes are available.
     pub async fn create_session(&self, user: UserId) -> Result<SessionToken> {
+        self.create_session_on(user, None).await
+    }
+
+    /// Starts a session for `user` on remembered device `device` (signed in
+    /// with its token, or just remembered), so
+    /// [`UserStore::two_factor_status`] can mark it as the current device.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::create_session`].
+    pub async fn create_session_on(
+        &self,
+        user: UserId,
+        device: Option<DeviceId>,
+    ) -> Result<SessionToken> {
         let token = SessionToken::generate()?;
-        sqlx::query("INSERT INTO sessions (token_hash, user_id) VALUES ($1, $2)")
+        sqlx::query("INSERT INTO sessions (token_hash, user_id, device_id) VALUES ($1, $2, $3)")
             .bind(secrets::token_hash(token.as_str()))
             .bind(user)
+            .bind(device)
             .execute(&self.pool)
             .await?;
         Ok(token)
@@ -347,8 +378,9 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Deletes sessions unused for [`SESSION_IDLE_DAYS`] days. Returns how
-    /// many were deleted.
+    /// Deletes sessions unused for [`SESSION_IDLE_DAYS`] days, and expired or
+    /// used-up two-factor challenges and expired remembered devices. Returns
+    /// how many sessions were deleted.
     ///
     /// # Errors
     ///
@@ -361,6 +393,7 @@ impl Store {
         .execute(&self.pool)
         .await?
         .rows_affected();
+        self.delete_expired_two_factor().await?;
         Ok(deleted)
     }
 }

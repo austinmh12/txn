@@ -163,6 +163,43 @@ async fn app_role_can_use_every_store_operation() {
     data.delete_transaction(txn.id).await.unwrap();
     data.reset_all().await.unwrap();
 
+    // Two-factor sign-in: users' key columns, recovery codes, challenges,
+    // remembered devices and sessions' device.
+    let key = txn_core::testing::test_secret_key();
+    let now = txn_core::testing::two_factor_setup_time();
+    let setup = data.start_two_factor_setup(Some(&key)).await.unwrap();
+    let code = txn_core::testing::totp_code(&setup.secret, now);
+    let codes = data
+        .enable_two_factor(Some(&key), &code, now)
+        .await
+        .unwrap();
+    let challenge = store.create_challenge(alice.id, Some(&key)).await.unwrap();
+    store
+        .verify_challenge(
+            &challenge.challenge,
+            &codes.recovery_codes[0],
+            Some(&key),
+            now,
+        )
+        .await
+        .unwrap();
+    let (device, device_token) = store.remember_device(alice.id, "Phone").await.unwrap();
+    store
+        .device_sign_in(alice.id, device_token.as_str())
+        .await
+        .unwrap();
+    let on_device = store
+        .create_session_on(alice.id, Some(device))
+        .await
+        .unwrap();
+    store.session_device(on_device.as_str()).await.unwrap();
+    data.two_factor_status(Some(device)).await.unwrap();
+    data.new_recovery_codes().await.unwrap();
+    data.forget_device(device).await.unwrap();
+    data.forget_all_devices().await.unwrap();
+    data.disable_two_factor().await.unwrap();
+    store.disable_two_factor_for("alice").await.unwrap();
+
     // UPDATE and DELETE (with cascades) on users and sessions.
     store.set_password("alice", "password456").await.unwrap();
     store.delete_session(token.as_str()).await.unwrap();

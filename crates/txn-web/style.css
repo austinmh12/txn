@@ -1855,3 +1855,67 @@ label.apply-later:has(input:disabled) {
   opacity: 0.5;
   cursor: default;
 }
+
+/* ---- two-factor sign-in (ui/two_factor.rs) --------------------------------- */
+
+/* The QR code is black on white in both themes so authenticator apps read it. */
+.qr {
+  display: block;
+  width: min(100%, 240px);
+  height: auto;
+  margin: 8px auto;
+  border-radius: 4px;
+}
+
+.secret-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.secret-key code,
+.recovery-codes code {
+  font-family: ui-monospace, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.recovery-codes {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 16px;
+}
+
+.device-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+
+.device-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 0;
+}
+
+.device-what {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 700px) {
+  .device-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .recovery-codes {
+    grid-template-columns: 1fr;
+  }
+}

@@ -7,11 +7,21 @@
 //! the app shows their start page ([`Screen::App`]). Signing out, or any
 //! request answered 401 (the session ended), goes back to the sign-in page.
 //!
+//! An account with two-factor sign-in answers the password with a challenge:
+//! the page then shows a second step ([`CodeStep`]) for the authentication
+//! code and "Remember this device". The device token is an `HttpOnly`
+//! cookie the server sets and reads, so the web never holds it.
+//!
 //! "Remember me" keeps the username (never the password) in browser storage
 //! under [`SIGN_IN_STORAGE_KEY`] as JSON [`Remembered`].
 
-use txn_core::messages::{NOT_SIGNED_IN, SIGNED_OUT, SIGNING_IN, signed_in};
+use txn_core::api::{TwoFactorChallenge, TwoFactorVerify};
+use txn_core::messages::{
+    NOT_SIGNED_IN, SIGN_IN_AGAIN, SIGNED_OUT, SIGNING_IN, WRONG_CODE, recovery_codes_left,
+    signed_in,
+};
 use txn_core::settings::UserSettings;
+use txn_core::two_factor::{CodeError, TwoFactorForm};
 use txn_core::{Credentials, Remembered, SignInError, SignInField, SignInFocus, SignInForm};
 
 use super::api::ApiError;
@@ -49,9 +59,19 @@ impl Default for Screen {
 impl Screen {
     /// The app after `username` signed in and their `settings` loaded. A
     /// message about an unfinished import restored from storage is added to
-    /// the status line (which then takes that message's kind).
-    pub fn signed_in(username: &str, settings: UserSettings, restored: Option<Status>) -> Self {
-        let signed = signed_in(username);
+    /// the status line (which then takes that message's kind). After a
+    /// recovery code (`recovery_codes_left` is `Some`) the status says how
+    /// many are left.
+    pub fn signed_in(
+        username: &str,
+        settings: UserSettings,
+        restored: Option<Status>,
+        recovery_codes_left: Option<u32>,
+    ) -> Self {
+        let signed = recovery_codes_left.map_or_else(
+            || signed_in(username),
+            |left| self::recovery_codes_left(username, left),
+        );
         let status = match restored {
             Some(Status { kind, text }) => Status {
                 kind,
@@ -105,6 +125,25 @@ pub enum SignInEdit {
     Remember(bool),
 }
 
+/// A change typed in the code step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeEdit {
+    /// The authentication code box.
+    Code(String),
+    /// "Remember this device for 30 days".
+    Remember(bool),
+}
+
+/// The second sign-in step: the challenge being answered and the code box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeStep {
+    challenge: TwoFactorChallenge,
+    /// What is typed.
+    pub form: TwoFactorForm,
+    /// Why the code was refused before sending it.
+    pub invalid: Option<CodeError>,
+}
+
 /// State of the sign-in page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInState {
@@ -117,6 +156,8 @@ pub struct SignInState {
     /// Message above the Sign in button: progress, the server's error, or
     /// how the page was reached.
     pub notice: Option<Status>,
+    /// The code step, while the server waits for a code.
+    step: Option<CodeStep>,
 }
 
 impl SignInState {
@@ -131,7 +172,100 @@ impl SignInState {
             busy: false,
             invalid: None,
             notice,
+            step: None,
         }
+    }
+
+    /// The code step, or `None` on the password step.
+    pub const fn code_step(&self) -> Option<&CodeStep> {
+        self.step.as_ref()
+    }
+
+    /// The server asked for a code: shows the code step. The typed password
+    /// is dropped; the username stays.
+    pub fn challenged(&mut self, challenge: TwoFactorChallenge) {
+        self.busy = false;
+        self.notice = None;
+        self.form.password.clear();
+        self.step = Some(CodeStep {
+            challenge,
+            form: TwoFactorForm::default(),
+            invalid: None,
+        });
+    }
+
+    /// Applies a change typed in the code step and clears its validation
+    /// error.
+    pub fn edit_code(&mut self, edit: CodeEdit) {
+        if let Some(step) = &mut self.step {
+            match edit {
+                CodeEdit::Code(code) => step.form.code = code,
+                CodeEdit::Remember(remember) => step.form.remember = remember,
+            }
+            step.invalid = None;
+        }
+    }
+
+    /// Checks the code. Gives the request to send and marks the page busy,
+    /// or records why it was refused. `None` while a request is in flight or
+    /// on the password step.
+    pub fn submit_code(&mut self) -> Option<TwoFactorVerify> {
+        if self.busy {
+            return None;
+        }
+        let step = self.step.as_mut()?;
+        match step.form.to_request(&step.challenge.challenge) {
+            Ok(request) => {
+                self.busy = true;
+                step.invalid = None;
+                self.notice = None;
+                Some(request)
+            }
+            Err(error) => {
+                step.invalid = Some(error);
+                None
+            }
+        }
+    }
+
+    /// Records that the code request failed. A wrong code (401
+    /// [`WRONG_CODE`]) keeps the step and clears the box; an expired
+    /// challenge (401 [`SIGN_IN_AGAIN`]) returns to the password step. Other
+    /// errors keep the step. None of these 401s is a lost session.
+    pub fn code_failed(&mut self, error: &ApiError) {
+        self.busy = false;
+        self.notice = Some(Status::error(error));
+        let message = match error {
+            ApiError::Server {
+                status: 401,
+                message,
+            } => message.as_str(),
+            _ => return,
+        };
+        if message == SIGN_IN_AGAIN {
+            self.step = None;
+        } else if message == WRONG_CODE
+            && let Some(step) = &mut self.step
+        {
+            step.form.code.clear();
+        }
+    }
+
+    /// Returns from the code step to the password step. Ignored while a
+    /// request is in flight.
+    pub fn back(&mut self) {
+        if !self.busy {
+            self.step = None;
+            self.notice = None;
+        }
+    }
+
+    /// The validation message of the code box, if the code was refused.
+    pub fn code_error_text(&self) -> Option<String> {
+        self.step
+            .as_ref()
+            .and_then(|step| step.invalid)
+            .map(|error| error.to_string())
     }
 
     /// Applies a typed change and clears any validation error.

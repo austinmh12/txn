@@ -17,7 +17,7 @@ Each crate has its own `CLAUDE.md`. Read only the ones for the crates you are ch
 | `txn-tui` | Terminal UI (ratatui + crossterm) | [crates/txn-tui/CLAUDE.md](crates/txn-tui/CLAUDE.md) |
 | `txn-desktop` | Desktop UI (gpui via `gpui-kit`) | [crates/txn-desktop/CLAUDE.md](crates/txn-desktop/CLAUDE.md) |
 | `txn-web` | Browser UI (yew, wasm, built with trunk) that talks to `txn-server` | [crates/txn-web/CLAUDE.md](crates/txn-web/CLAUDE.md) |
-| `txn-admin` | Admin CLI over `Store` (owner role): `migrate`, `add-user`, `set-password`, `remove-user`, `list-users`. Docker deploy lives in `docker/` | [crates/txn-admin/CLAUDE.md](crates/txn-admin/CLAUDE.md) |
+| `txn-admin` | Admin CLI over `Store` (owner role): `migrate`, `add-user`, `set-password`, `remove-user`, `list-users`, `disable-2fa`, `gen-key`. Docker deploy lives in `docker/` | [crates/txn-admin/CLAUDE.md](crates/txn-admin/CLAUDE.md) |
 | `txn-client` | Async HTTP client (reqwest, rustls) for the `txn-server` API, used by tui and desktop: `Client::sign_in`, one method per route, `ClientError` | [crates/txn-client/CLAUDE.md](crates/txn-client/CLAUDE.md) |
 
 How they depend on each other:
@@ -103,8 +103,12 @@ or when you change a core API they use.
 - No app reads a `.env`. Every UI opens on a sign-in page (`txn_core::signin::SignInForm`):
   terminal and desktop take the server URL, username and password and sign in with
   `txn_client::Client::sign_in`; the web (same origin) takes username and password. Sessions
-  live in the `sessions` table (30 days idle). Only the server URL and username are ever
-  remembered on the device, never the password. `txn-server` and `txn-admin` read their
+  live in the `sessions` table (30 days idle). Users may turn on two-factor sign-in
+  (`txn_core::two_factor`: authenticator codes + recovery codes, "Remember this device for 30
+  days"). Only the server URL, the username and the remembered-device token
+  (`two_factor::RememberedDevices`, per server + username; the web keeps it only as the
+  `HttpOnly` `txn_device` cookie) are ever remembered on the device, never the password or the
+  TOTP secret. The server encrypts TOTP secrets with `TXN_SECRET_KEY` (`txn-admin gen-key`). `txn-server` and `txn-admin` read their
   database URL from the real environment (`DATABASE_URL`, `TXN_ADMIN_DATABASE_URL`) or a flag.
 - User settings (start page, sync minutes, theme, colours) are `txn_core::settings::UserSettings`,
   stored per user in the database and shared by every app. Import drafts stay on the

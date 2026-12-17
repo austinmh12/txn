@@ -7,9 +7,21 @@ the server and the web app.
 
 ## API (`src/lib.rs`)
 
-- `Client::sign_in(&ServerUrl, &Credentials) -> Result<Client, ClientError>` signs in with
-  `POST /api/session` and keeps the server, token and username. Every later call sends
-  `Authorization: Bearer <token>`.
+- `Client::sign_in(&ServerUrl, &Credentials, SignInOptions { user_agent, device }) ->
+  Result<SignIn, ClientError>` signs in with `POST /api/session` (sending the remembered
+  `DeviceToken`, if any, and `user_agent` as the `User-Agent` of every request; default
+  `DEFAULT_USER_AGENT` `txn-client/<version>`; apps pass `txn-tui/…` / `txn-desktop/…`).
+  `SignIn::Signed(Client)` or `SignIn::TwoFactor(Challenge)`; `SignIn::into_client()` turns a
+  challenge into `ClientError::TwoFactorRequired` (what the UIs do until they ask for codes).
+  `Challenge::verify(&self, code, remember) -> Verified { client, device: Option<DeviceToken>,
+  recovery_codes_left: Option<u32> }` (`POST /api/session/two-factor`; retry the same
+  challenge after `WrongCode`; `SignInAgain` → back to the password step). The `Client` keeps
+  the server, token and username. Every later call sends `Authorization: Bearer <token>`.
+- Two-factor settings: `two_factor() -> TwoFactorStatus`, `start_two_factor_setup(password)
+  -> TwoFactorSetup`, `enable_two_factor(code) -> Vec<String>` (recovery codes),
+  `disable_two_factor(password)`, `new_recovery_codes(password) -> Vec<String>`,
+  `forget_device(DeviceId)`, `forget_all_devices()`. Wrong password → `BadLogin`.
+  `DeviceToken` is re-exported from `txn_core::two_factor`.
 - `Client` is `Clone + Send + Sync` (an `Arc` inside). Clones share the session, and
   `sign_out(self)` ends it for all of them. `Debug` hides the token.
 - `username()`, `server()`; `settings() -> SettingsResponse` (the `UserSettings` plus
@@ -40,6 +52,9 @@ the server and the web app.
 
 - `Unauthorized`: a 401 other than a bad login, i.e. the session is gone. Shows
   `NOT_SIGNED_IN`, and the UI returns to sign-in (`is_unauthorized()`).
+- `WrongCode` / `SignInAgain`: 401s whose message is `WRONG_CODE` / `SIGN_IN_AGAIN` (the
+  two-factor code step); not `is_unauthorized()`.
+- `TwoFactorRequired`: from `SignIn::into_client` (shows `TWO_FACTOR_NOT_SUPPORTED`).
 - `BadLogin`: a 401 whose message is `BAD_LOGIN` (sign-in, or a wrong password in
   `change_password`, `reset_all` or `restore`; the session is still fine).
 - `Server { status, message }`: any other error status; shows the server's message (a 429
@@ -53,7 +68,9 @@ the server and the web app.
 `tests/client.rs` starts the real `txn_server::router(db.store())` on `127.0.0.1:0` (tokio +
 axum) over a `TestDb` with users "alice" and "bob", and calls every method at least once.
 It also covers bad login, unauthorized after sign out, isolation and an unreachable
-(closed) port. Unit tests in `error.rs` cover the status mapping. Never use `DATABASE_URL`.
+(closed) port. The server runs with `test_secret_key()`; `mod two_factor` covers the
+challenge, `into_client`, wrong code retry, used-up challenge, recovery code, remembered
+device, User-Agent label and every settings method. Unit tests in `error.rs` cover the status mapping. Never use `DATABASE_URL`.
 
 ```sh
 cargo test -p txn-client

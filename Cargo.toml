@@ -21,17 +21,24 @@ rust-version = "1.94"
 [workspace.dependencies]
 txn-core = { path = "crates/txn-core", default-features = false }
 txn-client = { path = "crates/txn-client" }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 anyhow = "1"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 csv = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+data-encoding = "2"
 getrandom = "0.3"
+hmac = "0.12"
+# QR matrices only: no image/svg features, so it compiles for wasm32.
+qrcode = { version = "0.14", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["chrono", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls"] }
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

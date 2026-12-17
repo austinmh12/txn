@@ -19,6 +19,8 @@ Run everything from the repo root.
 
 1. **Secrets.** Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` and
    `TXN_APP_PASSWORD`. Compose reads `.env` next to `docker-compose.yml`. Never commit it.
+   For two-factor sign-in also set `TXN_SECRET_KEY` (see
+   [Two-factor sign-in key](#two-factor-sign-in-key)).
    Both passwords are only read when the database is first created (empty `db-data`
    volume). Editing `.env` afterwards does not change them; see
    [Changing the database passwords](#changing-the-database-passwords).
@@ -56,9 +58,11 @@ Run everything from the repo root.
    txn-admin --database-url … add-user alice
    ```
 
-   Other commands: `set-password <name>` (also signs them out everywhere),
-   `remove-user <name>` (deletes all their data; asks first unless `--yes`) and
-   `list-users`.
+   Other commands: `set-password <name>` (also signs them out everywhere and forgets their
+   remembered devices), `remove-user <name>` (deletes all their data; asks first unless
+   `--yes`), `list-users`, `disable-2fa <name>` (turns off two-factor sign-in for someone who
+   lost their phone and recovery codes, and forgets their remembered devices) and `gen-key`
+   (prints a new `TXN_SECRET_KEY`; needs no database).
 
 5. **Start the server.**
 
@@ -81,6 +85,33 @@ Run everything from the repo root.
    **last** `X-Forwarded-For` entry, which your proxy must append (Caddy, nginx
    `proxy_add_x_forwarded_for` and Traefik do). Leave it `false` when clients reach the server
    directly, or anyone could choose their own address by sending that header.
+
+## Two-factor sign-in key
+
+Users can turn on two-factor sign-in (authenticator app codes). The server stores each user's
+authenticator key encrypted with AES-256-GCM under `TXN_SECRET_KEY`, 32 random bytes in base64.
+Make one and put it in `.env`:
+
+```sh
+docker compose run --rm server txn-admin gen-key     # or: txn-admin gen-key
+```
+
+```
+TXN_SECRET_KEY=Zm9v…=
+```
+
+Then `docker compose up -d server`. The server logs a warning at startup when the key is not
+set, and refuses to start when it is set but not a valid key.
+
+- Keep the key secret, and back it up **separately** from the database dumps: a dump without
+  the key can't reveal anyone's authenticator key.
+- Don't change it once users have set up two-factor sign-in: the stored keys can't be read with
+  another key, and those users can only sign in on a remembered device until you run
+  `txn-admin disable-2fa <name>` (they can then set it up again).
+- Without a key, nobody can set up two-factor sign-in, and users who have it can only sign in on
+  a remembered device ("The server is missing TXN_SECRET_KEY; ask the admin").
+
+Recovery codes and remembered-device tokens are stored only as SHA-256 hashes and need no key.
 
 ## Backups
 

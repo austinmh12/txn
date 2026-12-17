@@ -65,6 +65,11 @@ id_type!(
     /// Database id of an undo point ([`UndoPoint`](crate::undo::UndoPoint)).
     UndoId
 );
+id_type!(
+    /// Database id of a remembered device
+    /// ([`RememberedDevice`](crate::api::RememberedDevice)).
+    DeviceId
+);
 
 /// An app account. Every transaction, repeat, account and category belongs to
 /// one user, and users never see each other's data.

@@ -3,7 +3,9 @@
 //! Opens on the sign-in screen ([`signin::SignInScreen`]): the user types the
 //! `txn-server` address, username and password and
 //! [`txn_client::Client::sign_in`] starts a session. With "Remember me"
-//! ticked the server and username are saved in the settings file. The
+//! ticked the server and username are saved in the settings file. A user with
+//! two-factor sign-in gets a second step for the authentication code; "Remember
+//! this device" keeps the device token in the same file (see [`settings`]). The
 //! user's settings (startup tab, pie size) are then loaded from the
 //! server, and a ratatui event loop runs the main app:
 //! key presses go to [`app::App::handle_key`], which returns
@@ -45,15 +47,18 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event};
-use txn_client::Client;
+use txn_client::{Challenge, Client, SignIn, SignInOptions};
 use txn_core::sync::POLL_INTERVAL;
-use txn_core::{Remembered, UserSettings, messages};
+use txn_core::{Remembered, ServerUrl, UserSettings, messages};
 
 use crate::app::{App, Status};
 use crate::command::{Command, error_text, execute};
 use crate::draft::DraftStore;
 use crate::settings::Settings;
-use crate::signin::{SignInAction, SignInScreen};
+use crate::signin::{SignInAction, SignInScreen, SignInStep};
+
+/// The `User-Agent` this app signs in with (labels a remembered device).
+const USER_AGENT: &str = concat!("txn-tui/", env!("CARGO_PKG_VERSION"));
 
 /// Longest wait for the server to end the session when quitting.
 const SIGN_OUT_ON_QUIT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -88,11 +93,24 @@ async fn sign_in_and_run(
 ) -> anyhow::Result<()> {
     let mut screen = SignInScreen::new(local.remembered.clone());
     loop {
-        let Some(client) = sign_in(terminal, &mut screen).await? else {
+        let Some(SignedIn {
+            client,
+            notice: sign_in_notice,
+        }) = sign_in(terminal, &mut screen, &mut local, settings_file.as_deref()).await?
+        else {
             return Ok(());
         };
         let saved = remember(&mut local, &screen, settings_file.as_deref());
-        match run_session(terminal, &client, saved.err()).await? {
+        let notice = saved.err().map(Status::error).or(sign_in_notice);
+        match run_session(
+            terminal,
+            &client,
+            &mut local,
+            settings_file.as_deref(),
+            notice,
+        )
+        .await?
+        {
             Exit::Quit => {
                 // Best effort: the session would expire on its own anyway.
                 let _ = tokio::time::timeout(SIGN_OUT_ON_QUIT_TIMEOUT, client.sign_out()).await;
@@ -116,12 +134,16 @@ async fn sign_in_and_run(
 }
 
 /// Loads the user's settings and data and runs the main app until the user
-/// quits or signs out, or the server ends the session. `notice` is an error
+/// quits or signs out, or the server ends the session. `notice` is a message
 /// to show in the status line first (such as Remember me not being saved).
+/// `local` and `settings_file` are the device settings, where forgetting a
+/// remembered device (Settings) removes its token.
 async fn run_session(
     terminal: &mut DefaultTerminal,
     client: &Client,
-    notice: Option<String>,
+    local: &mut Settings,
+    settings_file: Option<&Path>,
+    notice: Option<Status>,
 ) -> anyhow::Result<Exit> {
     let (loaded_settings, settings_error) = match client.settings().await {
         Ok(response) => (Some(response), None),
@@ -139,8 +161,8 @@ async fn run_session(
         None => app.with_settings(UserSettings::default()),
     }
     .with_import_drafts(drafts);
-    if let Some(message) = notice.or(settings_error) {
-        app.status = Some(Status::error(message));
+    if let Some(status) = notice.or_else(|| settings_error.map(Status::error)) {
+        app.status = Some(status);
     }
     let mut app = app.with_session(client.server(), client.username());
     let loaded = execute(client, &Command::Reload).await;
@@ -151,15 +173,38 @@ async fn run_session(
         return Ok(Exit::SessionEnded);
     }
     app.complete(&Command::Reload, loaded.map_err(|e| e.to_string()));
-    run(terminal, &mut app, client).await
+    // The Settings status line; an old server without the route is fine.
+    if let Ok(status) = execute(client, &Command::LoadTwoFactor).await {
+        app.complete(&Command::LoadTwoFactor, Ok(status));
+    }
+    run(terminal, &mut app, client, local, settings_file).await
 }
 
-/// Runs the sign-in screen until the user signs in (giving the client) or
-/// quits (`None`).
+/// A finished sign-in.
+struct SignedIn {
+    /// The signed-in client.
+    client: Client,
+    /// What to say in the status line first (recovery codes left, or that
+    /// the device token couldn't be saved).
+    notice: Option<Status>,
+}
+
+/// A two-factor challenge waiting for a code, with the server it came from.
+struct Pending {
+    challenge: Challenge,
+    server: ServerUrl,
+}
+
+/// Runs the sign-in screen until the user signs in or quits (`None`),
+/// asking for the authentication code when the server wants one and keeping
+/// the remembered device tokens in `local`.
 async fn sign_in(
     terminal: &mut DefaultTerminal,
     screen: &mut SignInScreen,
-) -> anyhow::Result<Option<Client>> {
+    local: &mut Settings,
+    settings_file: Option<&Path>,
+) -> anyhow::Result<Option<SignedIn>> {
+    let mut pending: Option<Pending> = None;
     loop {
         terminal.draw(|frame| ui::signin::render(screen, frame))?;
         let Event::Key(key) = event::read()? else {
@@ -168,19 +213,111 @@ async fn sign_in(
         match screen.handle_key(&key) {
             None => {}
             Some(SignInAction::Quit) => return Ok(None),
+            Some(SignInAction::Back) => pending = None,
             Some(SignInAction::Submit {
                 server,
                 credentials,
             }) => {
                 // Show "Signing in…" while connecting.
                 terminal.draw(|frame| ui::signin::render(screen, frame))?;
-                match Client::sign_in(&server, &credentials).await {
-                    Ok(client) => return Ok(Some(client)),
+                let device = local.devices.get(&server, &credentials.username).cloned();
+                let options = SignInOptions {
+                    user_agent: USER_AGENT,
+                    device: device.as_ref(),
+                };
+                match Client::sign_in(&server, &credentials, options).await {
+                    Ok(SignIn::Signed(client)) => {
+                        return Ok(Some(SignedIn {
+                            client,
+                            notice: None,
+                        }));
+                    }
+                    Ok(SignIn::TwoFactor(challenge)) => {
+                        if device.is_some() {
+                            // The server refused the token (forgotten or
+                            // expired): best effort to drop it.
+                            let _ =
+                                forget_device(local, &server, &credentials.username, settings_file);
+                        }
+                        pending = Some(Pending { challenge, server });
+                        screen.asks_for_code();
+                    }
                     Err(error) => screen.failed(&error),
+                }
+            }
+            Some(SignInAction::Verify { code, remember }) => {
+                let Some(waiting) = &pending else {
+                    continue;
+                };
+                terminal.draw(|frame| ui::signin::render(screen, frame))?;
+                match waiting.challenge.verify(&code, remember).await {
+                    Ok(verified) => {
+                        let username = verified.client.username().to_owned();
+                        let notice = verified.recovery_codes_left.map(|left| {
+                            Status::info(messages::recovery_codes_left(&username, left))
+                        });
+                        let saved = verified
+                            .device
+                            .map(|token| {
+                                remember_device(
+                                    local,
+                                    &waiting.server,
+                                    &username,
+                                    token,
+                                    settings_file,
+                                )
+                            })
+                            .transpose();
+                        return Ok(Some(SignedIn {
+                            client: verified.client,
+                            notice: saved.err().map(Status::error).or(notice),
+                        }));
+                    }
+                    Err(error) => {
+                        screen.failed(&error);
+                        if screen.step == SignInStep::Password {
+                            pending = None;
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+/// Keeps `token` as the remembered device of `username` on `server`.
+fn remember_device(
+    local: &mut Settings,
+    server: &ServerUrl,
+    username: &str,
+    token: txn_client::DeviceToken,
+    settings_file: Option<&Path>,
+) -> Result<(), String> {
+    let Some(path) = settings_file else {
+        local.devices.set(server, username, token);
+        return Err(
+            "Could not remember this device: this system has no config directory".to_owned(),
+        );
+    };
+    local
+        .remember_device(server, username, token, path)
+        .map_err(|error| format!("Could not save settings: {error}"))
+}
+
+/// Forgets the remembered device token of `username` on `server`, if any.
+fn forget_device(
+    local: &mut Settings,
+    server: &ServerUrl,
+    username: &str,
+    settings_file: Option<&Path>,
+) -> Result<(), String> {
+    let Some(path) = settings_file else {
+        local.devices.forget(server, username);
+        return Ok(());
+    };
+    local
+        .forget_device(server, username, path)
+        .map_err(|error| format!("Could not save settings: {error}"))
 }
 
 /// Saves (or forgets) the server and username as "Remember me" on `screen`
@@ -228,6 +365,8 @@ async fn run(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     client: &Client,
+    local: &mut Settings,
+    settings_file: Option<&Path>,
 ) -> anyhow::Result<Exit> {
     // The data was just loaded by `run_session`.
     let mut next_poll = Instant::now() + POLL_INTERVAL;
@@ -262,7 +401,16 @@ async fn run(
         {
             return Ok(Exit::SessionEnded);
         }
+        let succeeded = result.is_ok();
         app.complete(&command, result.map_err(|e| error_text(&command, &e)));
+        if succeeded && command.forgets_this_device() {
+            // This device's token no longer works, so drop it too.
+            if let Err(message) =
+                forget_device(local, client.server(), client.username(), settings_file)
+            {
+                app.status = Some(Status::error(message));
+            }
+        }
     }
 }
 

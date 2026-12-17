@@ -1,5 +1,6 @@
 use crate::model::ValidationError;
 use crate::signin::PasswordError;
+use crate::two_factor::TwoFactorError;
 
 /// Failure from a [`Store`](super::Store) or [`UserStore`](super::UserStore)
 /// operation.
@@ -39,6 +40,10 @@ pub enum StoreError {
     /// Wrong username or password.
     #[error("{}", crate::messages::BAD_LOGIN)]
     BadLogin,
+    /// A two-factor step was refused (wrong code, expired challenge, missing
+    /// server key, ...).
+    #[error(transparent)]
+    TwoFactor(#[from] TwoFactorError),
     /// The database is missing migrations this build embeds (or has
     /// different ones).
     #[error("{}", crate::messages::schema_out_of_date())]

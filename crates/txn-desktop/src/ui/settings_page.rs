@@ -16,6 +16,12 @@
 //! [`PasswordDialog`]; the typed password goes to the app as a
 //! [`ProtectedRequested`] and the app answers with
 //! [`SettingsPage::protected_finished`].
+//!
+//! The "Two-factor sign-in" panel is its own view ([`TwoFactorPanel`]) that
+//! talks to the server itself once [`SettingsPage::set_backend`] gave it the
+//! backend; its status-bar texts become [`PageEvent`]s and a lost session or
+//! forgotten device token are re-emitted as [`SessionEnded`] and
+//! [`LocalDeviceForgotten`].
 
 use std::rc::Rc;
 
@@ -49,6 +55,7 @@ use txn_core::{
     validate_new_password,
 };
 
+use crate::backend::Backend;
 use crate::backup_flow::{ProtectedAction, read_backup, restore_prompt};
 use crate::settings::{THEMES, theme_label, theme_mode};
 use crate::ui::app::Page;
@@ -56,6 +63,7 @@ use crate::ui::choice::{Choice, page_choices};
 use crate::ui::palette::{apply_accent, from_hsla, set_active_palette, to_hsla};
 use crate::ui::password_dialog::{PasswordDialog, PasswordEvent, PasswordPrompt};
 use crate::ui::style::panel;
+use crate::ui::two_factor_panel::{TwoFactorEvent, TwoFactorPanel};
 use crate::ui::undo_dialog::{UndoDialog, UndoEvent};
 use crate::ui::{PageEvent, row_id};
 
@@ -108,6 +116,8 @@ pub struct SettingsPage {
     return_to_delete: bool,
     /// The undo dialog, while one is open.
     undo: Option<OpenUndo>,
+    /// The "Two-factor sign-in" panel.
+    two_factor: Entity<TwoFactorPanel>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -172,6 +182,18 @@ impl EventEmitter<UndoListRequested> for SettingsPage {}
 pub struct UndoRequested(pub UndoPoint);
 
 impl EventEmitter<UndoRequested> for SettingsPage {}
+
+/// The server no longer knows the session (found by the two-factor panel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionEnded;
+
+impl EventEmitter<SessionEnded> for SettingsPage {}
+
+/// This computer's remembered-device token was forgotten on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalDeviceForgotten;
+
+impl EventEmitter<LocalDeviceForgotten> for SettingsPage {}
 
 impl SettingsPage {
     /// Creates the page and applies the user's theme and colours to the app.
@@ -274,8 +296,15 @@ impl SettingsPage {
             prompt: None,
             return_to_delete: false,
             undo: None,
+            two_factor: two_factor_panel(&mut subscriptions, cx),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Connects the Two-factor sign-in panel to the server.
+    pub fn set_backend(&mut self, backend: Backend, window: &mut Window, cx: &mut Context<Self>) {
+        self.two_factor
+            .update(cx, |panel, cx| panel.set_backend(backend, window, cx));
     }
 
     /// Checks the Change password boxes with [`validate_new_password`]: a
@@ -985,11 +1014,29 @@ impl Render for SettingsPage {
                     .child(self.render_amount_words(cx))
                     .child(self.render_colors(cx))
                     .child(self.render_password(cx))
+                    .child(self.two_factor.clone())
                     .child(Self::render_account(cx))
                     .child(Self::render_danger(cx)),
             )
             .overflow_y_scrollbar()
     }
+}
+
+/// The Two-factor sign-in panel; its events become this page's.
+fn two_factor_panel(
+    subscriptions: &mut Vec<Subscription>,
+    cx: &mut Context<SettingsPage>,
+) -> Entity<TwoFactorPanel> {
+    let panel = cx.new(|_| TwoFactorPanel::new());
+    subscriptions.push(
+        cx.subscribe(&panel, |_, _, event: &TwoFactorEvent, cx| match event {
+            TwoFactorEvent::Notice(text) => cx.emit(PageEvent::Notice(text.clone())),
+            TwoFactorEvent::Error(text) => cx.emit(PageEvent::Error(text.clone())),
+            TwoFactorEvent::SessionEnded => cx.emit(SessionEnded),
+            TwoFactorEvent::DeviceForgotten => cx.emit(LocalDeviceForgotten),
+        }),
+    );
+    panel
 }
 
 /// A number box showing `initial` that calls `apply` on Enter and when it

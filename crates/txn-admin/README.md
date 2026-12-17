@@ -37,11 +37,13 @@ $env:TXN_ADMIN_DATABASE_URL = "postgres://postgres:PASSWORD@localhost:5433/trans
 |---|---|
 | `migrate` | Creates the database if it's missing, then applies pending migrations. Lists each one applied, or says it's already up to date |
 | `add-user <name>` | Creates a user. Asks for the password twice, without echo (at least 8 characters) |
-| `set-password <name>` | Sets a new password the same way, and signs that user out everywhere |
+| `set-password <name>` | Sets a new password the same way, signs that user out everywhere and forgets their remembered devices |
 | `remove-user <name> [--yes]` | Deletes the user and **all their data**. Asks first unless `--yes` |
 | `list-users` | One username per line |
+| `disable-2fa <name>` | Turns off the user's two-factor sign-in (lost phone and recovery codes) and forgets their remembered devices. They can set it up again |
+| `gen-key` | Prints a new `TXN_SECRET_KEY` (32 random bytes, base64) for the server. Needs no database URL |
 
-Every command except `migrate` refuses to run until the schema is up to date.
+Every command except `migrate` and `gen-key` refuses to run until the schema is up to date.
 
 Deployment steps (Docker, first deploy, backups, upgrading) are in
 [docker/README.md](../../docker/README.md).

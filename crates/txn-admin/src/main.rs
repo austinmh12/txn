@@ -4,8 +4,9 @@
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
+use anyhow::Context;
 use clap::Parser;
-use txn_admin::{Cli, Command, Console, ensure_database, run};
+use txn_admin::{Cli, Command, Console, DATABASE_URL_ENV, ensure_database, gen_key, run};
 use txn_core::Store;
 
 /// The real terminal: prompts on stderr, passwords read without echo.
@@ -39,10 +40,17 @@ async fn main() -> ExitCode {
 }
 
 async fn execute(cli: &Cli) -> anyhow::Result<()> {
-    if cli.command == Command::Migrate {
-        ensure_database(&cli.database_url, &mut io::stdout().lock()).await?;
+    if !cli.command.needs_database() {
+        return Ok(gen_key(&mut io::stdout().lock())?);
     }
-    let store = Store::connect(&cli.database_url).await?;
+    let database_url = cli
+        .database_url
+        .as_deref()
+        .with_context(|| format!("give --database-url or set {DATABASE_URL_ENV}"))?;
+    if cli.command == Command::Migrate {
+        ensure_database(database_url, &mut io::stdout().lock()).await?;
+    }
+    let store = Store::connect(database_url).await?;
     let result = run(
         &store,
         &cli.command,

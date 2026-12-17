@@ -7,12 +7,33 @@ one `Store`/`UserStore` method and returns the result as JSON.
 
 ## Sessions and auth
 
-- `POST /api/session` (`txn_core::Credentials`) purges expired sessions, checks the login
-  with `Store::authenticate` (401 `BAD_LOGIN` if wrong), starts a session in the database
-  (`Store::create_session`) and returns 200 `SessionResponse { token, username }`. It also
+- `POST /api/session` (`SignInRequest { username, password, device? }`; plain `Credentials`
+  still read) purges expired sessions (and two-factor challenges/devices), checks the login
+  with `Store::authenticate` (401 `BAD_LOGIN` if wrong). If the user has two-factor sign-in and
+  no valid remembered device token **of that user** came (body `device`, else the `txn_device`
+  cookie), it answers 200 `{ "two_factor": { "challenge" } }` (`SignInResponse::TwoFactor`,
+  503 `MISSING_SECRET_KEY` without `TXN_SECRET_KEY`) and does **not** clear the sign-in
+  limits' counts. Otherwise it starts a session in the database (`Store::create_session_on`,
+  recording the device) and returns 200 `SessionResponse { token, username }`. It also
   sets `txn_session=<token>; HttpOnly; SameSite=Strict; Path=/` (plus `; Secure` when the
   state has secure cookies). A session token the request already carried is deleted after
   the new one exists.
+- `POST /api/session/two-factor` (`TwoFactorVerify { challenge, code, remember }`): looks up
+  the challenge's user (`challenge_user`; none → 401 `SIGN_IN_AGAIN`), answers 429 while that
+  username or IP is locked, then `verify_challenge(.., state.secret_key(), Utc::now())`. A
+  wrong code is 401 `WRONG_CODE` and counts like a wrong password; an expired/used-up
+  challenge 401 `SIGN_IN_AGAIN`. Success clears the counts and starts the session like
+  sign-in (`start_session`); with `remember` it first calls `remember_device` with
+  `two_factor::device_label(User-Agent)`, returns the token in `SessionResponse::device` and
+  sets `txn_device=<token>; HttpOnly; SameSite=Strict; Path=/api/session; Max-Age=2592000`
+  (+ `Secure`). A recovery code sets `SessionResponse::recovery_codes_left`.
+- Two-factor settings (`routes.rs`, all need a session): `GET /two-factor` (status;
+  `current` from `Store::session_device(token)`), `POST /two-factor/setup`, `/disable` and
+  `/recovery-codes` check the password with `check_password` (same limits as reset/restore),
+  `POST /two-factor/enable` takes a code (422 wrong code, 409 no pending key),
+  `DELETE /two-factor/devices/{id}` (404 for a missing/another user's) and
+  `DELETE /two-factor/devices`. Disable and forget-all also clear the device cookie.
+  `PUT /api/password` now also forgets every remembered device (in the store).
 - Every other route takes the `Session` extractor (`session.rs`). It reads
   `Authorization: Bearer <token>` first, then the cookie, and looks the token up with
   `Store::session_user`. A missing, unknown or expired token gives 401 `NOT_SIGNED_IN`.
@@ -45,7 +66,8 @@ one `Store`/`UserStore` method and returns the result as JSON.
   connect info (router tests with `oneshot`) only the username is counted; tests add the IP
   with `Request::builder().extension(ConnectInfo(addr))`.
 - Sessions live in the database, so a restart signs no one out. Never log passwords or
-  tokens (`Credentials`, `PasswordChange` and `SessionResponse` hide them in `Debug`).
+  tokens, codes or keys (`Credentials`, `PasswordChange`, `SessionResponse`, `SignInRequest`,
+  `TwoFactorVerify`, `TwoFactorSetup`, `RecoveryCodes` and `SecretKey` hide them in `Debug`).
 
 ## Files
 
@@ -54,9 +76,10 @@ one `Store`/`UserStore` method and returns the result as JSON.
 | `src/main.rs` | Reads env, `Store::connect`, `check_migrations` (exits with `messages::schema_out_of_date()` if behind), builds the router, serves with graceful shutdown |
 | `src/lib.rs` | `router(store)` / `router_with(AppState)`: every route nested under `/api`; `with_web_app` (serves `crates/txn-web/dist` with an `index.html` fallback); `with_cors` (allows credentials so the cookie is sent); `parse_origins`, `parse_flag` |
 | `src/throttle.rs` | `SignInLimits` (injectable `Instant`, no sleeping in tests), `Key`, `client_ip`, `retry_after_secs` |
-| `src/session.rs` | `AppState` (`Store`, `with_secure_cookies`, `with_trust_proxy`, `limits()`), the `Session` extractor, `session_token`/`bearer_token`/`cookie_token`, `Set-Cookie` values |
+| `src/session.rs` | `AppState` (`Store`, `with_secure_cookies`, `with_trust_proxy`, `with_secret_key(Option<SecretKey>)`/`secret_key()`, `limits()`), the `Session` extractor, `session_token`/`bearer_token`/`cookie_token`/`device_cookie`, `Set-Cookie` values (`set_cookie`, `clear_cookie`, `set_device_cookie`, `clear_device_cookie`) |
 | `src/routes.rs` | `sign_in`/`sign_out`, `settings` (answers `SettingsResponse` via `settings_with_version`)/`save_settings`, `change_password`, `versions` (`GET /version` → `Versions`, one row read: no snapshot, no `extend_repeats`; takes the normal `Session`, so polling keeps an open app's session alive), `check_password` + `reset_all`/`backup`/`restore`, then one handler per data route, each taking `Session { store, .. }`. "Today" for repeats is the server's local date (`chrono::Local`): `snapshot` first runs `extend_repeats(today)` (a failure is logged and the snapshot still loads); `create_repeat` (201), `update_repeat`, `delete_repeat` answer `RepeatSaved` / `RepeatDeleted`; `set_budget` (`PUT /categories/{id}/budget`, `BudgetChange` → 200 `BudgetSaved { budget }`, `null` after a removal; 404 for a missing/another user's category or a missing entry, 422 for Start or a negative amount); `reconcile_account` (`POST /accounts/{id}/reconcile`, last in the file) answers `ReconcileResponse` (404 for another user's account, 422 with the message for a mismatch or a transaction not on the account); `undo_points` (`GET /undo`) and `undo` (`POST /undo/{id}`, no password, 404 for a missing or another user's point); `update_transaction_with_matching` passes `UpdateWithMatching::scope` to the store |
-| `src/error.rs` | `ApiError`: maps `StoreError` to a status (Validation/Password 422, NotFound/UserNotFound 404, Duplicate 409, ProtectedCategory 403, BadLogin 401, SchemaOutOfDate 503, Crypto/Migration/Database 500 with the message hidden), `NotSignedIn` (401), `TooManySignIns` (429 + `Retry-After`) and bad requests, with a `txn_core::api::ErrorResponse` body |
+| `src/error.rs` | `ApiError`: maps `StoreError` to a status (two-factor: `WrongCode`/`SignInAgain` 401, `WrongSetupCode`/`Code` 422, `NoPendingSetup`/`NotEnabled` 409, `MissingSecretKey` 503; Validation/Password 422, NotFound/UserNotFound 404, Duplicate 409, ProtectedCategory 403, BadLogin 401, SchemaOutOfDate 503, Crypto/Migration/Database 500 with the message hidden), `NotSignedIn` (401), `TooManySignIns` (429 + `Retry-After`) and bad requests, with a `txn_core::api::ErrorResponse` body |
+| `tests/two_factor.rs` | Two-factor flow over the router with `AppState::with_secret_key(Some(test_secret_key()))` and a `ConnectInfo` address: no 2FA, challenge (no session cookie), right/wrong code, unknown/expired challenge, wrong codes lock (a right password alone doesn't clear them), recovery code (`recovery_codes_left`), remember (token + cookie attributes), device in body or cookie, another user's/expired device ignored, User-Agent label, `current`, password change forgets devices, forget one/all, settings routes (password checks, setup → enable, 422/409), missing key (503 on the code step and setup; no-2FA users and remembered devices still sign in) |
 | `tests/api.rs` | Integration tests for sessions, auth, isolation, settings (incl. `settings_version`), password, `GET /version` (moves on data writes, settings saves and restore; not on reads or the snapshot's repeat top-up; needs a session; per user; `data_version` in the snapshot) and every data route |
 
 ## Environment
@@ -73,6 +96,10 @@ Read from the process environment only (no `.env` file):
 - `TXN_SECURE_COOKIES`: `true`/`1`/`yes`/`on` marks the cookie `Secure` (behind HTTPS).
 - `TXN_TRUST_PROXY`: `true`/`1`/`yes`/`on` reads the client IP from the last
   `X-Forwarded-For` entry (behind a proxy that appends it). Default false.
+- `TXN_SECRET_KEY`: 32 bytes in base64 (`txn-admin gen-key`) that encrypts users' TOTP keys
+  (AES-256-GCM). Unset/empty: a warning is logged and two-factor setup and code steps answer
+  503 `MISSING_SECRET_KEY` (remembered devices still sign in). Set but invalid: the server
+  exits. Never log it.
 - `RUST_LOG`: default `info` (tracing).
 
 ## Routes

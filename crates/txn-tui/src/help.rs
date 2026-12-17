@@ -257,6 +257,7 @@ const SETTINGS: &[Key] = &[
         "On Folded sections, pick one, fold or unfold it",
     ),
     k("p", "Change password"),
+    k("t", "Two-factor sign-in: set up, turn off, devices"),
     k("b", "Back up all data to a file"),
     k("r", "Restore from a backup file"),
     k("u", "Undo a recent bulk change"),
@@ -434,6 +435,7 @@ pub fn can_open(app: &App) -> bool {
         Page::Settings => {
             let page = &app.settings;
             page.password.is_none()
+                && page.two_factor_dialog.is_none()
                 && page.backup.is_none()
                 && page.undo.is_none()
                 && page.restore_path.is_none()
@@ -637,6 +639,14 @@ mod tests {
         app.settings.selected = SettingsItem::AmountWords;
         app.handle_key(ch('?'));
         assert!(app.help.is_none());
+    }
+
+    #[test]
+    fn question_mark_does_not_open_in_the_two_factor_dialog() {
+        let mut app = loaded(Page::Settings);
+        app.handle_key(ch('t'));
+        app.handle_key(ch('?'));
+        assert!(app.help.is_none() && app.settings.two_factor_dialog.is_some());
     }
 
     #[test]

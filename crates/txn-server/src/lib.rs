@@ -18,7 +18,7 @@ use std::path::Path;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderValue;
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -41,6 +41,17 @@ pub fn router(store: Store) -> Router {
 pub fn router_with(state: AppState) -> Router {
     let api = Router::new()
         .route("/session", post(routes::sign_in).delete(routes::sign_out))
+        .route("/session/two-factor", post(routes::verify_two_factor))
+        .route("/two-factor", get(routes::two_factor_status))
+        .route("/two-factor/setup", post(routes::start_two_factor_setup))
+        .route("/two-factor/enable", post(routes::enable_two_factor))
+        .route("/two-factor/disable", post(routes::disable_two_factor))
+        .route(
+            "/two-factor/recovery-codes",
+            post(routes::new_recovery_codes),
+        )
+        .route("/two-factor/devices", delete(routes::forget_all_devices))
+        .route("/two-factor/devices/{id}", delete(routes::forget_device))
         .route(
             "/settings",
             get(routes::settings).put(routes::save_settings),

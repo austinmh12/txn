@@ -22,9 +22,7 @@ pub struct SessionToken(String);
 impl SessionToken {
     /// 32 random bytes as 64 lower-case hex digits.
     pub(super) fn generate() -> Result<Self> {
-        let mut bytes = [0_u8; 32];
-        getrandom::fill(&mut bytes).map_err(|e| StoreError::Crypto(e.to_string()))?;
-        Ok(Self(hex(&bytes)))
+        new_token().map(Self)
     }
 
     /// The token text, to send to the client.
@@ -44,6 +42,19 @@ impl fmt::Debug for SessionToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SessionToken(***)")
     }
+}
+
+/// 32 random bytes as 64 lower-case hex digits (session, device and
+/// challenge tokens).
+pub(super) fn new_token() -> Result<String> {
+    Ok(hex(&random_bytes::<32>()?))
+}
+
+/// `N` random bytes from the operating system.
+pub(super) fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes).map_err(|e| StoreError::Crypto(e.to_string()))?;
+    Ok(bytes)
 }
 
 /// The stored form of a session token: its SHA-256.

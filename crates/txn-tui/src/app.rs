@@ -2,6 +2,7 @@
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use txn_core::api::RecoveryCodes;
 use txn_core::api::{SettingsResponse, Versions};
 use txn_core::sync::{SyncNeeds, SyncTracker};
 use txn_core::{BalanceSheet, Remembered, ServerUrl, Snapshot, StartPage, UserSettings, messages};
@@ -560,6 +561,14 @@ impl App {
                 }
             }
             Command::Undo(_) => self.settings.undo_done(),
+            Command::LoadTwoFactor
+            | Command::StartTwoFactorSetup { .. }
+            | Command::EnableTwoFactor { .. }
+            | Command::DisableTwoFactor { .. }
+            | Command::NewRecoveryCodes { .. }
+            | Command::ForgetAllDevices => self.finish_two_factor(completion.outcome),
+            Command::ForgetDevice { id, .. } => self.settings.device_forgotten(*id),
+            Command::SaveRecoveryCodes { path, codes } => self.finish_saving_codes(path, codes),
             Command::SaveSettings { settings, .. } => {
                 self.set_preferences(settings.clone());
                 if let Outcome::SettingsSaved(_, Some(version)) = completion.outcome {
@@ -582,6 +591,37 @@ impl App {
             | Command::SetAccountTracked(..)
             | Command::SetAccountsTracked(_) => {}
         }
+    }
+
+    /// Applies the answer of a two-factor command to the Settings page.
+    fn finish_two_factor(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::TwoFactor(status) => self.settings.two_factor_loaded(status),
+            Outcome::TwoFactorSetup(setup) => self.settings.two_factor_setup_started(&setup),
+            Outcome::TwoFactorEnabled(codes) => self.settings.two_factor_enabled(codes),
+            Outcome::RecoveryCodesReplaced(codes) => self.settings.recovery_codes_replaced(codes),
+            Outcome::TwoFactorDisabled => self.settings.two_factor_disabled(),
+            Outcome::AllDevicesForgotten => self.settings.all_devices_forgotten(),
+            _ => {}
+        }
+    }
+
+    /// Writes the recovery `codes` to `path` (relative to the current
+    /// folder); the prompt closes only when the file was written.
+    fn finish_saving_codes(&mut self, path: &str, codes: &RecoveryCodes) {
+        let username = self.session.as_ref().map_or("", |s| s.username.as_str());
+        let text = messages::recovery_codes_file(username, &codes.recovery_codes);
+        if let Err(error) = std::fs::write(path, text) {
+            self.status = Some(Status::error(format!("Could not save \"{path}\": {error}")));
+            return;
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+        self.settings.recovery_codes_saved();
+        self.status = Some(Status::info(txn_core::messages::recovery_codes_saved(
+            &name,
+        )));
     }
 
     /// Writes the fetched backup to `path` (relative to the current
@@ -2253,6 +2293,360 @@ mod tests {
             let mut app = confirming();
             app.handle_key(key(KeyCode::F(1)));
             assert_eq!(app.page, Page::Repeats);
+        }
+    }
+
+    mod two_factor {
+        use chrono::{TimeZone, Utc};
+        use txn_core::DeviceId;
+        use txn_core::api::{RememberedDevice, TwoFactorSetup, TwoFactorStatus};
+        use txn_core::two_factor::format_secret;
+
+        use super::*;
+        use crate::pages::backup::Password;
+        use crate::pages::two_factor::Step;
+
+        fn device(id: i64, label: &str, current: bool) -> RememberedDevice {
+            let at = Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap();
+            RememberedDevice {
+                id: DeviceId(id),
+                label: label.to_owned(),
+                created_at: at,
+                last_used_at: at,
+                expires_at: at + chrono::Duration::days(30),
+                current,
+            }
+        }
+
+        fn status_on() -> TwoFactorStatus {
+            TwoFactorStatus {
+                enabled: true,
+                recovery_codes_left: 8,
+                devices: vec![
+                    device(1, "Terminal (txn-tui)", true),
+                    device(2, "Firefox", false),
+                ],
+            }
+        }
+
+        #[expect(clippy::unnecessary_wraps, reason = "the shape `App::complete` takes")]
+        fn done(outcome: Outcome) -> Result<Completion, String> {
+            Ok(Completion {
+                data: None,
+                outcome,
+            })
+        }
+
+        fn codes() -> RecoveryCodes {
+            RecoveryCodes {
+                recovery_codes: vec!["abcd-efgh-jk".into(), "mnpq-rstv-wx".into()],
+            }
+        }
+
+        /// Settings with the dialog open and `status` loaded.
+        fn opened(status: TwoFactorStatus) -> App {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            assert_eq!(app.handle_key(ch('t')), Some(Command::LoadTwoFactor));
+            app.complete(&Command::LoadTwoFactor, done(Outcome::TwoFactor(status)));
+            app
+        }
+
+        fn type_password(app: &mut App, text: &str) {
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+        }
+
+        fn setup() -> TwoFactorSetup {
+            TwoFactorSetup {
+                secret: "JBSWY3DPEHPK3PXP".into(),
+                uri: "otpauth://totp/Transactions:me?secret=JBSWY3DPEHPK3PXP&issuer=Transactions"
+                    .into(),
+            }
+        }
+
+        #[test]
+        fn t_opens_the_dialog_and_fetches_the_status() {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app.handle_key(ch('t'));
+            assert!(app.settings.two_factor_dialog.is_some());
+        }
+
+        #[test]
+        fn enter_on_the_item_opens_it_too() {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app.settings.selected = SettingsItem::TwoFactor;
+            assert_eq!(
+                app.handle_key(key(KeyCode::Enter)),
+                Some(Command::LoadTwoFactor)
+            );
+        }
+
+        #[test]
+        fn the_loaded_status_is_kept() {
+            assert_eq!(opened(status_on()).settings.two_factor, Some(status_on()));
+        }
+
+        #[test]
+        fn q_does_not_quit_from_the_dialog() {
+            let mut app = opened(status_on());
+            assert_eq!(app.handle_key(ch('q')), None);
+        }
+
+        #[test]
+        fn esc_closes_the_dialog() {
+            let mut app = opened(status_on());
+            app.handle_key(key(KeyCode::Esc));
+            assert!(app.settings.two_factor_dialog.is_none());
+        }
+
+        #[test]
+        fn a_failed_load_shows_the_error_and_keeps_the_dialog() {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app.handle_key(ch('t'));
+            app.complete(&Command::LoadTwoFactor, Err("down".into()));
+            assert_eq!(
+                (app.status, app.settings.two_factor_dialog.is_some()),
+                (Some(Status::error("down")), true)
+            );
+        }
+
+        #[test]
+        fn s_then_the_password_starts_the_setup() {
+            let mut app = opened(TwoFactorStatus::default());
+            app.handle_key(ch('s'));
+            type_password(&mut app, "pw");
+            assert_eq!(
+                app.handle_key(key(KeyCode::Enter)),
+                Some(Command::StartTwoFactorSetup {
+                    password: Password::new("pw")
+                })
+            );
+        }
+
+        #[test]
+        fn the_key_arrives_as_the_setup_step() {
+            let mut app = opened(TwoFactorStatus::default());
+            app.complete(
+                &Command::StartTwoFactorSetup {
+                    password: Password::new("pw"),
+                },
+                done(Outcome::TwoFactorSetup(setup())),
+            );
+            let Some(Step::Setup(step)) = app.settings.two_factor_dialog.map(|d| d.step) else {
+                panic!("not the setup step");
+            };
+            assert_eq!(step.key, format_secret("JBSWY3DPEHPK3PXP"));
+        }
+
+        #[test]
+        fn a_wrong_password_keeps_the_password_step() {
+            let mut app = opened(status_on());
+            app.handle_key(ch('o'));
+            type_password(&mut app, "bad");
+            app.complete(
+                &Command::DisableTwoFactor {
+                    password: Password::new("bad"),
+                },
+                Err(messages::WRONG_PASSWORD.to_owned()),
+            );
+            assert!(matches!(
+                app.settings.two_factor_dialog.map(|d| d.step),
+                Some(Step::Password { .. })
+            ));
+        }
+
+        #[test]
+        fn turning_on_shows_the_codes_and_says_so() {
+            let mut app = opened(TwoFactorStatus::default());
+            app.complete(
+                &Command::EnableTwoFactor {
+                    code: "123456".into(),
+                },
+                done(Outcome::TwoFactorEnabled(codes())),
+            );
+            assert_eq!(
+                (
+                    app.settings
+                        .two_factor_dialog
+                        .is_some_and(|d| matches!(d.step, Step::Codes(_))),
+                    app.status,
+                    app.settings
+                        .two_factor
+                        .map(|s| (s.enabled, s.recovery_codes_left)),
+                ),
+                (
+                    true,
+                    Some(Status::info(messages::TWO_FACTOR_ENABLED)),
+                    Some((true, 2))
+                )
+            );
+        }
+
+        #[test]
+        fn new_codes_replace_the_old_and_say_so() {
+            let mut app = opened(status_on());
+            app.complete(
+                &Command::NewRecoveryCodes {
+                    password: Password::new("pw"),
+                },
+                done(Outcome::RecoveryCodesReplaced(codes())),
+            );
+            assert_eq!(
+                (
+                    app.status,
+                    app.settings.two_factor.map(|s| s.recovery_codes_left)
+                ),
+                (
+                    Some(Status::info(messages::RECOVERY_CODES_REPLACED)),
+                    Some(2)
+                )
+            );
+        }
+
+        #[test]
+        fn turning_off_clears_the_status_and_returns_to_the_list() {
+            let mut app = opened(status_on());
+            app.complete(
+                &Command::DisableTwoFactor {
+                    password: Password::new("pw"),
+                },
+                done(Outcome::TwoFactorDisabled),
+            );
+            assert_eq!(
+                (
+                    app.settings.two_factor,
+                    app.settings.two_factor_dialog.map(|d| d.step),
+                    app.status
+                ),
+                (
+                    Some(TwoFactorStatus::default()),
+                    Some(Step::List),
+                    Some(Status::info(messages::TWO_FACTOR_DISABLED))
+                )
+            );
+        }
+
+        #[test]
+        fn forgetting_a_device_removes_it_and_names_it() {
+            let mut app = opened(status_on());
+            let command = Command::ForgetDevice {
+                id: DeviceId(2),
+                label: "Firefox".into(),
+                current: false,
+            };
+            app.complete(&command, done(Outcome::DeviceForgotten("Firefox".into())));
+            assert_eq!(
+                (app.settings.two_factor.map(|s| s.devices.len()), app.status),
+                (
+                    Some(1),
+                    Some(Status::info(messages::device_forgotten("Firefox")))
+                )
+            );
+        }
+
+        #[test]
+        fn forgetting_all_empties_the_list() {
+            let mut app = opened(status_on());
+            app.complete(
+                &Command::ForgetAllDevices,
+                done(Outcome::AllDevicesForgotten),
+            );
+            assert_eq!(
+                (app.settings.two_factor.map(|s| s.devices.len()), app.status),
+                (Some(0), Some(Status::info(messages::ALL_DEVICES_FORGOTTEN)))
+            );
+        }
+
+        #[test]
+        fn saving_the_codes_writes_the_file_with_the_username() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("codes.txt").to_string_lossy().into_owned();
+            let mut app = opened(status_on())
+                .with_session(&txn_core::ServerUrl::parse("db.local").unwrap(), "me");
+            app.complete(
+                &Command::EnableTwoFactor {
+                    code: "123456".into(),
+                },
+                done(Outcome::TwoFactorEnabled(codes())),
+            );
+            app.complete(
+                &Command::SaveRecoveryCodes {
+                    path: path.clone(),
+                    codes: codes(),
+                },
+                done(Outcome::RecoveryCodesToSave),
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                messages::recovery_codes_file("me", &codes().recovery_codes)
+            );
+        }
+
+        #[test]
+        fn saving_closes_the_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("codes.txt").to_string_lossy().into_owned();
+            let mut app = opened(status_on());
+            app.complete(
+                &Command::EnableTwoFactor {
+                    code: "123456".into(),
+                },
+                done(Outcome::TwoFactorEnabled(codes())),
+            );
+            app.handle_key(ch('s'));
+            app.complete(
+                &Command::SaveRecoveryCodes {
+                    path,
+                    codes: codes(),
+                },
+                done(Outcome::RecoveryCodesToSave),
+            );
+            assert!(matches!(
+                app.settings.two_factor_dialog.map(|d| d.step),
+                Some(Step::Codes(crate::pages::two_factor::Codes {
+                    save: None,
+                    ..
+                }))
+            ));
+        }
+
+        #[test]
+        fn an_unwritable_path_reports_an_error_and_keeps_the_prompt() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir
+                .path()
+                .join("missing")
+                .join("codes.txt")
+                .to_string_lossy()
+                .into_owned();
+            let mut app = opened(status_on());
+            app.complete(
+                &Command::EnableTwoFactor {
+                    code: "123456".into(),
+                },
+                done(Outcome::TwoFactorEnabled(codes())),
+            );
+            app.handle_key(ch('s'));
+            app.complete(
+                &Command::SaveRecoveryCodes {
+                    path,
+                    codes: codes(),
+                },
+                done(Outcome::RecoveryCodesToSave),
+            );
+            assert!(
+                app.status
+                    .is_some_and(|s| s.is_error && s.text.starts_with("Could not save"))
+                    && app
+                        .settings
+                        .two_factor_dialog
+                        .is_some_and(|d| matches!(d.step, Step::Codes(c) if c.save.is_some()))
+            );
         }
     }
 

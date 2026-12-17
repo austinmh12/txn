@@ -29,6 +29,7 @@ pub mod summary;
 pub mod sync;
 pub mod theme;
 pub mod transactions;
+pub mod two_factor;
 pub mod undo;
 
 #[cfg(test)]

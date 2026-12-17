@@ -1,4 +1,8 @@
-use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, SIGNED_OUT, SIGNING_IN};
+use txn_core::api::TwoFactorChallenge;
+use txn_core::messages::{
+    BAD_LOGIN, CODE_INVALID, CODE_MISSING, MISSING_SECRET_KEY, NOT_SIGNED_IN, SIGN_IN_AGAIN,
+    SIGNED_OUT, SIGNING_IN, WRONG_CODE, recovery_codes_left,
+};
 use txn_core::settings::{StartPage, UserSettings};
 use txn_core::{Credentials, Remembered, SignInError, SignInField, SignInFocus};
 
@@ -336,7 +340,7 @@ mod screen {
     #[test]
     fn signing_in_shows_the_app_with_the_signed_in_message() {
         assert_eq!(
-            Screen::signed_in("austin", settings(), None),
+            Screen::signed_in("austin", settings(), None, None),
             Screen::App {
                 status: Status::success("Signed in as austin"),
                 username: "austin".into(),
@@ -349,7 +353,7 @@ mod screen {
     fn signing_in_mentions_a_restored_import() {
         let restored = Status::success("Restored your unfinished import");
         assert_eq!(
-            Screen::signed_in("austin", settings(), Some(restored)),
+            Screen::signed_in("austin", settings(), Some(restored), None),
             Screen::App {
                 status: Status::success("Signed in as austin. Restored your unfinished import"),
                 username: "austin".into(),
@@ -364,7 +368,8 @@ mod screen {
             kind: StatusKind::Error,
             text: "bad draft".into(),
         };
-        let Screen::App { status, .. } = Screen::signed_in("austin", settings(), Some(damaged))
+        let Screen::App { status, .. } =
+            Screen::signed_in("austin", settings(), Some(damaged), None)
         else {
             panic!("expected the app");
         };
@@ -412,5 +417,249 @@ mod screen {
             Screen::after_sign_out(Err(&offline)),
             Err(Status::error(&offline))
         );
+    }
+}
+
+/// A form that got a challenge and is waiting for the code.
+fn challenged() -> SignInState {
+    let mut state = filled();
+    state.submit();
+    state.challenged(TwoFactorChallenge {
+        challenge: "abc".into(),
+    });
+    state
+}
+
+fn server_error(status: u16, message: &str) -> ApiError {
+    ApiError::Server {
+        status,
+        message: message.into(),
+    }
+}
+
+mod challenged {
+    use super::*;
+
+    #[test]
+    fn shows_the_code_step() {
+        assert!(challenged().code_step().is_some());
+    }
+
+    #[test]
+    fn starts_on_the_password_step() {
+        assert!(filled().code_step().is_none());
+    }
+
+    #[test]
+    fn is_no_longer_busy_and_has_no_notice() {
+        let state = challenged();
+        assert!(!state.busy);
+        assert_eq!(state.notice, None);
+    }
+
+    #[test]
+    fn forgets_the_typed_password() {
+        assert_eq!(challenged().form.password, "");
+    }
+
+    #[test]
+    fn keeps_the_username() {
+        assert_eq!(challenged().form.username, "austin");
+    }
+}
+
+mod submit_code {
+    use super::*;
+
+    #[test]
+    fn gives_the_request_with_the_challenge_and_normalised_code() {
+        let mut state = challenged();
+        state.edit_code(CodeEdit::Code("123 456".into()));
+        state.edit_code(CodeEdit::Remember(true));
+        let request = state.submit_code().unwrap();
+        assert_eq!(
+            (request.challenge, request.code, request.remember),
+            ("abc".to_owned(), "123456".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn marks_the_page_busy() {
+        let mut state = challenged();
+        state.edit_code(CodeEdit::Code("123456".into()));
+        state.submit_code();
+        assert!(state.busy);
+    }
+
+    #[test]
+    fn refuses_an_empty_code() {
+        assert_eq!(challenged().submit_code(), None);
+    }
+
+    #[test]
+    fn says_why_an_empty_code_was_refused() {
+        let mut state = challenged();
+        state.submit_code();
+        assert_eq!(state.code_error_text(), Some(CODE_MISSING.to_owned()));
+    }
+
+    #[test]
+    fn says_why_a_malformed_code_was_refused() {
+        let mut state = challenged();
+        state.edit_code(CodeEdit::Code("12".into()));
+        state.submit_code();
+        assert_eq!(state.code_error_text(), Some(CODE_INVALID.to_owned()));
+    }
+
+    #[test]
+    fn editing_clears_the_refusal() {
+        let mut state = challenged();
+        state.submit_code();
+        state.edit_code(CodeEdit::Code("1".into()));
+        assert_eq!(state.code_error_text(), None);
+    }
+
+    #[test]
+    fn refuses_while_in_flight() {
+        let mut state = challenged();
+        state.edit_code(CodeEdit::Code("123456".into()));
+        state.submit_code();
+        assert_eq!(state.submit_code(), None);
+    }
+
+    #[test]
+    fn does_nothing_on_the_password_step() {
+        assert_eq!(filled().submit_code(), None);
+    }
+}
+
+mod code_failed {
+    use super::*;
+
+    fn failing(error: &ApiError) -> SignInState {
+        let mut state = challenged();
+        state.edit_code(CodeEdit::Code("123456".into()));
+        state.submit_code();
+        state.code_failed(error);
+        state
+    }
+
+    #[test]
+    fn a_wrong_code_keeps_the_step() {
+        assert!(
+            failing(&server_error(401, WRONG_CODE))
+                .code_step()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_wrong_code_clears_the_code() {
+        let state = failing(&server_error(401, WRONG_CODE));
+        assert_eq!(state.code_step().unwrap().form.code, "");
+    }
+
+    #[test]
+    fn a_wrong_code_keeps_remember_ticked() {
+        let mut state = challenged();
+        state.edit_code(CodeEdit::Remember(true));
+        state.edit_code(CodeEdit::Code("123456".into()));
+        state.submit_code();
+        state.code_failed(&server_error(401, WRONG_CODE));
+        assert!(state.code_step().unwrap().form.remember);
+    }
+
+    #[test]
+    fn a_wrong_code_shows_the_error_and_stops_being_busy() {
+        let state = failing(&server_error(401, WRONG_CODE));
+        assert_eq!(
+            (state.busy, state.notice),
+            (false, Some(Status::error(&WRONG_CODE)))
+        );
+    }
+
+    #[test]
+    fn sign_in_again_returns_to_the_password_step() {
+        assert!(
+            failing(&server_error(401, SIGN_IN_AGAIN))
+                .code_step()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sign_in_again_shows_its_message_and_keeps_the_username() {
+        let state = failing(&server_error(401, SIGN_IN_AGAIN));
+        assert_eq!(
+            (state.form.username.as_str(), state.notice),
+            ("austin", Some(Status::error(&SIGN_IN_AGAIN)))
+        );
+    }
+
+    #[test]
+    fn a_limit_error_keeps_the_step_and_shows_its_text() {
+        let state = failing(&server_error(429, "Too many sign-ins"));
+        assert_eq!(
+            (state.code_step().is_some(), state.notice),
+            (true, Some(Status::error(&"Too many sign-ins")))
+        );
+    }
+
+    #[test]
+    fn a_missing_key_keeps_the_step() {
+        let state = failing(&server_error(503, MISSING_SECRET_KEY));
+        assert_eq!(state.notice, Some(Status::error(&MISSING_SECRET_KEY)));
+    }
+}
+
+mod back {
+    use super::*;
+
+    #[test]
+    fn returns_to_the_password_step() {
+        let mut state = challenged();
+        state.back();
+        assert!(state.code_step().is_none());
+    }
+
+    #[test]
+    fn clears_the_notice_and_keeps_the_username() {
+        let mut state = challenged();
+        state.notice = Some(Status::error(&WRONG_CODE));
+        state.back();
+        assert_eq!(
+            (state.notice, state.form.username.as_str()),
+            (None, "austin")
+        );
+    }
+
+    #[test]
+    fn is_ignored_while_in_flight() {
+        let mut state = challenged();
+        state.edit_code(CodeEdit::Code("123456".into()));
+        state.submit_code();
+        state.back();
+        assert!(state.code_step().is_some());
+    }
+
+    #[test]
+    fn a_new_password_step_can_sign_in_again() {
+        let mut state = challenged();
+        state.back();
+        state.edit(SignInEdit::Password("secret".into()));
+        assert_eq!(state.submit(), Some(credentials()));
+    }
+}
+
+mod signed_in_with_a_recovery_code {
+    use super::*;
+
+    #[test]
+    fn says_how_many_codes_are_left() {
+        let Screen::App { status, .. } = Screen::signed_in("austin", settings(), None, Some(8))
+        else {
+            panic!("expected the app");
+        };
+        assert_eq!(status, Status::success(recovery_codes_left("austin", 8)));
     }
 }

@@ -27,6 +27,8 @@
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`signin`]: the sign-in form, server address and password rules.
+//! - [`two_factor`]: two-factor sign-in's shared parts (code input, QR code,
+//!   key display, remembered device tokens).
 //! - [`settings`]: per-user settings stored on the server.
 //! - [`sync`]: the Sync action's message, the 30-second poll interval and
 //!   [`SyncTracker`](sync::SyncTracker), which decides what a poll reloads.
@@ -78,6 +80,7 @@ pub mod sync;
 pub mod table;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod two_factor;
 pub mod undo;
 
 pub use backup::{Backup, BackupCounts, BackupError};
@@ -88,9 +91,10 @@ pub use forms::{
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Budget, BudgetId, Category, CategoryId, OTHER_CATEGORY, Reconciliation,
-    ReconciliationId, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft,
-    TransactionId, UndoId, User, UserId, ValidationError, names_match, require_name,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, DeviceId, OTHER_CATEGORY,
+    Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction,
+    TransactionDraft, TransactionId, UndoId, User, UserId, ValidationError, names_match,
+    require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};
@@ -101,7 +105,10 @@ pub use signin::{
 };
 pub use snapshot::{CategoryUsage, Snapshot, total};
 #[cfg(feature = "db")]
-pub use store::{SESSION_IDLE_DAYS, SessionToken, Store, StoreError, UserStore};
+pub use store::{
+    SESSION_IDLE_DAYS, SecretKey, SecretKeyError, SessionToken, Store, StoreError, UserStore,
+    Verified,
+};
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{
     RepeatColumn, RepeatView, SortColumn, SortDirection, TextSearch, TransactionFilter,

@@ -11,14 +11,15 @@ use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest, SettingsResponse,
+    AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest, RecoveryCodes,
+    SettingsResponse, TwoFactorSetup, TwoFactorStatus,
 };
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Backup, BackupCounts, Category, Repeat, RepeatDraft, RepeatId, Snapshot,
-    Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
+    Account, AccountId, Backup, BackupCounts, Category, DeviceId, Repeat, RepeatDraft, RepeatId,
+    Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;
@@ -158,9 +159,66 @@ pub enum Command {
     ChangePassword(PasswordChange),
     /// Fetch the restore points for the Undo… list.
     LoadUndo,
+    /// Fetch the two-factor status and remembered devices.
+    LoadTwoFactor,
+    /// Start setting up two-factor sign-in: asks for a new (pending) key
+    /// after the server checks the password.
+    StartTwoFactorSetup {
+        /// The user's password (`Debug` hides it).
+        password: Password,
+    },
+    /// Turn two-factor sign-in on with the code from the authenticator app
+    /// (a 6-digit code); the server answers with the recovery codes.
+    EnableTwoFactor {
+        /// The 6 digits.
+        code: String,
+    },
+    /// Turn two-factor sign-in off after the server checks the password.
+    DisableTwoFactor {
+        /// The user's password (`Debug` hides it).
+        password: Password,
+    },
+    /// Replace the recovery codes after the server checks the password.
+    NewRecoveryCodes {
+        /// The user's password (`Debug` hides it).
+        password: Password,
+    },
+    /// Forget one remembered device.
+    ForgetDevice {
+        /// The device.
+        id: DeviceId,
+        /// Its label, for the status message.
+        label: String,
+        /// Whether it is the device this app runs on (its local token goes
+        /// too).
+        current: bool,
+    },
+    /// Forget every remembered device.
+    ForgetAllDevices,
+    /// Write the recovery codes to `path` (done by the app, no request).
+    SaveRecoveryCodes {
+        /// The file to write, as typed.
+        path: String,
+        /// The codes (`Debug` shows only how many).
+        codes: RecoveryCodes,
+    },
     /// Put the data back to how it was before this restore point (and undo
     /// every change made after it).
     Undo(UndoPoint),
+}
+
+impl Command {
+    /// Whether this command, once it worked, makes the remembered-device
+    /// token kept on this device useless (it forgets this device, every
+    /// device, or turns two-factor sign-in off), so the loop removes it.
+    pub const fn forgets_this_device(&self) -> bool {
+        matches!(
+            self,
+            Self::ForgetDevice { current: true, .. }
+                | Self::ForgetAllDevices
+                | Self::DisableTwoFactor { .. }
+        )
+    }
 }
 
 /// What a successfully executed [`Command`] did, used for the status line.
@@ -299,6 +357,22 @@ pub enum Outcome {
     UndoPoints(Vec<UndoPoint>),
     /// A restore point was undone.
     Undone(UndoSummary),
+    /// The two-factor status and devices.
+    TwoFactor(TwoFactorStatus),
+    /// A new pending key to confirm.
+    TwoFactorSetup(TwoFactorSetup),
+    /// Two-factor sign-in was turned on; these are the recovery codes.
+    TwoFactorEnabled(RecoveryCodes),
+    /// Two-factor sign-in was turned off.
+    TwoFactorDisabled,
+    /// New recovery codes replaced the old ones.
+    RecoveryCodesReplaced(RecoveryCodes),
+    /// A remembered device was forgotten (its label).
+    DeviceForgotten(String),
+    /// Every remembered device was forgotten.
+    AllDevicesForgotten,
+    /// The recovery codes are ready to be written to their file.
+    RecoveryCodesToSave,
 }
 
 impl Outcome {
@@ -306,7 +380,17 @@ impl Outcome {
     pub fn message(&self) -> Option<String> {
         let text = match self {
             // Written to its file (and reported) by `App::complete`.
-            Self::Reloaded | Self::BackedUp(_) | Self::UndoPoints(_) => return None,
+            Self::Reloaded
+            | Self::BackedUp(_)
+            | Self::UndoPoints(_)
+            | Self::TwoFactor(_)
+            | Self::TwoFactorSetup(_)
+            | Self::RecoveryCodesToSave => return None,
+            Self::TwoFactorEnabled(_) => messages::TWO_FACTOR_ENABLED.to_owned(),
+            Self::TwoFactorDisabled => messages::TWO_FACTOR_DISABLED.to_owned(),
+            Self::RecoveryCodesReplaced(_) => messages::RECOVERY_CODES_REPLACED.to_owned(),
+            Self::DeviceForgotten(label) => messages::device_forgotten(label),
+            Self::AllDevicesForgotten => messages::ALL_DEVICES_FORGOTTEN.to_owned(),
             Self::Synced(_) => sync::SYNCED.to_owned(),
             Self::TransactionCreated(txn) => messages::transaction_created(txn),
             Self::RepeatCreated { repeat, created } => messages::repeat_created(repeat, *created),
@@ -423,6 +507,10 @@ impl Completion {
 /// # Errors
 ///
 /// The [`ClientError`] of the failed operation or reload.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per command; the helpers below hold the groups"
+)]
 pub async fn execute(client: &Client, command: &Command) -> Result<Completion, ClientError> {
     if let Some(outcome) = execute_account(client, command).await? {
         return Ok(Completion::without_data(outcome));
@@ -434,6 +522,14 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         | Command::SignOut
         | Command::BackUp { .. }
         | Command::LoadUndo
+        | Command::LoadTwoFactor
+        | Command::StartTwoFactorSetup { .. }
+        | Command::EnableTwoFactor { .. }
+        | Command::DisableTwoFactor { .. }
+        | Command::NewRecoveryCodes { .. }
+        | Command::ForgetDevice { .. }
+        | Command::ForgetAllDevices
+        | Command::SaveRecoveryCodes { .. }
         | Command::Reload => Outcome::Reloaded,
         Command::Sync => Outcome::Synced(client.settings().await?),
         Command::CreateTransaction(draft) => {
@@ -606,6 +702,29 @@ async fn execute_account(
         }
         Command::BackUp { .. } => Outcome::BackedUp(Box::new(client.backup().await?)),
         Command::LoadUndo => Outcome::UndoPoints(client.undo_points().await?),
+        Command::LoadTwoFactor => Outcome::TwoFactor(client.two_factor().await?),
+        Command::StartTwoFactorSetup { password } => {
+            Outcome::TwoFactorSetup(client.start_two_factor_setup(password.as_str()).await?)
+        }
+        Command::EnableTwoFactor { code } => Outcome::TwoFactorEnabled(RecoveryCodes {
+            recovery_codes: client.enable_two_factor(code).await?,
+        }),
+        Command::DisableTwoFactor { password } => {
+            client.disable_two_factor(password.as_str()).await?;
+            Outcome::TwoFactorDisabled
+        }
+        Command::NewRecoveryCodes { password } => Outcome::RecoveryCodesReplaced(RecoveryCodes {
+            recovery_codes: client.new_recovery_codes(password.as_str()).await?,
+        }),
+        Command::ForgetDevice { id, label, .. } => {
+            client.forget_device(*id).await?;
+            Outcome::DeviceForgotten(label.clone())
+        }
+        Command::ForgetAllDevices => {
+            client.forget_all_devices().await?;
+            Outcome::AllDevicesForgotten
+        }
+        Command::SaveRecoveryCodes { .. } => Outcome::RecoveryCodesToSave,
         _ => return Ok(None),
     }))
 }
@@ -615,9 +734,14 @@ async fn execute_account(
 /// is fine), anything else the error's own text.
 pub fn error_text(command: &Command, error: &ClientError) -> String {
     match (command, error) {
-        (Command::ResetAll { .. } | Command::Restore { .. }, ClientError::BadLogin) => {
-            messages::WRONG_PASSWORD.to_owned()
-        }
+        (
+            Command::ResetAll { .. }
+            | Command::Restore { .. }
+            | Command::StartTwoFactorSetup { .. }
+            | Command::DisableTwoFactor { .. }
+            | Command::NewRecoveryCodes { .. },
+            ClientError::BadLogin,
+        ) => messages::WRONG_PASSWORD.to_owned(),
         _ => error.to_string(),
     }
 }
@@ -932,5 +1056,145 @@ mod tests {
             outcome.message(),
             Some("Deleted all data: 12 transactions, 4 accounts and 0 categories".into())
         );
+    }
+
+    mod two_factor {
+        use super::*;
+
+        fn pw() -> Password {
+            Password::new("hunter22")
+        }
+
+        fn codes() -> RecoveryCodes {
+            RecoveryCodes {
+                recovery_codes: vec!["abcd-efgh-jk".into()],
+            }
+        }
+
+        #[test]
+        fn loading_the_status_and_the_setup_say_nothing() {
+            assert_eq!(
+                (
+                    Outcome::TwoFactor(TwoFactorStatus::default()).message(),
+                    Outcome::TwoFactorSetup(TwoFactorSetup {
+                        secret: "S".into(),
+                        uri: "U".into()
+                    })
+                    .message(),
+                    Outcome::RecoveryCodesToSave.message()
+                ),
+                (None, None, None)
+            );
+        }
+
+        #[test]
+        fn turning_on_off_and_new_codes_use_the_core_texts() {
+            assert_eq!(
+                (
+                    Outcome::TwoFactorEnabled(codes()).message(),
+                    Outcome::TwoFactorDisabled.message(),
+                    Outcome::RecoveryCodesReplaced(codes()).message()
+                ),
+                (
+                    Some(messages::TWO_FACTOR_ENABLED.to_owned()),
+                    Some(messages::TWO_FACTOR_DISABLED.to_owned()),
+                    Some(messages::RECOVERY_CODES_REPLACED.to_owned())
+                )
+            );
+        }
+
+        #[test]
+        fn forgetting_devices_uses_the_core_texts() {
+            assert_eq!(
+                (
+                    Outcome::DeviceForgotten("Firefox".into()).message(),
+                    Outcome::AllDevicesForgotten.message()
+                ),
+                (
+                    Some(messages::device_forgotten("Firefox")),
+                    Some(messages::ALL_DEVICES_FORGOTTEN.to_owned())
+                )
+            );
+        }
+
+        #[test]
+        fn a_wrong_password_is_the_core_text_for_every_password_command() {
+            let commands = [
+                Command::StartTwoFactorSetup { password: pw() },
+                Command::DisableTwoFactor { password: pw() },
+                Command::NewRecoveryCodes { password: pw() },
+            ];
+            assert!(commands.iter().all(|command| {
+                error_text(command, &ClientError::BadLogin) == messages::WRONG_PASSWORD
+            }));
+        }
+
+        #[test]
+        fn a_wrong_setup_code_keeps_the_servers_text() {
+            let error = ClientError::Server {
+                status: 422,
+                message: messages::WRONG_SETUP_CODE.to_owned(),
+            };
+            let command = Command::EnableTwoFactor {
+                code: "123456".into(),
+            };
+            assert_eq!(error_text(&command, &error), messages::WRONG_SETUP_CODE);
+        }
+
+        #[test]
+        fn forgetting_this_device_or_all_or_turning_off_drops_the_local_token() {
+            let id = DeviceId(1);
+            let drops = |command: Command| command.forgets_this_device();
+            assert_eq!(
+                (
+                    drops(Command::ForgetDevice {
+                        id,
+                        label: "x".into(),
+                        current: true
+                    }),
+                    drops(Command::ForgetAllDevices),
+                    drops(Command::DisableTwoFactor { password: pw() })
+                ),
+                (true, true, true)
+            );
+        }
+
+        #[test]
+        fn forgetting_another_device_keeps_the_local_token() {
+            assert!(
+                !Command::ForgetDevice {
+                    id: DeviceId(2),
+                    label: "x".into(),
+                    current: false
+                }
+                .forgets_this_device()
+            );
+        }
+
+        #[test]
+        fn other_two_factor_commands_keep_the_local_token() {
+            assert!(
+                !Command::NewRecoveryCodes { password: pw() }.forgets_this_device()
+                    && !Command::LoadTwoFactor.forgets_this_device()
+            );
+        }
+
+        #[test]
+        fn debug_hides_passwords_and_codes() {
+            let commands = [
+                Command::StartTwoFactorSetup { password: pw() },
+                Command::DisableTwoFactor { password: pw() },
+                Command::NewRecoveryCodes { password: pw() },
+                Command::SaveRecoveryCodes {
+                    path: "x".into(),
+                    codes: codes(),
+                },
+            ];
+            let text = format!("{commands:?}");
+            assert!(
+                !text.contains("hunter22") && !text.contains("abcd-efgh"),
+                "{text}"
+            );
+        }
     }
 }

@@ -16,6 +16,7 @@ pub mod settings;
 pub mod signin;
 pub mod summary;
 pub mod transactions;
+pub mod two_factor;
 pub mod widgets;
 
 use std::rc::Rc;

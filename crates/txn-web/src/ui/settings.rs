@@ -18,6 +18,7 @@ use web_sys::wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 use super::backup::DataSection;
+use super::two_factor::TwoFactorSection;
 use super::{Ctx, input_value, select_value};
 use crate::http;
 use crate::state::api::ApiRequest;
@@ -306,6 +307,7 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                 <table class="color-choice"><tbody>{ for colors }</tbody></table>
             </section>
             <ChangePassword ctx={props.ctx.clone()} />
+            <TwoFactorSection ctx={props.ctx.clone()} username={props.username.clone()} />
             <section class="panel">
                 <h2>{ "Sign out" }</h2>
                 <p class="note">

@@ -5,13 +5,16 @@ users (there is no sign-up). It connects with the database **owner** role; the s
 the limited `txn_app` role, which can't change the schema.
 
 ```sh
-txn-admin [--database-url URL] <command>      # or set TXN_ADMIN_DATABASE_URL (no .env file)
+txn-admin [--database-url URL] <command>      # or set TXN_ADMIN_DATABASE_URL (no .env file);
+                                              # every command but gen-key needs it
   migrate                     # create the database if missing, then apply pending migrations;
                               # prints each one applied, or "already up to date"
   add-user <name>             # prompts for the password twice (no echo)
   set-password <name>         # same prompts; also signs the user out everywhere
   remove-user <name> [--yes]  # deletes the user and all their data; asks first unless --yes
   list-users                  # one username per line
+  disable-2fa <name>          # turn off two-factor sign-in and forget their remembered devices
+  gen-key                     # print a new TXN_SECRET_KEY (32 random bytes, base64); no database
 ```
 
 User-facing docs (install, usage, troubleshooting) are in [README.md](README.md); keep them
@@ -24,7 +27,9 @@ in step with any command change.
   - `Console` trait: `read_password` and `confirm`.
   - `run(&Store, &Command, &mut impl Console, &mut impl Write)`.
   - `AdminError` (`Store`, `Password`, `Io`).
-  - Every command except `migrate` first calls `Store::check_migrations`, so an
+  - `Cli::database_url` is an `Option`; `Command::needs_database()` is false only for
+    `gen-key`, which `main.rs` runs before connecting (`gen_key(out)`).
+  - Every command except `migrate` and `gen-key` first calls `Store::check_migrations`, so an
     unmigrated database gives `SchemaOutOfDate` ("run `txn-admin migrate`").
   - `set-password` and `remove-user` look the user up (ignoring case) **before** prompting,
     and `add-user` refuses a taken name before prompting.
@@ -38,13 +43,14 @@ in step with any command change.
 
 ## Tests
 
-- `tests/admin.rs`: every command on `TestDb` / `TestDb::unmigrated()` with a scripted
+- `tests/admin.rs` (incl. `disable_2fa`, `gen_key`): every command on `TestDb` / `TestDb::unmigrated()` with a scripted
   `Console`.
 - `tests/grants.rs` proves the Docker role setup. It runs `docker/postgres/app-role.sql`
   (the SQL that `docker/postgres/init/01-app-role.sh` feeds to psql), filling in the psql
   variables by hand. It runs on a throwaway database, with a scratch `txn_test_app_*` role
   in place of `txn_app`, then migrates as the owner. It checks that the role can do every
-  `Store`/`UserStore` operation the server needs, including `check_migrations`, and can't
+  `Store`/`UserStore` operation the server needs, including `check_migrations` and every
+  two-factor table, and can't
   CREATE, ALTER, DROP or TRUNCATE. The role is dropped afterwards, after the database.
   **If you change that SQL file, keep this test passing.**
 

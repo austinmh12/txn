@@ -16,6 +16,7 @@ txn-client.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
 ratatui = "0.30"
 crossterm = "0.29"

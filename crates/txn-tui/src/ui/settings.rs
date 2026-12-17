@@ -72,6 +72,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Line::from(Span::styled("    press p (or Enter) to start", dim)),
         Line::default(),
     ]);
+    lines.extend(two_factor_lines(app));
     lines.extend(data_item_lines(selected));
     lines.extend([
         item_line(
@@ -126,6 +127,27 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     }
 
     render_dialogs(app, frame, area);
+}
+
+/// The two-factor item (title with its status once loaded, the key hint)
+/// and a blank line.
+fn two_factor_lines(app: &App) -> Vec<Line<'static>> {
+    let status = app.settings.two_factor.as_ref().map_or_else(
+        || "press t to check".to_owned(),
+        |status| messages::two_factor_status(status.enabled, status.recovery_codes_left),
+    );
+    vec![
+        item_line(
+            app.settings.selected == SettingsItem::TwoFactor,
+            format!("{}: {status}", messages::TWO_FACTOR_TITLE),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            "    press t (or Enter) to set up, turn off or forget remembered devices",
+            Style::new().fg(Color::DarkGray),
+        )),
+        Line::default(),
+    ]
 }
 
 /// The rows of the selected item: its title and the note under it.
@@ -334,7 +356,7 @@ fn amount_words_note(app: &App) -> String {
 
 /// A selectable item's title: marked with `▸` and highlighted when
 /// `selected`.
-fn item_line(selected: bool, title: String, style: Style) -> Line<'static> {
+pub(super) fn item_line(selected: bool, title: String, style: Style) -> Line<'static> {
     let (marker, style) = if selected {
         ("▸ ", style.patch(SELECTED))
     } else {
@@ -345,7 +367,7 @@ fn item_line(selected: bool, title: String, style: Style) -> Line<'static> {
 
 /// A confirmation that asks for the password: `message` wrapped, a masked
 /// Password box with the cursor, and a `hint` line.
-fn render_password_confirm(
+pub(super) fn render_password_confirm(
     frame: &mut Frame,
     area: Rect,
     title: &str,
@@ -389,7 +411,13 @@ fn render_password_confirm(
 }
 
 /// The Back up… / Restore… file prompt with the cursor after the path.
-fn render_path_prompt(frame: &mut Frame, area: Rect, title: &str, prompt: &PathPrompt, hint: &str) {
+pub(super) fn render_path_prompt(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    prompt: &PathPrompt,
+    hint: &str,
+) {
     let dialog = popup(area, DIALOG_WIDTH + 2, 6);
     frame.render_widget(Clear, dialog);
     let block = panel(title, true);
@@ -443,6 +471,9 @@ fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
     }
     if let Some(dialog) = &settings.undo {
         render_undo_dialog(frame, area, dialog);
+    }
+    if let Some(dialog) = &settings.two_factor_dialog {
+        crate::ui::two_factor::render(frame, area, dialog, settings.two_factor.as_ref());
     }
     if let Some(prompt) = &settings.restore_path {
         render_path_prompt(

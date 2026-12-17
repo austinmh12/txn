@@ -5,12 +5,12 @@
 #![expect(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 
 use chrono::NaiveDate;
-use txn_client::{Client, ClientError};
+use txn_client::{Client, ClientError, SignIn, SignInOptions};
 use txn_core::api::{AccountUpdate, SettingsResponse, Versions};
 use txn_core::bulk::BulkEdit;
 use txn_core::import::ImportBatch;
 use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, server_unreachable};
-use txn_core::testing::{TEST_PASSWORD, TestDb};
+use txn_core::testing::{TEST_PASSWORD, TestDb, test_secret_key};
 use txn_core::{Credentials, Money, ServerUrl, StartPage, Theme, TransactionDraft, UserSettings};
 
 /// A running server over its own test database. Keep it alive for the test.
@@ -28,16 +28,25 @@ impl Server {
         db.user("bob").await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = ServerUrl::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let app = txn_server::router(db.store());
+        let app = txn_server::router_with(
+            txn_server::AppState::new(db.store()).with_secret_key(Some(test_secret_key())),
+        );
         tokio::spawn(async move { axum::serve(listener, app).await });
         Self { db, url }
     }
 
     async fn sign_in(&self, username: &str) -> Client {
-        Client::sign_in(&self.url, &credentials(username, TEST_PASSWORD))
+        sign_in(&self.url, &credentials(username, TEST_PASSWORD))
             .await
             .unwrap()
     }
+}
+
+/// Signs in with the default options, for users without two-factor sign-in.
+async fn sign_in(server: &ServerUrl, credentials: &Credentials) -> Result<Client, ClientError> {
+    Client::sign_in(server, credentials, SignInOptions::default())
+        .await
+        .and_then(SignIn::into_client)
 }
 
 fn credentials(username: &str, password: &str) -> Credentials {
@@ -77,7 +86,7 @@ mod sign_in {
     #[tokio::test]
     async fn keeps_the_stored_username_and_server() {
         let server = Server::start().await;
-        let client = Client::sign_in(&server.url, &credentials("ALICE", TEST_PASSWORD))
+        let client = sign_in(&server.url, &credentials("ALICE", TEST_PASSWORD))
             .await
             .unwrap();
         assert_eq!((client.username(), client.server()), ("alice", &server.url));
@@ -86,7 +95,7 @@ mod sign_in {
     #[tokio::test]
     async fn wrong_password_is_bad_login() {
         let server = Server::start().await;
-        let error = Client::sign_in(&server.url, &credentials("alice", "wrong-password"))
+        let error = sign_in(&server.url, &credentials("alice", "wrong-password"))
             .await
             .unwrap_err();
         assert!(matches!(error, ClientError::BadLogin), "{error:?}");
@@ -95,7 +104,7 @@ mod sign_in {
     #[tokio::test]
     async fn bad_login_reads_wrong_username_or_password() {
         let server = Server::start().await;
-        let error = Client::sign_in(&server.url, &credentials("nobody", TEST_PASSWORD))
+        let error = sign_in(&server.url, &credentials("nobody", TEST_PASSWORD))
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), BAD_LOGIN);
@@ -106,7 +115,7 @@ mod sign_in {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = ServerUrl::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         drop(listener);
-        let error = Client::sign_in(&url, &credentials("alice", TEST_PASSWORD))
+        let error = sign_in(&url, &credentials("alice", TEST_PASSWORD))
             .await
             .unwrap_err();
         assert_eq!(
@@ -245,7 +254,7 @@ mod password {
             .change_password(TEST_PASSWORD, "a-new-password")
             .await
             .unwrap();
-        let again = Client::sign_in(&server.url, &credentials("alice", "a-new-password")).await;
+        let again = sign_in(&server.url, &credentials("alice", "a-new-password")).await;
         assert!(again.is_ok());
     }
 
@@ -826,5 +835,228 @@ mod undo {
             .map(|t| t.amount.cents())
             .collect();
         assert_eq!((matching, amounts), (1, vec![3_000, 3_000]));
+    }
+}
+
+mod two_factor {
+    use super::*;
+    use txn_core::messages::{TWO_FACTOR_NOT_SUPPORTED, WRONG_CODE};
+    use txn_core::testing::{TwoFactorFixture, totp_code};
+
+    async fn alice_with_2fa(server: &Server) -> TwoFactorFixture {
+        let alice = server
+            .db
+            .store()
+            .users()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|user| user.username == "alice")
+            .unwrap();
+        server.db.enable_two_factor(alice.id).await
+    }
+
+    async fn password_step(server: &Server, device: Option<&txn_client::DeviceToken>) -> SignIn {
+        let options = SignInOptions {
+            user_agent: "txn-tui/test",
+            device,
+        };
+        Client::sign_in(&server.url, &credentials("alice", TEST_PASSWORD), options)
+            .await
+            .unwrap()
+    }
+
+    fn challenge(sign_in: SignIn) -> txn_client::Challenge {
+        match sign_in {
+            SignIn::TwoFactor(challenge) => challenge,
+            SignIn::Signed(client) => panic!("signed in without a code: {client:?}"),
+        }
+    }
+
+    fn now_code(fixture: &TwoFactorFixture) -> String {
+        totp_code(&fixture.secret, chrono::Utc::now())
+    }
+
+    #[tokio::test]
+    async fn without_two_factor_signs_in() {
+        let server = Server::start().await;
+        assert!(matches!(
+            password_step(&server, None).await,
+            SignIn::Signed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn with_two_factor_asks_for_a_code() {
+        let server = Server::start().await;
+        alice_with_2fa(&server).await;
+        assert!(matches!(
+            password_step(&server, None).await,
+            SignIn::TwoFactor(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn into_client_refuses_a_challenge() {
+        let server = Server::start().await;
+        alice_with_2fa(&server).await;
+        let error = password_step(&server, None)
+            .await
+            .into_client()
+            .unwrap_err();
+        assert_eq!(
+            (error.clone(), error.to_string()),
+            (
+                ClientError::TwoFactorRequired,
+                TWO_FACTOR_NOT_SUPPORTED.to_owned()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_right_code_signs_in() {
+        let server = Server::start().await;
+        let fixture = alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        let verified = challenge.verify(&now_code(&fixture), false).await.unwrap();
+        assert_eq!(
+            (
+                verified.client.versions().await.is_ok(),
+                verified.device.is_none()
+            ),
+            (true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_code_can_be_retried() {
+        let server = Server::start().await;
+        let fixture = alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        let error = challenge.verify("000000", false).await.unwrap_err();
+        assert_eq!(
+            (
+                error.to_string(),
+                challenge.verify(&now_code(&fixture), false).await.is_ok()
+            ),
+            (WRONG_CODE.to_owned(), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_used_up_challenge_signs_in_again() {
+        let server = Server::start().await;
+        alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        // Each wrong code also counts toward the username limit (5), so the
+        // fifth answer is refused as used up or as locked.
+        for _ in 0..4 {
+            let _ = challenge.verify("000000", false).await;
+        }
+        let _ = challenge.verify("000000", false).await;
+        let error = challenge.verify("000000", false).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ClientError::SignInAgain | ClientError::Server { status: 429, .. }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recovery_code_says_how_many_are_left() {
+        let server = Server::start().await;
+        let fixture = alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        let verified = challenge
+            .verify(&fixture.recovery_codes[0], false)
+            .await
+            .unwrap();
+        assert_eq!(verified.recovery_codes_left, Some(9));
+    }
+
+    #[tokio::test]
+    async fn a_remembered_device_skips_the_code() {
+        let server = Server::start().await;
+        let fixture = alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        let device = challenge
+            .verify(&now_code(&fixture), true)
+            .await
+            .unwrap()
+            .device
+            .unwrap();
+        assert!(matches!(
+            password_step(&server, Some(&device)).await,
+            SignIn::Signed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_device_is_labelled_from_the_user_agent() {
+        let server = Server::start().await;
+        let fixture = alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        let verified = challenge.verify(&now_code(&fixture), true).await.unwrap();
+        let status = verified.client.two_factor().await.unwrap();
+        assert_eq!(
+            (status.devices[0].label.as_str(), status.devices[0].current),
+            ("Terminal (txn-tui)", true)
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_enable_and_disable() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let setup = client.start_two_factor_setup(TEST_PASSWORD).await.unwrap();
+        let codes = client
+            .enable_two_factor(&totp_code(&setup.secret, chrono::Utc::now()))
+            .await
+            .unwrap();
+        let on = client.two_factor().await.unwrap().enabled;
+        client.disable_two_factor(TEST_PASSWORD).await.unwrap();
+        let off = client.two_factor().await.unwrap().enabled;
+        assert_eq!((codes.len(), on, off), (10, true, false));
+    }
+
+    #[tokio::test]
+    async fn setup_with_a_wrong_password_is_bad_login() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let error = client.start_two_factor_setup("wrong-pw").await.unwrap_err();
+        assert_eq!(error, ClientError::BadLogin);
+    }
+
+    #[tokio::test]
+    async fn new_recovery_codes() {
+        let server = Server::start().await;
+        let fixture = alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        let client = challenge
+            .verify(&now_code(&fixture), false)
+            .await
+            .unwrap()
+            .client;
+        let codes = client.new_recovery_codes(TEST_PASSWORD).await.unwrap();
+        assert_eq!(codes.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn forget_devices() {
+        let server = Server::start().await;
+        let fixture = alice_with_2fa(&server).await;
+        let challenge = challenge(password_step(&server, None).await);
+        let verified = challenge.verify(&now_code(&fixture), true).await.unwrap();
+        let client = verified.client;
+        let id = client.two_factor().await.unwrap().devices[0].id;
+        client.forget_device(id).await.unwrap();
+        client.forget_all_devices().await.unwrap();
+        let missing = client.forget_device(id).await.unwrap_err();
+        assert!(
+            matches!(missing, ClientError::Server { status: 404, .. }),
+            "{missing:?}"
+        );
     }
 }

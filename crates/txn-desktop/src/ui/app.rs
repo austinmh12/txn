@@ -54,8 +54,9 @@ use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
 use crate::ui::repeats_page::RepeatsPage;
 use crate::ui::settings_page::{
-    BackUpRequested, ChangePasswordRequested, ProtectedRequested, SettingsChanged, SettingsPage,
-    SignOutRequested, UndoListRequested, UndoRequested,
+    BackUpRequested, ChangePasswordRequested, LocalDeviceForgotten, ProtectedRequested,
+    SessionEnded, SettingsChanged, SettingsPage, SignOutRequested, UndoListRequested,
+    UndoRequested,
 };
 use crate::ui::style::success_color;
 use crate::ui::summary_page::{GoToPage, HideChecklist, SummaryPage};
@@ -175,6 +176,11 @@ pub struct SignedOut(pub Status);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSaved(pub UserSettings);
 
+/// This computer's remembered-device token no longer works (the device was
+/// forgotten, or two-factor sign-in was turned off): the window forgets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceForgotten;
+
 /// Why a background call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Failure {
@@ -219,6 +225,10 @@ impl TxnApp {
     /// server, at `settings_version`), resumes an unfinished import kept at `draft_path` and starts
     /// loading data. `status` is shown in the status bar until something
     /// newer replaces it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds every page and its subscriptions"
+    )]
     pub fn new(
         backend: Backend,
         settings: UserSettings,
@@ -300,8 +310,10 @@ impl TxnApp {
                 },
             ),
         ];
+        subscriptions.extend(Self::subscribe_two_factor(&settings, cx));
         subscriptions.extend(Self::subscribe_undo(&settings, window, cx));
         subscriptions.extend(Self::subscribe_summary(&summary, &settings, cx));
+        settings.update(cx, |page, cx| page.set_backend(backend.clone(), window, cx));
         let mut this = Self {
             backend,
             page: start_page,
@@ -579,6 +591,22 @@ impl TxnApp {
             cx.subscribe(summary, |this, _, event: &GoToPage, cx| {
                 this.page = Page::from(event.0);
                 cx.notify();
+            }),
+        ]
+    }
+
+    /// Listens for the Two-factor panel's lost session and forgotten device
+    /// token (the window forgets the stored token).
+    fn subscribe_two_factor(
+        settings: &Entity<SettingsPage>,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        [
+            cx.subscribe(settings, |this, _, _: &SessionEnded, cx| {
+                this.session_ended(cx);
+            }),
+            cx.subscribe(settings, |_, _, _: &LocalDeviceForgotten, cx| {
+                cx.emit(DeviceForgotten);
             }),
         ]
     }
@@ -981,6 +1009,8 @@ impl TxnApp {
 impl EventEmitter<SignedOut> for TxnApp {}
 
 impl EventEmitter<SettingsSaved> for TxnApp {}
+
+impl EventEmitter<DeviceForgotten> for TxnApp {}
 
 /// Collapses a tokio join result and a client result: a lost session
 /// becomes [`Failure::SessionEnded`], anything else its message.

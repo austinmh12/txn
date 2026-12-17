@@ -1,7 +1,10 @@
 //! Why a call to the server failed.
 
 use txn_core::api::request::ApiError;
-use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, server_unreachable};
+use txn_core::messages::{
+    BAD_LOGIN, NOT_SIGNED_IN, SIGN_IN_AGAIN, TWO_FACTOR_NOT_SUPPORTED, WRONG_CODE,
+    server_unreachable,
+};
 
 /// Why a [`Client`](crate::Client) call failed. `Display` is the text to
 /// show the user (from [`txn_core::messages`] or the server).
@@ -15,6 +18,17 @@ pub enum ClientError {
     /// changing it). The session, if any, is still fine.
     #[error("{BAD_LOGIN}")]
     BadLogin,
+    /// A wrong two-factor code (the challenge can be tried again).
+    #[error("{WRONG_CODE}")]
+    WrongCode,
+    /// The two-factor challenge ran out (5 minutes or 5 wrong codes): go back
+    /// to the password step.
+    #[error("{SIGN_IN_AGAIN}")]
+    SignInAgain,
+    /// [`SignIn::into_client`](crate::SignIn::into_client) met a two-factor
+    /// challenge (for apps that can't ask for a code yet).
+    #[error("{TWO_FACTOR_NOT_SUPPORTED}")]
+    TwoFactorRequired,
     /// The server refused or failed the request; `message` is its own text.
     #[error("{message}")]
     Server {
@@ -56,6 +70,14 @@ impl From<ApiError> for ClientError {
                 status: 401,
                 message,
             } if message == BAD_LOGIN => Self::BadLogin,
+            ApiError::Server {
+                status: 401,
+                message,
+            } if message == WRONG_CODE => Self::WrongCode,
+            ApiError::Server {
+                status: 401,
+                message,
+            } if message == SIGN_IN_AGAIN => Self::SignInAgain,
             ApiError::Server { status: 401, .. } => Self::Unauthorized,
             ApiError::Server { status, message } => Self::Server { status, message },
             ApiError::Network(reason) => Self::Unreachable {
@@ -72,6 +94,32 @@ impl From<ApiError> for ClientError {
 mod tests {
     use super::*;
     use txn_core::messages::too_many_sign_ins;
+
+    #[test]
+    fn wrong_code_401_is_wrong_code() {
+        let error = ClientError::from(ApiError::from_response(
+            401,
+            &format!(r#"{{"error":"{WRONG_CODE}"}}"#),
+        ));
+        assert_eq!(error, ClientError::WrongCode);
+    }
+
+    #[test]
+    fn sign_in_again_401_is_sign_in_again() {
+        let error = ClientError::from(ApiError::from_response(
+            401,
+            &format!(r#"{{"error":"{SIGN_IN_AGAIN}"}}"#),
+        ));
+        assert_eq!(error, ClientError::SignInAgain);
+    }
+
+    #[test]
+    fn two_factor_errors_do_not_sign_out() {
+        assert!(
+            !ClientError::WrongCode.is_unauthorized()
+                && !ClientError::SignInAgain.is_unauthorized()
+        );
+    }
 
     #[test]
     fn bad_login_401_is_bad_login() {

@@ -40,6 +40,9 @@ services:
       DATABASE_URL: postgres://txn_app:${TXN_APP_PASSWORD}@db:5432/transactions
       TXN_SECURE_COOKIES: ${TXN_SECURE_COOKIES:-false}
       TXN_TRUST_PROXY: ${TXN_TRUST_PROXY:-false}
+      # Encrypts users' two-factor keys (32 bytes, base64; `txn-admin gen-key`).
+      # Optional: without it two-factor sign-in can't be set up or used.
+      TXN_SECRET_KEY: ${TXN_SECRET_KEY:-}
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "3000:3000"

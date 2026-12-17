@@ -34,9 +34,20 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
   `backup` (Settings' Back up / Restore / Delete all data: `backup_file(&Backup, today)` -> `BackupFile { file_name, json, message }`, `read_backup(text)` (core's `BackupError` text), `restored_status`, and `PasswordDialog { kind: DialogKind::{Restore(Rc<Backup>), DeleteAll}, prompt, password, error, busy }` with `can_confirm`, `begin() -> Option<ApiRequest>`, `failed(&ApiError) -> session_lost`: a 401 `BAD_LOGIN` keeps the dialog with `WRONG_PASSWORD` and clears the password, 429 and other errors show their text, any other 401 is a lost session),
   `undo` (Settings' Undo… dialog: `UndoDialog { points, chosen, busy, error }` with `loading`, `loaded`, `rows(now) -> UndoRow { id, label, time, since }`, `empty_note` (`NO_UNDO`), `choose`, `back`, `confirm_text(now)` (`confirm_undo`), `begin() -> Option<ApiRequest>` (`POST /api/undo/{id}`), `failed(&ApiError) -> session_lost` (404 drops the point); `list_request`, `undone_status`),
   `signin` (`SignInState` over core's `SignInForm` with no Server field: `server` stays
-  empty and `first_focus` replaces `first_empty_field`; `Screen` = sign-in page or app
-  (`App { status, username, settings }`) with the transitions
-  `signed_in`/`session_lost`/`after_sign_out`, remembered JSON),
+  empty and `first_focus` replaces `first_empty_field`; the two-factor code step is
+  `code_step() -> Option<&CodeStep>` (challenge + core's `TwoFactorForm`): `challenged` (drops the
+  typed password), `edit_code(CodeEdit)`, `submit_code() -> Option<TwoFactorVerify>`,
+  `code_failed(&ApiError)` (401 `WRONG_CODE` keeps the step and clears the code, 401
+  `SIGN_IN_AGAIN` returns to the password step, neither is a lost session), `back`;
+  `Screen` = sign-in page or app (`App { status, username, settings }`) with the transitions
+  `signed_in(username, settings, restored, recovery_codes_left)`/`session_lost`/`after_sign_out`,
+  remembered JSON),
+  `two_factor` (Settings' Two-factor sign-in panel: `TwoFactorDialog { flow: Flow::{SetUp, TurnOff, NewCodes}, step }`
+  with `begin() -> Option<Call { request, reply: Reply }>`, `setup_received`, `codes_received`, `turned_off`,
+  `failed(&ApiError) -> session_lost` (401 `BAD_LOGIN` = `WRONG_PASSWORD`, kept like `PasswordDialog`),
+  `scan()` (`Scan { key, qr: Result<QrImage, String> }`; `qr_image` makes one SVG path from core's `QrMatrix`
+  with a 4-module border), `codes()`/`copy_text`/`file_text`; `status_line`, `device_rows`, `forget_request`,
+  `forget_all_request`, `forgot_status`),
   `sync` (`LoadTracker` tickets so stale loads never overwrite newer data; `SyncKind`
   Manual/Auto/AfterSave decides the status message, Auto = silent reload; `poll_outcome(&mut VersionTracker, result, today) -> PollOutcome { needs, clear_error, show, session_lost }`
   turns a `GET /api/version` answer into actions, `VersionTracker` is core's `SyncTracker`),
@@ -58,9 +69,20 @@ cd crates/txn-web && trunk serve                             # dev on :8080, pro
 - **`src/http.rs`**: the only code that sends requests (gloo-net `fetch`). Keep it minimal.
 - **`src/ui/`**: thin yew function components that render state and forward events.
   - `ui/signin.rs`: Username, Password, Remember me (same origin, so no Server field).
-    Submitting sends `POST /api/session` (`SessionResponse`), then `GET /api/settings`;
+    Submitting sends `POST /api/session` (`SignInResponse`), then `GET /api/settings`;
     failing either fails the sign-in, so the app never runs on settings that aren't the
-    user's.
+    user's. A `SignInResponse::TwoFactor` challenge swaps the form for the code step
+    ("Authentication code" with `autocomplete="one-time-code"`, "Remember this device for 30
+    days", Sign in / Back) that sends `POST /api/session/two-factor`, then loads the settings;
+    after a recovery code the status says how many are left. The device token is the
+    `HttpOnly` `txn_device` cookie the server sets and reads: the web never sees or stores it.
+  - `ui/two_factor.rs`: `TwoFactorSection`, the Settings "Two-factor sign-in" panel (between
+    Change password and Sign out): status line, Set up… (when off) or New recovery codes… /
+    Turn off… (when on), the remembered devices (`device_line`, this device marked) with Forget /
+    Forget all, and one `Modal` for the dialog. Set up: password -> QR (inline SVG, black on white,
+    drawn by `qr_view`) + `format_secret` key + code -> the recovery codes (Copy via
+    `navigator.clipboard`, Save to file… via `download`, "I've saved them"); Esc/Cancel can't
+    close the codes step. The status is fetched on mount and after each change (`refresh` counter).
   - `ui/app.rs`: `App` holds the `Screen`: the sign-in page until signed in, then
     `SignedInApp`, the app shell (navigation, status line, loads `Snapshot`, applies the
     theme and palette, holds Import and Export state so they survive switching pages).

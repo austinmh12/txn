@@ -4,8 +4,16 @@
 //!
 //! | Method & path | Body | Response |
 //! |---|---|---|
-//! | `POST /session` | [`Credentials`](crate::signin::Credentials) | [`SessionResponse`], also sets the [`SESSION_COOKIE`] |
+//! | `POST /session` | [`SignInRequest`] (or plain [`Credentials`](crate::signin::Credentials)) | [`SignInResponse`]: a [`SessionResponse`] (also sets the [`SESSION_COOKIE`]) or a two-factor challenge |
+//! | `POST /session/two-factor` | [`TwoFactorVerify`] | [`SessionResponse`] (with `device` when `remember`; also sets the [`SESSION_COOKIE`], and the [`DEVICE_COOKIE`] when `remember`) |
 //! | `DELETE /session` | | 204, deletes the session and clears the cookie |
+//! | `GET /two-factor` | | [`TwoFactorStatus`] |
+//! | `POST /two-factor/setup` | [`PasswordRequest`] | [`TwoFactorSetup`] (a pending key; not on yet) |
+//! | `POST /two-factor/enable` | [`CodeRequest`] | [`RecoveryCodes`] (shown once) |
+//! | `POST /two-factor/disable` | [`PasswordRequest`] | 204; deletes the key, recovery codes and remembered devices |
+//! | `POST /two-factor/recovery-codes` | [`PasswordRequest`] | [`RecoveryCodes`] (the old ones stop working) |
+//! | `DELETE /two-factor/devices/{id}` | | 204 (404 for a missing or another user's device) |
+//! | `DELETE /two-factor/devices` | | 204; forgets every remembered device |
 //! | `GET /settings` | | [`SettingsResponse`] (the settings' fields plus `settings_version`) |
 //! | `PUT /settings` | [`UserSettings`](crate::settings::UserSettings) | 204; moves the settings version |
 //! | `GET /version` | | [`Versions`] (`data`, `settings`) |
@@ -93,7 +101,23 @@
 //! to listed transactions dated on or after the edited one's date as saved,
 //! amount included; with `all` (or no scope) it never copies the amount.
 //!
-//! Every route except `POST /session` needs a session: the token from
+//! Two-factor sign-in ([`two_factor`](crate::two_factor)): when the user has
+//! it on, `POST /session` with the right password answers 200
+//! `{ "two_factor": { "challenge": "…" } }` unless it carries a valid,
+//! unexpired remembered device token of that user (body `device`, or the
+//! [`DEVICE_COOKIE`]). `POST /session/two-factor` then takes a 6-digit code
+//! (each time step works once) or a recovery code (each works once). A wrong
+//! code answers 401 [`WRONG_CODE`](crate::messages::WRONG_CODE) and counts
+//! against the sign-in limits like a wrong password; an unknown, expired
+//! (5 minutes) or used-up (5 wrong codes) challenge answers 401
+//! [`SIGN_IN_AGAIN`](crate::messages::SIGN_IN_AGAIN): go back to the password
+//! step. Without `TXN_SECRET_KEY` the server answers 503
+//! [`MISSING_SECRET_KEY`](crate::messages::MISSING_SECRET_KEY) where it needs
+//! the key (a code step, setting up). The settings routes that change
+//! protection (`setup`, `disable`, `recovery-codes`) ask for the password
+//! like `POST /data/reset`. `PUT /password` forgets every remembered device.
+//!
+//! Every route except `POST /session` and `POST /session/two-factor` needs a session: the token from
 //! [`SessionResponse`] sent as `Authorization: Bearer <token>` (terminal and
 //! desktop) or the [`SESSION_COOKIE`] (web). A missing, unknown or expired
 //! session answers 401 with [`NOT_SIGNED_IN`](crate::messages::NOT_SIGNED_IN)
@@ -111,23 +135,37 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::backup::{Backup, BackupCounts};
-use crate::model::{AccountId, Budget, Reconciliation, Repeat, TransactionId};
+use crate::model::{AccountId, Budget, DeviceId, Reconciliation, Repeat, TransactionId};
 use crate::money::Money;
 use crate::settings::UserSettings;
 
 /// Name of the `HttpOnly` cookie that carries the web session token.
 pub const SESSION_COOKIE: &str = "txn_session";
 
-/// Response to signing in (`POST /session`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Name of the `HttpOnly` cookie that carries the web app's remembered
+/// device token ([`two_factor`](crate::two_factor)).
+pub const DEVICE_COOKIE: &str = "txn_device";
+
+/// A started session: the answer to `POST /session` (no two-factor sign-in,
+/// or a remembered device) and to `POST /session/two-factor`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionResponse {
     /// Session token for `Authorization: Bearer <token>`.
     pub token: String,
     /// The signed-in user's name as stored.
     pub username: String,
+    /// The new remembered device token, after `POST /session/two-factor`
+    /// with `remember` (terminal and desktop keep it; the web gets the
+    /// [`DEVICE_COOKIE`] too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Recovery codes left, when this sign-in used one (show
+    /// [`recovery_codes_left`](crate::messages::recovery_codes_left)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_codes_left: Option<u32>,
 }
 
 impl fmt::Debug for SessionResponse {
@@ -135,8 +173,181 @@ impl fmt::Debug for SessionResponse {
         f.debug_struct("SessionResponse")
             .field("token", &"***")
             .field("username", &self.username)
+            .field("device", &self.device.as_ref().map(|_| "***"))
+            .field("recovery_codes_left", &self.recovery_codes_left)
             .finish()
     }
+}
+
+/// Body of `POST /session`: [`Credentials`](crate::signin::Credentials) plus
+/// the remembered device token, if any (terminal and desktop; the web sends
+/// the [`DEVICE_COOKIE`] instead). `Debug` hides the password and token.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInRequest {
+    /// Username, trimmed.
+    pub username: String,
+    /// Password, exactly as typed.
+    pub password: String,
+    /// The device token from an earlier "Remember this device".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+impl fmt::Debug for SignInRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInRequest")
+            .field("username", &self.username)
+            .field("password", &"***")
+            .field("device", &self.device.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// Answer to `POST /session` (200): a session, or a request for a code.
+/// Untagged: `{ "token", "username" }` or `{ "two_factor": { "challenge" } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SignInResponse {
+    /// The user has two-factor sign-in and this device isn't remembered:
+    /// ask for a code and send it with the challenge to
+    /// `POST /session/two-factor`.
+    TwoFactor {
+        /// The challenge to answer.
+        two_factor: TwoFactorChallenge,
+    },
+    /// Signed in.
+    Session(SessionResponse),
+}
+
+/// A pending two-factor sign-in: valid for
+/// [`CHALLENGE_MINUTES`](crate::two_factor::CHALLENGE_MINUTES) minutes and
+/// [`CHALLENGE_TRIES`](crate::two_factor::CHALLENGE_TRIES) codes. `Debug`
+/// hides it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorChallenge {
+    /// Random token naming the challenge (only its SHA-256 is stored).
+    pub challenge: String,
+}
+
+impl fmt::Debug for TwoFactorChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TwoFactorChallenge(***)")
+    }
+}
+
+/// Body of `POST /session/two-factor`. `Debug` hides the challenge and code.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorVerify {
+    /// From [`SignInResponse::TwoFactor`].
+    pub challenge: String,
+    /// 6 digits or a recovery code (spaces and dashes ignored, any case).
+    pub code: String,
+    /// "Remember this device for 30 days".
+    #[serde(default)]
+    pub remember: bool,
+}
+
+impl fmt::Debug for TwoFactorVerify {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwoFactorVerify")
+            .field("challenge", &"***")
+            .field("code", &"***")
+            .field("remember", &self.remember)
+            .finish()
+    }
+}
+
+/// Body of the two-factor settings routes that ask for the password again
+/// (`POST /two-factor/setup`, `/disable`, `/recovery-codes`). `Debug` hides
+/// it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordRequest {
+    /// The password the user signs in with.
+    pub password: String,
+}
+
+impl fmt::Debug for PasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordRequest")
+            .field("password", &"***")
+            .finish()
+    }
+}
+
+/// Body of `POST /two-factor/enable`. `Debug` hides the code.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeRequest {
+    /// The 6 digits the authenticator app shows for the new key.
+    pub code: String,
+}
+
+impl fmt::Debug for CodeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CodeRequest(***)")
+    }
+}
+
+/// Answer to `POST /two-factor/setup`: the new (pending) key. `Debug` hides
+/// both fields.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorSetup {
+    /// The key in base32 (show it with
+    /// [`format_secret`](crate::two_factor::format_secret)).
+    pub secret: String,
+    /// `otpauth://totp/Transactions:<username>?secret=…&issuer=Transactions`,
+    /// drawn as a QR code ([`QrMatrix`](crate::two_factor::QrMatrix)).
+    pub uri: String,
+}
+
+impl fmt::Debug for TwoFactorSetup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TwoFactorSetup(***)")
+    }
+}
+
+/// Answer to `POST /two-factor/enable` and `POST /two-factor/recovery-codes`:
+/// the codes, shown once (formatted `abcd-efgh-jk`). `Debug` shows only how
+/// many.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryCodes {
+    /// [`RECOVERY_CODE_COUNT`](crate::two_factor::RECOVERY_CODE_COUNT) codes.
+    pub recovery_codes: Vec<String>,
+}
+
+impl fmt::Debug for RecoveryCodes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RecoveryCodes({} codes)", self.recovery_codes.len())
+    }
+}
+
+/// Answer to `GET /two-factor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoFactorStatus {
+    /// Whether sign-in asks for a code.
+    pub enabled: bool,
+    /// Unused recovery codes.
+    pub recovery_codes_left: u32,
+    /// Unexpired remembered devices, newest first.
+    pub devices: Vec<RememberedDevice>,
+}
+
+/// One remembered device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "db", derive(sqlx::FromRow))]
+pub struct RememberedDevice {
+    /// Id for `DELETE /two-factor/devices/{id}`.
+    pub id: DeviceId,
+    /// From its `User-Agent`, e.g. `"Firefox on Windows"`
+    /// ([`device_label`](crate::two_factor::device_label)).
+    pub label: String,
+    /// When "Remember this device" was ticked.
+    pub created_at: DateTime<Utc>,
+    /// When it last skipped the code.
+    pub last_used_at: DateTime<Utc>,
+    /// When it stops being remembered (30 days after `created_at`).
+    pub expires_at: DateTime<Utc>,
+    /// Whether the session asking signed in on (or remembered) this device.
+    pub current: bool,
 }
 
 /// Body of `PUT /password`: the current password and the new one. `Debug`
@@ -379,11 +590,13 @@ mod tests {
             },
             SessionResponse {
                 token: "abc123".into(),
-                username: "alice".into()
+                username: "alice".into(),
+                device: Some("dev456".into()),
+                recovery_codes_left: None,
             }
         );
         assert!(
-            !["hunter2", "swordfish", "abc123"]
+            !["hunter2", "swordfish", "abc123", "dev456"]
                 .iter()
                 .any(|secret| text.contains(secret)),
             "{text}"
@@ -487,6 +700,108 @@ mod tests {
                 (Theme::System, 8)
             );
         }
+    }
+
+    mod sign_in_response {
+        use serde_json::json;
+
+        use super::*;
+
+        fn session() -> SessionResponse {
+            SessionResponse {
+                token: "tok".into(),
+                username: "alice".into(),
+                ..SessionResponse::default()
+            }
+        }
+
+        #[test]
+        fn a_session_reads_as_session() {
+            let response: SignInResponse =
+                serde_json::from_value(json!({ "token": "tok", "username": "alice" })).unwrap();
+            assert_eq!(response, SignInResponse::Session(session()));
+        }
+
+        #[test]
+        fn a_challenge_reads_as_two_factor() {
+            let response: SignInResponse =
+                serde_json::from_value(json!({ "two_factor": { "challenge": "ch" } })).unwrap();
+            assert_eq!(
+                response,
+                SignInResponse::TwoFactor {
+                    two_factor: TwoFactorChallenge {
+                        challenge: "ch".into()
+                    }
+                }
+            );
+        }
+
+        #[test]
+        fn a_challenge_is_written_under_two_factor() {
+            let json = serde_json::to_value(SignInResponse::TwoFactor {
+                two_factor: TwoFactorChallenge {
+                    challenge: "ch".into(),
+                },
+            })
+            .unwrap();
+            assert_eq!(json, json!({ "two_factor": { "challenge": "ch" } }));
+        }
+
+        #[test]
+        fn a_plain_session_omits_device_and_codes_left() {
+            let json = serde_json::to_value(SignInResponse::Session(session())).unwrap();
+            assert_eq!(json, json!({ "token": "tok", "username": "alice" }));
+        }
+    }
+
+    #[test]
+    fn debug_hides_two_factor_secrets() {
+        let text = format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            SignInRequest {
+                username: "alice".into(),
+                password: "hunter2".into(),
+                device: Some("dev1".into()),
+            },
+            TwoFactorChallenge {
+                challenge: "chal1".into()
+            },
+            TwoFactorVerify {
+                challenge: "chal2".into(),
+                code: "123456".into(),
+                remember: true
+            },
+            PasswordRequest {
+                password: "swordfish".into()
+            },
+            CodeRequest {
+                code: "654321".into()
+            },
+            TwoFactorSetup {
+                secret: "SECRETKEY".into(),
+                uri: "otpauth://x".into()
+            },
+            RecoveryCodes {
+                recovery_codes: vec!["abcd-efgh-jk".into()]
+            }
+        );
+        assert!(
+            ![
+                "hunter2",
+                "dev1",
+                "chal1",
+                "chal2",
+                "123456",
+                "swordfish",
+                "654321",
+                "SECRETKEY",
+                "otpauth",
+                "abcd-efgh-jk"
+            ]
+            .iter()
+            .any(|secret| text.contains(secret)),
+            "{text}"
+        );
     }
 
     #[test]

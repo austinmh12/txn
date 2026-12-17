@@ -46,7 +46,7 @@ impl Password {
     }
 
     /// Applies an editing key; `true` when it was used.
-    fn edit(&mut self, key: &KeyEvent) -> bool {
+    pub fn edit(&mut self, key: &KeyEvent) -> bool {
         edit_text(&mut self.0, key)
     }
 }

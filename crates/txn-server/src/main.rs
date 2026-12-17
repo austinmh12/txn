@@ -18,6 +18,12 @@
 //!   limits) from the last `X-Forwarded-For` entry instead of the connection's
 //!   peer. Set it only behind a reverse proxy that appends that header;
 //!   otherwise anyone could pick their own address. Default `false`.
+//! - `TXN_SECRET_KEY`: 32 bytes in base64 (`txn-admin gen-key` prints a new
+//!   one) that encrypts users' two-factor keys at rest (AES-256-GCM). Keep it
+//!   secret and keep it: without it nobody can set up two-factor sign-in or
+//!   enter a code (remembered devices still sign in), and a different key
+//!   can't read the stored ones. A value that isn't a valid key stops the
+//!   server.
 //! - `RUST_LOG`: log filter, default `info`.
 
 use std::env;
@@ -29,7 +35,7 @@ use anyhow::Context;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use txn_core::messages::schema_out_of_date;
-use txn_core::{Store, StoreError};
+use txn_core::{SecretKey, Store, StoreError};
 use txn_server::AppState;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:3000";
@@ -54,12 +60,22 @@ async fn main() -> anyhow::Result<ExitCode> {
         Err(error) => return Err(error).context("could not check the database schema"),
     }
 
+    let secret_key = match env::var("TXN_SECRET_KEY") {
+        Ok(text) if !text.trim().is_empty() => Some(SecretKey::from_base64(&text)?),
+        _ => {
+            tracing::warn!(
+                "TXN_SECRET_KEY is not set: two-factor sign-in can't be set up or used (run `txn-admin gen-key`)"
+            );
+            None
+        }
+    };
     let secure = env::var("TXN_SECURE_COOKIES").is_ok_and(|value| txn_server::parse_flag(&value));
     let trust_proxy = env::var("TXN_TRUST_PROXY").is_ok_and(|value| txn_server::parse_flag(&value));
     let mut app = txn_server::router_with(
         AppState::new(store)
             .with_secure_cookies(secure)
-            .with_trust_proxy(trust_proxy),
+            .with_trust_proxy(trust_proxy)
+            .with_secret_key(secret_key),
     );
     let dist =
         env::var("TXN_WEB_DIST").map_or_else(|_| PathBuf::from(DEFAULT_WEB_DIST), PathBuf::from);

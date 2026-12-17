@@ -62,6 +62,11 @@ impl UserStore {
         self.user
     }
 
+    /// The connection pool (for the store's other modules).
+    pub(super) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     // ---- settings ---------------------------------------------------------
 
     /// The user's settings: the defaults when none are saved, and per field

@@ -10,6 +10,11 @@
 //! - the remembered sign-in (`remember_server`, `remember_username`; never
 //!   the password). Files from before user accounts used `remember_host`,
 //!   which is still read.
+//! - the remembered two-factor devices (`devices`, one JSON object of
+//!   device tokens per server and username; see
+//!   [`txn_core::two_factor::RememberedDevices`]). A token only skips the
+//!   code step on this computer for 30 days; the password and the
+//!   authenticator key are never stored.
 //! - a copy of the last user's theme and colours, so the sign-in page looks
 //!   like the app did. The server stays the source of truth.
 //!
@@ -23,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::ThemeMode;
 use txn_core::colors::{ColorRole, Palette, Rgb};
+use txn_core::two_factor::RememberedDevices;
 use txn_core::{Remembered, Theme, UserSettings};
 
 /// Directory (inside the OS config dir) holding the settings file and the
@@ -38,6 +44,8 @@ const REMEMBER_SERVER_KEY: &str = "remember_server";
 const LEGACY_HOST_KEY: &str = "remember_host";
 /// Key of the remembered username.
 const REMEMBER_USERNAME_KEY: &str = "remember_username";
+/// Key of the remembered two-factor device tokens.
+const DEVICES_KEY: &str = "devices";
 /// Prefix of the colour keys, e.g. `color.good`.
 const COLOR_PREFIX: &str = "color.";
 
@@ -88,6 +96,9 @@ pub struct Settings {
     /// Server address and username filled in on the sign-in page ("Remember
     /// me"); `None` when nothing is remembered.
     pub remembered: Option<Remembered>,
+    /// "Remember this device" tokens from two-factor sign-ins, per server
+    /// and username. Signing out keeps them.
+    pub devices: RememberedDevices,
 }
 
 impl Settings {
@@ -130,6 +141,11 @@ impl Settings {
             self.read_remembered(key == REMEMBER_SERVER_KEY, unquote(raw));
             return;
         }
+        if key == DEVICES_KEY {
+            // An unreadable value just means no remembered devices.
+            self.devices = serde_json::from_str(&unquote(raw)).unwrap_or_default();
+            return;
+        }
         let value = raw.trim_matches('"');
         if key == THEME_KEY {
             if let Some(theme) = theme_from_key(value) {
@@ -159,6 +175,11 @@ impl Settings {
                 quote(&remembered.server),
                 quote(&remembered.username)
             );
+        }
+        if !self.devices.is_empty()
+            && let Ok(json) = serde_json::to_string(&self.devices)
+        {
+            let _ = writeln!(text, "{DEVICES_KEY} = {}", quote(&json));
         }
         text
     }
@@ -508,6 +529,68 @@ pub(crate) mod tests {
         }
     }
 
+    mod devices {
+        use txn_core::ServerUrl;
+        use txn_core::two_factor::DeviceToken;
+
+        use super::*;
+
+        fn server() -> ServerUrl {
+            ServerUrl::parse("https://budget.example.com").unwrap()
+        }
+
+        fn with_device() -> Settings {
+            let mut settings = Settings::default();
+            settings
+                .devices
+                .set(&server(), "Me", DeviceToken::new("tok\"en"));
+            settings
+        }
+
+        #[test]
+        fn none_are_remembered_by_default() {
+            assert!(Settings::default().devices.is_empty());
+        }
+
+        #[test]
+        fn nothing_is_written_without_devices() {
+            assert!(!Settings::default().render().contains("devices"));
+        }
+
+        #[test]
+        fn round_trips() {
+            assert_eq!(Settings::parse(&with_device().render()), with_device());
+        }
+
+        #[test]
+        fn is_found_again_for_the_same_user() {
+            let parsed = Settings::parse(&with_device().render());
+            assert_eq!(
+                parsed.devices.get(&server(), "me").map(DeviceToken::as_str),
+                Some("tok\"en")
+            );
+        }
+
+        #[test]
+        fn garbage_means_no_devices() {
+            assert!(Settings::parse("devices = \"not json\"").devices.is_empty());
+        }
+
+        #[test]
+        fn forgetting_removes_the_line() {
+            let mut settings = with_device();
+            settings.devices.forget(&server(), "me");
+            assert!(!settings.render().contains("devices"));
+        }
+
+        #[test]
+        fn save_keeps_them() {
+            let (_dir, path) = temp_settings_path();
+            with_device().save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap(), with_device());
+        }
+    }
+
     mod render {
         use super::*;
 
@@ -602,6 +685,7 @@ pub(crate) mod tests {
                     ..Palette::default()
                 },
                 remembered: None,
+                devices: RememberedDevices::default(),
             };
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap(), settings);

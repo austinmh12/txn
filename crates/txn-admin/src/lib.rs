@@ -12,7 +12,7 @@ use std::io::{self, Write};
 
 use clap::{Parser, Subcommand};
 use txn_core::{
-    PasswordError, Store, StoreError, ValidationError, names_match, require_name,
+    PasswordError, SecretKey, Store, StoreError, ValidationError, names_match, require_name,
     validate_new_password,
 };
 
@@ -30,8 +30,9 @@ pub const DATABASE_URL_ENV: &str = "TXN_ADMIN_DATABASE_URL";
 pub struct Cli {
     /// Postgres URL of the database, using the owner/admin role
     /// (e.g. `postgres://postgres:secret@localhost:5432/transactions`).
+    /// Every command but `gen-key` needs it.
     #[arg(long, env = DATABASE_URL_ENV, hide_env_values = true)]
-    pub database_url: String,
+    pub database_url: Option<String>,
 
     /// What to do.
     #[command(subcommand)]
@@ -63,6 +64,23 @@ pub enum Command {
     },
     /// List every username.
     ListUsers,
+    /// Print a new random `TXN_SECRET_KEY` (no database needed).
+    GenKey,
+    /// Turn off a user's two-factor sign-in (lost phone and recovery codes)
+    /// and forget their remembered devices.
+    #[command(name = "disable-2fa")]
+    Disable2fa {
+        /// The username.
+        name: String,
+    },
+}
+
+impl Command {
+    /// Whether the command works on a database (all but `gen-key`).
+    #[must_use]
+    pub fn needs_database(&self) -> bool {
+        *self != Self::GenKey
+    }
 }
 
 /// Interactive input: passwords (never echoed) and yes/no questions.
@@ -124,7 +142,7 @@ pub async fn run(
     console: &mut impl Console,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
-    if *command != Command::Migrate {
+    if !matches!(command, Command::Migrate | Command::GenKey) {
         store.check_migrations().await?;
     }
     match command {
@@ -133,7 +151,41 @@ pub async fn run(
         Command::SetPassword { name } => set_password(store, name, console, out).await,
         Command::RemoveUser { name, yes } => remove_user(store, name, *yes, console, out).await,
         Command::ListUsers => list_users(store, out).await,
+        Command::GenKey => gen_key(out),
+        Command::Disable2fa { name } => disable_two_factor(store, name, out).await,
     }
+}
+
+/// Prints a new random `TXN_SECRET_KEY` (32 bytes, base64) on one line.
+///
+/// # Errors
+///
+/// [`AdminError::Store`] if no random bytes are available, or
+/// [`AdminError::Io`].
+pub fn gen_key(out: &mut impl Write) -> Result<(), AdminError> {
+    let key = SecretKey::generate()?;
+    writeln!(out, "{}", key.to_base64())?;
+    Ok(())
+}
+
+async fn disable_two_factor(
+    store: &Store,
+    name: &str,
+    out: &mut impl Write,
+) -> Result<(), AdminError> {
+    let name = existing_user(store, name).await?;
+    if store.disable_two_factor_for(&name).await? {
+        writeln!(
+            out,
+            "Two-factor sign-in turned off for {name}. Their recovery codes and remembered devices are gone."
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{name} didn't have two-factor sign-in on. Their remembered devices are forgotten."
+        )?;
+    }
+    Ok(())
 }
 
 /// Creates the database named in `database_url` if it doesn't exist yet,
@@ -303,7 +355,43 @@ mod tests {
     #[test]
     fn database_url_flag_is_read() {
         let cli = parse(&["--database-url", "postgres://x/db", "list-users"]).unwrap();
-        assert_eq!(cli.database_url, "postgres://x/db");
+        assert_eq!(cli.database_url.as_deref(), Some("postgres://x/db"));
+    }
+
+    #[test]
+    fn gen_key_needs_no_database_url() {
+        let cli = parse(&["gen-key"]).unwrap();
+        assert_eq!(
+            (cli.command.needs_database(), cli.database_url),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn disable_2fa_takes_a_name() {
+        let cli = parse(&["--database-url", "u", "disable-2fa", "alice"]).unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Disable2fa {
+                name: "alice".into()
+            }
+        );
+    }
+
+    #[test]
+    fn gen_key_prints_a_valid_key() {
+        let mut out = Vec::new();
+        gen_key(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(SecretKey::from_base64(&text).is_ok(), "{text}");
+    }
+
+    #[test]
+    fn gen_key_prints_a_new_key_each_time() {
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        gen_key(&mut first).unwrap();
+        gen_key(&mut second).unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]

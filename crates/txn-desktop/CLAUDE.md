@@ -5,7 +5,8 @@ gpui-component widgets: `Select`, `DataTable`, date picker, inputs, dialogs, the
 is an HTTP client of `txn-server` through `txn_client::Client` (it depends on `txn-core`
 without `db`, so no sqlx). There is no `.env` or `DATABASE_URL`: the window opens on a
 sign-in page (Server URL, Username, Password, Remember me) and signs in with
-`Client::sign_in`.
+`Client::sign_in` (User-Agent `txn-desktop/<version>`). A user with two-factor sign-in gets a
+second step on the same page (see "Two-factor sign-in" below).
 
 It isn't a default workspace member, so run `cargo test -p txn-desktop` and
 `cargo clippy -p txn-desktop --all-targets -- -D warnings` explicitly. The build is slow.
@@ -40,6 +41,14 @@ Shell: SignInView ──SignInRequested{server, credentials, remember}──►
        err → SignInView::failed(message, failure_focus(&error))
        TxnApp ──SignedOut(Status)──► Shell → SignInView again (SIGNED_OUT or NOT_SIGNED_IN)
        TxnApp ──SettingsSaved(UserSettings)──► Shell (refreshes the cached theme/colours)
+
+Shell: sign_in sends the remembered device token (settings.devices) ──► SignIn::TwoFactor(challenge)
+       ──► SignInView::ask_for_code ──CodeRequested{code, remember}──► Challenge::verify + settings()
+       ok → save Verified.device, status signed_in / recovery_codes_left(user, n)
+       WrongCode → SignInView::wrong_code (stay, clear box); SignInAgain → SignInView::failed (password step)
+SettingsPage ⊃ TwoFactorPanel ──Backend (own)──► two_factor / setup / enable / disable / ... ;
+       ──TwoFactorEvent──► SettingsPage ──PageEvent / SessionEnded / LocalDeviceForgotten──► TxnApp
+       ──DeviceForgotten──► Shell (forgets the local token)
 
 TxnApp poll_timer (every POLL_INTERVAL, 30 s) ──Backend::versions──► SyncTracker::check
        ──► snapshot reload (Reason::Auto, silent) and/or settings reload (apply_server_settings)
@@ -85,7 +94,9 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | File | Purpose |
 |---|---|
 | `main.rs` | tokio runtime, settings load, opens the 1440×900 window on `Shell` |
-| `backend.rs` | `Backend` (tokio handle + `Client`): `load`, `versions`, `load_settings`, `run`, `save_settings`, `change_password`, `sign_out` |
+| `backend.rs` | `Backend` (tokio handle + `Client`): `load`, `versions`, `load_settings`, `run`, `save_settings`, `change_password`, `sign_out`, `username` and the two-factor calls (`two_factor`, `start_two_factor_setup`, `enable_two_factor`, `disable_two_factor`, `new_recovery_codes`, `forget_device`, `forget_all_devices`) |
+| `two_factor_flow.rs` | Window-free two-factor helpers: `qr_rows` (`QrMatrix` as run-length rows inside a 4-module light border, so the view draws one box per run), `status_text`, `device_rows` (`messages::device_line`, local dates), `is_current`, `setup_code` (six digits only), `codes_text`, `write_codes` (`messages::recovery_codes_file`), and the few texts core lacks (`TURN_ON_BUTTON`, `NEW_CODES_PROMPT`, `MAKE_CODES_BUTTON`, `CODES_COPIED`) |
+| `ui/two_factor_panel.rs` | `TwoFactorPanel` (Settings → "Two-factor sign-in": status, Set up… / Turn off… / New recovery codes…, remembered devices with Forget / Forget all; calls the server through its own `Backend`, emits `TwoFactorEvent`), `SetupDialog` (QR boxes + `format_secret` key + code box, emits `SetupEvent::Confirm`), `CodesDialog` (recovery codes shown once: Copy, Save to file…, "I've saved them"). Passwords use `PasswordDialog`. Each open dialog has an id so an older dialog's `on_close` never clears a newer one |
 | `command.rs` | `Command` (data changes) with `Command::execute(&Client)`; `Outcome` with `message()` for the status bar |
 | `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next; `is_busy()` |
 | `grid.rs` | Window-independent table models (`Grid`) for the Accounts and Transactions pages |
@@ -95,12 +106,12 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `undo_flow.rs` | Undo list without a window: `now()` (local time as `FixedOffset`), `rows(points, now)` (`UndoRow`: label, `undo_time`, `changes_since`), `confirmation(points, id, now)` (`messages::confirm_undo`) |
 | `ui/undo_dialog.rs` | `UndoDialog`: content of the Undo dialog (Settings → Your data → Undo…). Lists restore points newest first with an Undo button each, or `NO_UNDO`; Undo swaps in the confirmation with Cancel / Undo; emits `UndoEvent::Confirm(UndoPoint)`; `rejected(message)` shows an error and allows a retry |
 | `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
-| `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/`: `remember_server`/`remember_username` (old `remember_host` still read; never the password) plus a cache of the last user's `theme` and `color.*` for the sign-in page; old `start_page`/`sync_minutes` keys are ignored. Also `THEMES`, `theme_label`, `theme_mode` for `txn_core::Theme`. Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
+| `settings.rs` | `settings.toml` in `<config dir>/txn-desktop/`: `remember_server`/`remember_username` (old `remember_host` still read; never the password) plus `devices` (one JSON line of `RememberedDevices`: the remembered-device tokens per server + username; never the password or the TOTP key) plus a cache of the last user's `theme` and `color.*` for the sign-in page; old `start_page`/`sync_minutes` keys are ignored. Also `THEMES`, `theme_label`, `theme_mode` for `txn_core::Theme`. Lenient parser; remembered values are quoted with `\"`/`\\`/`\n` escapes |
 | `dates.rs` | chrono ↔ jiff conversion (the gpui-component date picker uses `jiff`) |
 | `sync_state.rs` | `SyncState`: one Sync (manual or poll-triggered, `Reason::Auto`) at a time, `begin_poll`/`end_poll` (one version poll at a time, never during a Sync), `Ticket`s so a stale reload never replaces newer data, which `Reason` (Startup/Command/Manual/Auto) reports what |
 | `fixtures.rs` | Test builders |
 | `ui/shell.rs` | `Shell`: sign-in page or `TxnApp`; runs `Client::sign_in` + `settings()`, saves remembered values and the appearance cache, handles sign out / lost session |
-| `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
+| `ui/sign_in.rs` | `SignInView`: Server, Username, Password (masked, show/hide), Remember me, Sign in (Enter too); second `Step::Code` (Authentication code, "Remember this device for 30 days", Sign in / Back; `parse_code`, emits `CodeRequested` / `BackRequested`). Mirrors `txn_core::SignInForm` (`server_url`, `credentials`, `to_remember`); validation errors focus `SignInError::field()`; emits `SignInRequested`; `failed(message, focus)` re-enables it; `failure_focus` sends `Unreachable`/`Decode`/404 to Server and the rest (e.g. `BadLogin`) to Password |
 | `ui/app.rs` | `TxnApp` signed-in view: tabs (`Page` enum, 9 pages, `From`/`Into` `StartPage`), status bar, runs commands, reloads, saves settings, changes the password, ends the session on `Unauthorized` |
 | `ui/mod.rs` | `PageEvent`, `row_id` (unique per-row element ids such as `edit-repeat-7`) |
 | `ui/*_page.rs` | One view per page: summary (also hosts the details section, see below), entry, lookahead (Days applies on Enter/blur; Settings' pie-count box works the same; grid from `grid::lookahead_grid`), transactions (see below), repeats (see below), categories, accounts, import (largest; blank From/To/Category filled from history show the `messages::FROM_HISTORY` label beside the name; `set_data` refreshes the history on every sync; loading rows and restoring a draft report `messages::filled_from_history`; also the Export transactions panel: cleanable From/Until date pickers feeding an `ExportForm`, "Export…" runs `ExportForm::export` on the Snapshot, errors go to `PageEvent::Error` with no dialog, otherwise `prompt_for_new_path` with `Export::file_name`), settings (theme, start page, Details pie charts count, colours, Change password with Current/New/Confirm checked by `validate_new_password`, Sign out, and a "Your data" panel with Back up…, Restore… and Delete all data; see below) |
@@ -117,6 +128,24 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `ui/fold.rs` | Summary section folding: `fold_panel` (bordered panel whose title bar is the clickable `▾`/`▸` heading, `fold_toggle` tooltip, emits nothing itself), `FoldToggled(SummarySection)`, `SectionMarks` (shared jump request + page `ScrollHandle`) and the pure `scroll_target` |
 | `ui/month_picker.rs` | ◀ Month Year ▶ / "This month", one picker on the Summary page for both its parts |
 | `ui/choice.rs` | Item types for `Select` dropdowns |
+
+### Two-factor sign-in (`ui/shell.rs`, `ui/sign_in.rs`, `ui/two_factor_panel.rs`)
+
+- **Sign-in:** `Shell::sign_in` sends `settings.devices.get(server, username)` with the password. A
+  `SignIn::TwoFactor(challenge)` is kept in `Shell::pending` (an `Arc<Challenge>`, plus server and the
+  Remember-me values) and the page switches to the code step; if a token was sent and a challenge
+  came anyway, the token is dead and is forgotten. `send_code` runs `Challenge::verify` then
+  `settings()`; success stores `Verified.device` (always, whatever Remember me says) and shows
+  `recovery_codes_left(user, n)` instead of `signed_in` after a recovery code. `WrongCode` stays and
+  clears the box; `SignInAgain` drops `pending` and shows the password step with the message; other
+  errors (429, 503, unreachable) keep the typed code. Back (`BackRequested`) drops `pending`.
+  Signing out keeps tokens; `DeviceForgotten` (Forget of this device, Forget all, Turn off…) makes
+  `Shell` `forget_device_token` and save.
+- **Settings:** `SettingsPage::set_backend` (called by `TxnApp::new`) gives the panel the backend and
+  loads the status. Set up…: password -> `SetupDialog` -> `CodesDialog`; New recovery codes…:
+  password -> `CodesDialog`; Turn off…: password. A wrong password keeps the dialog (`WRONG_PASSWORD`);
+  `Unauthorized` ends the session (`SessionEnded`). Texts come from core `messages`; only four short
+  strings are local (`two_factor_flow.rs`).
 
 ### Sync (`ui/app.rs`, `sync_state.rs`)
 

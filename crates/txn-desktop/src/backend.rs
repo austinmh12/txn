@@ -9,7 +9,11 @@ use std::future::Future;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use txn_client::{Client, ClientError};
-use txn_core::api::{DataReset, PasswordChange, RestoreSummary, SettingsResponse, Versions};
+use txn_core::api::{
+    DataReset, PasswordChange, RestoreSummary, SettingsResponse, TwoFactorSetup, TwoFactorStatus,
+    Versions,
+};
+use txn_core::model::DeviceId;
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{Backup, Snapshot, UserSettings};
 
@@ -37,6 +41,70 @@ impl Backend {
     /// Wraps a signed-in client. `runtime` must outlive the app.
     pub fn new(runtime: Handle, client: Client) -> Self {
         Self { runtime, client }
+    }
+
+    /// The signed-in user's name (for the recovery-codes file).
+    pub fn username(&self) -> &str {
+        self.client.username()
+    }
+
+    /// Loads the two-factor status and remembered devices in the background.
+    pub fn two_factor(&self) -> JoinHandle<Result<TwoFactorStatus, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.two_factor().await })
+    }
+
+    /// Starts two-factor set-up (a new pending key) after checking `password`.
+    pub fn start_two_factor_setup(
+        &self,
+        password: String,
+    ) -> JoinHandle<Result<TwoFactorSetup, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.start_two_factor_setup(&password).await
+        })
+    }
+
+    /// Confirms the pending set-up with `code`; gives the recovery codes.
+    pub fn enable_two_factor(&self, code: String) -> JoinHandle<Result<Vec<String>, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.enable_two_factor(&code).await
+        })
+    }
+
+    /// Turns two-factor sign-in off after checking `password`.
+    pub fn disable_two_factor(&self, password: String) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.disable_two_factor(&password).await
+        })
+    }
+
+    /// Replaces the recovery codes after checking `password`.
+    pub fn new_recovery_codes(
+        &self,
+        password: String,
+    ) -> JoinHandle<Result<Vec<String>, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move {
+            client.new_recovery_codes(&password).await
+        })
+    }
+
+    /// Forgets one remembered device.
+    pub fn forget_device(&self, id: DeviceId) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        spawn_on(&self.runtime, async move { client.forget_device(id).await })
+    }
+
+    /// Forgets every remembered device.
+    pub fn forget_all_devices(&self) -> JoinHandle<Result<(), ClientError>> {
+        let client = self.client.clone();
+        spawn_on(
+            &self.runtime,
+            async move { client.forget_all_devices().await },
+        )
     }
 
     /// Loads a fresh [`Snapshot`] in the background.

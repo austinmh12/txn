@@ -591,3 +591,144 @@ mod matching {
         );
     }
 }
+
+mod two_factor {
+    use super::*;
+    use crate::api::{SignInRequest, TwoFactorVerify};
+    use crate::model::DeviceId;
+    use crate::signin::Credentials;
+
+    fn credentials() -> Credentials {
+        Credentials {
+            username: "alice".into(),
+            password: "hunter2hunter2".into(),
+        }
+    }
+
+    #[test]
+    fn sign_in_with_device_posts_session() {
+        let request = ApiRequest::sign_in_with_device(&credentials(), Some("dev")).unwrap();
+        assert_eq!(route(&request), (Method::Post, "/api/session"));
+    }
+
+    #[test]
+    fn sign_in_with_device_sends_the_token() {
+        let request = ApiRequest::sign_in_with_device(&credentials(), Some("dev")).unwrap();
+        assert_eq!(
+            body_json(request.body.as_deref()),
+            json!({ "username": "alice", "password": "hunter2hunter2", "device": "dev" })
+        );
+    }
+
+    #[test]
+    fn sign_in_without_device_is_plain_credentials() {
+        let request = ApiRequest::sign_in_with_device(&credentials(), None).unwrap();
+        assert_eq!(
+            request.body,
+            ApiRequest::sign_in(&credentials()).unwrap().body
+        );
+    }
+
+    #[test]
+    fn sign_in_body_reads_as_sign_in_request() {
+        let request = ApiRequest::sign_in_with_device(&credentials(), Some("dev")).unwrap();
+        let body: SignInRequest = serde_json::from_str(&request.body.unwrap()).unwrap();
+        assert_eq!(body.device.as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn plain_credentials_read_as_sign_in_request_without_device() {
+        let request = ApiRequest::sign_in(&credentials()).unwrap();
+        let body: SignInRequest = serde_json::from_str(&request.body.unwrap()).unwrap();
+        assert_eq!(body.device, None);
+    }
+
+    #[test]
+    fn verify_posts_the_code() {
+        let body = TwoFactorVerify {
+            challenge: "ch".into(),
+            code: "123456".into(),
+            remember: true,
+        };
+        let request = ApiRequest::verify_two_factor(&body).unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Post, "/api/session/two-factor"),
+                json!({ "challenge": "ch", "code": "123456", "remember": true })
+            )
+        );
+    }
+
+    #[test]
+    fn status_gets_two_factor() {
+        assert_eq!(
+            route(&ApiRequest::two_factor_status()),
+            (Method::Get, "/api/two-factor")
+        );
+    }
+
+    #[test]
+    fn setup_posts_the_password() {
+        let request = ApiRequest::start_two_factor_setup("pw").unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Post, "/api/two-factor/setup"),
+                json!({ "password": "pw" })
+            )
+        );
+    }
+
+    #[test]
+    fn enable_posts_the_code() {
+        let request = ApiRequest::enable_two_factor("123456").unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Post, "/api/two-factor/enable"),
+                json!({ "code": "123456" })
+            )
+        );
+    }
+
+    #[test]
+    fn disable_posts_the_password() {
+        let request = ApiRequest::disable_two_factor("pw").unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Post, "/api/two-factor/disable"),
+                json!({ "password": "pw" })
+            )
+        );
+    }
+
+    #[test]
+    fn new_recovery_codes_posts_the_password() {
+        let request = ApiRequest::new_recovery_codes("pw").unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Post, "/api/two-factor/recovery-codes"),
+                json!({ "password": "pw" })
+            )
+        );
+    }
+
+    #[test]
+    fn forget_device_deletes_it() {
+        assert_eq!(
+            route(&ApiRequest::forget_device(DeviceId(7))),
+            (Method::Delete, "/api/two-factor/devices/7")
+        );
+    }
+
+    #[test]
+    fn forget_all_devices_deletes_them() {
+        assert_eq!(
+            route(&ApiRequest::forget_all_devices()),
+            (Method::Delete, "/api/two-factor/devices")
+        );
+    }
+}

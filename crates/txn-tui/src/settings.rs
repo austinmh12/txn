@@ -3,8 +3,10 @@
 //! `%APPDATA%\txn-tui\settings.toml` on Windows or
 //! `~/.config/txn-tui/settings.toml` on Linux.
 //!
-//! Only "Remember me" lives here (`remember_server`, `remember_username`;
-//! never a password), because it is needed before signing in. Everything
+//! Only "Remember me" (`remember_server`, `remember_username`) and the
+//! remembered-device tokens of two-factor sign-in (`devices`, one JSON object
+//! keyed by server and username) live here, because they are needed before
+//! signing in. Never a password or an authenticator key. Everything
 //! else (startup tab, pie size) is the user's
 //! [`txn_core::UserSettings`], kept on the server.
 //!
@@ -16,7 +18,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use txn_core::Remembered;
+use txn_core::two_factor::{DeviceToken, RememberedDevices};
+use txn_core::{Remembered, ServerUrl};
 
 /// Directory (inside the OS config dir) holding the settings file.
 pub const APP_DIR: &str = "txn-tui";
@@ -28,12 +31,17 @@ const REMEMBER_SERVER_KEY: &str = "remember_server";
 const OLD_REMEMBER_HOST_KEY: &str = "remember_host";
 /// Key of the remembered username.
 const REMEMBER_USERNAME_KEY: &str = "remember_username";
+/// Key of the remembered device tokens (a JSON object on one line).
+const DEVICES_KEY: &str = "devices";
 
 /// Everything stored in the settings file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
     /// Server address and username to fill in on the sign-in screen.
     pub remembered: Option<Remembered>,
+    /// Tokens of "Remember this device" per server and username (`Debug`
+    /// hides them).
+    pub devices: RememberedDevices,
 }
 
 impl Settings {
@@ -42,6 +50,7 @@ impl Settings {
         let mut server = None;
         let mut old_host = None;
         let mut username = None;
+        let mut devices = RememberedDevices::default();
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -50,6 +59,11 @@ impl Settings {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
+            if key.trim() == DEVICES_KEY {
+                // An unreadable value just means no device is remembered.
+                devices = serde_json::from_str(value.trim()).unwrap_or_default();
+                continue;
+            }
             let value = value.trim().trim_matches('"');
             match key.trim() {
                 REMEMBER_SERVER_KEY => server = Some(value),
@@ -67,17 +81,29 @@ impl Settings {
             }
             _ => None,
         };
-        Self { remembered }
+        Self {
+            remembered,
+            devices,
+        }
     }
 
     /// The file contents for these settings.
     pub fn render(&self) -> String {
-        match &self.remembered {
+        let mut text = match &self.remembered {
             Some(Remembered { server, username }) => format!(
                 "{REMEMBER_SERVER_KEY} = \"{server}\"\n{REMEMBER_USERNAME_KEY} = \"{username}\"\n"
             ),
             None => String::new(),
+        };
+        if !self.devices.is_empty()
+            && let Ok(json) = serde_json::to_string(&self.devices)
+        {
+            text.push_str(DEVICES_KEY);
+            text.push_str(" = ");
+            text.push_str(&json);
+            text.push('\n');
         }
+        text
     }
 
     /// Loads settings from `path`; a missing file gives the defaults.
@@ -114,6 +140,41 @@ impl Settings {
     pub fn remember(&mut self, remembered: Option<Remembered>, path: &Path) -> io::Result<()> {
         self.remembered = remembered;
         self.save(path)
+    }
+
+    /// Keeps `token` as the remembered device of `username` on `server` and
+    /// saves the settings to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error from [`Settings::save`].
+    pub fn remember_device(
+        &mut self,
+        server: &ServerUrl,
+        username: &str,
+        token: DeviceToken,
+        path: &Path,
+    ) -> io::Result<()> {
+        self.devices.set(server, username, token);
+        self.save(path)
+    }
+
+    /// Forgets the remembered device of `username` on `server`, saving the
+    /// settings to `path` only when there was one.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error from [`Settings::save`].
+    pub fn forget_device(
+        &mut self,
+        server: &ServerUrl,
+        username: &str,
+        path: &Path,
+    ) -> io::Result<()> {
+        if self.devices.forget(server, username) {
+            self.save(path)?;
+        }
+        Ok(())
     }
 }
 
@@ -213,6 +274,7 @@ pub mod tests {
         fn round_trips() {
             let settings = Settings {
                 remembered: Some(remembered("http://localhost:3000", "alice")),
+                ..Settings::default()
             };
             assert_eq!(Settings::parse(&settings.render()), settings);
         }
@@ -221,6 +283,7 @@ pub mod tests {
         fn writes_the_server_key() {
             let settings = Settings {
                 remembered: Some(remembered("http://localhost:3000", "alice")),
+                ..Settings::default()
             };
             assert!(
                 settings
@@ -238,6 +301,7 @@ pub mod tests {
         fn never_writes_a_password() {
             let settings = Settings {
                 remembered: Some(remembered("db", "me")),
+                ..Settings::default()
             };
             assert!(!settings.render().contains("password"));
         }
@@ -246,6 +310,7 @@ pub mod tests {
         fn never_writes_server_side_settings() {
             let settings = Settings {
                 remembered: Some(remembered("db", "me")),
+                ..Settings::default()
             };
             assert!(!settings.render().contains("start_page"));
         }
@@ -289,6 +354,90 @@ pub mod tests {
         }
     }
 
+    mod devices {
+        use super::*;
+
+        fn server() -> ServerUrl {
+            ServerUrl::parse("https://db.local").unwrap()
+        }
+
+        fn with_token() -> Settings {
+            let mut settings = Settings::default();
+            settings
+                .devices
+                .set(&server(), "Alice", DeviceToken::new("tok=en"));
+            settings
+        }
+
+        #[test]
+        fn round_trips_through_the_file_text() {
+            let settings = with_token();
+            assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+
+        #[test]
+        fn is_found_ignoring_the_username_case() {
+            let parsed = Settings::parse(&with_token().render());
+            assert_eq!(
+                parsed
+                    .devices
+                    .get(&server(), "alice")
+                    .map(DeviceToken::as_str),
+                Some("tok=en")
+            );
+        }
+
+        #[test]
+        fn nothing_remembered_writes_no_line() {
+            assert!(!Settings::default().render().contains("devices"));
+        }
+
+        #[test]
+        fn unreadable_value_means_no_devices() {
+            assert!(Settings::parse("devices = nonsense\n").devices.is_empty());
+        }
+
+        #[test]
+        fn remembered_values_and_devices_live_together() {
+            let mut settings = with_token();
+            settings.remembered = Some(remembered("https://db.local", "alice"));
+            assert_eq!(Settings::parse(&settings.render()), settings);
+        }
+
+        #[test]
+        fn remembering_a_device_saves_it() {
+            let (_dir, path) = temp_settings_path();
+            let mut settings = Settings::default();
+            settings
+                .remember_device(&server(), "alice", DeviceToken::new("t"), &path)
+                .unwrap();
+            assert!(!Settings::load(&path).unwrap().devices.is_empty());
+        }
+
+        #[test]
+        fn forgetting_a_device_saves_the_removal() {
+            let (_dir, path) = temp_settings_path();
+            let mut settings = with_token();
+            settings.save(&path).unwrap();
+            settings.forget_device(&server(), "alice", &path).unwrap();
+            assert!(Settings::load(&path).unwrap().devices.is_empty());
+        }
+
+        #[test]
+        fn forgetting_nothing_writes_no_file() {
+            let (_dir, path) = temp_settings_path();
+            Settings::default()
+                .forget_device(&server(), "alice", &path)
+                .unwrap();
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn debug_hides_the_token() {
+            assert!(!format!("{:?}", with_token()).contains("tok=en"));
+        }
+    }
+
     mod files {
         use super::*;
 
@@ -303,6 +452,7 @@ pub mod tests {
             let (_dir, path) = temp_settings_path();
             let settings = Settings {
                 remembered: Some(remembered("db", "me")),
+                ..Settings::default()
             };
             settings.save(&path).unwrap();
             assert_eq!(Settings::load(&path).unwrap(), settings);

@@ -21,6 +21,7 @@ mod import_flow;
 mod save_queue;
 mod settings;
 mod sync_state;
+mod two_factor_flow;
 mod ui;
 mod undo_flow;
 

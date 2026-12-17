@@ -10,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use txn_core::StoreError;
 use txn_core::api::ErrorResponse;
 use txn_core::messages::{NOT_SIGNED_IN, too_many_sign_ins};
+use txn_core::two_factor::TwoFactorError;
 
 /// Message sent instead of internal details for server-side failures.
 pub const INTERNAL_ERROR_MESSAGE: &str = "internal server error";
@@ -55,6 +56,14 @@ impl ApiError {
             Self::Store(StoreError::ProtectedCategory) => StatusCode::FORBIDDEN,
             Self::Store(StoreError::BadLogin) | Self::NotSignedIn => StatusCode::UNAUTHORIZED,
             Self::Store(StoreError::SchemaOutOfDate) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Store(StoreError::TwoFactor(error)) => match error {
+                TwoFactorError::WrongCode | TwoFactorError::SignInAgain => StatusCode::UNAUTHORIZED,
+                TwoFactorError::WrongSetupCode | TwoFactorError::Code(_) => {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                }
+                TwoFactorError::NoPendingSetup | TwoFactorError::NotEnabled => StatusCode::CONFLICT,
+                TwoFactorError::MissingSecretKey => StatusCode::SERVICE_UNAVAILABLE,
+            },
             Self::Store(
                 StoreError::Crypto(_) | StoreError::Migration(_) | StoreError::Database(_),
             ) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -278,6 +287,67 @@ mod tests {
                     r#"{"error":"internal server error"}"#.to_owned()
                 )
             );
+        }
+    }
+
+    mod two_factor {
+        use super::*;
+        use txn_core::messages::{MISSING_SECRET_KEY, WRONG_CODE};
+
+        fn status_of(error: TwoFactorError) -> StatusCode {
+            ApiError::from(StoreError::from(error)).status()
+        }
+
+        #[test]
+        fn a_wrong_sign_in_code_is_unauthorized() {
+            assert_eq!(
+                status_of(TwoFactorError::WrongCode),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        #[test]
+        fn sign_in_again_is_unauthorized() {
+            assert_eq!(
+                status_of(TwoFactorError::SignInAgain),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        #[test]
+        fn a_wrong_setup_code_is_unprocessable() {
+            assert_eq!(
+                status_of(TwoFactorError::WrongSetupCode),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+
+        #[test]
+        fn no_pending_setup_is_a_conflict() {
+            assert_eq!(
+                status_of(TwoFactorError::NoPendingSetup),
+                StatusCode::CONFLICT
+            );
+        }
+
+        #[test]
+        fn a_missing_key_is_unavailable() {
+            assert_eq!(
+                status_of(TwoFactorError::MissingSecretKey),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+
+        #[tokio::test]
+        async fn a_missing_key_says_so() {
+            let error = ApiError::from(StoreError::from(TwoFactorError::MissingSecretKey));
+            assert!(body_of(error).await.1.contains(MISSING_SECRET_KEY));
+        }
+
+        #[tokio::test]
+        async fn a_wrong_code_says_so() {
+            let error = ApiError::from(StoreError::from(TwoFactorError::WrongCode));
+            assert!(body_of(error).await.1.contains(WRONG_CODE));
         }
     }
 }

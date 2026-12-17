@@ -27,6 +27,7 @@ pub mod summary_page;
 pub mod table;
 pub mod transaction_form;
 pub mod transactions_page;
+pub mod two_factor_panel;
 pub mod undo_dialog;
 
 use std::fmt::Display;

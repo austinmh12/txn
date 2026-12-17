@@ -99,12 +99,14 @@ pub fn App() -> Html {
         Screen::SignIn { notice } => {
             let on_signed_in = {
                 let screen = screen.clone();
-                Callback::from(move |(username, loaded): (String, SettingsResponse)| {
-                    let (restored, message) = load_draft(&draft_storage_key(&username));
-                    import.set(restored);
-                    settings_version.set(loaded.settings_version);
-                    screen.set(Screen::signed_in(&username, loaded.settings, message));
-                })
+                Callback::from(
+                    move |(username, loaded, left): (String, SettingsResponse, Option<u32>)| {
+                        let (restored, message) = load_draft(&draft_storage_key(&username));
+                        import.set(restored);
+                        settings_version.set(loaded.settings_version);
+                        screen.set(Screen::signed_in(&username, loaded.settings, message, left));
+                    },
+                )
             };
             html! { <SignInPage notice={notice.clone()} {on_signed_in} /> }
         }

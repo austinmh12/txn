@@ -7,13 +7,15 @@ use serde::Serialize;
 
 use super::{
     AccountUpdate, BudgetChange, ErrorResponse, MergeRequest, NameRequest, PasswordChange,
-    ReconcileRequest,
+    ReconcileRequest, TwoFactorVerify,
 };
 use crate::accounts::{RenameAccounts, TrackAll};
 use crate::backup::Backup;
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
-use crate::model::{AccountId, CategoryId, RepeatDraft, RepeatId, TransactionDraft, TransactionId};
+use crate::model::{
+    AccountId, CategoryId, DeviceId, RepeatDraft, RepeatId, TransactionDraft, TransactionId,
+};
 use crate::settings::UserSettings;
 use crate::signin::Credentials;
 use crate::undo::UndoId;
@@ -120,6 +122,118 @@ impl ApiRequest {
     /// [`ApiError::Encode`] if the body cannot be serialized.
     pub fn sign_in(credentials: &Credentials) -> Result<Self, ApiError> {
         Self::with_json(Method::Post, "/session", credentials)
+    }
+
+    /// `POST /api/session` sending the remembered `device` token too
+    /// (terminal and desktop; the web app relies on its cookie). Answered
+    /// with a [`SignInResponse`](super::SignInResponse): a session, or a
+    /// two-factor challenge for [`ApiRequest::verify_two_factor`].
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn sign_in_with_device(
+        credentials: &Credentials,
+        device: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Post,
+            "/session",
+            &SignInBody {
+                username: &credentials.username,
+                password: &credentials.password,
+                device,
+            },
+        )
+    }
+
+    /// `POST /api/session/two-factor`: answers a two-factor challenge with a
+    /// code, answered with a [`SessionResponse`](super::SessionResponse)
+    /// (with `device` when `remember`). A wrong code answers 401
+    /// [`WRONG_CODE`](crate::messages::WRONG_CODE); a challenge that ran out
+    /// 401 [`SIGN_IN_AGAIN`](crate::messages::SIGN_IN_AGAIN).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn verify_two_factor(body: &TwoFactorVerify) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/session/two-factor", body)
+    }
+
+    /// `GET /api/two-factor`, answered with a
+    /// [`TwoFactorStatus`](super::TwoFactorStatus).
+    #[must_use]
+    pub fn two_factor_status() -> Self {
+        Self::new(Method::Get, "/two-factor")
+    }
+
+    /// `POST /api/two-factor/setup` with the user's `password`: makes a new
+    /// pending key, answered with [`TwoFactorSetup`](super::TwoFactorSetup).
+    /// A wrong password answers 401 [`BAD_LOGIN`](crate::messages::BAD_LOGIN).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn start_two_factor_setup(password: &str) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Post,
+            "/two-factor/setup",
+            &PasswordBody { password },
+        )
+    }
+
+    /// `POST /api/two-factor/enable` with a code for the pending key: turns
+    /// two-factor sign-in on, answered with
+    /// [`RecoveryCodes`](super::RecoveryCodes). A wrong code answers 422
+    /// [`WRONG_SETUP_CODE`](crate::messages::WRONG_SETUP_CODE).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn enable_two_factor(code: &str) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/two-factor/enable", &CodeBody { code })
+    }
+
+    /// `POST /api/two-factor/disable` with the user's `password` (204).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn disable_two_factor(password: &str) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Post,
+            "/two-factor/disable",
+            &PasswordBody { password },
+        )
+    }
+
+    /// `POST /api/two-factor/recovery-codes` with the user's `password`:
+    /// replaces the recovery codes, answered with
+    /// [`RecoveryCodes`](super::RecoveryCodes).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn new_recovery_codes(password: &str) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Post,
+            "/two-factor/recovery-codes",
+            &PasswordBody { password },
+        )
+    }
+
+    /// `DELETE /api/two-factor/devices/{id}`: forgets one remembered device
+    /// (204).
+    #[must_use]
+    pub fn forget_device(id: DeviceId) -> Self {
+        Self::new(Method::Delete, &format!("/two-factor/devices/{id}"))
+    }
+
+    /// `DELETE /api/two-factor/devices`: forgets every remembered device
+    /// (204).
+    #[must_use]
+    pub fn forget_all_devices() -> Self {
+        Self::new(Method::Delete, "/two-factor/devices")
     }
 
     /// `DELETE /api/session`: signs out, deleting the session.
@@ -407,6 +521,27 @@ impl ApiRequest {
     pub fn delete_transaction(id: TransactionId) -> Self {
         Self::new(Method::Delete, &format!("/transactions/{id}"))
     }
+}
+
+/// [`SignInRequest`](super::SignInRequest) by reference.
+#[derive(Serialize)]
+struct SignInBody<'a> {
+    username: &'a str,
+    password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<&'a str>,
+}
+
+/// [`PasswordRequest`](super::PasswordRequest) by reference.
+#[derive(Serialize)]
+struct PasswordBody<'a> {
+    password: &'a str,
+}
+
+/// [`CodeRequest`](super::CodeRequest) by reference.
+#[derive(Serialize)]
+struct CodeBody<'a> {
+    code: &'a str,
 }
 
 /// [`ResetRequest`](super::ResetRequest) by reference.

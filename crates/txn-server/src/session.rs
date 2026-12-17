@@ -19,20 +19,22 @@ use axum::extract::FromRequestParts;
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
-use txn_core::api::SESSION_COOKIE;
-use txn_core::{Store, User, UserStore};
+use txn_core::api::{DEVICE_COOKIE, SESSION_COOKIE};
+use txn_core::two_factor::REMEMBER_DEVICE_DAYS;
+use txn_core::{SecretKey, Store, User, UserStore};
 
 use crate::error::ApiError;
 use crate::throttle::SignInLimits;
 
-/// Router state: the database, how session cookies are written and the
-/// sign-in limits.
+/// Router state: the database, how session cookies are written, the
+/// sign-in limits and the key for two-factor secrets.
 #[derive(Debug, Clone)]
 pub struct AppState {
     store: Store,
     secure_cookies: bool,
     trust_proxy: bool,
     limits: Arc<Mutex<SignInLimits>>,
+    secret_key: Option<Arc<SecretKey>>,
 }
 
 impl AppState {
@@ -44,7 +46,23 @@ impl AppState {
             secure_cookies: false,
             trust_proxy: false,
             limits: Arc::default(),
+            secret_key: None,
         }
+    }
+
+    /// The key two-factor secrets are encrypted with (`TXN_SECRET_KEY`).
+    /// Without one, setting up two-factor sign-in and its code step answer
+    /// 503 [`MISSING_SECRET_KEY`](txn_core::messages::MISSING_SECRET_KEY).
+    #[must_use]
+    pub fn with_secret_key(mut self, key: Option<SecretKey>) -> Self {
+        self.secret_key = key.map(Arc::new);
+        self
+    }
+
+    /// The two-factor key, if the server has one.
+    #[must_use]
+    pub fn secret_key(&self) -> Option<&SecretKey> {
+        self.secret_key.as_deref()
     }
 
     /// Marks the session cookie `Secure` (only sent over HTTPS). Set it when
@@ -146,13 +164,24 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 /// The value of the [`SESSION_COOKIE`] in the request's `Cookie` headers.
 #[must_use]
 pub fn cookie_token(headers: &HeaderMap) -> Option<&str> {
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+/// The value of the [`DEVICE_COOKIE`] (the web app's remembered device).
+#[must_use]
+pub fn device_cookie(headers: &HeaderMap) -> Option<&str> {
+    cookie_value(headers, DEVICE_COOKIE)
+}
+
+/// The value of cookie `cookie` in the request's `Cookie` headers.
+fn cookie_value<'a>(headers: &'a HeaderMap, cookie: &str) -> Option<&'a str> {
     headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|cookies| cookies.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .find(|(name, _)| *name == cookie)
         .map(|(_, value)| value.trim())
         .filter(|value| !value.is_empty())
 }
@@ -174,6 +203,31 @@ pub fn set_cookie(
     HeaderValue::from_str(&format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{secure}"
     ))
+}
+
+/// `Set-Cookie` value that stores remembered device `token` for
+/// [`REMEMBER_DEVICE_DAYS`] days. `HttpOnly`, `SameSite=Strict`, sent only
+/// to `/api/session` (signing in), `Secure` when `secure`.
+///
+/// # Errors
+///
+/// If `token` contains characters not allowed in a header.
+pub fn set_device_cookie(
+    token: &str,
+    secure: bool,
+) -> Result<HeaderValue, axum::http::header::InvalidHeaderValue> {
+    let secure = if secure { "; Secure" } else { "" };
+    let max_age = i64::from(REMEMBER_DEVICE_DAYS) * 24 * 60 * 60;
+    HeaderValue::from_str(&format!(
+        "{DEVICE_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/api/session; Max-Age={max_age}{secure}"
+    ))
+}
+
+/// `Set-Cookie` value that deletes the device cookie (two-factor sign-in
+/// turned off, or every device forgotten).
+#[must_use]
+pub fn clear_device_cookie() -> HeaderValue {
+    HeaderValue::from_static("txn_device=; HttpOnly; SameSite=Strict; Path=/api/session; Max-Age=0")
 }
 
 /// `Set-Cookie` value that deletes the session cookie.
@@ -293,6 +347,33 @@ mod tests {
                     .to_str()
                     .unwrap()
                     .starts_with(&format!("{SESSION_COOKIE}=;"))
+            );
+        }
+
+        #[test]
+        fn device_cookie_lasts_thirty_days_on_the_sign_in_path() {
+            assert_eq!(
+                set_device_cookie("dev1", true).unwrap(),
+                "txn_device=dev1; HttpOnly; SameSite=Strict; Path=/api/session; Max-Age=2592000; Secure"
+            );
+        }
+
+        #[test]
+        fn clear_device_cookie_names_the_device_cookie() {
+            assert!(
+                clear_device_cookie()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(&format!("{DEVICE_COOKIE}=;"))
+            );
+        }
+
+        #[test]
+        fn device_cookie_is_read_apart_from_the_session() {
+            let headers = headers(&COOKIE, &["txn_session=s1; txn_device=d1"]);
+            assert_eq!(
+                (cookie_token(&headers), device_cookie(&headers)),
+                (Some("s1"), Some("d1"))
             );
         }
 

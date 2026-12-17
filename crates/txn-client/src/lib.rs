@@ -2,8 +2,10 @@
 //! desktop apps (the web app calls the same routes with the browser's
 //! `fetch`).
 //!
-//! [`Client::sign_in`] starts a session; the returned [`Client`] sends its
-//! token as `Authorization: Bearer <token>` on every call. Its methods are
+//! [`Client::sign_in`] checks the password and gives a [`SignIn`]: a
+//! signed-in [`Client`], or a two-factor [`Challenge`] to answer with
+//! [`Challenge::verify`]. A [`Client`] sends its session token as
+//! `Authorization: Bearer <token>` on every call. Its methods are
 //! named like [`txn_core::UserStore`]'s and take and return the same types,
 //! so the apps change little from talking to the database directly. Every
 //! request is built by [`txn_core::api::request::ApiRequest`].
@@ -17,7 +19,14 @@
 //!     username: "alice".into(),
 //!     password: "password123".into(),
 //! };
-//! let client = txn_client::Client::sign_in(&server, &credentials).await?;
+//! let options = txn_client::SignInOptions::default();
+//! let client = match txn_client::Client::sign_in(&server, &credentials, options).await? {
+//!     txn_client::SignIn::Signed(client) => client,
+//!     txn_client::SignIn::TwoFactor(challenge) => {
+//!         // Ask for the code (and "Remember this device"), then:
+//!         challenge.verify("123456", false).await?.client
+//!     }
+//! };
 //! let snapshot = client.snapshot().await?;
 //! client.sign_out().await?;
 //! # Ok(())
@@ -35,19 +44,24 @@ use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll
 use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
-    PasswordChange, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse, SettingsResponse,
-    TrackedResponse, Versions,
+    PasswordChange, RecoveryCodes, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse,
+    SettingsResponse, SignInResponse, TrackedResponse, TwoFactorSetup, TwoFactorStatus,
+    TwoFactorVerify, Versions,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Budget, Category, CategoryId, Credentials, Repeat, RepeatDraft, RepeatId,
-    ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
+    Account, AccountId, Budget, Category, CategoryId, Credentials, DeviceId, Repeat, RepeatDraft,
+    RepeatId, ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
 pub use error::ClientError;
+pub use txn_core::two_factor::DeviceToken;
+
+/// The `User-Agent` sent when [`SignInOptions::user_agent`] isn't changed.
+pub const DEFAULT_USER_AGENT: &str = concat!("txn-client/", env!("CARGO_PKG_VERSION"));
 
 /// How long connecting to the server may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,35 +95,161 @@ impl fmt::Debug for Client {
     }
 }
 
+/// How [`Client::sign_in`] presents itself.
+#[derive(Debug, Clone, Copy)]
+pub struct SignInOptions<'a> {
+    /// The `User-Agent` of every request, e.g. `"txn-tui/0.1.0"`: the server
+    /// labels a remembered device from it ("Terminal (txn-tui)").
+    pub user_agent: &'a str,
+    /// The token from an earlier "Remember this device" for this server and
+    /// username ([`RememberedDevices`](txn_core::two_factor::RememberedDevices)),
+    /// so no code is asked for while it is valid.
+    pub device: Option<&'a DeviceToken>,
+}
+
+impl Default for SignInOptions<'_> {
+    fn default() -> Self {
+        Self {
+            user_agent: DEFAULT_USER_AGENT,
+            device: None,
+        }
+    }
+}
+
+/// What the password step of [`Client::sign_in`] gave.
+#[derive(Debug)]
+pub enum SignIn {
+    /// Signed in (no two-factor sign-in, or a remembered device).
+    Signed(Client),
+    /// The user has two-factor sign-in: ask for a code and call
+    /// [`Challenge::verify`].
+    TwoFactor(Challenge),
+}
+
+impl SignIn {
+    /// The client, for apps that can't ask for a code.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::TwoFactorRequired`] for a [`SignIn::TwoFactor`].
+    pub fn into_client(self) -> Result<Client> {
+        match self {
+            Self::Signed(client) => Ok(client),
+            Self::TwoFactor(_) => Err(ClientError::TwoFactorRequired),
+        }
+    }
+}
+
+/// A pending two-factor sign-in (valid 5 minutes, 5 codes). `Debug` hides
+/// the challenge.
+pub struct Challenge {
+    http: reqwest::Client,
+    server: ServerUrl,
+    token: String,
+}
+
+impl fmt::Debug for Challenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Challenge")
+            .field("server", &self.server)
+            .field("token", &"***")
+            .finish_non_exhaustive()
+    }
+}
+
+/// A finished two-factor sign-in.
+#[derive(Debug)]
+pub struct Verified {
+    /// The signed-in client.
+    pub client: Client,
+    /// The new remembered device token, when `remember` was asked: keep it
+    /// for this server and username (never the password or the key).
+    pub device: Option<DeviceToken>,
+    /// Recovery codes left, when a recovery code was used (show
+    /// [`recovery_codes_left`](txn_core::messages::recovery_codes_left)).
+    pub recovery_codes_left: Option<u32>,
+}
+
+impl Challenge {
+    /// Answers the challenge with `code` (6 digits or a recovery code;
+    /// spaces, dashes and case don't matter), remembering this device for
+    /// 30 days when `remember`. After a wrong code the same challenge can be
+    /// tried again.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::WrongCode`] for a wrong code,
+    /// [`ClientError::SignInAgain`] when the challenge ran out (go back to
+    /// the password step), [`ClientError::Server`] with 429 while sign-in is
+    /// paused, or 503 when the server has no `TXN_SECRET_KEY`.
+    pub async fn verify(&self, code: &str, remember: bool) -> Result<Verified> {
+        let body = TwoFactorVerify {
+            challenge: self.token.clone(),
+            code: code.to_owned(),
+            remember,
+        };
+        let request = ApiRequest::verify_two_factor(&body)?;
+        let response = execute(&self.http, &self.server, None, request).await?;
+        let session: SessionResponse = decode(response).await?;
+        let device = session.device.clone().map(DeviceToken::new);
+        let recovery_codes_left = session.recovery_codes_left;
+        Ok(Verified {
+            client: Client::from_session(self.http.clone(), &self.server, session),
+            device,
+            recovery_codes_left,
+        })
+    }
+}
+
 impl Client {
-    /// Signs in to `server` and keeps the session.
+    /// Signs in to `server` with the password (and the remembered device
+    /// token in `options`, if any).
     ///
     /// # Errors
     ///
     /// [`ClientError::BadLogin`] for a wrong username or password,
     /// [`ClientError::Unreachable`] when nothing answers at `server`, or
     /// [`ClientError::Server`] / [`ClientError::Decode`] when the server
-    /// fails or answers something unexpected.
-    pub async fn sign_in(server: &ServerUrl, credentials: &Credentials) -> Result<Self> {
+    /// fails or answers something unexpected (503 when the user has
+    /// two-factor sign-in and the server has no `TXN_SECRET_KEY`).
+    pub async fn sign_in(
+        server: &ServerUrl,
+        credentials: &Credentials,
+        options: SignInOptions<'_>,
+    ) -> Result<SignIn> {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
+            .user_agent(options.user_agent)
             .build()
             .map_err(|error| ClientError::Unreachable {
                 server: server.to_string(),
                 reason: error.to_string(),
             })?;
-        let request = ApiRequest::sign_in(credentials)?;
+        let device = options.device.map(DeviceToken::as_str);
+        let request = ApiRequest::sign_in_with_device(credentials, device)?;
         let response = execute(&http, server, None, request).await?;
-        let session: SessionResponse = decode(response).await?;
-        Ok(Self {
+        match decode(response).await? {
+            SignInResponse::Session(session) => {
+                Ok(SignIn::Signed(Self::from_session(http, server, session)))
+            }
+            SignInResponse::TwoFactor { two_factor } => Ok(SignIn::TwoFactor(Challenge {
+                http,
+                server: server.clone(),
+                token: two_factor.challenge,
+            })),
+        }
+    }
+
+    fn from_session(http: reqwest::Client, server: &ServerUrl, session: SessionResponse) -> Self {
+        Self {
             inner: Arc::new(Inner {
                 http,
                 server: server.clone(),
                 token: session.token,
                 username: session.username,
             }),
-        })
+        }
     }
 
     /// The signed-in user's name, as stored on the server.
@@ -169,6 +309,83 @@ impl Client {
             new: new.to_owned(),
         };
         self.call_empty(ApiRequest::change_password(&change)?).await
+    }
+
+    // ---- two-factor sign-in ------------------------------------------------
+
+    /// Whether two-factor sign-in is on, recovery codes left and the
+    /// remembered devices (this one marked `current`).
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`].
+    pub async fn two_factor(&self) -> Result<TwoFactorStatus> {
+        self.call(ApiRequest::two_factor_status()).await
+    }
+
+    /// Starts setting up: a new pending key to show as a QR code and text.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::BadLogin`] for a wrong password (show
+    /// [`WRONG_PASSWORD`](txn_core::messages::WRONG_PASSWORD)),
+    /// [`ClientError::Server`] with 503 without `TXN_SECRET_KEY`.
+    pub async fn start_two_factor_setup(&self, password: &str) -> Result<TwoFactorSetup> {
+        self.call(ApiRequest::start_two_factor_setup(password)?)
+            .await
+    }
+
+    /// Turns two-factor sign-in on with a code for the pending key; returns
+    /// the recovery codes (show them once).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 422
+    /// ([`WRONG_SETUP_CODE`](txn_core::messages::WRONG_SETUP_CODE)) for a
+    /// wrong code, 409 without a pending key.
+    pub async fn enable_two_factor(&self, code: &str) -> Result<Vec<String>> {
+        let codes: RecoveryCodes = self.call(ApiRequest::enable_two_factor(code)?).await?;
+        Ok(codes.recovery_codes)
+    }
+
+    /// Turns two-factor sign-in off (deleting the recovery codes and every
+    /// remembered device).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::BadLogin`] for a wrong password.
+    pub async fn disable_two_factor(&self, password: &str) -> Result<()> {
+        self.call_empty(ApiRequest::disable_two_factor(password)?)
+            .await
+    }
+
+    /// Replaces the recovery codes; returns the new ones (show them once).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::BadLogin`] for a wrong password,
+    /// [`ClientError::Server`] with 409 while two-factor sign-in is off.
+    pub async fn new_recovery_codes(&self, password: &str) -> Result<Vec<String>> {
+        let codes: RecoveryCodes = self.call(ApiRequest::new_recovery_codes(password)?).await?;
+        Ok(codes.recovery_codes)
+    }
+
+    /// Forgets remembered device `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 for a missing device.
+    pub async fn forget_device(&self, id: DeviceId) -> Result<()> {
+        self.call_empty(ApiRequest::forget_device(id)).await
+    }
+
+    /// Forgets every remembered device.
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`].
+    pub async fn forget_all_devices(&self) -> Result<()> {
+        self.call_empty(ApiRequest::forget_all_devices()).await
     }
 
     // ---- everything at once -------------------------------------------------

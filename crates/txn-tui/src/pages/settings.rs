@@ -1,14 +1,15 @@
 //! Settings page: the startup tab, how
 //! many lines the Details pies show (all saved on the server as the user's [`UserSettings`]), changing the
-//! password, backing up and restoring all data, deleting all data behind
-//! the user's password and signing out.
+//! password, two-factor sign-in (the [`TwoFactorDialog`]), backing up and
+//! restoring all data, deleting all data behind the user's password and
+//! signing out.
 
 use std::cell::Cell;
 use std::fmt;
 
 use chrono::{DateTime, FixedOffset, Local, NaiveDate};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::api::PasswordChange;
+use txn_core::api::{PasswordChange, RecoveryCodes, TwoFactorSetup, TwoFactorStatus};
 use txn_core::backup::suggested_file_name;
 use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::details::{self, parse_pie_slices};
@@ -21,6 +22,7 @@ use crate::command::{Command, SettingChange};
 use crate::pages::backup::{
     DeleteDialog, DeleteKey, PathKey, PathPrompt, RestoreDialog, RestoreKey,
 };
+use crate::pages::two_factor::{DialogKey, TwoFactorDialog};
 use crate::pages::undo::{UndoDialog, UndoKey};
 use crate::reaction::Reaction;
 use crate::text::{edit_text, is_plain};
@@ -39,6 +41,8 @@ pub enum SettingsItem {
     FoldedSections,
     /// Changing the password.
     ChangePassword,
+    /// Two-factor sign-in: status, set up, turn off, devices.
+    TwoFactor,
     /// Writing all data to a backup file.
     BackUp,
     /// Replacing all data with a backup file.
@@ -53,12 +57,13 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::StartPage,
         Self::PieSlices,
         Self::AmountWords,
         Self::FoldedSections,
         Self::ChangePassword,
+        Self::TwoFactor,
         Self::BackUp,
         Self::Restore,
         Self::Undo,
@@ -213,6 +218,11 @@ pub struct SettingsPage {
     pub restore: Option<RestoreDialog>,
     /// Open Undo… list of restore points.
     pub undo: Option<UndoDialog>,
+    /// The two-factor status last loaded from the server (`None` until it
+    /// arrives); the item's status line and the dialog read it.
+    pub two_factor: Option<TwoFactorStatus>,
+    /// Open Two-factor sign-in dialog.
+    pub two_factor_dialog: Option<TwoFactorDialog>,
     /// Text of the "Pie charts show the top … " input as typed.
     pub pie_input: String,
     /// Text of the "Match the amount too …" input as typed.
@@ -236,6 +246,8 @@ impl Default for SettingsPage {
             restore_path: None,
             restore: None,
             undo: None,
+            two_factor: None,
+            two_factor_dialog: None,
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
             amount_words_input: format_amount_words(&UserSettings::default().amount_words),
             fold_cursor: 0,
@@ -253,6 +265,7 @@ impl SettingsPage {
             || self.restore_path.is_some()
             || self.restore.is_some()
             || self.undo.is_some()
+            || self.two_factor_dialog.is_some()
     }
 
     /// Handles a key given the saved `preferences`, the loaded `data` (for
@@ -266,6 +279,8 @@ impl SettingsPage {
     /// "Restore…", asks for the file to read, then for the password;
     /// on the folded sections item ←/→ pick a Summary section and Space or
     /// Enter folds or unfolds it (saved at once);
+    /// `t`, or Enter on "Two-factor sign-in", opens its dialog (and fetches
+    /// the status);
     /// `u`, or Enter on "Undo…", fetches the restore points (the list opens
     /// when they arrive);
     /// `d`/Delete, or Enter on "Delete all data", opens the delete dialog
@@ -316,6 +331,10 @@ impl SettingsPage {
                 self.password = Some(PasswordDialog::default());
                 Reaction::Handled
             }
+            (KeyCode::Char('t'), _) | (KeyCode::Enter, SettingsItem::TwoFactor) => {
+                self.two_factor_dialog = Some(TwoFactorDialog::default());
+                Reaction::Run(Command::LoadTwoFactor)
+            }
             (KeyCode::Char('s'), _) | (KeyCode::Enter, SettingsItem::SignOut) => {
                 Reaction::Run(Command::SignOut)
             }
@@ -361,6 +380,17 @@ impl SettingsPage {
         data: &Snapshot,
         today: NaiveDate,
     ) -> Option<Reaction> {
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            return Some(match dialog.handle_key(key, self.two_factor.as_ref()) {
+                DialogKey::Handled => Reaction::Handled,
+                DialogKey::Close => {
+                    self.two_factor_dialog = None;
+                    Reaction::Handled
+                }
+                DialogKey::Run(command) => Reaction::Run(command),
+                DialogKey::Error(message) => Reaction::Error(message),
+            });
+        }
         if let Some(dialog) = &mut self.undo {
             return Some(match dialog.handle_key(key) {
                 UndoKey::Handled => Reaction::Handled,
@@ -552,6 +582,74 @@ impl SettingsPage {
         self.undo = None;
     }
 
+    /// Keeps the loaded two-factor `status` (the dialog's selection stays in
+    /// range).
+    pub fn two_factor_loaded(&mut self, status: TwoFactorStatus) {
+        let devices = status.devices.len();
+        self.two_factor = Some(status);
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            dialog.selected = dialog.selected.min(devices.saturating_sub(1));
+        }
+    }
+
+    /// A new pending key arrived: the dialog shows its QR code and key.
+    pub fn two_factor_setup_started(&mut self, setup: &TwoFactorSetup) {
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            dialog.show_setup(setup);
+        }
+    }
+
+    /// Two-factor sign-in is on: the dialog shows the recovery `codes` once.
+    pub fn two_factor_enabled(&mut self, codes: RecoveryCodes) {
+        let status = self.two_factor.get_or_insert_with(TwoFactorStatus::default);
+        status.enabled = true;
+        status.recovery_codes_left = u32::try_from(codes.recovery_codes.len()).unwrap_or(u32::MAX);
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            dialog.show_codes(codes.recovery_codes);
+        }
+    }
+
+    /// New recovery codes replaced the old ones: the dialog shows them once.
+    pub fn recovery_codes_replaced(&mut self, codes: RecoveryCodes) {
+        self.two_factor_enabled(codes);
+    }
+
+    /// Two-factor sign-in is off: no codes, no remembered devices.
+    pub fn two_factor_disabled(&mut self) {
+        self.two_factor = Some(TwoFactorStatus::default());
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            dialog.show_list(0);
+        }
+    }
+
+    /// A remembered device was forgotten: the list drops it.
+    pub fn device_forgotten(&mut self, id: txn_core::DeviceId) {
+        let devices = self.two_factor.as_mut().map_or(0, |status| {
+            status.devices.retain(|device| device.id != id);
+            status.devices.len()
+        });
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            dialog.show_list_keeping_step(devices);
+        }
+    }
+
+    /// Every remembered device was forgotten.
+    pub fn all_devices_forgotten(&mut self) {
+        if let Some(status) = &mut self.two_factor {
+            status.devices.clear();
+        }
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            dialog.show_list_keeping_step(0);
+        }
+    }
+
+    /// The recovery codes were written to their file.
+    pub fn recovery_codes_saved(&mut self) {
+        if let Some(dialog) = &mut self.two_factor_dialog {
+            dialog.codes_saved();
+        }
+    }
+
     /// Closes the restore confirmation after the backup was restored.
     pub fn restore_done(&mut self) {
         self.restore = None;
@@ -632,9 +730,16 @@ mod tests {
         page
     }
 
+    /// Page with "Two-factor sign-in" selected.
+    fn on_two_factor() -> SettingsPage {
+        let mut page = on_change_password();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Back up…" selected.
     fn on_back_up() -> SettingsPage {
-        let mut page = on_change_password();
+        let mut page = on_two_factor();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -817,10 +922,10 @@ mod tests {
         }
 
         #[test]
-        fn up_from_back_up_selects_change_password() {
+        fn up_from_back_up_selects_two_factor() {
             let mut page = on_back_up();
             press(&mut page, &key(KeyCode::Up));
-            assert_eq!(page.selected, SettingsItem::ChangePassword);
+            assert_eq!(page.selected, SettingsItem::TwoFactor);
         }
 
         #[test]
