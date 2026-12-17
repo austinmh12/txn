@@ -32,6 +32,28 @@ There is no sign-up: the admin creates accounts with `txn-admin add-user`, and
 `TXN_SECRET_KEY` (from `txn-admin gen-key`) encrypts users' two-factor keys; keep it and back it up. The server refuses to start
 until `txn-admin migrate` has brought the schema up to date.
 
+## Local install (Docker)
+
+To try the app or host it just for yourself on one machine, with no `.env` and no Rust
+toolchain, only Docker:
+
+```powershell
+.\docker\local\local.ps1             # Windows PowerShell; on Linux/macOS: docker/local/local.sh
+```
+
+It builds and starts `docker-compose.local.yml`: Postgres, a one-shot setup that runs
+`txn-admin migrate` and adds a default user, and the server. Then open
+`http://127.0.0.1:3000` (the terminal and desktop apps use the same address as their Server)
+and sign in as **`local` / `local-password`**.
+
+> **Local only.** The default user and database passwords are public, written in this repo.
+> Everything is bound to `127.0.0.1`, so nothing outside this machine can reach it. Never
+> expose it or use it as a real deployment; for that, follow [Deploy](#deploy).
+
+`local.ps1 down` stops it and keeps the data, `reset` also deletes the data, `logs` follows
+the server log. Running it again is safe: it rebuilds, migrates and only adds the user if it is
+missing. Changing the defaults and more: [docker/README.md](docker/README.md#local-install).
+
 ## Run locally
 
 ```sh

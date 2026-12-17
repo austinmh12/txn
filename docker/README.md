@@ -13,6 +13,77 @@ Two services, defined in `docker-compose.yml` at the repo root:
 is up to date. Terminal and desktop apps sign in to the server; only the server holds
 database credentials.
 
+For a quick install on your own machine with default credentials, see
+[Local install](#local-install) instead.
+
+## Local install
+
+`docker-compose.local.yml` runs the whole app on one machine with built-in defaults: no
+`.env`, no Rust toolchain, one command. **The defaults are for local use only**: the
+passwords are written in this repo, so never expose this stack or use it as a real
+deployment (follow [First deploy](#first-deploy) for that).
+
+```powershell
+.\docker\local\local.ps1            # Windows PowerShell (up is the default)
+```
+
+```sh
+docker/local/local.sh               # Linux/macOS, or Git Bash
+```
+
+If PowerShell refuses to run scripts ("running scripts is disabled on this system"), run it
+as `powershell -ExecutionPolicy Bypass -File .\docker\local\local.ps1`, which changes the
+policy for that run only.
+
+Both are thin wrappers around
+`docker compose -f docker-compose.local.yml up -d --build`, which:
+
+1. builds and starts `db` (the same image as the deploy) and waits until it is healthy;
+2. runs `setup` once (`docker/local/setup.sh` in the server image): `txn-admin migrate`,
+   then `txn-admin add-user` for the default user, skipped when a user with that name
+   already exists;
+3. starts `server` once `setup` has succeeded.
+
+Then open `http://127.0.0.1:3000` and sign in as `local` / `local-password`. The terminal
+and desktop apps use `http://127.0.0.1:3000` as their Server.
+
+| Command (`local.ps1` / `local.sh`) | What it does |
+|---|---|
+| `up` (default) | Build and start; migrate; add the default user if missing. Safe to run again, e.g. after `git pull` to upgrade |
+| `down` | Stop and remove the containers; the data stays |
+| `reset` | `down` and **delete the local data volume** (all local data) |
+| `logs` | Follow the server log |
+| `status` | Show the containers (`setup` shows as exited, which is expected) |
+
+Local-only defaults, each overridable by setting the variable in your shell before `up`
+(`$env:TXN_LOCAL_PORT = '3001'` in PowerShell, `export TXN_LOCAL_PORT=3001` in sh) or in
+`.env` (the deploy variables there are ignored by this file):
+
+| Variable | Default | Notes |
+|---|---|---|
+| `TXN_LOCAL_USER` | `local` | Sign-in name of the user `setup` adds |
+| `TXN_LOCAL_PASSWORD` | `local-password` | Its password, at least 8 characters. Only used when the user is added; change it later with `txn-admin set-password` |
+| `TXN_LOCAL_PORT` | `3000` | Web app and API on `127.0.0.1` |
+| `TXN_LOCAL_DB_PORT` | `5434` | Postgres on `127.0.0.1` (not 5432 or the deploy's 5433) |
+| `TXN_LOCAL_POSTGRES_PASSWORD` | `local-postgres-password` | Owner role `postgres`. Like the deploy, both database passwords only apply when the volume is first created; `reset` to change them |
+| `TXN_LOCAL_APP_PASSWORD` | `local-app-password` | The server's `txn_app` role |
+| `TXN_LOCAL_SECRET_KEY` | empty | A `txn-admin gen-key` key, to try two-factor sign-in |
+
+It is a separate compose project (`txn-local`) with its own volume (`txn-local_db-data`), so
+it never touches the deploy stack's data, and every port is bound to `127.0.0.1` only. It
+does use host port 3000 like the deploy stack, so run one at a time or set `TXN_LOCAL_PORT`.
+
+Other admin commands run in the same image:
+
+```sh
+docker compose -f docker-compose.local.yml run --rm --entrypoint txn-admin setup list-users
+docker compose -f docker-compose.local.yml run --rm --entrypoint txn-admin setup add-user bob
+```
+
+Why `setup.sh` uses `script`: `txn-admin add-user` reads the password from a terminal (twice,
+without echo), never from stdin, so the script runs it under `script`, which gives it a
+pseudo-terminal, and types the password in with echo off so it never reaches the logs.
+
 ## First deploy
 
 Run everything from the repo root.
