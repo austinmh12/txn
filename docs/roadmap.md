@@ -124,7 +124,7 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
 
 ### Safety and housekeeping
 
-- [ ] **10. Automatic server backups.** ([#10](https://github.com/austinmh12/txn/issues/10)) A daily backup per user, keeping the last 14, so an accident
+- [x] **10. Automatic server backups.** ([#10](https://github.com/austinmh12/txn/issues/10)) A daily backup per user, keeping the last 14, so an accident
   between manual Back ups can be undone.
 - [x] **11. Signed-in devices.** ([#11](https://github.com/austinmh12/txn/issues/11)) Settings lists your sessions (device, last used) and can sign out
   the others (`Store::delete_other_sessions` already exists).

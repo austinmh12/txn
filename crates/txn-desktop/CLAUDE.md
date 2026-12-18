@@ -72,6 +72,10 @@ SettingsPage ──ProtectedRequested{DeleteAll | Restore(Backup), password}─�
              ◄── protected_finished(Ok | Err(text for the dialog)); a restore also calls settings_restored
 SettingsPage ──UndoListRequested──► TxnApp ──► Backend::undo_points ──► SettingsPage::show_undo (UndoDialog)
 UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──► TxnApp ──► Backend::undo ──► undo_finished + reload
+SettingsPage ──AutoBackupsRequested──► TxnApp ──► Backend::automatic_backups ──► SettingsPage::show_auto_backups
+AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBackupRequested──► TxnApp ──► Backend::automatic_backup
+             ──► Download: prompt_for_new_path + write_download; Restore: close_auto_backups + request_restore (normal password dialog)
+             ◄── auto_backup_finished(error) re-enables the list
 ```
 
 - `ui/shell.rs`: `Shell` is the window's content. It owns the tokio `Handle` and the
@@ -113,6 +117,8 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`). `load_rows`, `apply` and `from_draft` take the user's transactions and call `ImportSession::set_history` (history isn't in drafts); `set_history` refreshes it after a sync |
 | `backup_flow.rs` | Back up / Restore / Delete all data without a window: `write_backup` ("Backed up …" status), `read_backup` (`Backup::from_json`, errors go to the status and nothing is sent), `restore_prompt`/`restored_message` (backup's local date), `ProtectedAction`, `classify` (`BadLogin` becomes `WRONG_PASSWORD` for the dialog, 429 keeps the server text, `Unauthorized` ends the session), `can_submit` |
 | `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
+| `auto_backup_flow.rs` | Automatic backups without a window: `rows(backups)` (`AutoBackupRow { id, line }`, `auto_backup::line` at local dates), `file_name(listed)`, `write_download(path, listed, backup)` (`messages::auto_backup_saved` or "Could not save …") |
+| `ui/auto_backups_dialog.rs` | `AutoBackupsDialog`: content of Settings → Your data → Automatic backups… (`AUTO_BACKUPS_HINT`, rows with Download / Restore, or `NO_AUTO_BACKUPS`, Close). Emits `AutoBackupsEvent::{Download, Restore}(AutoBackup)`, then stays busy until `finished(error)` |
 | `undo_flow.rs` | Undo list without a window: `now()` (local time as `FixedOffset`), `rows(points, now)` (`UndoRow`: label, `undo_time`, `changes_since`), `confirmation(points, id, now)` (`messages::confirm_undo`) |
 | `ui/undo_dialog.rs` | `UndoDialog`: content of the Undo dialog (Settings → Your data → Undo…). Lists restore points newest first with an Undo button each, or `NO_UNDO`; Undo swaps in the confirmation with Cancel / Undo; emits `UndoEvent::Confirm(UndoPoint)`; `rejected(message)` shows an error and allows a retry |
 | `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
