@@ -15,15 +15,17 @@ use gpui_kit::{
     SharedString, Styled, div, prelude::FluentBuilder as _, px, rgb,
 };
 use txn_core::chart::{SERIES_COLORS_DARK, SERIES_COLORS_LIGHT};
+use txn_core::colors::ColorRole;
 use txn_core::colors::Palette;
 use txn_core::details::{Flow, REST_COLOR_DARK, REST_COLOR_LIGHT};
 use txn_core::empty::EmptyState;
-use txn_core::messages::go_to_page;
+use txn_core::messages::{LOW_BALANCE_TITLE, go_to_page};
 use txn_core::{Money, Tone};
 
 use crate::grid::Align;
 use crate::ui::palette::{
-    CellColors, active_palette, cell_colors, change_role, from_hsla, text_on, to_hsla, tone_role,
+    CellColors, active_palette, cell_colors, change_role, from_hsla, role_text, text_on, to_hsla,
+    tone_role,
 };
 use crate::ui::{PageEvent, row_id};
 
@@ -273,6 +275,27 @@ pub fn save_hint(hint: Option<String>, cx: &App) -> Option<Div> {
             .text_color(cx.theme().muted_foreground)
             .child(hint)
     })
+}
+
+/// The low-balance warnings panel (Summary and Lookahead): a
+/// [`LOW_BALANCE_TITLE`] panel with one line per warning in the Bad text
+/// colour. `None` when there are none, so the panel is hidden.
+pub fn low_balance_panel(lines: &[String], cx: &App) -> Option<Div> {
+    if lines.is_empty() {
+        return None;
+    }
+    let color = role_text(&active_palette(cx), ColorRole::Bad, cx.theme().is_dark())
+        .map_or(cx.theme().danger, to_hsla);
+    Some(
+        panel(LOW_BALANCE_TITLE, cx).child(
+            v_flex()
+                .p_2()
+                .gap_1()
+                .text_sm()
+                .text_color(color)
+                .children(lines.iter().map(|line| div().child(line.clone()))),
+        ),
+    )
 }
 
 /// Muted placeholder text for empty tables.

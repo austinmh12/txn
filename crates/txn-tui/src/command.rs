@@ -491,22 +491,22 @@ impl Outcome {
             Self::Restored {
                 created_on, counts, ..
             } => messages::restored(*created_on, counts),
-            Self::SettingsSaved(SettingChange::StartPage(page), _) => {
-                format!("Startup tab set to {}", page.title())
-            }
-            Self::SettingsSaved(SettingChange::PieSlices(slices), _) => {
-                messages::pie_slices_set(*slices)
-            }
-            Self::SettingsSaved(SettingChange::AmountWords(words), _) => {
-                messages::amount_words_set(words)
-            }
-            Self::SettingsSaved(SettingChange::Folding | SettingChange::ChecklistHidden, _) => {
-                return None;
-            }
+            Self::SettingsSaved(change, _) => return settings_message(change),
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
             Self::Undone(summary) => messages::undone(&summary.point),
         };
         Some(text)
+    }
+}
+
+/// Status text after saving a setting (none for folding or hiding the
+/// checklist).
+fn settings_message(change: &SettingChange) -> Option<String> {
+    match change {
+        SettingChange::StartPage(page) => Some(format!("Startup tab set to {}", page.title())),
+        SettingChange::PieSlices(slices) => Some(messages::pie_slices_set(*slices)),
+        SettingChange::AmountWords(words) => Some(messages::amount_words_set(words)),
+        SettingChange::Folding | SettingChange::ChecklistHidden => None,
     }
 }
 

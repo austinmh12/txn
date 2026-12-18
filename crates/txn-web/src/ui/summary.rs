@@ -12,11 +12,13 @@ use yew::prelude::*;
 
 use super::Ctx;
 use super::details::DetailsSection;
+use super::lookahead::low_balance_list;
 use super::month_picker::MonthPicker;
 use super::widgets::{empty_note, empty_row, fold_heading, section_id};
 use crate::state::budgets::bar_style;
 use crate::state::chart::{BOTTOM, ChartGeometry, HEIGHT, LEFT, RIGHT, TOP, WIDTH};
 use crate::state::format::{change_class, role_class, series_color};
+use crate::state::low_balance::warning_lines;
 use crate::state::pages::Page;
 use crate::state::settings::SettingsEdit;
 use crate::state::status::Status;
@@ -33,6 +35,8 @@ pub struct SummaryProps {
     pub settings: UserSettings,
     /// Saves a settings change (folding, hiding the checklist).
     pub on_edit: Callback<SettingsEdit>,
+    /// The Lookahead page's Days: the window low-balance warnings cover.
+    pub lookahead_days: u32,
 }
 
 /// The Summary page.
@@ -58,6 +62,7 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
     let click = |action: SummaryAction| send.reform(move |_: MouseEvent| action.clone());
 
     let summary = ctx.data.month_summary(state.month);
+    let warnings = warning_lines(&ctx.data, ctx.today, props.lookahead_days);
     let series = state.chart.series(&summary);
     let rows = summary.lines.iter().enumerate().map(|(i, line)| {
         let slot = series.iter().find(|s| s.line == i).map(|s| s.slot);
@@ -102,6 +107,9 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
             <MonthPicker month={state.month} today={ctx.today}
                 on_action={send.reform(SummaryAction::Month)} />
             { jump_bar(settings, on_edit) }
+            if !warnings.is_empty() {
+                <section class="panel low-balance-panel">{ low_balance_list(&warnings) }</section>
+            }
             <div class="summary-grid">
                 <section class={classes!("panel", balances_folded.then_some("folded"))}
                     id={section_id(SummarySection::Balances)}>

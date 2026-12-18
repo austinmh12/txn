@@ -12,8 +12,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 
+use txn_core::colors::ColorRole;
+
 use crate::grid::{Align, Grid};
-use crate::ui::palette::active_palette;
+use crate::ui::palette::{active_palette, cell_colors};
 use crate::ui::style::{paint_cell, tone_background};
 
 /// Which row button was pressed.
@@ -162,9 +164,13 @@ impl TableDelegate for GridDelegate {
             .get(row_ix)
             .and_then(|row| row.cells.get(col_ix));
         let palette = active_palette(cx);
-        let colors = cell
-            .and_then(|c| c.tone)
-            .and_then(|tone| tone_background(tone, &palette));
+        let low = cell.is_some_and(|c| c.low);
+        let colors = if low {
+            Some(cell_colors(&palette, ColorRole::Bad))
+        } else {
+            cell.and_then(|c| c.tone)
+                .and_then(|tone| tone_background(tone, &palette))
+        };
         h_flex()
             .size_full()
             .px_2()
@@ -172,6 +178,7 @@ impl TableDelegate for GridDelegate {
             .whitespace_nowrap()
             .when(right, gpui_kit::Styled::justify_end)
             .when_some(colors, paint_cell)
+            .when(low, |cell| cell.font_weight(FontWeight::BOLD))
             .child(cell.map(|c| c.text.clone()).unwrap_or_default())
             .into_any_element()
     }

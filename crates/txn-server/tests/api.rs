@@ -1694,6 +1694,7 @@ mod snapshot {
                 "repeats": [],
                 "reconciliations": [],
                 "budgets": [],
+                "low_balance_limits": [],
                 "data_version": 1,
             })
         );

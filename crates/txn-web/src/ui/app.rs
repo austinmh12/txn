@@ -49,6 +49,7 @@ use crate::http;
 use crate::state::api::{ApiError, ApiRequest};
 use crate::state::export::ExportState;
 use crate::state::import::{ImportState, draft_storage_key};
+use crate::state::lookahead::LookaheadState;
 use crate::state::pages::Page;
 use crate::state::settings::{SettingsEdit, edited, save_message, saves_quietly};
 use crate::state::signin::Screen;
@@ -158,6 +159,8 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let import = use_state(|| props.import.clone());
     // Export transactions' From and Until, kept here like the import.
     let export = use_state(ExportState::default);
+    // The Lookahead page's Days, kept here so Summary warns for the same window.
+    let lookahead = use_state(LookaheadState::default);
     let page = use_state(|| Page::from(props.settings.start_page));
     let draft_key = use_memo(props.username.clone(), |username| {
         AttrValue::from(draft_storage_key(username))
@@ -481,12 +484,12 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
     let body = match *page {
         Page::Summary => {
             html! {
-                <SummaryPage ctx={ctx} pie_slices={settings.pie_slices}
+                <SummaryPage ctx={ctx} pie_slices={settings.pie_slices} lookahead_days={lookahead.days}
                     settings={(*settings).clone()} {on_edit} />
             }
         }
         Page::Entry => html! { <EntryPage ctx={ctx} /> },
-        Page::Lookahead => html! { <LookaheadPage ctx={ctx} /> },
+        Page::Lookahead => html! { <LookaheadPage ctx={ctx} state={lookahead} /> },
         Page::Repeats => html! { <RepeatsPage ctx={ctx} /> },
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
         Page::Accounts => html! { <AccountsPage ctx={ctx} /> },

@@ -111,6 +111,29 @@ impl AccountsPage {
         }
     }
 
+    /// Hands the key to an open Low balance or Reconcile dialog (closing
+    /// it on [`Reaction::Cancel`]); `None` when neither is open.
+    fn handle_dialog_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Option<Reaction> {
+        let (reaction, close) = if let Some(dialog) = &mut self.low_balance {
+            let reaction = dialog.handle_key(key);
+            let close = reaction == Reaction::Cancel;
+            if close {
+                self.low_balance = None;
+            }
+            (reaction, close)
+        } else if let Some(dialog) = &mut self.reconcile {
+            let reaction = dialog.handle_key(key, data);
+            let close = reaction == Reaction::Cancel;
+            if close {
+                self.reconcile = None;
+            }
+            (reaction, close)
+        } else {
+            return None;
+        };
+        Some(if close { Reaction::Handled } else { reaction })
+    }
+
     /// The account of the highlighted column.
     pub fn selected_account(&self) -> Option<&Account> {
         self.sheet.accounts.get(self.column)
@@ -123,23 +146,8 @@ impl AccountsPage {
     /// merge into it, `c` opens the Reconcile dialog, `l` the Low balance
     /// dialog of the highlighted account.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
-        if let Some(dialog) = &mut self.low_balance {
-            return match dialog.handle_key(key) {
-                Reaction::Cancel => {
-                    self.low_balance = None;
-                    Reaction::Handled
-                }
-                other => other,
-            };
-        }
-        if let Some(dialog) = &mut self.reconcile {
-            return match dialog.handle_key(key, data) {
-                Reaction::Cancel => {
-                    self.reconcile = None;
-                    Reaction::Handled
-                }
-                other => other,
-            };
+        if let Some(reaction) = self.handle_dialog_key(key, data) {
+            return reaction;
         }
         if let Some(dialog) = &mut self.rename {
             return match dialog.handle_key(key) {
