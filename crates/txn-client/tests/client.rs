@@ -422,7 +422,7 @@ mod import_profiles {
             ),
             (false, true, 1, "chase".to_owned())
         );
-        assert!(client.snapshot().await.unwrap().import_profiles.is_empty());
+        assert_eq!(client.snapshot().await.unwrap().import_profiles.len(), 0);
     }
 
     #[tokio::test]

@@ -121,7 +121,7 @@ mod save {
                 ProfileError::MissingColumns
             )))
         ));
-        assert!(listed(&alice).await.is_empty());
+        assert_eq!(listed(&alice).await.len(), 0);
     }
 
     #[tokio::test]
@@ -134,7 +134,7 @@ mod save {
             .await
             .unwrap();
         assert_eq!(alice.data_version().await.unwrap(), before + 1);
-        assert!(alice.undo_points().await.unwrap().is_empty());
+        assert_eq!(alice.undo_points().await.unwrap().len(), 0);
     }
 
     #[tokio::test]
@@ -163,7 +163,7 @@ mod delete {
             .unwrap();
         let deleted = alice.delete_import_profile(saved.profile.id).await.unwrap();
         assert_eq!(deleted, saved.profile);
-        assert!(listed(&alice).await.is_empty());
+        assert_eq!(listed(&alice).await.len(), 0);
     }
 
     #[tokio::test]
