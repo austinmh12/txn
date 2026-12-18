@@ -739,6 +739,86 @@ mod tests {
         buffer[find(buffer, needle)].fg.into()
     }
 
+    mod low_balance {
+        use super::*;
+        use txn_core::{AccountId, LowBalanceLimit, Money};
+
+        const WARNING: &str =
+            "Empower Checking drops to $299.18 on 12/1/2026 (in 7 days), below its $300.00 limit";
+
+        /// Loaded data with a $300 limit on Empower Checking, which drops to
+        /// $299.18 on 12/1 (in 7 days), on `page`.
+        fn limited(page: Page) -> App {
+            let mut data = data();
+            data.low_balance_limits = vec![LowBalanceLimit {
+                account: AccountId(1),
+                limit: Money::from_cents(30_000),
+            }];
+            let mut app = App::new(today());
+            app.set_data(data);
+            app.preferences.checklist_hidden = true;
+            app.page = page;
+            app
+        }
+
+        #[test]
+        fn summary_shows_the_warning() {
+            let text = screen(&draw(&limited(Page::Summary)));
+            assert!(text.contains(WARNING), "{text}");
+        }
+
+        #[test]
+        fn summary_follows_the_lookahead_days() {
+            let mut app = limited(Page::Summary);
+            app.lookahead.days = 3;
+            let text = screen(&draw(&app));
+            assert!(!text.contains("Low balance"), "{text}");
+        }
+
+        #[test]
+        fn summary_has_no_warning_without_limits() {
+            let mut app = limited(Page::Summary);
+            app.data.low_balance_limits.clear();
+            let text = screen(&draw(&app));
+            assert!(!text.contains("Low balance"), "{text}");
+        }
+
+        #[test]
+        fn lookahead_shows_the_warning() {
+            let text = screen(&draw(&limited(Page::Lookahead)));
+            assert!(text.contains(WARNING), "{text}");
+        }
+
+        #[test]
+        fn lookahead_colours_low_cells_red() {
+            let buffer = draw(&limited(Page::Lookahead));
+            let (_, warning_row) = find(&buffer, WARNING);
+            let low = lines(&buffer)
+                .iter()
+                .enumerate()
+                .skip(usize::from(warning_row) + 1)
+                .find_map(|(y, line)| {
+                    let byte = line.find("$299.18")?;
+                    let x = line[..byte].chars().count();
+                    Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
+                })
+                .unwrap();
+            assert_eq!(buffer[low].fg, Color::Red);
+        }
+
+        #[test]
+        fn l_opens_the_dialog_on_accounts() {
+            let mut app = limited(Page::Accounts);
+            app.handle_key(key(KeyCode::Right));
+            app.handle_key(ch('l'));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Low balance: Empower Checking") && text.contains("300.00"),
+                "{text}"
+            );
+        }
+    }
+
     mod empty_states {
         use super::*;
         use crate::test_support::category;

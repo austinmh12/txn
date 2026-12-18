@@ -111,7 +111,7 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
   keep one transfer instead of two transactions.
 - [ ] **6. Suggest repeats from history.** ([#6](https://github.com/austinmh12/txn/issues/6)) When the same description and amount recur monthly (rent,
   subscriptions), offer to turn them into a repeat with one click.
-- [ ] **7. Low-balance warnings.** ([#7](https://github.com/austinmh12/txn/issues/7)) Lookahead already projects balances: flag the first day a tracked
+- [x] **7. Low-balance warnings.** ([#7](https://github.com/austinmh12/txn/issues/7)) Lookahead already projects balances: flag the first day a tracked
   account would drop below a limit you set, and show a warning on Summary when it falls inside the
   Lookahead window.
 

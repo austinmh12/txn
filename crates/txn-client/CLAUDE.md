@@ -44,6 +44,9 @@ the server and the web app.
   Budgets: `set_budget(category_id, &BudgetChange) -> Option<Budget>` (`None` after a removal;
   404 for a missing category or entry, 422 for Start or a negative amount); the entries come
   with `snapshot()` (`Snapshot::budgets`).
+  Low-balance limits: `set_low_balance_limit(account_id, &LowBalanceChange) -> Option<LowBalanceLimit>`
+  (`None` after a removal; 404 for a missing account); they come with `snapshot()`
+  (`Snapshot::low_balance_limits`).
   Undo: `undo_points() -> Vec<UndoPoint>` (newest first), `undo(UndoId) -> UndoSummary` (404 for
   a missing point).
 - Timeouts: 10 s to connect, 120 s per request.

@@ -169,6 +169,15 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   text green/red by `BudgetProgress::role` (no fill) (also the Total row). Summary draws the Budgets panel (block bars) under
   the Accounts table only when it has room for a bar and the total line.
 
+- Low balance: Accounts page `l` opens `pages/low_balance.rs` `LowBalanceDialog` for the highlighted account (one
+  "Warn below" box over `txn_core::lookahead::LowBalanceForm`, prefilled; typing edits it, so letters aren't shortcuts;
+  Enter or Ctrl+S saves, a bad amount is an error status and the dialog stays; Esc closes); `ui/accounts.rs::render_low_balance`
+  draws it (hint, `LOW_BALANCE_UNTRACKED` for an untracked account). `Command::SetLowBalanceLimit { account, change }` →
+  `Outcome::LowBalanceSaved` (`messages::low_balance_saved`), closes the dialog. `ui/lookahead.rs::warning_lines` (title +
+  `LowBalanceWarning::text` lines, red) is drawn under the Days line from `Lookahead::warnings`, and cells where
+  `Lookahead::is_low` are red bold (`LOW_BALANCE`). Summary draws the same lines above the month line from
+  `Snapshot::low_balance_warnings(today, app.lookahead.days)` (nothing when empty).
+
 - Amount words (`UserSettings::amount_words`, Settings item `SettingsItem::AmountWords`, between the pie item and Change password): a text box
   (`SettingsPage::amount_words_input`, `format_amount_words`) where **every** printable key is typed, so the page's letter shortcuts
   (`p b r u d s q`) are off while it is selected (↑↓ move away, Ctrl+C quits). Enter runs `parse_amount_words`: an error goes to the

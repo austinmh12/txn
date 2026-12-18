@@ -7,6 +7,7 @@ use txn_core::messages::capitalise;
 use txn_core::{Account, BalanceSheet, Snapshot, filter_by_name};
 
 use crate::command::Command;
+use crate::pages::low_balance::LowBalanceDialog;
 use crate::pages::reconcile::ReconcileDialog;
 use crate::pages::rename::{RenameDialog, RenameKey};
 use crate::pages::{ListFilter, move_selection};
@@ -34,6 +35,8 @@ pub struct AccountsPage {
     pub rename: Option<RenameDialog>,
     /// Open Reconcile dialog (`c`).
     pub reconcile: Option<ReconcileDialog>,
+    /// Open Low balance dialog (`l`).
+    pub low_balance: Option<LowBalanceDialog>,
 }
 
 impl Default for AccountsPage {
@@ -50,6 +53,7 @@ impl Default for AccountsPage {
             filter: ListFilter::default(),
             rename: None,
             reconcile: None,
+            low_balance: None,
         }
     }
 }
@@ -116,8 +120,18 @@ impl AccountsPage {
     /// untracked columns, `t` toggles whether the highlighted account is
     /// tracked, `T` tracks (or untracks) every filtered account, `r` renames
     /// the highlighted account; renaming to another account's name asks to
-    /// merge into it, `c` opens the Reconcile dialog.
+    /// merge into it, `c` opens the Reconcile dialog, `l` the Low balance
+    /// dialog of the highlighted account.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
+        if let Some(dialog) = &mut self.low_balance {
+            return match dialog.handle_key(key) {
+                Reaction::Cancel => {
+                    self.low_balance = None;
+                    Reaction::Handled
+                }
+                other => other,
+            };
+        }
         if let Some(dialog) = &mut self.reconcile {
             return match dialog.handle_key(key, data) {
                 Reaction::Cancel => {
@@ -193,6 +207,14 @@ impl AccountsPage {
             }
             KeyCode::Char('R') => self.rename = Some(RenameDialog::default()),
             KeyCode::Char('c') => self.reconcile = Some(ReconcileDialog::new(today)),
+            KeyCode::Char('l') => {
+                if let Some(account) = self.selected_account() {
+                    self.low_balance = Some(LowBalanceDialog::new(
+                        account.clone(),
+                        &data.low_balance_limits,
+                    ));
+                }
+            }
             KeyCode::Char('T') => {
                 if let Some(change) = self.track_all(data) {
                     return Reaction::Run(Command::SetAccountsTracked(change));
@@ -224,6 +246,33 @@ mod tests {
 
     fn press(page: &mut AccountsPage, key_event: &KeyEvent) -> Reaction {
         page.handle_key(key_event, &data(), today())
+    }
+
+    #[test]
+    fn l_opens_the_low_balance_dialog_for_the_selected_account() {
+        let mut page = page();
+        press(&mut page, &key(KeyCode::Right));
+        press(&mut page, &ch('l'));
+        assert_eq!(
+            page.low_balance.map(|d| d.account.name),
+            Some("Empower Checking".to_owned())
+        );
+    }
+
+    #[test]
+    fn keys_in_the_low_balance_dialog_are_typed_not_shortcuts() {
+        let mut page = page();
+        press(&mut page, &ch('l'));
+        press(&mut page, &ch('t'));
+        assert_eq!(page.low_balance.map(|d| d.form.limit), Some("t".to_owned()));
+    }
+
+    #[test]
+    fn esc_closes_the_low_balance_dialog() {
+        let mut page = page();
+        press(&mut page, &ch('l'));
+        press(&mut page, &key(KeyCode::Esc));
+        assert_eq!(page.low_balance, None);
     }
 
     #[test]
