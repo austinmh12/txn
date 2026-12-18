@@ -752,3 +752,49 @@ mod signed_in_devices {
         );
     }
 }
+
+mod import_profiles {
+    use super::*;
+    use crate::import::{ColumnMap, CsvOptions, Field};
+    use crate::import_profiles::ImportProfileDraft;
+    use crate::model::ImportProfileId;
+
+    #[test]
+    fn list_gets_the_collection() {
+        assert_eq!(
+            route(&ApiRequest::import_profiles()),
+            (Method::Get, "/api/import-profiles")
+        );
+    }
+
+    #[test]
+    fn save_puts_the_draft() {
+        let mut columns = ColumnMap::default();
+        columns.set(Field::Date, Some(0));
+        let draft = ImportProfileDraft::new("Chase", CsvOptions::default(), columns, "Checking");
+        let request = ApiRequest::save_import_profile(&draft).unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/import-profiles"),
+                json!({
+                    "name": "Chase",
+                    "options": { "has_header": true, "skip_rows": 0 },
+                    "columns": {
+                        "date": 0, "description": null, "amount": null,
+                        "category": null, "from": null, "to": null
+                    },
+                    "default_account": "Checking"
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn delete_names_the_id() {
+        assert_eq!(
+            route(&ApiRequest::delete_import_profile(ImportProfileId(7))),
+            (Method::Delete, "/api/import-profiles/7")
+        );
+    }
+}

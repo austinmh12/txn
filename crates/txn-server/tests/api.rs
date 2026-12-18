@@ -1078,6 +1078,85 @@ mod categories {
     }
 }
 
+mod import_profiles {
+    use super::*;
+
+    fn chase() -> Value {
+        json!({
+            "name": "Chase checking",
+            "options": { "has_header": true, "skip_rows": 2 },
+            "columns": { "date": 0, "description": 2, "amount": 3 },
+            "default_account": "Checking"
+        })
+    }
+
+    #[tokio::test]
+    async fn put_saves_and_get_lists_it() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, body) = send(&app, Method::PUT, "/api/import-profiles", Some(chase())).await;
+        assert_eq!(
+            (status, &body["replaced"], &body["profile"]["name"]),
+            (StatusCode::OK, &json!(false), &json!("Chase checking"))
+        );
+        let listed = get(&app, "/api/import-profiles").await;
+        assert_eq!(
+            (
+                &listed[0]["options"]["skip_rows"],
+                &listed[0]["default_account"]
+            ),
+            (&json!(2), &json!("Checking"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_name_replaces_it() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        send(&app, Method::PUT, "/api/import-profiles", Some(chase())).await;
+        let mut again = chase();
+        again["name"] = json!("CHASE CHECKING");
+        let (_, body) = send(&app, Method::PUT, "/api/import-profiles", Some(again)).await;
+        assert_eq!(body["replaced"], json!(true));
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(
+            snapshot["import_profiles"].as_array().map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blank_name_is_refused_with_the_message() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let mut blank = chase();
+        blank["name"] = json!(" ");
+        let (status, body) = send(&app, Method::PUT, "/api/import-profiles", Some(blank)).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "error": txn_core::messages::PROFILE_NAME_MISSING })
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_answers_the_profile_then_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (_, saved) = send(&app, Method::PUT, "/api/import-profiles", Some(chase())).await;
+        let path = format!("/api/import-profiles/{}", saved["profile"]["id"]);
+        let (status, body) = send(&app, Method::DELETE, &path, None).await;
+        assert_eq!(
+            (status, &body["name"]),
+            (StatusCode::OK, &json!("Chase checking"))
+        );
+        let (status, _) = send(&app, Method::DELETE, &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
 mod budgets {
     use super::*;
 

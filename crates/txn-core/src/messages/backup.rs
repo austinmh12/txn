@@ -332,6 +332,7 @@ mod tests {
             repeats: vec![repeat(1, "Rent", 100, date(2026, 1, 1))],
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            import_profiles: Vec::new(),
             data_version: 0,
         };
         assert_eq!(

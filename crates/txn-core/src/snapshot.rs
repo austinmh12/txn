@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::balances::BalanceSheet;
 use crate::budgets::BudgetsPanel;
 use crate::details::{Details, DetailsView};
+use crate::import_profiles::ImportProfile;
 use crate::model::{
     Account, AccountId, Budget, Category, CategoryId, Reconciliation, Repeat, RepeatId, Transaction,
 };
@@ -35,6 +36,10 @@ pub struct Snapshot {
     /// first (see [`budgets`](crate::budgets)).
     #[serde(default)]
     pub budgets: Vec<Budget>,
+    /// Import profiles, by name ignoring case (see
+    /// [`import_profiles`](crate::import_profiles)).
+    #[serde(default)]
+    pub import_profiles: Vec<ImportProfile>,
     /// The user's data version ([`Versions::data`](crate::api::Versions::data))
     /// read before loading, so a change racing the load is seen by the next
     /// poll. 0 when absent (an older server).
@@ -200,6 +205,7 @@ mod tests {
             repeats: Vec::new(),
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            import_profiles: Vec::new(),
             data_version: 0,
         }
     }

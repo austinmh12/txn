@@ -13,8 +13,10 @@ use crate::accounts::{RenameAccounts, TrackAll};
 use crate::backup::Backup;
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
+use crate::import_profiles::ImportProfileDraft;
 use crate::model::{
-    AccountId, CategoryId, DeviceId, RepeatDraft, RepeatId, TransactionDraft, TransactionId,
+    AccountId, CategoryId, DeviceId, ImportProfileId, RepeatDraft, RepeatId, TransactionDraft,
+    TransactionId,
 };
 use crate::settings::UserSettings;
 use crate::signin::Credentials;
@@ -398,6 +400,30 @@ impl ApiRequest {
     /// [`ApiError::Encode`] if the body cannot be serialized.
     pub fn set_budget(id: CategoryId, change: &BudgetChange) -> Result<Self, ApiError> {
         Self::with_json(Method::Put, &format!("/categories/{id}/budget"), change)
+    }
+
+    /// `GET /api/import-profiles`: the user's import profiles, by name.
+    #[must_use]
+    pub fn import_profiles() -> Self {
+        Self::new(Method::Get, "/import-profiles")
+    }
+
+    /// `PUT /api/import-profiles`: saves an import profile, replacing one of
+    /// the same name (ignoring case), answered with
+    /// [`ProfileSaved`](crate::import_profiles::ProfileSaved).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn save_import_profile(draft: &ImportProfileDraft) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, "/import-profiles", draft)
+    }
+
+    /// `DELETE /api/import-profiles/{id}`, answered with the deleted
+    /// [`ImportProfile`](crate::import_profiles::ImportProfile).
+    #[must_use]
+    pub fn delete_import_profile(id: ImportProfileId) -> Self {
+        Self::new(Method::Delete, &format!("/import-profiles/{id}"))
     }
 
     /// `PATCH /api/accounts/{id}` sending only the fields set in `update`.

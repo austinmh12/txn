@@ -30,11 +30,12 @@ use crate::backup::{
 use crate::budgets::BudgetError;
 use crate::bulk::{BulkEdit, BulkScope};
 use crate::import::ImportBatch;
+use crate::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use crate::messages;
 use crate::model::{
-    Account, AccountId, Budget, BudgetId, Category, CategoryId, OTHER_CATEGORY, Reconciliation,
-    Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId,
-    UserId, ValidationError, names_match, require_name,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, ImportProfileId, OTHER_CATEGORY,
+    Reconciliation, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft,
+    TransactionId, UserId, ValidationError, names_match, require_name,
 };
 use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
@@ -158,7 +159,7 @@ impl UserStore {
     /// deletes (undo points included), saves the settings, then the
     /// categories (names matching the built-in "Other" and "Start", ignoring
     /// case, are the user's own built-ins), accounts, repeats, transactions
-    /// and reconciliations. Repeats are not topped up here
+    /// and reconciliations, and replaces the import profiles. Repeats are not topped up here
     /// (`generated_through` is restored; the next snapshot load tops them
     /// up). Other users are untouched. Both the data and the settings
     /// version move.
@@ -173,6 +174,7 @@ impl UserStore {
         let mut tx = self.begin_write().await?;
         let deleted = restore_data(&mut tx, self.user, backup).await?;
         write_settings(&mut *tx, self.user, &backup.settings).await?;
+        restore_import_profiles(&mut tx, self.user, backup).await?;
         delete_undo_points(&mut tx, self.user).await?;
         bump_version(&mut tx, self.user).await?;
         tx.commit().await?;
@@ -541,6 +543,90 @@ impl UserStore {
         Ok(saved)
     }
 
+    // ---- import profiles --------------------------------------------------
+
+    /// Every import profile, by name ignoring case.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn import_profiles(&self) -> Result<Vec<ImportProfile>> {
+        read_import_profiles(&self.pool, self.user).await
+    }
+
+    /// Saves an import profile (`PUT /import-profiles`). A profile with the
+    /// same name ignoring case is replaced (its id kept, the name's case
+    /// updated); `replaced` says so. Bumps the data version so other apps
+    /// pick it up; takes no restore point.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] with [`ValidationError::ImportProfile`]
+    /// when the draft can't be saved, or [`StoreError::Database`].
+    pub async fn save_import_profile(&self, draft: &ImportProfileDraft) -> Result<ProfileSaved> {
+        draft.validate().map_err(ValidationError::from)?;
+        let draft = ImportProfileDraft::new(
+            &draft.name,
+            draft.options,
+            draft.columns,
+            &draft.default_account,
+        );
+        let mut tx = self.begin_write().await?;
+        let (id, replaced): (ImportProfileId, bool) = sqlx::query_as(
+            "INSERT INTO import_profiles (user_id, name, options, columns, default_account)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (user_id, (lower(name))) DO UPDATE SET
+                 name = EXCLUDED.name, options = EXCLUDED.options,
+                 columns = EXCLUDED.columns, default_account = EXCLUDED.default_account
+             RETURNING id, (xmax <> 0)",
+        )
+        .bind(self.user)
+        .bind(&draft.name)
+        .bind(Json(draft.options))
+        .bind(Json(draft.columns))
+        .bind(&draft.default_account)
+        .fetch_one(&mut *tx)
+        .await?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(ProfileSaved {
+            profile: ImportProfile {
+                id,
+                name: draft.name,
+                options: draft.options,
+                columns: draft.columns,
+                default_account: draft.default_account,
+            },
+            replaced,
+        })
+    }
+
+    /// Deletes an import profile and returns it. Bumps the data version;
+    /// takes no restore point.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] (kind "import profile") for a missing
+    /// profile or another user's, or [`StoreError::Database`].
+    pub async fn delete_import_profile(&self, id: ImportProfileId) -> Result<ImportProfile> {
+        let mut tx = self.begin_write().await?;
+        let row: Option<ProfileRow> = sqlx::query_as(
+            "DELETE FROM import_profiles WHERE id = $1 AND user_id = $2
+             RETURNING id, name, options, columns, default_account",
+        )
+        .bind(id)
+        .bind(self.user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let profile = row.map(import_profile).ok_or(StoreError::NotFound {
+            kind: "import profile",
+            id: id.0,
+        })?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(profile)
+    }
+
     // ---- accounts ---------------------------------------------------------
 
     /// All accounts, alphabetical ignoring case.
@@ -728,7 +814,7 @@ impl UserStore {
     }
 
     /// Loads categories, accounts, transactions, repeats,
-    /// reconciliations and budgets in one go. It does not top up repeats;
+    /// reconciliations, budgets and import profiles in one go. It does not top up repeats;
     /// call [`UserStore::extend_repeats`] first. The data version is read
     /// first, so a change saved while loading moves the version past it
     /// and the next poll reloads again.
@@ -738,13 +824,22 @@ impl UserStore {
     /// [`StoreError::Database`] on query failure.
     pub async fn snapshot(&self) -> Result<Snapshot> {
         let data_version = read_data_version(&self.pool, self.user).await?;
-        let (categories, accounts, transactions, repeats, reconciliations, budgets) = tokio::try_join!(
+        let (
+            categories,
+            accounts,
+            transactions,
+            repeats,
+            reconciliations,
+            budgets,
+            import_profiles,
+        ) = tokio::try_join!(
             self.categories(),
             self.accounts(),
             self.transactions(),
             self.repeats(),
             self.reconciliations(),
-            self.budgets()
+            self.budgets(),
+            self.import_profiles()
         )?;
         Ok(Snapshot {
             categories,
@@ -753,6 +848,7 @@ impl UserStore {
             repeats,
             reconciliations,
             budgets,
+            import_profiles,
             data_version,
         })
     }
@@ -1463,6 +1559,8 @@ async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result<Backup> {
     .fetch_all(&mut *conn)
     .await?;
 
+    let import_profiles = read_import_profiles(&mut *conn, user).await?;
+
     let repeats: Vec<Repeat> = repeats.into_iter().map(Repeat::from).collect();
     let file_id = |id: RepeatId| {
         repeats
@@ -1510,7 +1608,80 @@ async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result<Backup> {
             amount: Money::from_cents(amount),
         })
         .collect();
+    backup.import_profiles = import_profiles.iter().map(ImportProfile::draft).collect();
     Ok(backup)
+}
+
+/// An `import_profiles` row: id, name, options, columns, default account.
+type ProfileRow = (
+    ImportProfileId,
+    String,
+    Json<serde_json::Value>,
+    Json<serde_json::Value>,
+    String,
+);
+
+/// A profile from its row; options and columns that can't be read fall back
+/// to their defaults.
+fn import_profile(
+    (id, name, Json(options), Json(columns), default_account): ProfileRow,
+) -> ImportProfile {
+    ImportProfile {
+        id,
+        name,
+        options: serde_json::from_value(options).unwrap_or_default(),
+        columns: serde_json::from_value(columns).unwrap_or_default(),
+        default_account,
+    }
+}
+
+/// `user`'s import profiles, by name ignoring case.
+async fn read_import_profiles<'e>(
+    executor: impl PgExecutor<'e>,
+    user: UserId,
+) -> Result<Vec<ImportProfile>> {
+    let rows: Vec<ProfileRow> = sqlx::query_as(
+        "SELECT id, name, options, columns, default_account FROM import_profiles
+         WHERE user_id = $1 ORDER BY lower(name), id",
+    )
+    .bind(user)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows.into_iter().map(import_profile).collect())
+}
+
+/// Replaces `user`'s import profiles with the (validated) backup's. Like
+/// settings, profiles are restored by [`UserStore::restore`] only: undo and
+/// Delete all data leave them alone.
+async fn restore_import_profiles(
+    conn: &mut PgConnection,
+    user: UserId,
+    backup: &Backup,
+) -> Result<()> {
+    sqlx::query("DELETE FROM import_profiles WHERE user_id = $1")
+        .bind(user)
+        .execute(&mut *conn)
+        .await?;
+    for profile in &backup.import_profiles {
+        let profile = ImportProfileDraft::new(
+            &profile.name,
+            profile.options,
+            profile.columns,
+            &profile.default_account,
+        );
+        sqlx::query(
+            "INSERT INTO import_profiles (user_id, name, options, columns, default_account)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user)
+        .bind(&profile.name)
+        .bind(Json(profile.options))
+        .bind(Json(profile.columns))
+        .bind(&profile.default_account)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Replaces `user`'s data (not their settings) with a validated `backup`

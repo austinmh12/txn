@@ -24,6 +24,9 @@
 //! | `GET/POST /categories`, `PUT /categories/{id}` | [`NameRequest`] | `Category` |
 //! | `DELETE /categories/{id}` | | [`DeleteCategoryResponse`] |
 //! | `PUT /categories/{id}/budget` | [`BudgetChange`] | [`BudgetSaved`] (`budget` is `null` after a removal) |
+//! | `GET /import-profiles` | | `Vec<`[`ImportProfile`](crate::import_profiles::ImportProfile)`>`, by name ignoring case |
+//! | `PUT /import-profiles` | [`ImportProfileDraft`](crate::import_profiles::ImportProfileDraft) | [`ProfileSaved`](crate::import_profiles::ProfileSaved) (replaces a profile of the same name ignoring case; 422 for a blank name or missing required columns) |
+//! | `DELETE /import-profiles/{id}` | | the deleted [`ImportProfile`](crate::import_profiles::ImportProfile) (404 for a missing or another user's) |
 //! | `GET /accounts`, `PATCH /accounts/{id}` | [`AccountUpdate`] | `Account` |
 //! | `PATCH /accounts` | [`TrackAll`](crate::accounts::TrackAll) | [`TrackedResponse`] |
 //! | `POST /accounts/rename` | [`RenameAccounts`](crate::accounts::RenameAccounts) | [`AccountsRenamed`](crate::accounts::AccountsRenamed) |
