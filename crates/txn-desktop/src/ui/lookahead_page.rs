@@ -365,7 +365,7 @@ mod tests {
     fn no_warnings_above_the_limit(cx: &mut TestAppContext) {
         let mut h = mount(cx);
         with_limit(&mut h, 5_000);
-        assert!(h.page.read_with(h.cx, |page, _| page.warnings().is_empty()));
+        assert_eq!(h.page.read_with(h.cx, |page, _| page.warnings().len()), 0);
     }
 
     #[gpui_kit::test]

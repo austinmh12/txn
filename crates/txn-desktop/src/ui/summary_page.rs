@@ -790,7 +790,7 @@ mod tests {
         fn nothing_beyond_the_window(cx: &mut TestAppContext) {
             let (page, cx) = mount(cx);
             with_rent(&page, cx, 20);
-            assert!(lines(&page, cx).is_empty());
+            assert_eq!(lines(&page, cx), Vec::<String>::new());
         }
 
         #[gpui_kit::test]
@@ -804,7 +804,7 @@ mod tests {
         #[gpui_kit::test]
         fn nothing_without_limits(cx: &mut TestAppContext) {
             let (page, cx) = mount(cx);
-            assert!(lines(&page, cx).is_empty());
+            assert_eq!(lines(&page, cx), Vec::<String>::new());
         }
     }
 

@@ -228,19 +228,17 @@ mod tests {
 
         #[test]
         fn nothing_after_the_window() {
-            assert!(
-                data(Some(0))
-                    .low_balance_warnings(date(2026, 12, 18), 1)
-                    .is_empty()
+            assert_eq!(
+                data(Some(0)).low_balance_warnings(date(2026, 12, 18), 1),
+                Vec::new()
             );
         }
 
         #[test]
         fn nothing_without_limits() {
-            assert!(
-                data(None)
-                    .low_balance_warnings(date(2026, 12, 18), 14)
-                    .is_empty()
+            assert_eq!(
+                data(None).low_balance_warnings(date(2026, 12, 18), 14),
+                Vec::new()
             );
         }
     }

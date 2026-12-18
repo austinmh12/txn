@@ -419,12 +419,12 @@ mod tests {
 
         #[test]
         fn no_warning_when_never_below() {
-            assert!(table(14).warnings(&[limit(1, 95_000)]).is_empty());
+            assert_eq!(table(14).warnings(&[limit(1, 95_000)]), Vec::new());
         }
 
         #[test]
         fn no_warning_outside_the_window() {
-            assert!(table(2).warnings(&[limit(1, 96_000)]).is_empty());
+            assert_eq!(table(2).warnings(&[limit(1, 96_000)]), Vec::new());
         }
 
         #[test]
@@ -441,7 +441,7 @@ mod tests {
 
         #[test]
         fn untracked_accounts_never_warn() {
-            assert!(table(3).warnings(&[limit(3, 0)]).is_empty());
+            assert_eq!(table(3).warnings(&[limit(3, 0)]), Vec::new());
         }
 
         #[test]

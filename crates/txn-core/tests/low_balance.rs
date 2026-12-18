@@ -161,7 +161,7 @@ async fn users_see_only_their_own() {
         .set_low_balance_limit(checking.id, &set(1))
         .await
         .unwrap();
-    assert!(limits(&bob).await.is_empty());
+    assert_eq!(limits(&bob).await, Vec::new());
 }
 
 #[tokio::test]
@@ -188,7 +188,7 @@ async fn takes_no_restore_point() {
         .set_low_balance_limit(checking.id, &set(1))
         .await
         .unwrap();
-    assert!(store.undo_points().await.unwrap().is_empty());
+    assert_eq!(store.undo_points().await.unwrap(), Vec::new());
 }
 
 #[tokio::test]
@@ -218,7 +218,7 @@ async fn delete_all_data_deletes_the_limits() {
         .await
         .unwrap();
     store.reset_all().await.unwrap();
-    assert!(limits(&store).await.is_empty());
+    assert_eq!(limits(&store).await, Vec::new());
 }
 
 mod merge {

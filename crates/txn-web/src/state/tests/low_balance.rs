@@ -130,12 +130,15 @@ mod warnings {
 
     #[test]
     fn summary_ignores_a_drop_after_the_window() {
-        assert!(warning_lines(&limited(50_000), today(), 5).is_empty());
+        assert_eq!(
+            warning_lines(&limited(50_000), today(), 5),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
     fn nothing_without_limits() {
-        assert!(warning_lines(&data(), today(), 14).is_empty());
+        assert_eq!(warning_lines(&data(), today(), 14), Vec::<String>::new());
     }
 
     #[test]
