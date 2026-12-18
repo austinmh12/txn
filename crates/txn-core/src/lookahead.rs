@@ -4,12 +4,22 @@
 //! The number of days is typed by the user; [`parse_days`] checks it and
 //! [`Lookahead::build`] makes the table. Rows run oldest first, from today
 //! through today plus that many days.
+//!
+//! Low-balance warnings: each account may have a [`LowBalanceLimit`] (stored
+//! per user). [`Lookahead::warnings`] finds the first day in the table a
+//! tracked account ends below its limit, [`Lookahead::is_low`] marks every
+//! such cell, and [`LowBalanceForm`] is the dialog that sets a limit. The
+//! Summary page shows the same warnings for the Lookahead page's window
+//! ([`Snapshot::low_balance_warnings`](crate::Snapshot::low_balance_warnings)).
 
 use chrono::{Days, NaiveDate};
 use thiserror::Error;
 
+use crate::api::LowBalanceChange;
 use crate::balances::{BalanceRow, BalanceSheet};
-use crate::model::{Account, Transaction};
+use crate::messages;
+use crate::model::{Account, AccountId, LowBalanceLimit, Transaction};
+use crate::money::Money;
 
 /// Days shown when the page opens.
 pub const DEFAULT_DAYS: u32 = 14;
@@ -96,6 +106,139 @@ impl Lookahead {
             rows.push(current.clone());
         }
         Self { accounts, rows }
+    }
+}
+
+impl Lookahead {
+    /// Each column's limit, in [`Lookahead::accounts`] order (`None` for an
+    /// account without one).
+    #[must_use]
+    pub fn limits(&self, limits: &[LowBalanceLimit]) -> Vec<Option<Money>> {
+        self.accounts
+            .iter()
+            .map(|a| limit_for(limits, a.id))
+            .collect()
+    }
+
+    /// Whether the balance in `row`, `column` is below that account's limit
+    /// (false outside the table or without a limit). UIs colour these cells.
+    #[must_use]
+    pub fn is_low(&self, row: usize, column: usize, limits: &[LowBalanceLimit]) -> bool {
+        let balance = self.rows.get(row).and_then(|r| r.balances.get(column));
+        let account = self.accounts.get(column);
+        match (balance, account) {
+            (Some(&balance), Some(account)) => is_below(balance, limit_for(limits, account.id)),
+            _ => false,
+        }
+    }
+
+    /// One warning per account that ends a day of the table below its
+    /// limit: the first such day, in column order.
+    #[must_use]
+    pub fn warnings(&self, limits: &[LowBalanceLimit]) -> Vec<LowBalanceWarning> {
+        self.accounts
+            .iter()
+            .enumerate()
+            .filter_map(|(column, account)| {
+                let limit = limit_for(limits, account.id)?;
+                self.rows.iter().find_map(|row| {
+                    let balance = *row.balances.get(column)?;
+                    (balance < limit).then(|| LowBalanceWarning {
+                        account: account.clone(),
+                        date: row.date,
+                        balance,
+                        limit,
+                    })
+                })
+            })
+            .collect()
+    }
+}
+
+/// The account's limit, if it has one.
+#[must_use]
+pub fn limit_for(limits: &[LowBalanceLimit], account: AccountId) -> Option<Money> {
+    limits
+        .iter()
+        .find(|l| l.account == account)
+        .map(|l| l.limit)
+}
+
+/// Whether `balance` is below `limit` (never without a limit). Equal to
+/// the limit is not low.
+#[must_use]
+pub fn is_below(balance: Money, limit: Option<Money>) -> bool {
+    limit.is_some_and(|limit| balance < limit)
+}
+
+/// The first day a tracked account's projected balance drops below its
+/// limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowBalanceWarning {
+    /// The account.
+    pub account: Account,
+    /// The first day it ends below the limit.
+    pub date: NaiveDate,
+    /// Its end-of-day balance that day.
+    pub balance: Money,
+    /// Its limit.
+    pub limit: Money,
+}
+
+impl LowBalanceWarning {
+    /// The warning line (see [`messages::low_balance_warning`]).
+    #[must_use]
+    pub fn text(&self, today: NaiveDate) -> String {
+        messages::low_balance_warning(
+            &self.account.name,
+            self.date,
+            self.balance,
+            self.limit,
+            today,
+        )
+    }
+}
+
+/// Why the typed limit was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("{}", messages::LOW_BALANCE_BAD_AMOUNT)]
+pub struct LowBalanceFormError;
+
+/// The low-balance dialog of one account: the amount to warn below.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LowBalanceForm {
+    /// The account whose limit is being set.
+    pub account: AccountId,
+    /// Typed limit; blank means no warning.
+    pub limit: String,
+}
+
+impl LowBalanceForm {
+    /// The dialog for `account`, prefilled with its current limit (blank
+    /// without one).
+    #[must_use]
+    pub fn new(account: AccountId, limits: &[LowBalanceLimit]) -> Self {
+        Self {
+            account,
+            limit: limit_for(limits, account)
+                .map(Money::to_input_string)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The change to save: blank removes the limit, anything else must be an
+    /// amount (negative allowed).
+    ///
+    /// # Errors
+    ///
+    /// [`LowBalanceFormError`] for text that isn't an amount.
+    pub fn to_change(&self) -> Result<LowBalanceChange, LowBalanceFormError> {
+        let limit = if self.limit.trim().is_empty() {
+            None
+        } else {
+            Some(Money::parse(&self.limit).map_err(|_| LowBalanceFormError)?)
+        };
+        Ok(LowBalanceChange { limit })
     }
 }
 
@@ -242,6 +385,168 @@ mod tests {
     #[test]
     fn total_sums_the_tracked_accounts() {
         assert_eq!(table(3).rows[1].total.cents(), 95_000);
+    }
+
+    mod low_balance {
+        use super::*;
+
+        fn limit(account: i64, cents: i64) -> LowBalanceLimit {
+            LowBalanceLimit {
+                account: AccountId(account),
+                limit: Money::from_cents(cents),
+            }
+        }
+
+        #[test]
+        fn warns_on_the_first_day_below_the_limit() {
+            let warnings = table(14).warnings(&[limit(1, 96_000)]);
+            let first: Vec<_> = warnings
+                .iter()
+                .map(|w| (w.date, w.balance.cents()))
+                .collect();
+            assert_eq!(first, [(date(2026, 12, 11), 95_000)]);
+        }
+
+        #[test]
+        fn warning_carries_the_limit_and_account() {
+            let warnings = table(14).warnings(&[limit(1, 96_000)]);
+            let w = &warnings[0];
+            assert_eq!(
+                (w.account.name.as_str(), w.limit.cents()),
+                ("Checking", 96_000)
+            );
+        }
+
+        #[test]
+        fn no_warning_when_never_below() {
+            assert!(table(14).warnings(&[limit(1, 95_000)]).is_empty());
+        }
+
+        #[test]
+        fn no_warning_outside_the_window() {
+            assert!(table(2).warnings(&[limit(1, 96_000)]).is_empty());
+        }
+
+        #[test]
+        fn today_counts() {
+            let warnings = table(3).warnings(&[limit(2, 1)]);
+            assert_eq!(warnings[0].date, date(2026, 12, 8));
+        }
+
+        #[test]
+        fn negative_limits_work() {
+            let warnings = table(3).warnings(&[limit(2, -1_000)]);
+            assert_eq!(warnings[0].date, date(2026, 12, 9));
+        }
+
+        #[test]
+        fn untracked_accounts_never_warn() {
+            assert!(table(3).warnings(&[limit(3, 0)]).is_empty());
+        }
+
+        #[test]
+        fn warnings_follow_column_order() {
+            let warnings = table(14).warnings(&[limit(2, 1), limit(1, 96_000)]);
+            let names: Vec<_> = warnings.iter().map(|w| w.account.name.as_str()).collect();
+            assert_eq!(names, ["Checking", "Card"]);
+        }
+
+        #[test]
+        fn is_low_marks_cells_below_the_limit() {
+            let marks: Vec<_> = (0..4)
+                .map(|r| table(3).is_low(r, 0, &[limit(1, 96_000)]))
+                .collect();
+            assert_eq!(marks, [false, false, false, true]);
+        }
+
+        #[test]
+        fn is_low_is_false_outside_the_table() {
+            assert!(!table(3).is_low(9, 0, &[limit(1, 96_000)]));
+        }
+
+        #[test]
+        fn limits_follow_the_columns() {
+            assert_eq!(
+                table(3).limits(&[limit(2, 500)]),
+                [None, Some(Money::from_cents(500))]
+            );
+        }
+
+        #[test]
+        fn equal_to_the_limit_is_not_low() {
+            assert!(!is_below(
+                Money::from_cents(500),
+                Some(Money::from_cents(500))
+            ));
+        }
+
+        #[test]
+        fn warning_text_uses_messages() {
+            let warnings = table(14).warnings(&[limit(1, 96_000)]);
+            assert_eq!(
+                warnings[0].text(date(2026, 12, 8)),
+                "Checking drops to $950.00 on 12/11/2026 (in 3 days), below its $960.00 limit"
+            );
+        }
+
+        mod form {
+            use super::*;
+
+            #[test]
+            fn prefills_the_current_limit() {
+                let form = LowBalanceForm::new(AccountId(1), &[limit(1, 10_050)]);
+                assert_eq!(form.limit, Money::from_cents(10_050).to_input_string());
+            }
+
+            #[test]
+            fn starts_blank_without_a_limit() {
+                assert_eq!(LowBalanceForm::new(AccountId(1), &[]).limit, "");
+            }
+
+            #[test]
+            fn blank_removes_the_limit() {
+                let form = LowBalanceForm {
+                    account: AccountId(1),
+                    limit: "  ".into(),
+                };
+                assert_eq!(form.to_change(), Ok(LowBalanceChange { limit: None }));
+            }
+
+            #[test]
+            fn parses_an_amount() {
+                let form = LowBalanceForm {
+                    account: AccountId(1),
+                    limit: "100".into(),
+                };
+                assert_eq!(
+                    form.to_change(),
+                    Ok(LowBalanceChange {
+                        limit: Some(Money::from_cents(10_000))
+                    })
+                );
+            }
+
+            #[test]
+            fn allows_negative() {
+                let form = LowBalanceForm {
+                    account: AccountId(1),
+                    limit: "-50".into(),
+                };
+                assert_eq!(
+                    form.to_change().map(|c| c.limit),
+                    Ok(Some(Money::from_cents(-5_000)))
+                );
+            }
+
+            #[test]
+            fn refuses_text() {
+                let form = LowBalanceForm {
+                    account: AccountId(1),
+                    limit: "lots".into(),
+                };
+                assert_eq!(form.to_change(), Err(LowBalanceFormError));
+            }
+        }
     }
 
     #[test]

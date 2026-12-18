@@ -9,10 +9,11 @@ use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, CodeRequest, DataReset, DeleteCategoryResponse,
-    ImportResponse, MergeRequest, NameRequest, PasswordChange, PasswordRequest, RecoveryCodes,
-    RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest, RestoreSummary, SessionResponse,
-    SessionsEnded, SettingsResponse, SignInRequest, SignInResponse, SignedInDevice,
-    TrackedResponse, TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
+    ImportResponse, LowBalanceChange, LowBalanceSaved, MergeRequest, NameRequest, PasswordChange,
+    PasswordRequest, RecoveryCodes, RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest,
+    RestoreSummary, SessionResponse, SessionsEnded, SettingsResponse, SignInRequest,
+    SignInResponse, SignedInDevice, TrackedResponse, TwoFactorSetup, TwoFactorStatus,
+    TwoFactorVerify, Versions,
 };
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
@@ -536,6 +537,17 @@ pub async fn set_budget(
 }
 
 // ---- accounts -------------------------------------------------------------
+
+/// Sets or removes the account's low-balance limit; `limit` is `None` after
+/// a removal.
+pub async fn set_low_balance_limit(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<AccountId>,
+    ApiJson(change): ApiJson<LowBalanceChange>,
+) -> ApiResult<Json<LowBalanceSaved>> {
+    let limit = store.set_low_balance_limit(id, &change).await?;
+    Ok(Json(LowBalanceSaved { limit }))
+}
 
 pub async fn list_accounts(Session { store, .. }: Session) -> ApiResult<Json<Vec<Account>>> {
     Ok(Json(store.accounts().await?))

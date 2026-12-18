@@ -208,6 +208,32 @@ mod accounts {
     use super::*;
 
     #[test]
+    fn set_low_balance_limit_puts_cents() {
+        let request = ApiRequest::set_low_balance_limit(
+            AccountId(3),
+            &LowBalanceChange {
+                limit: Some(Money::from_cents(10_000)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/accounts/3/low-balance"),
+                json!({ "limit": 10_000 })
+            )
+        );
+    }
+
+    #[test]
+    fn set_low_balance_limit_sends_null_to_remove() {
+        let request =
+            ApiRequest::set_low_balance_limit(AccountId(3), &LowBalanceChange { limit: None })
+                .unwrap();
+        assert_eq!(body_json(request.body.as_deref()), json!({ "limit": null }));
+    }
+
+    #[test]
     fn update_patches_account_path_with_only_tracked() {
         let update = AccountUpdate {
             tracked: Some(false),

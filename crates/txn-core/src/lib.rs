@@ -16,7 +16,8 @@
 //!   tables.
 //! - [`accounts`]: Track/Untrack All and merging renamed accounts.
 //! - [`balances`]: running per-day account balances.
-//! - [`lookahead`]: tracked accounts' balances for today and the next N days.
+//! - [`lookahead`]: tracked accounts' balances for today and the next N days,
+//!   and low-balance warnings.
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
 //! - [`checklist`]: the Summary page's first-run "Getting started" checklist.
@@ -94,10 +95,10 @@ pub use forms::{
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Budget, BudgetId, Category, CategoryId, DeviceId, OTHER_CATEGORY,
-    Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction,
-    TransactionDraft, TransactionId, UndoId, User, UserId, ValidationError, names_match,
-    require_name,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, DeviceId, LowBalanceLimit,
+    OTHER_CATEGORY, Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId,
+    START_CATEGORY, Transaction, TransactionDraft, TransactionId, UndoId, User, UserId,
+    ValidationError, names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};

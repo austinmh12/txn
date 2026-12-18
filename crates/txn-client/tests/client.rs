@@ -6,7 +6,7 @@
 
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError, SignIn, SignInOptions};
-use txn_core::api::{AccountUpdate, SettingsResponse, Versions};
+use txn_core::api::{AccountUpdate, LowBalanceChange, SettingsResponse, Versions};
 use txn_core::bulk::BulkEdit;
 use txn_core::import::ImportBatch;
 use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, server_unreachable};
@@ -391,6 +391,32 @@ mod budgets {
 
 mod accounts {
     use super::*;
+
+    #[tokio::test]
+    async fn set_and_remove_a_low_balance_limit() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let txn = client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let change = |cents: Option<i64>| LowBalanceChange {
+            limit: cents.map(Money::from_cents),
+        };
+        let saved = client
+            .set_low_balance_limit(txn.from.id, &change(Some(5_000)))
+            .await
+            .unwrap();
+        let listed = client.snapshot().await.unwrap().low_balance_limits;
+        let removed = client
+            .set_low_balance_limit(txn.from.id, &change(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            (saved.into_iter().collect::<Vec<_>>(), removed),
+            (listed, None)
+        );
+    }
 
     #[tokio::test]
     async fn update_track_merge_and_rename() {

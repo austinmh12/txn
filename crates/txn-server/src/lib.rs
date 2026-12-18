@@ -87,6 +87,10 @@ pub fn router_with(state: AppState) -> Router {
         .route("/accounts/{id}", patch(routes::update_account))
         .route("/accounts/rename", post(routes::rename_accounts))
         .route("/accounts/{id}/merge", post(routes::merge_account))
+        .route(
+            "/accounts/{id}/low-balance",
+            put(routes::set_low_balance_limit),
+        )
         .route("/accounts/{id}/reconcile", post(routes::reconcile_account))
         .route(
             "/transactions",
