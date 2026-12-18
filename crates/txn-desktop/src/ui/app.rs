@@ -30,11 +30,13 @@ use gpui_kit::{
 };
 use txn_client::ClientError;
 use txn_core::api::{PasswordChange, Versions};
+use txn_core::auto_backup::AutoBackup;
 use txn_core::messages::{self, NOT_SIGNED_IN, PASSWORD_CHANGED, SIGNED_OUT, undone};
 use txn_core::sync::{POLL_INTERVAL, SyncTracker};
 use txn_core::undo::UndoPoint;
 use txn_core::{Backup, Snapshot, StartPage, UserSettings};
 
+use crate::auto_backup_flow;
 use crate::backend::Backend;
 use crate::backup_flow::{
     ProtectedAction, Rejection, classify, restored_message, start_directory, write_backup,
@@ -46,6 +48,7 @@ use crate::save_queue::SaveQueue;
 use crate::sync_state::{Reason, Report, SyncState, Ticket};
 use crate::ui::PageEvent;
 use crate::ui::accounts_page::AccountsPage;
+use crate::ui::auto_backups_dialog::AutoBackupsEvent;
 use crate::ui::categories_page::CategoriesPage;
 use crate::ui::countdown::repeat_every;
 use crate::ui::entry_page::EntryPage;
@@ -54,9 +57,9 @@ use crate::ui::import_page::ImportPage;
 use crate::ui::lookahead_page::LookaheadPage;
 use crate::ui::repeats_page::RepeatsPage;
 use crate::ui::settings_page::{
-    BackUpRequested, ChangePasswordRequested, LocalDeviceForgotten, ProtectedRequested,
-    SessionEnded, SettingsChanged, SettingsPage, SignOutRequested, UndoListRequested,
-    UndoRequested,
+    AutoBackupRequested, AutoBackupsRequested, BackUpRequested, ChangePasswordRequested,
+    LocalDeviceForgotten, ProtectedRequested, SessionEnded, SettingsChanged, SettingsPage,
+    SignOutRequested, UndoListRequested, UndoRequested,
 };
 use crate::ui::style::success_color;
 use crate::ui::summary_page::{GoToPage, HideChecklist, SummaryPage};
@@ -312,6 +315,7 @@ impl TxnApp {
         ];
         subscriptions.extend(Self::subscribe_two_factor(&settings, cx));
         subscriptions.extend(Self::subscribe_undo(&settings, window, cx));
+        subscriptions.extend(Self::subscribe_auto_backups(&settings, window, cx));
         subscriptions.extend(Self::subscribe_summary(&summary, &settings, cx));
         settings.update(cx, |page, cx| page.set_backend(backend.clone(), window, cx));
         let mut this = Self {
@@ -633,6 +637,115 @@ impl TxnApp {
                 },
             ),
         ]
+    }
+
+    /// Listens for the Settings page's Automatic backups… requests.
+    fn subscribe_auto_backups(
+        settings: &Entity<SettingsPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        [
+            cx.subscribe_in(
+                settings,
+                window,
+                |this, _, _: &AutoBackupsRequested, window, cx| {
+                    this.show_auto_backups(window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                settings,
+                window,
+                |this, _, event: &AutoBackupRequested, window, cx| {
+                    this.fetch_auto_backup(event.0, window, cx);
+                },
+            ),
+        ]
+    }
+
+    /// Fetches the automatic backups and opens their dialog on the Settings
+    /// page (fresh every time).
+    fn show_auto_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.backend.automatic_backups();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(backups) => this
+                    .settings
+                    .update(cx, |page, cx| page.show_auto_backups(backups, window, cx)),
+                Err(Failure::SessionEnded) => this.session_ended(cx),
+                Err(Failure::Message(message)) => {
+                    this.status = Status::Error(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Fetches the automatic backup `event` names, then asks where to save
+    /// it (Download) or closes the list and opens the Restore password
+    /// dialog with it (Restore). A failure shows in the list.
+    fn fetch_auto_backup(
+        &mut self,
+        event: AutoBackupsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (AutoBackupsEvent::Download(listed) | AutoBackupsEvent::Restore(listed)) = event;
+        let task = self.backend.automatic_backup(listed.id);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = flatten(task.await);
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(backup) => match event {
+                    AutoBackupsEvent::Download(_) => {
+                        Self::choose_download_path(listed, backup, window, cx);
+                    }
+                    AutoBackupsEvent::Restore(_) => this.settings.update(cx, |page, cx| {
+                        page.close_auto_backups(window, cx);
+                        page.request_restore(backup, window, cx);
+                    }),
+                },
+                Err(Failure::SessionEnded) => this.session_ended(cx),
+                Err(Failure::Message(message)) => this
+                    .settings
+                    .update(cx, |page, cx| page.auto_backup_finished(Some(message), cx)),
+            });
+        })
+        .detach();
+    }
+
+    /// Asks where to save the downloaded automatic `backup` and writes it.
+    fn choose_download_path(
+        listed: AutoBackup,
+        backup: Backup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = auto_backup_flow::file_name(&listed);
+        let chosen = cx.prompt_for_new_path(&start_directory(), Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(path))) => Some(path),
+                _ => None,
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                let mut error = None;
+                if let Some(path) = path {
+                    this.status = match auto_backup_flow::write_download(&path, &listed, &backup) {
+                        Ok(message) => Status::Success(message),
+                        Err(message) => {
+                            error = Some(message.clone());
+                            Status::Error(message)
+                        }
+                    };
+                }
+                this.settings
+                    .update(cx, |page, cx| page.auto_backup_finished(error, cx));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Fetches the restore points and opens the Undo dialog on the Settings
