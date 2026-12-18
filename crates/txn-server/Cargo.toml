@@ -15,7 +15,7 @@ txn-core = { workspace = true, features = ["db"] }
 anyhow.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "signal"] }
+tokio = { workspace = true, features = ["net", "signal", "time"] }
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.7", features = ["cors", "fs", "trace"] }
 tracing = "0.1"

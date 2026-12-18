@@ -38,6 +38,8 @@
 //! | `POST /data/reset` | [`ResetRequest`] | [`DataReset`] |
 //! | `GET /backup` | | [`Backup`](crate::backup::Backup) |
 //! | `POST /restore` | [`RestoreRequest`] (up to 64 MB) | [`RestoreSummary`] |
+//! | `GET /backups/automatic` | | `Vec<`[`AutoBackup`](crate::auto_backup::AutoBackup)`>`, newest first (at most 14) |
+//! | `GET /backups/automatic/{id}` | | [`Backup`](crate::backup::Backup) (404 for a missing or another user's) |
 //! | `GET /undo` | | `Vec<`[`UndoPoint`](crate::undo::UndoPoint)`>`, newest first |
 //! | `POST /undo/{id}` | | [`UndoSummary`](crate::undo::UndoSummary) |
 //!
@@ -75,6 +77,12 @@
 //! database transaction deletes everything `POST /data/reset` deletes,
 //! replaces the settings and loads the backup: on any failure nothing
 //! changes.
+//!
+//! Automatic backups ([`auto_backup`](crate::auto_backup)): the server
+//! takes one per user each UTC day and keeps the newest 14. Downloading one
+//! is `GET /backups/automatic/{id}`; restoring one sends that backup to
+//! `POST /restore` like a file, so it asks for the password the same way.
+//! Restore and `POST /data/reset` keep them.
 //!
 //! Undo ([`undo`](crate::undo)): the bulk changes (`POST /accounts/{id}/merge`,
 //! `POST /accounts/rename`, `PUT /transactions/bulk` and

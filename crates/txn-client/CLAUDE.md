@@ -30,7 +30,9 @@ the server and the web app.
   `settings_version`), `save_settings(&UserSettings)`, `change_password(current, new)`.
 - Sync: `versions() -> Versions` (`GET /api/version`, polled every `txn_core::sync::POLL_INTERVAL`
   and fed to `txn_core::sync::SyncTracker`); `snapshot()` carries `Snapshot::data_version`.
-- Backup: `backup() -> Backup`, `restore(password, &Backup) -> RestoreSummary`,
+- Backup: `backup() -> Backup`, `automatic_backups() -> Vec<AutoBackup>` (newest first),
+  `automatic_backup(AutoBackupId) -> Backup` (404 for a missing one; restore it with `restore`),
+  `restore(password, &Backup) -> RestoreSummary`,
   `reset_all(password) -> DataReset` (`POST /api/data/reset`). A wrong password is
   `ClientError::BadLogin` (show `messages::WRONG_PASSWORD` in the dialog; not signed out); 429
   while locked.

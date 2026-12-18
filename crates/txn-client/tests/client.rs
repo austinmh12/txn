@@ -1106,3 +1106,40 @@ mod signed_in_devices {
         );
     }
 }
+
+mod automatic_backups {
+    use txn_core::auto_backup::AutoBackupId;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn lists_downloads_and_restores_one() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client.create_category("Gas").await.unwrap();
+        server
+            .db
+            .store()
+            .take_automatic_backups(chrono::Utc::now())
+            .await
+            .unwrap();
+        let listed = client.automatic_backups().await.unwrap();
+        let backup = client.automatic_backup(listed[0].id).await.unwrap();
+        client.reset_all(TEST_PASSWORD).await.unwrap();
+        let summary = client.restore(TEST_PASSWORD, &backup).await.unwrap();
+        assert_eq!(
+            (listed.len(), summary.restored, listed[0].counts),
+            (1, backup.counts(), backup.counts())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_one_is_a_404() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        assert!(matches!(
+            client.automatic_backup(AutoBackupId(999)).await,
+            Err(ClientError::Server { status: 404, .. })
+        ));
+    }
+}

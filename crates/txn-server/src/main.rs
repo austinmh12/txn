@@ -25,6 +25,9 @@
 //!   can't read the stored ones. A value that isn't a valid key stops the
 //!   server.
 //! - `RUST_LOG`: log filter, default `info`.
+//!
+//! It also takes every user's daily automatic backup in the background
+//! ([`txn_server::auto_backups`]): at startup and then every hour.
 
 use std::env;
 use std::net::SocketAddr;
@@ -69,6 +72,8 @@ async fn main() -> anyhow::Result<ExitCode> {
             None
         }
     };
+    txn_server::auto_backups::spawn(store.clone());
+
     let secure = env::var("TXN_SECURE_COOKIES").is_ok_and(|value| txn_server::parse_flag(&value));
     let trust_proxy = env::var("TXN_TRUST_PROXY").is_ok_and(|value| txn_server::parse_flag(&value));
     let mut app = txn_server::router_with(

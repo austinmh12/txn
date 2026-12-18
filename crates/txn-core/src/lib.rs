@@ -27,6 +27,7 @@
 //! - [`reconcile`]: the Reconcile dialog: ticking an account's uncleared
 //!   transactions until they match a statement.
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
+//! - [`auto_backup`]: the server's daily automatic backups listed in Settings.
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`signin`]: the sign-in form, server address and password rules.
 //! - [`two_factor`]: two-factor sign-in's shared parts (code input, QR code,
@@ -52,6 +53,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod auto_backup;
 pub mod backup;
 pub mod balances;
 pub mod budgets;
@@ -109,8 +111,8 @@ pub use signin::{
 pub use snapshot::{CategoryUsage, Snapshot, total};
 #[cfg(feature = "db")]
 pub use store::{
-    SESSION_IDLE_DAYS, SecretKey, SecretKeyError, SessionToken, Store, StoreError, UserStore,
-    Verified,
+    AutoBackupRun, SESSION_IDLE_DAYS, SecretKey, SecretKeyError, SessionToken, Store, StoreError,
+    UserStore, Verified,
 };
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{

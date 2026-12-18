@@ -541,6 +541,28 @@ mod is_unauthorized {
     }
 }
 
+mod automatic_backups {
+    use super::*;
+    use crate::auto_backup::AutoBackupId;
+
+    #[test]
+    fn list_gets_backups_automatic() {
+        assert_eq!(
+            route(&ApiRequest::automatic_backups()),
+            (Method::Get, "/api/backups/automatic")
+        );
+    }
+
+    #[test]
+    fn one_gets_it_by_id_without_a_body() {
+        let request = ApiRequest::automatic_backup(AutoBackupId(4));
+        assert_eq!(
+            (route(&request), request.body.as_deref()),
+            ((Method::Get, "/api/backups/automatic/4"), None)
+        );
+    }
+}
+
 mod undo {
     use super::*;
     use crate::undo::UndoId;
