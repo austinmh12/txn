@@ -271,6 +271,7 @@ const IMPORT_COMMON: &[Key] = &[
     k("Tab, Shift+Tab", "Next / previous part of the page"),
     k("Ctrl+L", "Load the file's rows"),
     k("Ctrl+E", "Export transactions to a file"),
+    k("Ctrl+P", "Save these settings as an import profile"),
     k("Ctrl+R", "Rename descriptions by a pattern (rows loaded)"),
     k("Ctrl+S", "Import the rows"),
     k("Esc", "Close the import (save a copy or discard)"),
@@ -280,6 +281,14 @@ const IMPORT_FOCUS: &[(&str, &[Key])] = &[
     (
         "File box",
         &[k("Type, Enter", "Type the path of a CSV file, load it")],
+    ),
+    (
+        "Profile",
+        &[
+            k("←/→", "Pick a saved profile"),
+            k("Enter", "Read the file with it (and every file after)"),
+            k("d, Delete", "Delete the picked profile"),
+        ],
     ),
     (
         "Header box",
@@ -426,6 +435,7 @@ pub fn can_open(app: &App) -> bool {
                 && page.export.is_none()
                 && page.rename.is_none()
                 && page.row_editor.is_none()
+                && page.save_profile.is_none()
                 && match page.focus {
                     // An empty path box has nothing typed yet.
                     ImportFocus::Path => page.path.is_empty(),

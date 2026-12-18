@@ -350,6 +350,9 @@ fn import_hint(page: &ImportPage) -> &'static str {
         ImportFocus::Path => {
             "Type a file path · Enter load another file · Tab next · Ctrl+L load rows · Ctrl+E export transactions · Esc close import (save a copy/discard)"
         }
+        ImportFocus::Profile => {
+            "←→ pick a profile · Enter read the file with it · d delete it · Ctrl+P save as profile · Tab next · Esc close import"
+        }
         ImportFocus::Header => {
             "Space/Enter toggle header · Tab next · Ctrl+L load rows · Esc close import (save a copy/discard)"
         }
@@ -2493,6 +2496,41 @@ mod tests {
             app.import.load_text("bank.csv", BANK);
             app.import.load_rows();
             app
+        }
+
+        #[test]
+        fn shows_the_profile_in_use() {
+            let mut app = on_page();
+            let mut columns = txn_core::import::ColumnMap::default();
+            columns.set(txn_core::import::Field::Date, Some(0));
+            columns.set(txn_core::import::Field::Description, Some(1));
+            columns.set(txn_core::import::Field::Amount, Some(2));
+            app.import
+                .set_profiles(&[txn_core::import_profiles::ImportProfile {
+                    id: txn_core::ImportProfileId(1),
+                    name: "Chase checking".into(),
+                    options: txn_core::import::CsvOptions::default(),
+                    columns,
+                    default_account: String::new(),
+                }]);
+            app.import.picked = Some("Chase checking".into());
+            app.import.load_text("bank.csv", BANK);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Profile     Chase checking  in use"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn ctrl_p_opens_the_save_profile_dialog() {
+            let mut app = with_file();
+            app.handle_key(ctrl('p'));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains(txn_core::messages::SAVE_PROFILE_TITLE),
+                "{text}"
+            );
         }
 
         #[test]

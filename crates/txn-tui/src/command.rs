@@ -16,6 +16,7 @@ use txn_core::api::{
 };
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
+use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
     Account, AccountId, Backup, BackupCounts, Category, DeviceId, Repeat, RepeatDraft, RepeatId,
@@ -100,6 +101,10 @@ pub enum Command {
         /// The entry to set or remove.
         change: BudgetChange,
     },
+    /// Save an import profile (replacing one of the same name).
+    SaveImportProfile(ImportProfileDraft),
+    /// Delete an import profile.
+    DeleteImportProfile(ImportProfile),
     /// Mark an account tracked (`true`) or untracked.
     SetAccountTracked(AccountId, bool),
     /// Rename an account to the given name.
@@ -296,6 +301,10 @@ pub enum Outcome {
         /// What was saved.
         change: BudgetChange,
     },
+    /// An import profile was saved.
+    ImportProfileSaved(ProfileSaved),
+    /// An import profile was deleted.
+    ImportProfileDeleted(ImportProfile),
     /// An account was renamed from `old_name`.
     AccountRenamed {
         /// Name before the rename.
@@ -440,6 +449,8 @@ impl Outcome {
                 messages::with_undo_hint(&messages::category_deleted(category, *moved))
             }
             Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
+            Self::ImportProfileSaved(saved) => saved.message(),
+            Self::ImportProfileDeleted(profile) => messages::profile_deleted(&profile.name),
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
             }
@@ -600,6 +611,12 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
                 category: category.name.clone(),
                 change: *change,
             }
+        }
+        Command::SaveImportProfile(draft) => {
+            Outcome::ImportProfileSaved(client.save_import_profile(draft).await?)
+        }
+        Command::DeleteImportProfile(profile) => {
+            Outcome::ImportProfileDeleted(client.delete_import_profile(profile.id).await?)
         }
         Command::SetAccountTracked(id, tracked) => {
             let update = AccountUpdate {
