@@ -152,7 +152,7 @@ async fn each_user_sees_only_their_own() {
     let listed = bob.automatic_backups().await.unwrap();
     let read = bob.automatic_backup(taken.id).await;
 
-    assert!(listed.is_empty());
+    assert_eq!(listed, []);
     assert!(matches!(
         read,
         Err(StoreError::NotFound {
