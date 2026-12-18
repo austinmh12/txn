@@ -11,7 +11,7 @@ use txn_core::{AutoBackupRun, Store, StoreError};
 
 /// How often the task looks for users due a backup. Each user gets at most
 /// one a day, so this only bounds how late after midnight UTC it is taken.
-pub const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+pub const CHECK_EVERY: Duration = Duration::from_hours(1);
 
 /// One check at `now`: backs up every due user and logs what happened.
 ///
@@ -44,6 +44,7 @@ pub async fn run(store: Store, every: Duration) {
 }
 
 /// Starts [`run`] with [`CHECK_EVERY`] on the current tokio runtime.
+#[must_use = "dropping the handle detaches the task; keep it to stop or await it"]
 pub fn spawn(store: Store) -> tokio::task::JoinHandle<()> {
     tokio::spawn(run(store, CHECK_EVERY))
 }

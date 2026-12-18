@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod auto_backups;
 pub mod backup;
 pub mod budgets;
 pub mod categories;

@@ -72,7 +72,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             None
         }
     };
-    txn_server::auto_backups::spawn(store.clone());
+    let _backups = txn_server::auto_backups::spawn(store.clone());
 
     let secure = env::var("TXN_SECURE_COOKIES").is_ok_and(|value| txn_server::parse_flag(&value));
     let trust_proxy = env::var("TXN_TRUST_PROXY").is_ok_and(|value| txn_server::parse_flag(&value));

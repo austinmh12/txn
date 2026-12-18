@@ -1,6 +1,7 @@
 //! Per-page state and key handling. Rendering lives in [`crate::ui`].
 
 pub mod accounts;
+pub mod auto_backups;
 pub mod backup;
 pub mod budget;
 pub mod categories;

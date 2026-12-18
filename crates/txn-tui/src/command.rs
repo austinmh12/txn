@@ -14,6 +14,7 @@ use txn_core::api::{
     AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest, RecoveryCodes,
     SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
 };
+use txn_core::auto_backup::AutoBackup;
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoPoint, UndoSummary};
@@ -159,6 +160,18 @@ pub enum Command {
     ChangePassword(PasswordChange),
     /// Fetch the restore points for the Undo… list.
     LoadUndo,
+    /// Fetch the list of automatic backups.
+    LoadAutoBackups,
+    /// Fetch an automatic backup and write it to `path`.
+    DownloadAutoBackup {
+        /// The backup, as listed.
+        backup: AutoBackup,
+        /// The file to write, as typed.
+        path: String,
+    },
+    /// Fetch an automatic backup to restore it (the Restore password
+    /// dialog then opens with it).
+    FetchAutoBackup(AutoBackup),
     /// Fetch the two-factor status and remembered devices.
     LoadTwoFactor,
     /// Fetch the signed-in devices (the user's sessions).
@@ -359,6 +372,10 @@ pub enum Outcome {
     PasswordChanged,
     /// The restore points, newest first.
     UndoPoints(Vec<UndoPoint>),
+    /// The automatic backups, newest first.
+    AutoBackups(Vec<AutoBackup>),
+    /// An automatic backup was fetched to restore.
+    AutoBackupFetched(Box<Backup>),
     /// A restore point was undone.
     Undone(UndoSummary),
     /// The two-factor status and devices.
@@ -396,6 +413,8 @@ impl Outcome {
             Self::Reloaded
             | Self::BackedUp(_)
             | Self::UndoPoints(_)
+            | Self::AutoBackups(_)
+            | Self::AutoBackupFetched(_)
             | Self::TwoFactor(_)
             | Self::Devices(_)
             | Self::TwoFactorSetup(_)
@@ -537,6 +556,9 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         | Command::SignOut
         | Command::BackUp { .. }
         | Command::LoadUndo
+        | Command::LoadAutoBackups
+        | Command::DownloadAutoBackup { .. }
+        | Command::FetchAutoBackup(_)
         | Command::LoadTwoFactor
         | Command::LoadDevices
         | Command::SignOutOtherDevices
@@ -719,6 +741,13 @@ async fn execute_account(
         }
         Command::BackUp { .. } => Outcome::BackedUp(Box::new(client.backup().await?)),
         Command::LoadUndo => Outcome::UndoPoints(client.undo_points().await?),
+        Command::LoadAutoBackups => Outcome::AutoBackups(client.automatic_backups().await?),
+        Command::DownloadAutoBackup { backup, .. } => {
+            Outcome::BackedUp(Box::new(client.automatic_backup(backup.id).await?))
+        }
+        Command::FetchAutoBackup(backup) => {
+            Outcome::AutoBackupFetched(Box::new(client.automatic_backup(backup.id).await?))
+        }
         Command::LoadTwoFactor => Outcome::TwoFactor(client.two_factor().await?),
         Command::LoadDevices => Outcome::Devices(client.signed_in_devices().await?),
         Command::SignOutOtherDevices => {

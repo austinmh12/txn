@@ -12,6 +12,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::api::{
     PasswordChange, RecoveryCodes, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
 };
+use txn_core::auto_backup::{self, AutoBackup};
 use txn_core::backup::suggested_file_name;
 use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::details::{self, parse_pie_slices};
@@ -21,6 +22,7 @@ use txn_core::{Backup, BackupCounts, Snapshot, StartPage, SummarySection, UserSe
 
 use crate::app::Page;
 use crate::command::{Command, SettingChange};
+use crate::pages::auto_backups::{AutoBackupsDialog, AutoBackupsKey, local_date};
 use crate::pages::backup::{
     DeleteDialog, DeleteKey, PathKey, PathPrompt, RestoreDialog, RestoreKey,
 };
@@ -54,6 +56,8 @@ pub enum SettingsItem {
     Restore,
     /// Undoing a recent bulk change.
     Undo,
+    /// The server's daily automatic backups.
+    AutoBackups,
     /// Deleting all data.
     DeleteAll,
     /// Ending the session and going back to the sign-in screen.
@@ -62,7 +66,7 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::StartPage,
         Self::PieSlices,
         Self::AmountWords,
@@ -73,6 +77,7 @@ impl SettingsItem {
         Self::BackUp,
         Self::Restore,
         Self::Undo,
+        Self::AutoBackups,
         Self::DeleteAll,
         Self::SignOut,
     ];
@@ -224,6 +229,11 @@ pub struct SettingsPage {
     pub restore: Option<RestoreDialog>,
     /// Open Undo… list of restore points.
     pub undo: Option<UndoDialog>,
+    /// Open Automatic backups… list.
+    pub auto_backups: Option<AutoBackupsDialog>,
+    /// The automatic backup the open Back up… prompt saves (`None`: a new
+    /// backup of the current data).
+    pub download: Option<AutoBackup>,
     /// The two-factor status last loaded from the server (`None` until it
     /// arrives); the item's status line and the dialog read it.
     pub two_factor: Option<TwoFactorStatus>,
@@ -254,6 +264,8 @@ impl Default for SettingsPage {
             restore_path: None,
             restore: None,
             undo: None,
+            auto_backups: None,
+            download: None,
             two_factor: None,
             two_factor_dialog: None,
             devices: None,
@@ -274,6 +286,7 @@ impl SettingsPage {
             || self.restore_path.is_some()
             || self.restore.is_some()
             || self.undo.is_some()
+            || self.auto_backups.is_some()
             || self.two_factor_dialog.is_some()
             || self.devices.is_some()
     }
@@ -295,6 +308,8 @@ impl SettingsPage {
     /// fetches the list);
     /// `u`, or Enter on "Undo…", fetches the restore points (the list opens
     /// when they arrive);
+    /// `a`, or Enter on "Automatic backups…", opens their list (and fetches
+    /// it);
     /// `d`/Delete, or Enter on "Delete all data", opens the delete dialog
     /// (password, Enter deletes, Ctrl+B backs up first, Esc cancels); `s`,
     /// or Enter on "Sign out", signs out.
@@ -338,6 +353,10 @@ impl SettingsPage {
             }
             (KeyCode::Char('u'), _) | (KeyCode::Enter, SettingsItem::Undo) => {
                 Reaction::Run(Command::LoadUndo)
+            }
+            (KeyCode::Char('a'), _) | (KeyCode::Enter, SettingsItem::AutoBackups) => {
+                self.auto_backups = Some(AutoBackupsDialog::default());
+                Reaction::Run(Command::LoadAutoBackups)
             }
             (KeyCode::Char('p'), _) | (KeyCode::Enter, SettingsItem::ChangePassword) => {
                 self.password = Some(PasswordDialog::default());
@@ -433,10 +452,14 @@ impl SettingsPage {
                 PathKey::Handled => Reaction::Handled,
                 PathKey::Cancel => {
                     self.backup = None;
+                    self.download = None;
                     Reaction::Handled
                 }
                 PathKey::Error(message) => Reaction::Error(message),
-                PathKey::Submit(path) => Reaction::Run(Command::BackUp { path }),
+                PathKey::Submit(path) => Reaction::Run(match self.download {
+                    Some(backup) => Command::DownloadAutoBackup { backup, path },
+                    None => Command::BackUp { path },
+                }),
             });
         }
         if let Some(prompt) = &mut self.restore_path {
@@ -460,6 +483,9 @@ impl SettingsPage {
                 RestoreKey::Error(message) => Reaction::Error(message),
                 RestoreKey::Submit => Reaction::Run(dialog.command()),
             });
+        }
+        if let Some(reaction) = self.handle_auto_backups_key(key) {
+            return Some(reaction);
         }
         if let Some(dialog) = &mut self.password {
             return Some(dialog.handle_key(key).unwrap_or_else(|| {
@@ -485,6 +511,25 @@ impl SettingsPage {
         None
     }
 
+    /// Keys for the Automatic backups… list; `None` when it isn't open.
+    /// Download opens the Back up… prompt on top, named after the backup.
+    fn handle_auto_backups_key(&mut self, key: &KeyEvent) -> Option<Reaction> {
+        let dialog = self.auto_backups.as_mut()?;
+        Some(match dialog.handle_key(key) {
+            AutoBackupsKey::Handled => Reaction::Handled,
+            AutoBackupsKey::Close => {
+                self.auto_backups = None;
+                Reaction::Handled
+            }
+            AutoBackupsKey::Download(backup) => {
+                self.download = Some(backup);
+                self.backup = Some(PathPrompt::new(auto_backup::file_name(&backup, local_date)));
+                Reaction::Handled
+            }
+            AutoBackupsKey::Restore(backup) => Reaction::Run(Command::FetchAutoBackup(backup)),
+        })
+    }
+
     /// Reads and checks the backup file at `path`; on success the restore
     /// confirmation opens in place of the path prompt, otherwise the error
     /// is shown and the prompt stays (nothing is sent either way).
@@ -497,20 +542,26 @@ impl SettingsPage {
             Ok(backup) => backup,
             Err(error) => return Reaction::Error(error.to_string()),
         };
+        self.restore_path = None;
+        self.open_restore(backup, data);
+        Reaction::Handled
+    }
+
+    /// Opens the restore confirmation (with the Password box) for
+    /// `backup` over the user's current `data`.
+    fn open_restore(&mut self, backup: Backup, data: &Snapshot) {
         let created_on = backup.created_at.with_timezone(&Local).date_naive();
         let message = messages::confirm_restore(
             created_on,
             &backup.counts(),
             &BackupCounts::of_snapshot(data),
         );
-        self.restore_path = None;
         self.restore = Some(RestoreDialog {
             backup: Box::new(backup),
             created_on,
             message,
             password: crate::pages::backup::Password::default(),
         });
-        Reaction::Handled
     }
 
     /// The pie item's keys (`None` leaves the key to the rest of the page, so
@@ -597,6 +648,22 @@ impl SettingsPage {
     /// Closes the Back up… prompt after the file was written.
     pub fn backup_done(&mut self) {
         self.backup = None;
+        self.download = None;
+    }
+
+    /// Shows the automatic `backups` in the open dialog (ignored when it
+    /// was closed meanwhile).
+    pub fn auto_backups_loaded(&mut self, backups: Vec<AutoBackup>) {
+        if let Some(dialog) = &mut self.auto_backups {
+            dialog.loaded(backups);
+        }
+    }
+
+    /// An automatic backup arrived to restore: the list closes and the
+    /// Restore confirmation opens with it, as for a file.
+    pub fn auto_backup_fetched(&mut self, backup: Backup, data: &Snapshot) {
+        self.auto_backups = None;
+        self.open_restore(backup, data);
     }
 
     /// Shows the signed-in `devices` in the open dialog (ignored when it
@@ -800,9 +867,16 @@ mod tests {
         page
     }
 
+    /// Page with "Automatic backups…" selected.
+    fn on_auto_backups() -> SettingsPage {
+        let mut page = on_undo();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Delete all data" selected.
     fn on_delete_all() -> SettingsPage {
-        let mut page = on_undo();
+        let mut page = on_auto_backups();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -913,10 +987,26 @@ mod tests {
         }
 
         #[test]
-        fn up_from_delete_all_selects_undo() {
+        fn up_from_delete_all_selects_automatic_backups() {
             let mut page = on_delete_all();
             press(&mut page, &key(KeyCode::Up));
+            assert_eq!(page.selected, SettingsItem::AutoBackups);
+        }
+
+        #[test]
+        fn up_from_automatic_backups_selects_undo() {
+            let mut page = on_auto_backups();
+            press(&mut page, &key(KeyCode::Up));
             assert_eq!(page.selected, SettingsItem::Undo);
+        }
+
+        #[test]
+        fn enter_on_automatic_backups_opens_and_fetches_them() {
+            let mut page = on_auto_backups();
+            assert_eq!(
+                (press(&mut page, &key(KeyCode::Enter)), page.dialog_open()),
+                (Reaction::Run(Command::LoadAutoBackups), true)
+            );
         }
 
         #[test]

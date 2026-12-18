@@ -4,6 +4,7 @@ use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use txn_core::api::RecoveryCodes;
 use txn_core::api::{SettingsResponse, Versions};
+use txn_core::auto_backup::AutoBackup;
 use txn_core::sync::{SyncNeeds, SyncTracker};
 use txn_core::{BalanceSheet, Remembered, ServerUrl, Snapshot, StartPage, UserSettings, messages};
 
@@ -561,6 +562,19 @@ impl App {
                 }
             }
             Command::Undo(_) => self.settings.undo_done(),
+            Command::LoadAutoBackups => {
+                if let Outcome::AutoBackups(backups) = completion.outcome {
+                    self.settings.auto_backups_loaded(backups);
+                }
+            }
+            Command::DownloadAutoBackup { backup, path } => {
+                self.finish_download(backup, path, &completion.outcome);
+            }
+            Command::FetchAutoBackup(_) => {
+                if let Outcome::AutoBackupFetched(backup) = completion.outcome {
+                    self.settings.auto_backup_fetched(*backup, &self.data);
+                }
+            }
             Command::LoadDevices | Command::SignOutOtherDevices => match completion.outcome {
                 Outcome::Devices(devices) | Outcome::OtherDevicesSignedOut { devices, .. } => {
                     self.settings.devices_loaded(devices);
@@ -646,6 +660,25 @@ impl App {
             .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
         self.settings.backup_done();
         self.status = Some(Status::info(messages::backed_up(&backup.counts(), &name)));
+    }
+
+    /// Writes the fetched automatic backup to `path` like
+    /// [`finish_backup`](Self::finish_backup), reporting
+    /// [`messages::auto_backup_saved`].
+    fn finish_download(&mut self, listed: &AutoBackup, path: &str, outcome: &Outcome) {
+        let Outcome::BackedUp(backup) = outcome else {
+            return;
+        };
+        if let Err(error) = std::fs::write(path, backup.to_json_pretty()) {
+            self.status = Some(Status::error(format!("Could not save \"{path}\": {error}")));
+            return;
+        }
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+        self.settings.backup_done();
+        let taken_on = crate::pages::auto_backups::local_date(listed.created_at);
+        self.status = Some(Status::info(messages::auto_backup_saved(taken_on, &name)));
     }
 
     /// Applies a restore: the restored settings take effect and the dialog
@@ -2813,6 +2846,181 @@ mod tests {
             app.complete(&Command::Undo(point()), Err("gone".into()));
             assert_eq!(
                 (app.settings.undo.is_some(), app.status),
+                (true, Some(Status::error("gone")))
+            );
+        }
+    }
+
+    mod automatic_backups {
+        use chrono::Utc;
+        use txn_core::auto_backup::{AutoBackup, AutoBackupId};
+        use txn_core::{Backup, BackupCounts, UserSettings};
+
+        use super::*;
+
+        fn listed_backup() -> AutoBackup {
+            AutoBackup {
+                id: AutoBackupId(7),
+                created_at: chrono::DateTime::UNIX_EPOCH,
+                counts: BackupCounts::default(),
+            }
+        }
+
+        fn on_settings() -> App {
+            let mut app = loaded();
+            app.page = Page::Settings;
+            app
+        }
+
+        /// Settings with the list open and loaded with one backup.
+        fn listed() -> App {
+            let mut app = on_settings();
+            app.handle_key(ch('a'));
+            app.complete(
+                &Command::LoadAutoBackups,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::AutoBackups(vec![listed_backup()]),
+                }),
+            );
+            app
+        }
+
+        fn fetched() -> Outcome {
+            Outcome::BackedUp(Box::new(Backup::new(Utc::now(), UserSettings::default())))
+        }
+
+        #[test]
+        fn a_opens_the_list_and_fetches_it() {
+            let mut app = on_settings();
+            let command = app.handle_key(ch('a'));
+            assert_eq!(
+                (command, app.settings.auto_backups.is_some()),
+                (Some(Command::LoadAutoBackups), true)
+            );
+        }
+
+        #[test]
+        fn the_list_shows_what_arrived() {
+            let app = listed();
+            assert_eq!(
+                app.settings.auto_backups.and_then(|d| d.backups),
+                Some(vec![listed_backup()])
+            );
+        }
+
+        #[test]
+        fn q_does_not_quit_from_the_list() {
+            assert_eq!(listed().handle_key(ch('q')), None);
+        }
+
+        #[test]
+        fn enter_then_enter_downloads_to_the_suggested_file() {
+            let mut app = listed();
+            app.handle_key(key(KeyCode::Enter));
+            let path = txn_core::auto_backup::file_name(
+                &listed_backup(),
+                crate::pages::auto_backups::local_date,
+            );
+            assert_eq!(
+                app.handle_key(key(KeyCode::Enter)),
+                Some(Command::DownloadAutoBackup {
+                    backup: listed_backup(),
+                    path
+                })
+            );
+        }
+
+        #[test]
+        fn the_download_is_written_reported_and_the_prompt_closed() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.json").display().to_string();
+            let mut app = listed();
+            app.handle_key(key(KeyCode::Enter));
+            app.complete(
+                &Command::DownloadAutoBackup {
+                    backup: listed_backup(),
+                    path: path.clone(),
+                },
+                Ok(Completion {
+                    data: None,
+                    outcome: fetched(),
+                }),
+            );
+            let taken_on = crate::pages::auto_backups::local_date(listed_backup().created_at);
+            assert_eq!(
+                (
+                    std::fs::read_to_string(&path).is_ok(),
+                    app.settings.backup.is_none(),
+                    app.settings.download,
+                    app.status
+                ),
+                (
+                    true,
+                    true,
+                    None,
+                    Some(Status::info(messages::auto_backup_saved(
+                        taken_on, "a.json"
+                    )))
+                )
+            );
+        }
+
+        #[test]
+        fn esc_on_the_prompt_goes_back_to_the_list() {
+            let mut app = listed();
+            app.handle_key(key(KeyCode::Enter));
+            app.handle_key(key(KeyCode::Esc));
+            assert_eq!(
+                (
+                    app.settings.backup.is_none(),
+                    app.settings.download,
+                    app.settings.auto_backups.is_some()
+                ),
+                (true, None, true)
+            );
+        }
+
+        #[test]
+        fn r_fetches_it_to_restore() {
+            assert_eq!(
+                listed().handle_key(ch('r')),
+                Some(Command::FetchAutoBackup(listed_backup()))
+            );
+        }
+
+        #[test]
+        fn the_fetched_backup_opens_the_restore_password_dialog() {
+            let mut app = listed();
+            app.handle_key(ch('r'));
+            let backup = Backup::new(Utc::now(), UserSettings::default());
+            app.complete(
+                &Command::FetchAutoBackup(listed_backup()),
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::AutoBackupFetched(Box::new(backup.clone())),
+                }),
+            );
+            for c in "secret".chars() {
+                app.handle_key(ch(c));
+            }
+            let command = app.handle_key(key(KeyCode::Enter));
+            assert!(app.settings.auto_backups.is_none());
+            assert!(matches!(
+                command,
+                Some(Command::Restore { backup: sent, .. }) if *sent == backup
+            ));
+        }
+
+        #[test]
+        fn a_failed_fetch_keeps_the_list() {
+            let mut app = listed();
+            app.complete(
+                &Command::FetchAutoBackup(listed_backup()),
+                Err("gone".into()),
+            );
+            assert_eq!(
+                (app.settings.auto_backups.is_some(), app.status),
                 (true, Some(Status::error("gone")))
             );
         }
