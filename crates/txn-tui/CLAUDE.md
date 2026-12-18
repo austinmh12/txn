@@ -148,6 +148,15 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   with loaded data in a session (`App::scroll_to_today_once`, run from `set_data` and page
   switching, guarded by `launch_scrolled`); later shows and syncs keep the selection. Signing in
   again builds a new `App`, so it counts as a new start.
+- Import profiles: `ImportPage::set_profiles` (from `App::set_data`; a picked profile that is gone is dropped).
+  `ImportFocus::Profile` (after Path, once a file is loaded): ←→ move `profile_cursor` over No profile + the profiles,
+  Enter applies (`Change::Profile(name)`, a y/N first when rows are loaded, except for No profile), `d`/Delete asks
+  (`confirm_delete_profile`) then `Command::DeleteImportProfile`. `use_profile`: options, skip text, default account,
+  `columns_for` the file, rows loaded (`profile_applied` + the load message; a misfit is an error and focuses
+  Columns). `picked` survives `reset`, and `load_text` applies it to the next file. Ctrl+P (file loaded) opens the
+  `save_profile` name box (prefilled with the picked name; Enter validates, then `Command::SaveImportProfile` or a
+  `confirm_replace_profile` confirmation; Esc closes); `App::complete` calls `ImportPage::profile_saved`. `ui/import.rs`
+  draws the Profile line (`in use` / `Enter to use`) and the Save import profile popup.
 - Import history: `ImportPage` keeps a copy of the user's transactions (`ImportPage::set_history`,
   called by `App::set_data` on every load, sync and reload) and hands it to its `ImportSession`
   (`set_history`) when rows are loaded and when a draft is restored (history isn't in the

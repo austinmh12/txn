@@ -35,6 +35,7 @@ use txn_core::import::{
     Answer, BadRow, CsvTable, Field, Filled, FilledCategory, ImportError, ImportSession, RowForm,
     Side, import_exported,
 };
+use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, find_profile};
 use txn_core::messages::{self, capitalise, plural};
 use txn_core::{Snapshot, format_date};
 
@@ -59,6 +60,7 @@ const NO_COLUMN: &str = "(none)";
 
 /// A dropdown choosing the file column for one field.
 type ColumnSelect = SelectState<Vec<Choice<Option<usize>>>>;
+type ProfileSelect = SelectState<Vec<Choice<Option<String>>>>;
 
 /// The Import page view.
 pub struct ImportPage {
@@ -95,6 +97,13 @@ pub struct ImportPage {
     export: ExportForm,
     export_from: Entity<DatePickerState>,
     export_until: Entity<DatePickerState>,
+    /// Name of the import profile in use: it reads every file chosen from
+    /// now on.
+    picked: Option<String>,
+    /// The Profile dropdown: "No profile", then the user's profiles.
+    profile_select: Entity<ProfileSelect>,
+    /// The Save as profile dialog's name box.
+    profile_name: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -253,20 +262,10 @@ impl ImportPage {
                 },
             ),
         ];
-        let mut columns = Vec::with_capacity(Field::ALL.len());
-        for field in Field::ALL {
-            let select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
-            subscriptions.push(cx.subscribe_in(
-                &select,
-                window,
-                move |this, _, event: &SelectEvent<Vec<Choice<Option<usize>>>>, window, cx| {
-                    let SelectEvent::Confirm(column) = event;
-                    this.request_change(OptionChange::Column(field, column.flatten()), window, cx);
-                },
-            ));
-            columns.push((field, select));
-        }
+        let columns = Self::column_selects(&mut subscriptions, window, cx);
         subscriptions.extend(export_subscriptions);
+        let (profile_select, profile_name, profile_subscription) = Self::profile_inputs(window, cx);
+        subscriptions.push(profile_subscription);
         Self {
             data: Rc::default(),
             flow: None,
@@ -289,8 +288,271 @@ impl ImportPage {
             export: ExportForm::default(),
             export_from,
             export_until,
+            picked: None,
+            profile_select,
+            profile_name,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// One column dropdown per field, in [`Field::ALL`] order; a choice
+    /// requests [`OptionChange::Column`]. Their subscriptions go in `subscriptions`.
+    fn column_selects(
+        subscriptions: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Field, Entity<ColumnSelect>)> {
+        let mut columns = Vec::with_capacity(Field::ALL.len());
+        for field in Field::ALL {
+            let select = cx.new(|cx| SelectState::new(Vec::new(), None, window, cx));
+            subscriptions.push(cx.subscribe_in(
+                &select,
+                window,
+                move |this, _, event: &SelectEvent<Vec<Choice<Option<usize>>>>, window, cx| {
+                    let SelectEvent::Confirm(column) = event;
+                    this.request_change(OptionChange::Column(field, column.flatten()), window, cx);
+                },
+            ));
+            columns.push((field, select));
+        }
+        columns
+    }
+
+    /// The Profile dropdown (picking one calls [`ImportPage::pick_profile`])
+    /// and the Save as profile dialog's name box.
+    fn profile_inputs(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<ProfileSelect>, Entity<InputState>, Subscription) {
+        let select = cx.new(|cx| SelectState::new(profile_choices(&[]), None, window, cx));
+        let subscription = cx.subscribe_in(
+            &select,
+            window,
+            |this, _, event: &SelectEvent<Vec<Choice<Option<String>>>>, window, cx| {
+                let SelectEvent::Confirm(name) = event;
+                this.pick_profile(name.clone().flatten(), window, cx);
+            },
+        );
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Chase checking"));
+        (select, name, subscription)
+    }
+
+    /// Name of the import profile in use.
+    #[cfg(test)]
+    pub fn picked_profile(&self) -> Option<&str> {
+        self.picked.as_deref()
+    }
+
+    /// The Profile dropdown changed: reads the file with that profile (asking
+    /// first when rows are loaded), or stops using one.
+    pub fn pick_profile(
+        &mut self,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = name else {
+            self.picked = None;
+            cx.notify();
+            return;
+        };
+        if self.session().is_none() {
+            self.use_profile(&name, window, cx);
+            return;
+        }
+        let page = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let ok = page.clone();
+            let close = page.clone();
+            let name = name.clone();
+            alert
+                .title("Reload rows?")
+                .description(
+                    "Reading the file with a profile loads its rows again. \
+                     Fixed rows, edits and account answers will be lost.",
+                )
+                .show_cancel(true)
+                .ok_text("Reload rows")
+                .on_ok(move |_, window, cx| {
+                    ok.update(cx, |page, cx| page.use_profile(&name, window, cx))
+                        .is_ok()
+                })
+                .on_close(move |_, window, cx| {
+                    let _ = close.update(cx, |page, cx| page.sync_profile_select(window, cx));
+                })
+        });
+    }
+
+    /// Reads the file with the profile `name` and loads its rows (see
+    /// [`ImportFlow::apply_profile`]); the profile reads later files too.
+    pub fn use_profile(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = find_profile(&self.data.import_profiles, name).cloned() else {
+            return;
+        };
+        self.picked = Some(profile.name.clone());
+        self.default_account
+            .set_text(&profile.default_account, window, cx);
+        if let Some(flow) = &mut self.flow {
+            let result = flow.apply_profile(&profile, &self.data.transactions);
+            flow.set_amount_rule(&self.amount_rule);
+            self.editing_row = None;
+            self.fixing_row = None;
+            self.pending = None;
+            match result {
+                Ok(message) => {
+                    self.problems.clear();
+                    let filled = flow.session().and_then(|session| {
+                        messages::filled_from_history(session.history_filled_count())
+                    });
+                    cx.emit(PageEvent::Notice(match filled {
+                        Some(filled) => format!("{message}. {filled}"),
+                        None => message,
+                    }));
+                }
+                Err(message) => self.problems = vec![message],
+            }
+            self.sync_controls(window, cx);
+            self.save_draft(cx);
+        }
+        self.sync_profile_select(window, cx);
+        cx.notify();
+    }
+
+    /// Shows the user's profiles in the dropdown, the one in use selected.
+    fn sync_profile_select(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = profile_choices(&self.data.import_profiles);
+        let picked = self.picked.clone();
+        self.profile_select.update(cx, |select, cx| {
+            select.set_items(items, window, cx);
+            select.set_selected_value(&picked, window, cx);
+        });
+    }
+
+    /// Opens the Save as profile dialog, the name box holding the profile in
+    /// use.
+    pub fn open_save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.picked.clone().unwrap_or_default();
+        self.profile_name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        let input = self.profile_name.clone();
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let save = page.clone();
+            dialog
+                .title(messages::SAVE_PROFILE_TITLE)
+                .w(px(440.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(messages::PROFILE_HINT),
+                        )
+                        .child(field(messages::PROFILE_NAME_LABEL, Input::new(&input)))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    Button::new("save-profile-cancel")
+                                        .label("Cancel")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("save-profile")
+                                        .label(messages::SAVE_PROFILE)
+                                        .primary()
+                                        .on_click(move |_, window, cx| {
+                                            let valid = save.update(cx, |page, cx| {
+                                                page.profile_draft(cx)
+                                                    .is_some_and(|d| d.validate().is_ok())
+                                            });
+                                            if valid.unwrap_or(false) {
+                                                window.close_dialog(cx);
+                                            }
+                                            let _ = save.update(cx, |page, cx| {
+                                                page.save_profile(window, cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    /// The Save as profile dialog's Save (the button closes the dialog when
+    /// the name is valid): sends the current options, columns and default
+    /// account under the typed name, asking first when that replaces a
+    /// profile. Returns the command sent at once, if any.
+    pub fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Command> {
+        let draft = self.profile_draft(cx)?;
+        if let Err(error) = draft.validate() {
+            cx.emit(PageEvent::Error(error.to_string()));
+            return None;
+        }
+        let Some(question) = draft.replace_prompt(&self.data.import_profiles) else {
+            let command = Command::SaveImportProfile(draft);
+            cx.emit(PageEvent::Run(command.clone()));
+            return Some(command);
+        };
+        let page = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let page = page.clone();
+            let draft = draft.clone();
+            alert
+                .title(messages::SAVE_PROFILE_TITLE)
+                .description(question.clone())
+                .show_cancel(true)
+                .ok_text(messages::SAVE_PROFILE)
+                .on_ok(move |_, _, cx| {
+                    let command = Command::SaveImportProfile(draft.clone());
+                    page.update(cx, |_, cx| cx.emit(PageEvent::Run(command)))
+                        .is_ok()
+                })
+        });
+        None
+    }
+
+    /// The profile the Save as profile dialog would save.
+    fn profile_draft(&self, cx: &App) -> Option<ImportProfileDraft> {
+        let flow = self.flow.as_ref()?;
+        let name = self.profile_name.read(cx).value().to_string();
+        let account = self.default_account.input.read(cx).value().to_string();
+        Some(ImportProfileDraft::new(
+            &name,
+            flow.options(),
+            flow.columns(),
+            &account,
+        ))
+    }
+
+    /// "Delete profile": asks, then deletes the profile in use.
+    pub fn delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self
+            .picked
+            .as_deref()
+            .and_then(|name| find_profile(&self.data.import_profiles, name))
+            .cloned()
+        else {
+            return;
+        };
+        let page = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let page = page.clone();
+            let profile = profile.clone();
+            alert
+                .title(messages::DELETE_PROFILE_BUTTON)
+                .description(messages::confirm_delete_profile(&profile.name))
+                .show_cancel(true)
+                .ok_text(messages::DELETE_PROFILE_BUTTON)
+                .on_ok(move |_, _, cx| {
+                    let command = Command::DeleteImportProfile(profile.clone());
+                    page.update(cx, |_, cx| cx.emit(PageEvent::Run(command)))
+                        .is_ok()
+                })
+        });
     }
 
     /// The Export transactions From and Until pickers, each setting its box
@@ -905,7 +1167,7 @@ impl ImportPage {
     }
 
     /// Shows freshly loaded data (for account suggestions and duplicates).
-    pub fn set_data(&mut self, data: Rc<Snapshot>, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_data(&mut self, data: Rc<Snapshot>, window: &mut Window, cx: &mut Context<Self>) {
         self.default_account.set_items(&data.accounts, cx);
         self.answer.set_items(&data.accounts, cx);
         self.row_inputs.category.set_items(&data.categories, cx);
@@ -915,7 +1177,16 @@ impl ImportPage {
         if let Some(flow) = &mut self.flow {
             flow.set_history(&data.transactions);
         }
+        if let Some(name) = &self.picked
+            && find_profile(&data.import_profiles, name).is_none()
+        {
+            self.picked = None;
+        }
+        let profiles_changed = self.data.import_profiles != data.import_profiles;
         self.data = data;
+        if profiles_changed {
+            self.sync_profile_select(window, cx);
+        }
         cx.notify();
     }
 
@@ -926,8 +1197,14 @@ impl ImportPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(command, Command::ImportTransactions { .. }) {
-            self.clear(window, cx);
+        match command {
+            Command::ImportTransactions { .. } => self.clear(window, cx),
+            Command::SaveImportProfile(draft) => {
+                self.picked = Some(draft.name.clone());
+                self.sync_profile_select(window, cx);
+                cx.notify();
+            }
+            _ => {}
         }
     }
 
@@ -1094,6 +1371,9 @@ impl ImportPage {
                 self.fixing_row = None;
                 self.sync_controls(window, cx);
                 self.save_draft(cx);
+                if let Some(profile) = self.picked.clone() {
+                    self.use_profile(&profile, window, cx);
+                }
             }
             Err(error) => {
                 self.problems = vec![format!("Could not read \"{name}\": {error}")];
@@ -1286,7 +1566,53 @@ impl ImportPage {
 
     /// Header and skip options, the column dropdowns and, before rows are
     /// loaded, a preview of the first records and "Load rows".
+    /// The Profile dropdown, Save as profile… and Delete profile.
+    fn render_profile(&self, cx: &mut Context<Self>) -> Div {
+        let hint = if self.data.import_profiles.is_empty() {
+            messages::NO_PROFILES_YET
+        } else {
+            messages::PROFILE_HINT
+        };
+        h_flex()
+            .gap_3()
+            .items_end()
+            .child(field(
+                messages::PROFILE_LABEL,
+                Select::new(&self.profile_select)
+                    .placeholder(messages::NO_PROFILE)
+                    .w(px(220.))
+                    .small(),
+            ))
+            .child(
+                Button::new("save-as-profile")
+                    .label(messages::SAVE_PROFILE_BUTTON)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_save_profile(window, cx)),
+                    ),
+            )
+            .when(self.picked.is_some(), |row| {
+                row.child(
+                    Button::new("delete-profile")
+                        .label(messages::DELETE_PROFILE_BUTTON)
+                        .danger()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.delete_profile(window, cx)),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+    }
+
     fn render_mapping(&self, flow: &ImportFlow, cx: &mut Context<Self>) -> Div {
+        let profile = self.render_profile(cx);
         let options = h_flex()
             .gap_4()
             .items_end()
@@ -1324,7 +1650,11 @@ impl ImportPage {
                 )
             }));
         let missing = flow.columns().missing_required();
-        let mut step = v_flex().gap_3().child(options).child(selects);
+        let mut step = v_flex()
+            .gap_3()
+            .child(profile)
+            .child(options)
+            .child(selects);
         if !missing.is_empty() {
             step = step.child(
                 div()
@@ -1487,6 +1817,19 @@ fn copy_name(file_name: &str) -> String {
         |s| s.to_string_lossy().into_owned(),
     );
     format!("{stem} (unfinished).csv")
+}
+
+/// "No profile", then one entry per import profile.
+pub fn profile_choices(profiles: &[ImportProfile]) -> Vec<Choice<Option<String>>> {
+    std::iter::once(Choice {
+        value: None,
+        title: messages::NO_PROFILE.into(),
+    })
+    .chain(profiles.iter().map(|p| Choice {
+        value: Some(p.name.clone()),
+        title: p.name.clone().into(),
+    }))
+    .collect()
 }
 
 /// The dropdown entries for one field: `(none)` first for optional fields,
@@ -2862,6 +3205,121 @@ mod tests {
                 .map(|c| c.value)
                 .collect();
             assert_eq!(values, [None, Some(0)]);
+        }
+    }
+
+    mod profiles {
+        use txn_core::ImportProfileId;
+        use txn_core::import::{ColumnMap, CsvOptions};
+
+        use super::*;
+
+        fn chase() -> ImportProfile {
+            let mut columns = ColumnMap::default();
+            columns.set(Field::Date, Some(0));
+            columns.set(Field::Description, Some(1));
+            columns.set(Field::Amount, Some(2));
+            ImportProfile {
+                id: ImportProfileId(3),
+                name: "Chase".into(),
+                options: CsvOptions {
+                    has_header: true,
+                    skip_rows: 1,
+                },
+                columns,
+                default_account: "Checking".into(),
+            }
+        }
+
+        const CHASE_FILE: &str = "When,What,How much\n\
+            Account 1234,,\n\
+            11/3/2026,STARBUCKS,-5.40\n";
+
+        fn mount_with_profiles(
+            cx: &mut TestAppContext,
+        ) -> (Entity<ImportPage>, Events, &mut VisualTestContext) {
+            let (page, events, cx) = mount(cx);
+            page.update_in(cx, |page, window, cx| {
+                let data = Snapshot {
+                    import_profiles: vec![chase()],
+                    ..Snapshot::default()
+                };
+                page.set_data(Rc::new(data), window, cx);
+            });
+            (page, events, cx)
+        }
+
+        #[gpui_kit::test]
+        fn using_a_profile_loads_the_rows_with_its_default_account(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount_with_profiles(cx);
+            open(&page, cx, CHASE_FILE);
+            page.update_in(cx, |page, window, cx| page.use_profile("chase", window, cx));
+            let (rows, account, picked) = page.read_with(cx, |page, cx| {
+                (
+                    page.session().map(|s| s.rows().len()),
+                    page.default_account.input.read(cx).value().to_string(),
+                    page.picked_profile().map(str::to_owned),
+                )
+            });
+            assert_eq!(
+                (rows, account.as_str(), picked.as_deref()),
+                (Some(1), "Checking", Some("Chase"))
+            );
+            assert!(events.borrow().iter().any(|e| matches!(e,
+                PageEvent::Notice(text) if *text == messages::profile_applied("Chase", "bank.csv"))));
+        }
+
+        #[gpui_kit::test]
+        fn the_profile_reads_the_next_file_too(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_with_profiles(cx);
+            open(&page, cx, CHASE_FILE);
+            page.update_in(cx, |page, window, cx| page.use_profile("Chase", window, cx));
+            page.update_in(cx, ImportPage::discard);
+            open(&page, cx, CHASE_FILE);
+            assert_eq!(
+                page.read_with(cx, |page, _| page.session().map(|s| s.rows().len())),
+                Some(1)
+            );
+        }
+
+        #[gpui_kit::test]
+        fn save_sends_the_current_settings(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_with_profiles(cx);
+            open(&page, cx, BANK);
+            page.update_in(cx, |page, window, cx| {
+                page.profile_name
+                    .update(cx, |input, cx| input.set_value("Amex", window, cx));
+            });
+            let command = page.update_in(cx, ImportPage::save_profile);
+            let expected = page.read_with(cx, |page, _| {
+                let flow = page.flow().unwrap();
+                ImportProfileDraft::new("Amex", flow.options(), flow.columns(), "")
+            });
+            assert_eq!(command, Some(Command::SaveImportProfile(expected)));
+        }
+
+        #[gpui_kit::test]
+        fn a_blank_name_is_an_error(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount_with_profiles(cx);
+            open(&page, cx, BANK);
+            let command = page.update_in(cx, ImportPage::save_profile);
+            assert_eq!(command, None);
+            assert!(events.borrow().iter().any(|e| matches!(e,
+                PageEvent::Error(text) if text == messages::PROFILE_NAME_MISSING)));
+        }
+
+        #[gpui_kit::test]
+        fn a_deleted_profile_is_no_longer_used(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_with_profiles(cx);
+            open(&page, cx, CHASE_FILE);
+            page.update_in(cx, |page, window, cx| page.use_profile("Chase", window, cx));
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(Snapshot::default()), window, cx);
+            });
+            assert_eq!(
+                page.read_with(cx, |page, _| page.picked_profile().map(str::to_owned)),
+                None
+            );
         }
     }
 }

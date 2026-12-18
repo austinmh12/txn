@@ -69,7 +69,7 @@ pub const DEFAULT_USER_AGENT: &str = concat!("txn-client/", env!("CARGO_PKG_VERS
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a whole request may take (imports can be large).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+const REQUEST_TIMEOUT: Duration = Duration::from_mins(2);
 
 type Result<T> = std::result::Result<T, ClientError>;
 

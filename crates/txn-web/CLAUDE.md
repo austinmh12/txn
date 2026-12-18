@@ -146,6 +146,16 @@ header on its table), and the Details tooltip. `global-setup.ts` builds, copies 
     Transactions From/To cells use `account_cell` (trailing ✓ when cleared); the edit dialog
     (`TransactionForm` with `editing`) has "Cleared on <From>/<To>" checkboxes
     (`EntryAction::FromCleared/ToCleared`).
+  - Import profiles (`state::import`): `ImportState { profiles, picked, profile_name }`; `set_profiles` (from the
+    snapshot effect in `SignedInApp`, which also stores the state when the profiles changed; a picked profile that is
+    gone is dropped), `ImportAction::UseProfile(Option<String>)` (reads the file the profile's way and loads the rows;
+    `apply_with_history` returns `profile_applied`, and a misfit goes to `mapping_error`), `OpenSaveProfile` (name box
+    starts with the picked name), `ProfileName`, `CancelSaveProfile`, `save_profile_call() -> ProfileCall { request,
+    confirm }` (core `validate` text as the error; `confirm_replace_profile` when the name is taken),
+    `profile_saved(&ProfileSaved)` (closes the box, picks it), `delete_profile_call() -> ProfileDelete { request,
+    confirm, message }`. Choosing a file keeps the picked profile and applies it. `ui/import.rs` `profile_picker`: a
+    Profile `<select>` (No profile + names; `RELOAD_PROMPT` first when rows are loaded), Save as profile… (inline name
+    form; browser `confirm` before replacing), Delete profile (browser `confirm`), hint or `NO_PROFILES_YET`.
   - Import history: `ImportState::apply_with_history(action, &ctx.data.transactions)` calls
     `ImportSession::set_history` whenever an action builds a session (load rows, header,
     skip or column changes) and returns the `filled_from_history` status;

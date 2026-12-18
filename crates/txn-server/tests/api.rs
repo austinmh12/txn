@@ -1719,6 +1719,7 @@ mod snapshot {
                 "repeats": [],
                 "reconciliations": [],
                 "budgets": [],
+                "import_profiles": [],
                 "data_version": 1,
             })
         );
