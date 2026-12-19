@@ -118,6 +118,17 @@ pub fn chart(snapshot: &Snapshot, not_charted: &'static str) -> EmptyState {
     }
 }
 
+/// Summary page's Net worth chart with nothing to plot: no tracked account
+/// (as [`tracked_accounts`]), otherwise no transactions (→ Entry, Import).
+#[must_use]
+pub fn net_worth(snapshot: &Snapshot) -> EmptyState {
+    if snapshot.accounts.iter().any(|a| a.tracked) {
+        TRANSACTIONS_YET
+    } else {
+        tracked_accounts(snapshot)
+    }
+}
+
 /// Categories page's list with no rows shown. The built-in categories
 /// always exist, so only a filter can empty it.
 #[must_use]
@@ -223,6 +234,31 @@ mod tests {
 
     fn builtins() -> Vec<crate::model::Category> {
         vec![category(1, OTHER_CATEGORY), category(2, START_CATEGORY)]
+    }
+
+    mod net_worth {
+        use super::*;
+
+        #[test]
+        fn no_accounts_leads_to_entry() {
+            assert_eq!(net_worth(&Snapshot::default()), ACCOUNTS_YET);
+        }
+
+        #[test]
+        fn none_tracked_leads_to_accounts() {
+            assert_eq!(
+                net_worth(&with_accounts(vec![untracked(1, "Shop")])).pages,
+                [StartPage::Accounts]
+            );
+        }
+
+        #[test]
+        fn tracked_without_transactions_leads_to_entry_and_import() {
+            assert_eq!(
+                net_worth(&with_accounts(vec![account(1, "Checking")])),
+                TRANSACTIONS_YET
+            );
+        }
     }
 
     mod transactions {

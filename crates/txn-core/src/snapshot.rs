@@ -175,6 +175,13 @@ impl Snapshot {
         MonthSummary::build(&self.accounts, &self.transactions, month)
     }
 
+    /// The tracked accounts' total month by month up to `today` (Summary
+    /// page's Net worth chart).
+    #[must_use]
+    pub fn net_worth(&self, today: NaiveDate) -> crate::net_worth::NetWorth {
+        crate::net_worth::NetWorth::build(&self.accounts, &self.transactions, today)
+    }
+
     /// Income, debit and transfers per category for `month`, its year and
     /// all time up to `today` (Details page), by category or tracked
     /// account (`view`).
