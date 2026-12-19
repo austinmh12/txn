@@ -13,6 +13,7 @@ use txn_core::api::{
     DataReset, PasswordChange, RestoreSummary, SettingsResponse, SignedInDevice, TwoFactorSetup,
     TwoFactorStatus, Versions,
 };
+use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::model::DeviceId;
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{Backup, Snapshot, UserSettings};
@@ -190,6 +191,24 @@ impl Backend {
         spawn_on(
             &self.runtime,
             async move { client.reset_all(&password).await },
+        )
+    }
+
+    /// Fetches the automatic backups (newest first) in the background.
+    pub fn automatic_backups(&self) -> JoinHandle<Result<Vec<AutoBackup>, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(
+            &self.runtime,
+            async move { client.automatic_backups().await },
+        )
+    }
+
+    /// Fetches automatic backup `id` in the background.
+    pub fn automatic_backup(&self, id: AutoBackupId) -> JoinHandle<Result<Backup, ClientError>> {
+        let client = self.client.clone();
+        spawn_on(
+            &self.runtime,
+            async move { client.automatic_backup(id).await },
         )
     }
 

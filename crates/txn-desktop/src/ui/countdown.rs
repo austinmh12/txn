@@ -34,7 +34,7 @@ mod tests {
 
     use super::*;
 
-    const PERIOD: Duration = Duration::from_secs(60);
+    const PERIOD: Duration = Duration::from_mins(1);
 
     /// A view counting its ticks.
     struct Ticker {

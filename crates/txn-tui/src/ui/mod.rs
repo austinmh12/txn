@@ -216,6 +216,7 @@ fn dialog_hint(app: &App) -> &'static str {
             "y undo · n/Esc back to the list"
         }
         Page::Settings if app.settings.undo.is_some() => "↑↓ choose · Enter undo… · Esc close",
+        Page::Settings if app.settings.auto_backups.is_some() => settings::AUTO_BACKUPS_KEYS,
         Page::Settings if app.settings.restore_path.is_some() => {
             "Type the backup file path · Enter choose · Esc cancel"
         }
@@ -269,6 +270,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         }
         SettingsItem::Undo => {
             "↑↓ select · Enter/u undo a recent bulk change · b back up · d delete all data · q quit"
+        }
+        SettingsItem::AutoBackups => {
+            "↑↓ select · Enter/a automatic backups · b back up · u undo · q quit"
         }
         SettingsItem::DeleteAll => {
             "↑↓ select · Enter/d delete all data · b back up · s sign out · q quit"
@@ -3140,8 +3144,8 @@ soon,PAYROLL,1500
         fn on_delete_all() -> App {
             let mut app = on_change_password();
             // Two-factor sign-in, Signed-in devices, Back up, Restore, Undo,
-            // Delete all data.
-            for _ in 0..6 {
+            // Automatic backups, Delete all data.
+            for _ in 0..7 {
                 app.handle_key(key(KeyCode::Down));
             }
             app
@@ -3246,6 +3250,31 @@ soon,PAYROLL,1500
         }
 
         #[test]
+        fn automatic_backups_dialog_lists_them_with_the_keys() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            app.settings
+                .auto_backups_loaded(vec![txn_core::auto_backup::AutoBackup {
+                    id: txn_core::auto_backup::AutoBackupId(1),
+                    created_at: chrono::DateTime::UNIX_EPOCH,
+                    counts: txn_core::BackupCounts::default(),
+                }]);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("0 transactions") && text.contains("r restore"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn automatic_backups_dialog_says_when_there_are_none() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            app.settings.auto_backups_loaded(vec![]);
+            assert!(screen(&draw(&app)).contains("No automatic backups yet"));
+        }
+
+        #[test]
         fn delete_all_is_marked_when_selected() {
             assert!(row_with(&on_delete_all(), "Delete all data").contains('▸'));
         }
@@ -3279,7 +3308,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn sign_out_is_listed() {
-            assert!(screen(&draw_sized(&on_page(), 160, 45)).contains("Sign out"));
+            assert!(screen(&draw_sized(&on_page(), 160, 50)).contains("Sign out"));
         }
 
         #[test]
@@ -3526,7 +3555,7 @@ soon,PAYROLL,1500
         #[test]
         fn short_terminal_shows_a_scrollbar_only_when_clipped() {
             let clipped = screen(&draw_sized(&on_page(), 160, 20));
-            let fits = screen(&draw_sized(&on_page(), 160, 45));
+            let fits = screen(&draw_sized(&on_page(), 160, 50));
             assert!(clipped.contains('▼') && !fits.contains('▼'), "{clipped}");
         }
 

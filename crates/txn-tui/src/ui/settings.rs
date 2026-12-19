@@ -14,6 +14,7 @@ use txn_core::sessions;
 use txn_core::signin::MIN_PASSWORD_LENGTH;
 
 use crate::app::{App, Page};
+use crate::pages::auto_backups::AutoBackupsDialog;
 use crate::pages::backup::{Password, PathPrompt};
 use crate::pages::devices::DevicesDialog;
 use crate::pages::settings::{PasswordDialog, PasswordField, SettingsItem};
@@ -212,6 +213,48 @@ fn render_devices_dialog(frame: &mut Frame, area: Rect, dialog: &DevicesDialog) 
     );
 }
 
+/// The Automatic backups… dialog: the hint, one line per backup (the
+/// selected one marked), "Loading…" or the empty note.
+fn render_auto_backups_dialog(frame: &mut Frame, area: Rect, dialog: &AutoBackupsDialog) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![
+        Line::from(Span::styled(messages::AUTO_BACKUPS_HINT, dim)),
+        Line::default(),
+    ];
+    let hint = if dialog.backups.is_none() {
+        lines.push(Line::from(Span::styled("Loading…", dim)));
+        "Esc close"
+    } else if let Some(note) = dialog.empty_note() {
+        lines.push(Line::from(note));
+        "Esc close"
+    } else {
+        lines.extend(
+            dialog
+                .lines()
+                .into_iter()
+                .enumerate()
+                .map(|(index, line)| item_line(index == dialog.selected, line, Style::new())),
+        );
+        AUTO_BACKUPS_KEYS
+    };
+    // The rows (the hint wraps), a blank, the key hint and the borders.
+    let content_rows = lines.len() + 2;
+    let height = u16::try_from(content_rows + 4).unwrap_or(u16::MAX);
+    let rect = popup(area, DIALOG_WIDTH + 2, height);
+    frame.render_widget(Clear, rect);
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(hint, dim)));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(panel(messages::AUTO_BACKUPS_TITLE, true)),
+        rect,
+    );
+}
+
+/// Keys of the Automatic backups… list (dialog and footer).
+pub const AUTO_BACKUPS_KEYS: &str = "↑↓ choose · Enter/s download · r restore · Esc close";
+
 /// The rows of the selected item: its title and the note under it.
 fn focus_rows(lines: &[Line<'_>]) -> std::ops::Range<usize> {
     let start = lines
@@ -272,6 +315,16 @@ fn data_item_lines(selected: SettingsItem) -> Vec<Line<'static>> {
         ),
         Line::from(Span::styled(
             "    press u (or Enter) to reverse a recent bulk change",
+            dim,
+        )),
+        Line::default(),
+        item_line(
+            selected == SettingsItem::AutoBackups,
+            messages::AUTO_BACKUPS_BUTTON.to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            "    press a (or Enter) to download or restore one of the server's daily backups",
             dim,
         )),
         Line::default(),
@@ -536,6 +589,9 @@ fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
     }
     if let Some(dialog) = &settings.devices {
         render_devices_dialog(frame, area, dialog);
+    }
+    if let Some(dialog) = &settings.auto_backups {
+        render_auto_backups_dialog(frame, area, dialog);
     }
     if let Some(dialog) = &settings.two_factor_dialog {
         crate::ui::two_factor::render(frame, area, dialog, settings.two_factor.as_ref());

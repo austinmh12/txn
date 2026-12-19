@@ -3,6 +3,7 @@
 
 pub mod accounts_page;
 pub mod app;
+pub mod auto_backups_dialog;
 pub mod budget_dialog;
 pub mod categories_page;
 pub mod choice;

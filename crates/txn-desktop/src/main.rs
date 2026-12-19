@@ -8,6 +8,7 @@
 // it. Debug builds keep the console for `eprintln!` output while developing.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto_backup_flow;
 mod backend;
 mod backup_flow;
 mod command;
