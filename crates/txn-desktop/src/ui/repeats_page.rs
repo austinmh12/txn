@@ -488,9 +488,9 @@ mod tests {
     #[gpui_kit::test]
     fn no_suggestions_without_a_monthly_payment(cx: &mut TestAppContext) {
         let (page, _, cx) = mount(cx);
-        assert!(
-            page.read_with(cx, |page, _| page.suggestion_lines())
-                .is_empty()
+        assert_eq!(
+            page.read_with(cx, |page, _| page.suggestion_lines()),
+            [] as [std::string::String; 0]
         );
     }
 
@@ -537,9 +537,9 @@ mod tests {
             ..(*data_with_a_suggestion()).clone()
         });
         page.update_in(cx, |page, window, cx| page.set_data(dismissed, window, cx));
-        assert!(
-            page.read_with(cx, |page, _| page.suggestion_lines())
-                .is_empty()
+        assert_eq!(
+            page.read_with(cx, |page, _| page.suggestion_lines()),
+            [] as [std::string::String; 0]
         );
     }
 

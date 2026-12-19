@@ -82,7 +82,10 @@ async fn accepting_attaches_the_past_and_adds_the_rest() {
         .count();
     assert_eq!(in_repeat, 15);
     assert_eq!(snapshot.transactions.len(), 15, "no duplicates of the past");
-    assert!(snapshot.repeat_suggestions(today()).is_empty());
+    assert_eq!(
+        snapshot.repeat_suggestions(today()),
+        [] as [txn_core::RepeatSuggestion; 0]
+    );
 }
 
 #[tokio::test]
@@ -113,7 +116,7 @@ async fn another_users_transactions_are_not_found() {
     let (_, bob) = db.user("bob").await;
     let error = bob.accept_suggestion(&accept, today()).await.unwrap_err();
     assert!(matches!(error, StoreError::NotFound { .. }), "{error:?}");
-    assert!(bob.repeats().await.unwrap().is_empty());
+    assert_eq!(bob.repeats().await.unwrap(), [] as [txn_core::Repeat; 0]);
 }
 
 #[tokio::test]
@@ -137,7 +140,10 @@ async fn a_dismissed_suggestion_does_not_come_back() {
     let before = store.data_version().await.unwrap();
     store.dismiss_suggestion(&key).await.unwrap();
     assert!(store.data_version().await.unwrap() > before);
-    assert!(suggestions(&store).await.is_empty());
+    assert_eq!(
+        suggestions(&store).await,
+        [] as [txn_core::RepeatSuggestion; 0]
+    );
     // Dismissing again is fine.
     store.dismiss_suggestion(&key).await.unwrap();
     assert_eq!(store.dismissed_suggestions().await.unwrap(), [key]);
@@ -153,7 +159,10 @@ async fn dismissals_are_keyed_ignoring_case() {
     };
     let saved = store.dismiss_suggestion(&key).await.unwrap();
     assert_eq!(saved.memo, "rent");
-    assert!(suggestions(&store).await.is_empty());
+    assert_eq!(
+        suggestions(&store).await,
+        [] as [txn_core::RepeatSuggestion; 0]
+    );
 }
 
 #[tokio::test]
@@ -190,5 +199,8 @@ async fn deleting_all_data_forgets_dismissals() {
     let key = suggestions(&store).await[0].key();
     store.dismiss_suggestion(&key).await.unwrap();
     store.reset_all().await.unwrap();
-    assert!(store.dismissed_suggestions().await.unwrap().is_empty());
+    assert_eq!(
+        store.dismissed_suggestions().await.unwrap(),
+        [] as [txn_core::SuggestionKey; 0]
+    );
 }

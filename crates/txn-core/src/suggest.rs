@@ -293,7 +293,10 @@ mod tests {
 
     #[test]
     fn two_months_are_not_enough() {
-        assert!(found(&[rent(1, 11), rent(2, 12)]).is_empty());
+        assert_eq!(
+            found(&[rent(1, 11), rent(2, 12)]),
+            [] as [RepeatSuggestion; 0]
+        );
     }
 
     #[test]
@@ -315,14 +318,14 @@ mod tests {
             txn(2, day(2026, 11, 1), "Rent", 125_000),
             rent(3, 12),
         ];
-        assert!(found(&txns).is_empty());
+        assert_eq!(found(&txns), [] as [RepeatSuggestion; 0]);
     }
 
     #[test]
     fn transactions_in_a_repeat_are_skipped() {
         let mut txns = [rent(1, 10), rent(2, 11), rent(3, 12)];
         txns[0].repeat = Some(RepeatId(9));
-        assert!(found(&txns).is_empty());
+        assert_eq!(found(&txns), [] as [RepeatSuggestion; 0]);
     }
 
     #[test]
@@ -333,7 +336,7 @@ mod tests {
             txn(3, day(2026, 11, 20), "Rent", 120_000),
             rent(4, 12),
         ];
-        assert!(found(&txns).is_empty());
+        assert_eq!(found(&txns), [] as [RepeatSuggestion; 0]);
     }
 
     #[test]
@@ -354,7 +357,10 @@ mod tests {
 
     #[test]
     fn a_run_that_stopped_is_not_suggested() {
-        assert!(found(&[rent(1, 7), rent(2, 8), rent(3, 9), rent(4, 10)]).is_empty());
+        assert_eq!(
+            found(&[rent(1, 7), rent(2, 8), rent(3, 9), rent(4, 10)]),
+            [] as [RepeatSuggestion; 0]
+        );
     }
 
     #[test]
@@ -364,7 +370,7 @@ mod tests {
             rent(2, 11),
             txn(3, day(2027, 1, 1), "Rent", 120_000),
         ];
-        assert!(found(&txns).is_empty());
+        assert_eq!(found(&txns), [] as [RepeatSuggestion; 0]);
     }
 
     #[test]
@@ -374,14 +380,17 @@ mod tests {
             txn(2, day(2026, 11, 1), "", 500),
             txn(3, day(2026, 12, 1), "", 500),
         ];
-        assert!(found(&txns).is_empty());
+        assert_eq!(found(&txns), [] as [RepeatSuggestion; 0]);
     }
 
     #[test]
     fn dismissed_keys_are_skipped() {
         let txns = [rent(1, 10), rent(2, 11), rent(3, 12)];
         let dismissed = [SuggestionKey::new(" RENT", Money::from_cents(120_000))];
-        assert!(suggestions(&txns, &[], &dismissed, today()).is_empty());
+        assert_eq!(
+            suggestions(&txns, &[], &dismissed, today()),
+            [] as [RepeatSuggestion; 0]
+        );
     }
 
     #[test]
@@ -398,7 +407,10 @@ mod tests {
             rule: RepeatSuggestion::rule(),
             generated_through: day(2027, 12, 1),
         };
-        assert!(suggestions(&txns, &[repeat], &[], today()).is_empty());
+        assert_eq!(
+            suggestions(&txns, &[repeat], &[], today()),
+            [] as [RepeatSuggestion; 0]
+        );
     }
 
     #[test]

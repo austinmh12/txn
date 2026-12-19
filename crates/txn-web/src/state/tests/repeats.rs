@@ -157,14 +157,20 @@ fn suggestion_row_text_is_core_description() {
 
 #[test]
 fn no_suggestion_rows_without_history() {
-    assert!(suggestion_rows(&data(), suggest_day()).is_empty());
+    assert_eq!(
+        suggestion_rows(&data(), suggest_day()),
+        [] as [crate::state::repeats::SuggestionRow; 0]
+    );
 }
 
 #[test]
 fn dismissed_suggestion_has_no_row() {
     let mut snapshot = netflix_data();
     snapshot.dismissed_suggestions = vec![netflix().key()];
-    assert!(suggestion_rows(&snapshot, suggest_day()).is_empty());
+    assert_eq!(
+        suggestion_rows(&snapshot, suggest_day()),
+        [] as [crate::state::repeats::SuggestionRow; 0]
+    );
 }
 
 #[test]
