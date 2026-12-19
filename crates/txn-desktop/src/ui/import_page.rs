@@ -3122,7 +3122,7 @@ mod tests {
             let (page, _, cx) = mount_card(cx);
             let key = offers(&page, cx)[0].key;
             page.update(cx, |page, cx| page.keep_both(key, cx));
-            assert!(offers(&page, cx).is_empty());
+            assert_eq!(offers(&page, cx), Vec::new());
         }
 
         #[gpui_kit::test]

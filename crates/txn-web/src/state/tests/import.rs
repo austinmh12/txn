@@ -1335,7 +1335,10 @@ mod transfers {
         let (mut state, _) = card_state();
         let key = key(&state);
         apply(&mut state, ImportAction::KeepBoth(key));
-        assert!(state.session.as_ref().unwrap().transfer_offers().is_empty());
+        assert_eq!(
+            state.session.as_ref().unwrap().transfer_offers(),
+            Vec::new()
+        );
     }
 
     #[test]

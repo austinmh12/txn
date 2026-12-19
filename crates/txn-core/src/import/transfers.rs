@@ -604,7 +604,7 @@ mod tests {
                 "Date,Description,Amount\n11/3/2026,PAYMENT,499.99\n",
                 &[saved_payment()],
             );
-            assert!(session.transfer_offers().is_empty());
+            assert_eq!(session.transfer_offers(), Vec::new());
         }
 
         #[test]
@@ -613,7 +613,7 @@ mod tests {
                 "Date,Description,Amount\n11/7/2026,PAYMENT,500\n",
                 &[saved_payment()],
             );
-            assert!(session.transfer_offers().is_empty());
+            assert_eq!(session.transfer_offers(), Vec::new());
         }
 
         #[test]
@@ -631,7 +631,7 @@ mod tests {
                 "Date,Description,Amount\n11/3/2026,REFUND,-500\n",
                 &[saved_payment()],
             );
-            assert!(session.transfer_offers().is_empty());
+            assert_eq!(session.transfer_offers(), Vec::new());
         }
 
         #[test]
@@ -641,7 +641,7 @@ mod tests {
             let mut history = starts();
             history.push(saved_payment());
             session.set_history(&history);
-            assert!(session.transfer_offers().is_empty());
+            assert_eq!(session.transfer_offers(), Vec::new());
         }
 
         #[test]
@@ -654,7 +654,7 @@ mod tests {
                 &checking(),
                 &account(5, "Savings"),
             );
-            assert!(card_file(CARD, &[to_savings]).transfer_offers().is_empty());
+            assert_eq!(card_file(CARD, &[to_savings]).transfer_offers(), Vec::new());
         }
 
         #[test]
@@ -680,7 +680,7 @@ mod tests {
                 &payee(6, "Shop"),
                 &payee(7, "Other shop"),
             );
-            assert!(card_file(CARD, &[to_shop]).transfer_offers().is_empty());
+            assert_eq!(card_file(CARD, &[to_shop]).transfer_offers(), Vec::new());
         }
 
         #[test]
@@ -714,7 +714,7 @@ mod tests {
             let mut session = card_file(CARD, &[saved_payment()]);
             let key = only_offer(&session).key;
             session.keep_both(key);
-            assert!(session.transfer_offers().is_empty());
+            assert_eq!(session.transfer_offers(), Vec::new());
         }
 
         #[test]
@@ -731,7 +731,7 @@ mod tests {
             let key = only_offer(&session).key;
             session.keep_one_transfer(key);
             session.keep_both(key);
-            assert!(session.transfer_offers().is_empty());
+            assert_eq!(session.transfer_offers(), Vec::new());
         }
 
         #[test]
