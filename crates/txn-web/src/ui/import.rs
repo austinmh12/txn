@@ -13,7 +13,8 @@ use txn_core::api::ImportResponse;
 use txn_core::export::ExportField;
 use txn_core::format_date;
 use txn_core::import::{Field, Filled, FilledCategory, ImportSession, Side};
-use txn_core::messages::{FROM_HISTORY, import_finished, plural};
+use txn_core::import_profiles::{ImportProfile, ProfileSaved};
+use txn_core::messages::{self, FROM_HISTORY, import_finished, plural};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::closure::Closure;
 use web_sys::wasm_bindgen::{JsCast, JsValue};
@@ -334,6 +335,7 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                         </label>
                         <span class="note">{ file_note }</span>
                     </div>
+                    { for state.source.is_some().then(|| profile_picker(ctx, state, &send, &props.draft_key)) }
                     { for state.source.is_some().then(|| read_options(state, &send)) }
                     { for state.table.as_ref().map(|_| column_mapping(state, &send)) }
                     { for controls }
@@ -422,6 +424,112 @@ fn maybe<E: 'static>(
             send.emit(action);
         }
     })
+}
+
+/// The Profile picker (reads the file with a saved profile and loads the
+/// rows), "Save as profile…" with its name box, and "Delete profile".
+fn profile_picker(
+    ctx: &Ctx,
+    state: &UseStateHandle<ImportState>,
+    send: &Callback<ImportAction>,
+    draft_key: &AttrValue,
+) -> Html {
+    let loaded = state.rows_loaded();
+    let picked = state.picked.clone();
+    let on_pick = maybe(send, move |event: Event| {
+        let select = event.target_dyn_into::<HtmlSelectElement>()?;
+        let value = select.value();
+        let name = (!value.is_empty()).then_some(value);
+        if loaded && name.is_some() && !confirm(RELOAD_PROMPT) {
+            select.set_value(picked.as_deref().unwrap_or_default());
+            return None;
+        }
+        Some(ImportAction::UseProfile(name))
+    });
+    let on_save = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        let key = draft_key.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let call = match state.save_profile_call() {
+                Ok(call) => call,
+                Err(message) => return ctx.notify.emit(Status::error(&message)),
+            };
+            if call
+                .confirm
+                .as_deref()
+                .is_some_and(|prompt| !confirm(prompt))
+            {
+                return;
+            }
+            let (state, key, notify) = (state.clone(), key.clone(), ctx.notify.clone());
+            ctx.submit(call.request, move |saved: ProfileSaved| {
+                let mut next = (*state).clone();
+                let message = next.profile_saved(&saved);
+                persist(&key, &mut next, DraftChange::Keep, &notify);
+                state.set(next);
+                message
+            });
+        })
+    };
+    let on_delete = {
+        let state = state.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |_: MouseEvent| {
+            let Some(call) = state.delete_profile_call() else {
+                return;
+            };
+            if confirm(&call.confirm) {
+                let message = call.message;
+                ctx.submit(Ok(call.request), move |_: ImportProfile| message);
+            }
+        })
+    };
+    let picked = state.picked.clone().unwrap_or_default();
+    let name_box = state.profile_name.as_ref().map(|name| {
+        html! {
+            <form class="import-row profile-save" onsubmit={on_save}>
+                <label>
+                    <span>{ messages::PROFILE_NAME_LABEL }</span>
+                    <input type="text" placeholder="e.g. Chase checking" value={name.clone()}
+                        oninput={on_input(send, ImportAction::ProfileName)} />
+                </label>
+                <button type="submit" class="primary">{ messages::SAVE_PROFILE }</button>
+                <button type="button" onclick={send.reform(|_: MouseEvent| ImportAction::CancelSaveProfile)}>
+                    { "Cancel" }
+                </button>
+            </form>
+        }
+    });
+    html! {
+        <>
+            <div class="import-row">
+                <label>
+                    <span>{ messages::PROFILE_LABEL }</span>
+                    <select class="profile-picker" onchange={on_pick}>
+                        <option value="" selected={picked.is_empty()}>{ messages::NO_PROFILE }</option>
+                        { for state.profiles.iter().map(|profile| html! {
+                            <option value={profile.name.clone()}
+                                selected={txn_core::names_match(&profile.name, &picked)}>
+                                { profile.name.clone() }
+                            </option>
+                        }) }
+                    </select>
+                </label>
+                <button onclick={send.reform(|_: MouseEvent| ImportAction::OpenSaveProfile)}>
+                    { messages::SAVE_PROFILE_BUTTON }
+                </button>
+                if state.picked.is_some() {
+                    <button class="danger" onclick={on_delete}>{ messages::DELETE_PROFILE_BUTTON }</button>
+                }
+                <span class="note">
+                    { if state.profiles.is_empty() { messages::NO_PROFILES_YET } else { messages::PROFILE_HINT } }
+                </span>
+            </div>
+            { for name_box }
+        </>
+    }
 }
 
 /// "First row is a header" and "Skip rows", plus why the file can't be read.

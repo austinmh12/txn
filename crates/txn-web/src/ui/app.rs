@@ -392,8 +392,10 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
         let notify = notify.clone();
         use_effect_with(((*data).clone(), (*rule).clone()), move |(data, rule)| {
             let mut next = (*import).clone();
+            let profiles_changed = next.profiles != data.import_profiles;
+            next.set_profiles(&data.import_profiles);
             let message = next.refresh_history(&data.transactions, rule);
-            if next.session.is_some() {
+            if next.session.is_some() || profiles_changed {
                 import.set(next);
             }
             if !data.transactions.is_empty()

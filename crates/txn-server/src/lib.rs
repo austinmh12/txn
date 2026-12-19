@@ -84,6 +84,14 @@ pub fn router_with(state: AppState) -> Router {
         )
         .route("/categories/{id}/budget", put(routes::set_budget))
         .route(
+            "/import-profiles",
+            get(routes::list_import_profiles).put(routes::save_import_profile),
+        )
+        .route(
+            "/import-profiles/{id}",
+            delete(routes::delete_import_profile),
+        )
+        .route(
             "/accounts",
             get(routes::list_accounts).patch(routes::track_accounts),
         )

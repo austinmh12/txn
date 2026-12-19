@@ -287,6 +287,7 @@ impl App {
     pub fn set_data(&mut self, data: Snapshot) {
         self.sync.loaded_snapshot(data.data_version, self.today);
         self.data = data;
+        self.import.set_profiles(&self.data.import_profiles);
         if let Some(filled) = self.import.set_history(&self.data.transactions) {
             // First data after restoring a draft: add to its status.
             let restored = self.status.take().map(|status| status.text);
@@ -553,6 +554,7 @@ impl App {
                     self.status = Some(Status::error(message));
                 }
             }
+            Command::SaveImportProfile(_) => self.import.profile_saved(&completion.outcome),
             Command::ResetAll { .. } => self.settings.reset_done(),
             Command::BackUp { path } => self.finish_backup(path, &completion.outcome),
             Command::Restore { .. } => self.finish_restore(&completion.outcome),
@@ -609,6 +611,7 @@ impl App {
             | Command::DeleteRepeat(_)
             | Command::DeleteCategory(_)
             | Command::SetBudget { .. }
+            | Command::DeleteImportProfile(_)
             | Command::SetAccountTracked(..)
             | Command::SetAccountsTracked(_) => {}
         }

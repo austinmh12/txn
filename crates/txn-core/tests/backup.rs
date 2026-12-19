@@ -11,6 +11,8 @@ use txn_core::api::{
 };
 use txn_core::backup::{Backup, BackupCounts, BackupError, BackupItem};
 use txn_core::colors::{Palette, Rgb};
+use txn_core::import::{ColumnMap, CsvOptions, Field};
+use txn_core::import_profiles::ImportProfileDraft;
 use txn_core::schedule::{Interval, Schedule};
 use txn_core::testing::TestDb;
 use txn_core::{
@@ -118,6 +120,25 @@ async fn fill(store: &UserStore) {
         )
         .await
         .unwrap();
+    add_import_profiles(store).await;
+}
+
+/// Two import profiles, one with no default account.
+async fn add_import_profiles(store: &UserStore) {
+    let mut columns = ColumnMap::default();
+    columns.set(Field::Date, Some(0));
+    columns.set(Field::Description, Some(2));
+    columns.set(Field::Amount, Some(3));
+    let options = CsvOptions {
+        has_header: true,
+        skip_rows: 3,
+    };
+    for (name, account) in [("Chase checking", "Checking"), ("Amex", "")] {
+        store
+            .save_import_profile(&ImportProfileDraft::new(name, options, columns, account))
+            .await
+            .unwrap();
+    }
 }
 
 /// Budgets on "Food" (an amount, then none from a later month) and on the

@@ -1055,3 +1055,220 @@ mod history {
         assert_eq!(state.session.unwrap().category(0), FilledCategory::Blank);
     }
 }
+
+mod profiles {
+    use txn_core::ImportProfileId;
+    use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
+    use txn_core::messages;
+
+    use super::*;
+
+    /// Skips one preamble row, reads Date/Description/Amount from columns
+    /// 0/1/2 and defaults to Checking.
+    fn chase() -> ImportProfile {
+        let mut columns = ColumnMap::default();
+        columns.set(Field::Date, Some(0));
+        columns.set(Field::Description, Some(1));
+        columns.set(Field::Amount, Some(2));
+        ImportProfile {
+            id: ImportProfileId(3),
+            name: "Chase".into(),
+            options: CsvOptions {
+                has_header: true,
+                skip_rows: 1,
+            },
+            columns,
+            default_account: "Checking".into(),
+        }
+    }
+
+    const CHASE_FILE: &str = "When,What,How much\n\
+        Account 1234,,\n\
+        11/3/2026,STARBUCKS,-5.40\n";
+
+    fn chosen(text: &str) -> ImportState {
+        let mut state = ImportState::default();
+        state.set_profiles(&[chase()]);
+        apply(
+            &mut state,
+            ImportAction::Loaded {
+                name: "bank.csv".into(),
+                text: text.into(),
+            },
+        );
+        state
+    }
+
+    fn use_chase(state: &mut ImportState) -> Option<String> {
+        state
+            .apply_with_history(
+                ImportAction::UseProfile(Some("chase".into())),
+                &[],
+                &AmountRule::default(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn using_a_profile_reads_the_file_its_way_and_loads_the_rows() {
+        let mut state = chosen(CHASE_FILE);
+        let status = use_chase(&mut state);
+        let session = state.session.as_ref().unwrap();
+        assert_eq!(
+            (
+                session.rows().len(),
+                session.default_account(),
+                state.skip_text.as_str(),
+                state.picked.as_deref(),
+                status
+            ),
+            (
+                1,
+                "Checking",
+                "1",
+                Some("Chase"),
+                Some(messages::profile_applied("Chase", "bank.csv"))
+            )
+        );
+    }
+
+    #[test]
+    fn the_profile_reads_the_next_file_too() {
+        let mut state = chosen(CHASE_FILE);
+        use_chase(&mut state);
+        apply(&mut state, ImportAction::Imported);
+        let status = state
+            .apply_with_history(
+                ImportAction::Loaded {
+                    name: "december.csv".into(),
+                    text: CHASE_FILE.into(),
+                },
+                &[],
+                &AmountRule::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.session.as_ref().map(|s| s.rows().len()), status),
+            (
+                Some(1),
+                Some(messages::profile_applied("Chase", "december.csv"))
+            )
+        );
+    }
+
+    #[test]
+    fn no_profile_stops_using_it() {
+        let mut state = chosen(CHASE_FILE);
+        use_chase(&mut state);
+        apply(&mut state, ImportAction::UseProfile(None));
+        apply(&mut state, ImportAction::Discard);
+        apply(
+            &mut state,
+            ImportAction::Loaded {
+                name: "next.csv".into(),
+                text: BANK.into(),
+            },
+        );
+        assert_eq!(
+            (state.picked.as_deref(), state.rows_loaded()),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn columns_the_file_lacks_are_shown_inline() {
+        let mut state = chosen("A,B\n1,2\n");
+        use_chase(&mut state);
+        assert_eq!(
+            (state.mapping_error.clone(), state.rows_loaded()),
+            (
+                Some(messages::profile_columns_missing("Chase", "bank.csv")),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_deleted_profile_is_no_longer_used() {
+        let mut state = chosen(CHASE_FILE);
+        use_chase(&mut state);
+        state.set_profiles(&[]);
+        assert_eq!(state.picked, None);
+    }
+
+    #[test]
+    fn saving_sends_the_current_settings() {
+        let mut state = chosen(BANK);
+        apply(&mut state, ImportAction::SetDefault("Savings".into()));
+        apply(&mut state, ImportAction::OpenSaveProfile);
+        apply(&mut state, ImportAction::ProfileName("Amex".into()));
+        let call = state.save_profile_call().unwrap();
+        let expected = ImportProfileDraft::new("Amex", state.options, state.columns, "Savings");
+        assert_eq!(
+            (call.request.unwrap(), call.confirm),
+            (ApiRequest::save_import_profile(&expected).unwrap(), None)
+        );
+    }
+
+    #[test]
+    fn saving_over_a_name_in_use_asks_first() {
+        let mut state = chosen(BANK);
+        apply(&mut state, ImportAction::OpenSaveProfile);
+        apply(&mut state, ImportAction::ProfileName("CHASE".into()));
+        assert_eq!(
+            state.save_profile_call().unwrap().confirm,
+            Some(messages::confirm_replace_profile("Chase"))
+        );
+    }
+
+    #[test]
+    fn a_blank_name_is_refused() {
+        let mut state = chosen(BANK);
+        apply(&mut state, ImportAction::OpenSaveProfile);
+        assert_eq!(
+            state.save_profile_call().map(|_| ()),
+            Err(messages::PROFILE_NAME_MISSING.to_owned())
+        );
+    }
+
+    #[test]
+    fn the_save_box_starts_with_the_profile_in_use() {
+        let mut state = chosen(CHASE_FILE);
+        use_chase(&mut state);
+        apply(&mut state, ImportAction::OpenSaveProfile);
+        assert_eq!(state.profile_name.as_deref(), Some("Chase"));
+    }
+
+    #[test]
+    fn a_saved_profile_closes_the_box_and_is_used() {
+        let mut state = chosen(BANK);
+        apply(&mut state, ImportAction::OpenSaveProfile);
+        let status = state.profile_saved(&ProfileSaved {
+            profile: chase(),
+            replaced: true,
+        });
+        assert_eq!(
+            (state.profile_name, state.picked.as_deref(), status),
+            (None, Some("Chase"), messages::profile_saved("Chase", true))
+        );
+    }
+
+    #[test]
+    fn delete_targets_the_profile_in_use() {
+        let mut state = chosen(CHASE_FILE);
+        use_chase(&mut state);
+        let call = state.delete_profile_call().unwrap();
+        assert_eq!(
+            (
+                call.request.method,
+                call.request.path.as_str(),
+                call.confirm
+            ),
+            (
+                Method::Delete,
+                "/api/import-profiles/3",
+                messages::confirm_delete_profile("Chase")
+            )
+        );
+    }
+}

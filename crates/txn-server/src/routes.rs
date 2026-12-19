@@ -19,11 +19,12 @@ use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
+use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::two_factor::{TwoFactorError, device_label};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, DeviceId, RepeatDraft, RepeatId, Snapshot,
-    StoreError, Transaction, TransactionDraft, TransactionId, User, UserSettings,
+    Account, AccountId, Category, CategoryId, DeviceId, ImportProfileId, RepeatDraft, RepeatId,
+    Snapshot, StoreError, Transaction, TransactionDraft, TransactionId, User, UserSettings,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath};
@@ -549,6 +550,31 @@ pub async fn set_budget(
 ) -> ApiResult<Json<BudgetSaved>> {
     let budget = store.set_budget(id, &change).await?;
     Ok(Json(BudgetSaved { budget }))
+}
+
+// ---- import profiles ------------------------------------------------------
+
+/// The user's import profiles, by name ignoring case.
+pub async fn list_import_profiles(
+    Session { store, .. }: Session,
+) -> ApiResult<Json<Vec<ImportProfile>>> {
+    Ok(Json(store.import_profiles().await?))
+}
+
+/// Saves an import profile, replacing one of the same name ignoring case.
+pub async fn save_import_profile(
+    Session { store, .. }: Session,
+    ApiJson(draft): ApiJson<ImportProfileDraft>,
+) -> ApiResult<Json<ProfileSaved>> {
+    Ok(Json(store.save_import_profile(&draft).await?))
+}
+
+/// Deletes an import profile and answers it.
+pub async fn delete_import_profile(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<ImportProfileId>,
+) -> ApiResult<Json<ImportProfile>> {
+    Ok(Json(store.delete_import_profile(id).await?))
 }
 
 // ---- accounts -------------------------------------------------------------

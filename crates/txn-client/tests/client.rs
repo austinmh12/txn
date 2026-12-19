@@ -389,6 +389,54 @@ mod budgets {
     }
 }
 
+mod import_profiles {
+    use super::*;
+    use txn_core::import::{ColumnMap, CsvOptions, Field};
+    use txn_core::import_profiles::ImportProfileDraft;
+
+    fn draft(name: &str) -> ImportProfileDraft {
+        let mut columns = ColumnMap::default();
+        columns.set(Field::Date, Some(0));
+        columns.set(Field::Description, Some(1));
+        columns.set(Field::Amount, Some(2));
+        ImportProfileDraft::new(name, CsvOptions::default(), columns, "Checking")
+    }
+
+    #[tokio::test]
+    async fn save_list_replace_and_delete() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let saved = client.save_import_profile(&draft("Chase")).await.unwrap();
+        let replaced = client.save_import_profile(&draft("chase")).await.unwrap();
+        let listed = client.import_profiles().await.unwrap();
+        let deleted = client
+            .delete_import_profile(saved.profile.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                saved.replaced,
+                replaced.replaced,
+                listed.len(),
+                deleted.name
+            ),
+            (false, true, 1, "chase".to_owned())
+        );
+        assert_eq!(client.snapshot().await.unwrap().import_profiles.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_blank_name_is_422() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let error = client.save_import_profile(&draft(" ")).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::Server { status: 422, .. }),
+            "{error:?}"
+        );
+    }
+}
+
 mod accounts {
     use super::*;
 

@@ -104,7 +104,7 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
 
 ### Less work every month
 
-- [ ] **4. Import profiles per bank.** ([#4](https://github.com/austinmh12/txn/issues/4)) Save the column mapping, rows to skip and default account as
+- [x] **4. Import profiles per bank.** ([#4](https://github.com/austinmh12/txn/issues/4)) Save the column mapping, rows to skip and default account as
   a named profile ("Chase checking") and pick it when loading a file, so a monthly import is one step.
 - [ ] **5. Match transfers across files.** ([#5](https://github.com/austinmh12/txn/issues/5)) A card payment appears in both the checking CSV and the
   card CSV. On import, find the pair (same amount, a few days apart, opposite accounts) and offer to

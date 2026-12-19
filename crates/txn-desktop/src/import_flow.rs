@@ -8,6 +8,8 @@ use txn_core::bulk::AmountRule;
 use txn_core::import::{
     ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession, read_csv,
 };
+use txn_core::import_profiles::ImportProfile;
+use txn_core::messages::capitalise;
 
 /// How many records the mapping step previews.
 pub const PREVIEW_ROWS: usize = 5;
@@ -202,6 +204,38 @@ impl ImportFlow {
                 Err(error)
             }
         }
+    }
+
+    /// Reads the file with `profile`: its options, its columns fitted to the
+    /// file, and, when every mapped column is there, loads the rows with its
+    /// default account. Returns the status ([`ImportProfile::applied_message`]).
+    ///
+    /// # Errors
+    ///
+    /// Why the rows could not be loaded: the file's read error, a column the
+    /// file lacks ([`messages::profile_columns_missing`](txn_core::messages::profile_columns_missing)),
+    /// or [`ImportError`]'s text; any loaded rows are then unloaded.
+    pub fn apply_profile(
+        &mut self,
+        profile: &ImportProfile,
+        history: &[Transaction],
+    ) -> Result<String, String> {
+        self.options = profile.options;
+        self.session = None;
+        self.table = read_csv(&self.source, &self.options);
+        let table = self
+            .table
+            .as_ref()
+            .map_err(|e| capitalise(&e.to_string()))?;
+        let (columns, fits) = profile.columns_for(table.column_count());
+        self.columns = columns;
+        let message = profile.applied_message(&self.file_name, fits);
+        if !fits {
+            return Err(message);
+        }
+        self.load_rows(&profile.default_account, history)
+            .map_err(|e| capitalise(&e.to_string()))?;
+        Ok(message)
     }
 
     /// Refreshes the history blank accounts and categories are filled from
@@ -609,6 +643,64 @@ mod tests {
         #[test]
         fn rejects_negative() {
             assert!(parse_skip("-1").is_err());
+        }
+    }
+
+    mod profiles {
+        use txn_core::{ImportProfileId, messages};
+
+        use super::*;
+
+        fn chase() -> ImportProfile {
+            let mut columns = ColumnMap::default();
+            columns.set(Field::Date, Some(0));
+            columns.set(Field::Description, Some(1));
+            columns.set(Field::Amount, Some(2));
+            ImportProfile {
+                id: ImportProfileId(3),
+                name: "Chase".into(),
+                options: CsvOptions {
+                    has_header: true,
+                    skip_rows: 1,
+                },
+                columns,
+                default_account: "Checking".into(),
+            }
+        }
+
+        const CHASE_FILE: &str = "When,What,How much\n\
+            Account 1234,,\n\
+            11/3/2026,STARBUCKS,-5.40\n";
+
+        #[test]
+        fn reads_the_file_its_way_and_loads_the_rows() {
+            let mut flow = ImportFlow::open("bank.csv", CHASE_FILE).unwrap();
+            let status = flow.apply_profile(&chase(), &[]);
+            assert_eq!(
+                (
+                    status,
+                    flow.options().skip_rows,
+                    flow.session()
+                        .map(|s| (s.rows().len(), s.default_account().to_owned()))
+                ),
+                (
+                    Ok(messages::profile_applied("Chase", "bank.csv")),
+                    1,
+                    Some((1, "Checking".to_owned()))
+                )
+            );
+        }
+
+        #[test]
+        fn columns_the_file_lacks_are_an_error_and_unloaded() {
+            let mut flow = ImportFlow::open("bank.csv", "A,B\n1,2\n").unwrap();
+            assert_eq!(
+                (flow.apply_profile(&chase(), &[]), flow.session().is_none()),
+                (
+                    Err(messages::profile_columns_missing("Chase", "bank.csv")),
+                    true
+                )
+            );
         }
     }
 }

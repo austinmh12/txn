@@ -12,7 +12,8 @@ use txn_core::import::{
     Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
     RowForm, import_exported, read_csv,
 };
-use txn_core::messages::{filled_from_history, plural};
+use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved, find_profile};
+use txn_core::messages::{self, filled_from_history, plural};
 use txn_core::{Snapshot, Transaction};
 
 use super::api::ApiRequest;
@@ -98,6 +99,15 @@ pub enum ImportAction {
     Discard,
     /// A copy was saved to a file; drop the import.
     SavedCopy,
+    /// The profile picker changed: read the file with the named import
+    /// profile and load its rows (`None`: stop using one).
+    UseProfile(Option<String>),
+    /// "Save as profile…": open the name box.
+    OpenSaveProfile,
+    /// The profile name box changed.
+    ProfileName(String),
+    /// Close the name box without saving.
+    CancelSaveProfile,
 }
 
 /// What an action means for the stored draft.
@@ -126,7 +136,8 @@ impl ImportAction {
             | Self::SkipAll
             | Self::SaveRow
             | Self::SaveBadRow
-            | Self::RemoveBadRow(_) => DraftChange::Save,
+            | Self::RemoveBadRow(_)
+            | Self::UseProfile(_) => DraftChange::Save,
             Self::Imported | Self::Discard | Self::SavedCopy => DraftChange::Remove,
             Self::ReadFailed { .. }
             | Self::SetAnswer(_)
@@ -140,7 +151,10 @@ impl ImportAction {
             | Self::RenamePattern(_)
             | Self::RenameDescription(_)
             | Self::Close
-            | Self::CancelClose => DraftChange::Keep,
+            | Self::CancelClose
+            | Self::OpenSaveProfile
+            | Self::ProfileName(_)
+            | Self::CancelSaveProfile => DraftChange::Keep,
         }
     }
 }
@@ -258,6 +272,36 @@ pub struct ImportState {
     pub closing: bool,
     /// The user was already told this import can't be kept in storage.
     pub storage_warned: bool,
+    /// The user's import profiles (see [`ImportState::set_profiles`]).
+    pub profiles: Vec<ImportProfile>,
+    /// Name of the profile in use: it reads every file chosen from now on.
+    pub picked: Option<String>,
+    /// The "Save as profile" name box, while open.
+    pub profile_name: Option<String>,
+    /// Status from the last action (a profile was used), taken by
+    /// [`ImportState::apply_with_history`].
+    notice: Option<String>,
+}
+
+/// A request saving an import profile, and the question to ask first when
+/// it replaces one of the same name.
+#[derive(Debug)]
+pub struct ProfileCall {
+    /// `PUT /api/import-profiles`.
+    pub request: Result<ApiRequest, UiError>,
+    /// [`messages::confirm_replace_profile`], when a profile has that name.
+    pub confirm: Option<String>,
+}
+
+/// A request deleting the profile in use, and its confirmation.
+#[derive(Debug)]
+pub struct ProfileDelete {
+    /// `DELETE /api/import-profiles/{id}`.
+    pub request: ApiRequest,
+    /// [`messages::confirm_delete_profile`].
+    pub confirm: String,
+    /// The status once deleted ([`messages::profile_deleted`]).
+    pub message: String,
 }
 
 impl ImportAction {
@@ -271,6 +315,7 @@ impl ImportAction {
                 | Self::SetSkip(_)
                 | Self::SetColumn(..)
                 | Self::LoadRows
+                | Self::UseProfile(_)
         )
     }
 }
@@ -290,12 +335,99 @@ impl ImportState {
         rule: &AmountRule,
     ) -> Result<Option<String>, String> {
         let rebuilds = action.rebuilds_session();
+        self.notice = None;
         self.apply(action)?;
-        Ok(if rebuilds {
+        let notice = self.notice.take();
+        let filled = if rebuilds {
             self.refresh_history(transactions, rule)
         } else {
             None
+        };
+        Ok(match (notice, filled) {
+            (Some(notice), Some(filled)) => Some(format!("{notice}. {filled}")),
+            (notice, filled) => notice.or(filled),
         })
+    }
+
+    /// Keeps the user's import profiles (after every load and sync). A
+    /// profile in use that is gone is no longer used.
+    pub fn set_profiles(&mut self, profiles: &[ImportProfile]) {
+        profiles.clone_into(&mut self.profiles);
+        if let Some(name) = &self.picked
+            && find_profile(&self.profiles, name).is_none()
+        {
+            self.picked = None;
+        }
+    }
+
+    /// The request saving the options, columns and default account under
+    /// the typed name.
+    ///
+    /// # Errors
+    ///
+    /// The [`ProfileError`](txn_core::import_profiles::ProfileError) text
+    /// for a blank or long name or missing required columns.
+    pub fn save_profile_call(&self) -> Result<ProfileCall, String> {
+        let name = self.profile_name.as_deref().unwrap_or_default();
+        let draft =
+            ImportProfileDraft::new(name, self.options, self.columns, &self.default_account);
+        draft.validate().map_err(|error| error.to_string())?;
+        Ok(ProfileCall {
+            confirm: draft.replace_prompt(&self.profiles),
+            request: ApiRequest::save_import_profile(&draft).map_err(UiError::from),
+        })
+    }
+
+    /// After the server saved a profile: closes the name box, uses the
+    /// profile and returns the status ([`messages::profile_saved`]).
+    pub fn profile_saved(&mut self, saved: &ProfileSaved) -> String {
+        self.profile_name = None;
+        self.picked = Some(saved.profile.name.clone());
+        saved.message()
+    }
+
+    /// The request deleting the profile in use; `None` without one.
+    pub fn delete_profile_call(&self) -> Option<ProfileDelete> {
+        let profile = find_profile(&self.profiles, self.picked.as_deref()?)?;
+        Some(ProfileDelete {
+            request: ApiRequest::delete_import_profile(profile.id),
+            confirm: messages::confirm_delete_profile(&profile.name),
+            message: messages::profile_deleted(&profile.name),
+        })
+    }
+
+    /// Reads the file with the profile `name` (options, columns fitted to
+    /// the file, default account) and loads its rows when every mapped
+    /// column is there; `None` stops using a profile.
+    fn use_profile(&mut self, name: Option<String>) {
+        let profile = name.and_then(|name| find_profile(&self.profiles, &name).cloned());
+        self.picked = profile.as_ref().map(|p| p.name.clone());
+        let (Some(profile), Some(file_name)) = (profile, self.file_name.clone()) else {
+            return;
+        };
+        self.options = profile.options;
+        self.skip_text = if profile.options.skip_rows == 0 {
+            String::new()
+        } else {
+            profile.options.skip_rows.to_string()
+        };
+        self.default_account.clone_from(&profile.default_account);
+        self.session = None;
+        self.reread();
+        let Some(table) = &self.table else {
+            return;
+        };
+        let (columns, fits) = profile.columns_for(table.column_count());
+        self.columns = columns;
+        let message = profile.applied_message(&file_name, fits);
+        if fits {
+            self.load_rows();
+            if self.session.is_some() {
+                self.notice = Some(message);
+            }
+        } else {
+            self.mapping_error = Some(message);
+        }
     }
 
     /// Gives the loaded session the user's `transactions` as history and
@@ -406,6 +538,16 @@ impl ImportState {
             }
             ImportAction::Close => self.closing = true,
             ImportAction::CancelClose => self.closing = false,
+            ImportAction::UseProfile(name) => self.use_profile(name),
+            ImportAction::OpenSaveProfile => {
+                self.profile_name = Some(self.picked.clone().unwrap_or_default());
+            }
+            ImportAction::ProfileName(text) => {
+                if let Some(name) = &mut self.profile_name {
+                    *name = text;
+                }
+            }
+            ImportAction::CancelSaveProfile => self.profile_name = None,
         }
         Ok(())
     }
@@ -418,11 +560,16 @@ impl ImportState {
             options: self.options,
             skip_text: std::mem::take(&mut self.skip_text),
             default_account: std::mem::take(&mut self.default_account),
+            profiles: std::mem::take(&mut self.profiles),
+            picked: self.picked.take(),
             ..Self::default()
         };
         self.reread();
         if let Some(table) = &self.table {
             self.columns = table.detect_columns();
+        }
+        if self.picked.is_some() {
+            self.use_profile(self.picked.clone());
         }
     }
 
@@ -449,10 +596,13 @@ impl ImportState {
         }
     }
 
-    /// Clears the page, keeping only the default account.
+    /// Clears the page, keeping only the default account and the profiles
+    /// (and which one is in use).
     fn reset(&mut self) {
         *self = Self {
             default_account: std::mem::take(&mut self.default_account),
+            profiles: std::mem::take(&mut self.profiles),
+            picked: self.picked.take(),
             ..Self::default()
         };
     }

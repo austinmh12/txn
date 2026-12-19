@@ -16,16 +16,17 @@ use txn_core::import::{
     Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
     RowForm, import_exported, read_csv,
 };
-use txn_core::messages::{capitalise, filled_from_history, plural};
-use txn_core::{Snapshot, Transaction};
+use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, find_profile};
+use txn_core::messages::{self, capitalise, filled_from_history, plural};
+use txn_core::{Snapshot, Transaction, names_match};
 
-use crate::command::Command;
+use crate::command::{Command, Outcome};
 use crate::draft::DraftStore;
 use crate::fields::handle_autocomplete_key;
 use crate::pages::export::{ExportDialog, ExportKey};
 use crate::pages::move_selection;
 use crate::pages::rename::{RenameDialog, RenameKey};
-use crate::reaction::Reaction;
+use crate::reaction::{Confirm, Reaction};
 use crate::text::{edit_text, is_plain};
 
 /// Records shown in the file preview of the mapping step.
@@ -39,6 +40,8 @@ pub enum ImportFocus {
     /// The file path box.
     #[default]
     Path,
+    /// The import profile picker: ←→ pick, Enter use it, `d` delete it.
+    Profile,
     /// The "First row is a header" check box.
     Header,
     /// The Skip rows box.
@@ -213,6 +216,9 @@ pub enum Change {
     Skip(usize),
     /// Map a field to a column (`None` unmaps it).
     Column(Field, Option<usize>),
+    /// Read the file with the named import profile (`None`: stop using
+    /// one; the file stays as it is read now).
+    Profile(Option<String>),
     /// Read the rows again.
     Reload,
 }
@@ -288,6 +294,15 @@ pub struct ImportPage {
     /// Which descriptions only match another with the same amount (the
     /// user's setting, see [`ImportPage::set_amount_rule`]).
     amount_rule: AmountRule,
+    /// The user's import profiles (see [`ImportPage::set_profiles`]).
+    profiles: Vec<ImportProfile>,
+    /// Highlighted entry of the profile picker: 0 is "No profile", then
+    /// the profiles in order.
+    pub profile_cursor: usize,
+    /// Name of the profile in use: it reads every file loaded from now on.
+    pub picked: Option<String>,
+    /// The "Save as profile" name box (Ctrl+P), while open.
+    pub save_profile: Option<String>,
 }
 
 impl ImportPage {
@@ -328,6 +343,51 @@ impl ImportPage {
         }
     }
 
+    /// Keeps the user's import profiles (call it after every sync or
+    /// reload). A picked profile that is gone is no longer used.
+    pub fn set_profiles(&mut self, profiles: &[ImportProfile]) {
+        self.profiles = profiles.to_vec();
+        if let Some(name) = &self.picked
+            && find_profile(&self.profiles, name).is_none()
+        {
+            self.picked = None;
+        }
+        self.profile_cursor = self.picked_index();
+    }
+
+    /// The user's import profiles.
+    pub fn profiles(&self) -> &[ImportProfile] {
+        &self.profiles
+    }
+
+    /// The profile under the picker's cursor; `None` for "No profile".
+    pub fn highlighted_profile(&self) -> Option<&ImportProfile> {
+        self.profile_cursor
+            .checked_sub(1)
+            .and_then(|i| self.profiles.get(i))
+    }
+
+    /// The picker position of the profile in use (0 for none).
+    fn picked_index(&self) -> usize {
+        self.picked
+            .as_deref()
+            .and_then(|name| {
+                self.profiles
+                    .iter()
+                    .position(|p| names_match(&p.name, name))
+            })
+            .map_or(0, |i| i + 1)
+    }
+
+    /// After the server saved a profile: closes the name box and uses it.
+    pub fn profile_saved(&mut self, outcome: &Outcome) {
+        if let Outcome::ImportProfileSaved(saved) = outcome {
+            self.save_profile = None;
+            self.picked = Some(saved.profile.name.clone());
+            self.profile_cursor = self.picked_index();
+        }
+    }
+
     /// The focusable parts, in Tab order.
     pub fn focusable(&self) -> Vec<ImportFocus> {
         let mut parts = vec![ImportFocus::Path];
@@ -335,6 +395,7 @@ impl ImportPage {
             return parts;
         }
         parts.extend([
+            ImportFocus::Profile,
             ImportFocus::Header,
             ImportFocus::Skip,
             ImportFocus::Columns,
@@ -441,18 +502,22 @@ impl ImportPage {
     }
 
     /// Reads the file at `path`; on failure the current file stays.
-    pub fn load_file(&mut self, path: &str) {
+    pub fn load_file(&mut self, path: &str) -> Reaction {
         let path = path.trim();
         match std::fs::read_to_string(path) {
             Ok(text) => self.load_text(path, &text),
-            Err(error) => self.problems = vec![format!("Could not read \"{path}\": {error}")],
+            Err(error) => {
+                self.problems = vec![format!("Could not read \"{path}\": {error}")];
+                Reaction::Handled
+            }
         }
     }
 
     /// Reads CSV `text` (from the file `name`) with the default options and
     /// detected columns, ready for choosing columns; or lists its problems,
-    /// keeping the current file.
-    pub fn load_text(&mut self, name: &str, text: &str) {
+    /// keeping the current file. With a profile picked, the file is read
+    /// its way and the rows loaded (the reaction says how that went).
+    pub fn load_text(&mut self, name: &str, text: &str) -> Reaction {
         let options = CsvOptions::default();
         match read_csv(text, &options) {
             Ok(table) => {
@@ -469,8 +534,56 @@ impl ImportPage {
                 self.column_index = 0;
                 self.problems.clear();
                 self.focus = ImportFocus::Columns;
+                match self.picked.clone() {
+                    Some(profile) => self.use_profile(Some(profile)),
+                    None => Reaction::Handled,
+                }
             }
-            Err(error) => self.problems = problems(&error),
+            Err(error) => {
+                self.problems = problems(&error);
+                Reaction::Handled
+            }
+        }
+    }
+
+    /// Reads the file with the profile `name` (options, columns fitted to
+    /// the file, default account) and loads the rows when its columns are
+    /// all there; `None` stops using a profile.
+    fn use_profile(&mut self, name: Option<String>) -> Reaction {
+        let profile = name.and_then(|name| find_profile(&self.profiles, &name).cloned());
+        self.picked = profile.as_ref().map(|p| p.name.clone());
+        self.profile_cursor = self.picked_index();
+        let Some(profile) = profile else {
+            return Reaction::Handled;
+        };
+        if self.file.is_none() {
+            return Reaction::Handled;
+        }
+        self.skip_text = skip_text(profile.options.skip_rows);
+        self.default_account.clone_from(&profile.default_account);
+        self.session = None;
+        self.reset_rows_view();
+        let Some(file) = &mut self.file else {
+            return Reaction::Handled;
+        };
+        file.options = profile.options;
+        let read = file.reread();
+        if let Err(error) = read {
+            self.problems = problems(&error);
+            self.focus = ImportFocus::Columns;
+            return Reaction::Error(capitalise(&error.to_string()));
+        }
+        let (columns, fits) = profile.columns_for(file.column_count());
+        file.columns = columns;
+        let applied = profile.applied_message(&file.name, fits);
+        self.problems.clear();
+        if !fits {
+            self.focus = ImportFocus::Columns;
+            return Reaction::Error(applied);
+        }
+        match self.load_rows() {
+            Reaction::Notice(loaded) => Reaction::Notice(format!("{applied}. {loaded}")),
+            other => other,
         }
     }
 
@@ -524,14 +637,17 @@ impl ImportPage {
         self.suggestion = 0;
     }
 
-    /// Back to an empty page, keeping the path, the default account and the
-    /// draft store.
+    /// Back to an empty page, keeping the path, the default account, the
+    /// draft store and the profiles (and which one is in use).
     fn reset(&mut self) {
         *self = Self {
             path: std::mem::take(&mut self.path),
             default_account: std::mem::take(&mut self.default_account),
             drafts: self.drafts.take(),
             saved: self.saved.take(),
+            profiles: std::mem::take(&mut self.profiles),
+            profile_cursor: self.profile_cursor,
+            picked: self.picked.take(),
             ..Self::default()
         };
     }
@@ -585,6 +701,10 @@ impl ImportPage {
                 return Reaction::Handled;
             }
             KeyCode::Char('l') if ctrl => return self.request(Change::Reload),
+            KeyCode::Char('p') if ctrl && self.file.is_some() => {
+                self.save_profile = Some(self.picked.clone().unwrap_or_default());
+                return Reaction::Handled;
+            }
             KeyCode::Char('r') if ctrl => {
                 if self.session.is_some() {
                     self.rename = Some(RenameDialog::default());
@@ -623,6 +743,7 @@ impl ImportPage {
                 }
                 return edit_text(&mut self.path, key).then_some(Reaction::Handled);
             }
+            ImportFocus::Profile => return self.profile_key(key),
             ImportFocus::Header => {
                 if enter || (key.code == KeyCode::Char(' ') && is_plain(key)) {
                     let on = self.file.as_ref().is_some_and(|f| f.options.has_header);
@@ -684,6 +805,69 @@ impl ImportPage {
             }
         }
         None
+    }
+
+    /// The profile picker: ←→ pick, Enter reads the file with it, `d` or
+    /// Delete deletes it (asking first).
+    fn profile_key(&mut self, key: &KeyEvent) -> Option<Reaction> {
+        let count = self.profiles.len() + 1;
+        match key.code {
+            KeyCode::Left => self.profile_cursor = (self.profile_cursor + count - 1) % count,
+            KeyCode::Right => self.profile_cursor = (self.profile_cursor + 1) % count,
+            KeyCode::Enter => {
+                let name = self.highlighted_profile().map(|p| p.name.clone());
+                return Some(self.request(Change::Profile(name)));
+            }
+            KeyCode::Char('d') | KeyCode::Delete if is_plain(key) => {
+                let profile = self.highlighted_profile()?.clone();
+                return Some(Reaction::Confirm(Confirm {
+                    message: messages::confirm_delete_profile(&profile.name),
+                    command: Command::DeleteImportProfile(profile),
+                }));
+            }
+            _ => return None,
+        }
+        Some(Reaction::Handled)
+    }
+
+    /// The "Save as profile" name box: typing edits, Enter saves the
+    /// current options, columns and default account under the name (asking
+    /// before replacing one), Esc closes.
+    fn save_profile_key(&mut self, key: &KeyEvent) -> Reaction {
+        let Some(name) = &mut self.save_profile else {
+            return Reaction::Handled;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.save_profile = None;
+                Reaction::Handled
+            }
+            KeyCode::Enter => {
+                let Some(file) = &self.file else {
+                    return Reaction::Handled;
+                };
+                let draft = ImportProfileDraft::new(
+                    name,
+                    file.options,
+                    file.columns,
+                    &self.default_account,
+                );
+                if let Err(error) = draft.validate() {
+                    return Reaction::Error(error.to_string());
+                }
+                match draft.replace_prompt(&self.profiles) {
+                    Some(message) => Reaction::Confirm(Confirm {
+                        message,
+                        command: Command::SaveImportProfile(draft),
+                    }),
+                    None => Reaction::Run(Command::SaveImportProfile(draft)),
+                }
+            }
+            _ => {
+                edit_text(name, key);
+                Reaction::Handled
+            }
+        }
     }
 
     /// The Skip rows box: digits only. Without loaded rows the value
@@ -774,7 +958,8 @@ impl ImportPage {
     /// Applies `change` now, or asks first when it would discard loaded
     /// rows.
     fn request(&mut self, change: Change) -> Reaction {
-        if self.session.is_some() {
+        // Dropping the profile changes nothing already read.
+        if self.session.is_some() && change != Change::Profile(None) {
             self.confirm = Some(PageConfirm::Change(change));
             return Reaction::Handled;
         }
@@ -784,20 +969,16 @@ impl ImportPage {
     /// Applies `change`, reading the rows again if they were loaded.
     fn apply(&mut self, change: Change) -> Reaction {
         let reload = self.session.is_some();
+        match change {
+            Change::File(path) => return self.load_file(&path),
+            Change::Profile(name) => return self.use_profile(name),
+            _ => {}
+        }
         let Some(file) = &mut self.file else {
-            return match change {
-                Change::File(path) => {
-                    self.load_file(&path);
-                    Reaction::Handled
-                }
-                _ => Reaction::Error("Choose a CSV file first".to_owned()),
-            };
+            return Reaction::Error("Choose a CSV file first".to_owned());
         };
         let read = match change {
-            Change::File(path) => {
-                self.load_file(&path);
-                return Reaction::Handled;
-            }
+            Change::File(_) | Change::Profile(_) => return Reaction::Handled,
             Change::Reload => return self.load_rows(),
             Change::Header(on) => {
                 file.options.has_header = on;
@@ -835,6 +1016,9 @@ impl ImportPage {
         Some(match self.confirm.as_ref()? {
             PageConfirm::Change(Change::File(path)) => format!(
                 "Load \"{path}\" instead? The rows loaded now, with your fixes, edits and answers, will be lost."
+            ),
+            PageConfirm::Change(Change::Profile(Some(name))) => format!(
+                "Read the file with profile \"{name}\"? Your fixes, edits and answers will be lost."
             ),
             PageConfirm::Change(_) => {
                 "Reload the rows? Your fixes, edits and answers will be lost.".to_owned()
@@ -977,6 +1161,9 @@ impl ImportPage {
     fn handle_dialog_key(&mut self, key: &KeyEvent, data: &Snapshot) -> Option<Reaction> {
         if self.confirm.is_some() {
             return Some(self.answer_confirm(key));
+        }
+        if self.save_profile.is_some() {
+            return Some(self.save_profile_key(key));
         }
         if let Some(dialog) = &mut self.export {
             return Some(match dialog.handle_key(key, &data.transactions) {
@@ -2377,6 +2564,7 @@ mod tests {
                 page.focusable(),
                 [
                     ImportFocus::Path,
+                    ImportFocus::Profile,
                     ImportFocus::Header,
                     ImportFocus::Skip,
                     ImportFocus::Columns,
@@ -2663,5 +2851,199 @@ mod tests {
     #[test]
     fn copy_path_of_a_bare_name() {
         assert_eq!(copy_path("bank.csv"), "bank (unfinished).csv");
+    }
+
+    mod profiles {
+        use txn_core::ImportProfileId;
+        use txn_core::import_profiles::ProfileSaved;
+
+        use super::*;
+        use crate::reaction::Confirm;
+
+        /// Skips one preamble row, reads Date/Description/Amount from
+        /// columns 0/1/2 and defaults to Checking.
+        fn chase() -> ImportProfile {
+            let mut columns = ColumnMap::default();
+            columns.set(Field::Date, Some(0));
+            columns.set(Field::Description, Some(1));
+            columns.set(Field::Amount, Some(2));
+            ImportProfile {
+                id: ImportProfileId(3),
+                name: "Chase".into(),
+                options: CsvOptions {
+                    has_header: true,
+                    skip_rows: 1,
+                },
+                columns,
+                default_account: "Checking".into(),
+            }
+        }
+
+        /// A file whose first data row is a preamble the profile skips.
+        const CHASE_FILE: &str = "When,What,How much
+            Account 1234,,
+            11/3/2026,STARBUCKS,-5.40
+";
+
+        fn with_profiles(text: &str) -> ImportPage {
+            let mut page = ImportPage::default();
+            page.set_profiles(&[chase()]);
+            page.load_text("bank.csv", text);
+            page
+        }
+
+        fn pick_chase(page: &mut ImportPage) -> Reaction {
+            page.focus = ImportFocus::Profile;
+            press(page, key(KeyCode::Right));
+            press(page, key(KeyCode::Enter))
+        }
+
+        #[test]
+        fn profile_follows_the_path_once_a_file_is_loaded() {
+            let page = with_profiles(CHASE_FILE);
+            assert_eq!(
+                &page.focusable()[..2],
+                [ImportFocus::Path, ImportFocus::Profile]
+            );
+        }
+
+        #[test]
+        fn picking_one_reads_the_file_its_way_and_loads_the_rows() {
+            let mut page = with_profiles(CHASE_FILE);
+            let reaction = pick_chase(&mut page);
+            let session = page.session.as_ref().unwrap();
+            assert_eq!(
+                (
+                    session.rows().len(),
+                    session.default_account(),
+                    page.skip_text.as_str(),
+                    page.picked.as_deref()
+                ),
+                (1, "Checking", "1", Some("Chase"))
+            );
+            assert!(
+                matches!(&reaction, Reaction::Notice(text) if text.starts_with(&messages::profile_applied("Chase", "bank.csv"))),
+                "{reaction:?}"
+            );
+        }
+
+        #[test]
+        fn the_picked_profile_reads_the_next_file_too() {
+            let mut page = with_profiles(CHASE_FILE);
+            pick_chase(&mut page);
+            page.reset();
+            page.load_text("december.csv", CHASE_FILE);
+            assert_eq!(row_count(&page), Some(1));
+        }
+
+        #[test]
+        fn no_profile_leaves_the_file_as_detected() {
+            let mut page = with_profiles(CHASE_FILE);
+            pick_chase(&mut page);
+            page.reset();
+            page.load_text("december.csv", BANK);
+            page.focus = ImportFocus::Profile;
+            press(&mut page, key(KeyCode::Left));
+            press(&mut page, key(KeyCode::Enter));
+            page.load_text("january.csv", BANK);
+            assert_eq!((page.picked.as_deref(), row_count(&page)), (None, None));
+        }
+
+        #[test]
+        fn columns_the_file_lacks_are_unmapped_and_said() {
+            let mut page = with_profiles(
+                "A,B
+1,2
+3,4
+",
+            );
+            let reaction = pick_chase(&mut page);
+            assert_eq!(
+                (reaction, row_count(&page)),
+                (
+                    Reaction::Error(messages::profile_columns_missing("Chase", "bank.csv")),
+                    None
+                )
+            );
+        }
+
+        #[test]
+        fn picking_with_rows_loaded_asks_first() {
+            let mut page = with_profiles(BANK);
+            page.load_rows();
+            pick_chase(&mut page);
+            assert!(page.confirm.is_some());
+        }
+
+        #[test]
+        fn ctrl_p_saves_the_current_settings_under_a_name() {
+            let mut page = with_profiles(BANK);
+            page.default_account = "Savings".into();
+            press(&mut page, ctrl('p'));
+            typed(&mut page, "Amex");
+            let reaction = press(&mut page, key(KeyCode::Enter));
+            let file = file(&page);
+            assert_eq!(
+                reaction,
+                Reaction::Run(Command::SaveImportProfile(ImportProfileDraft::new(
+                    "Amex",
+                    file.options,
+                    file.columns,
+                    "Savings"
+                )))
+            );
+        }
+
+        #[test]
+        fn saving_over_a_name_in_use_asks_first() {
+            let mut page = with_profiles(BANK);
+            press(&mut page, ctrl('p'));
+            typed(&mut page, "chase");
+            let reaction = press(&mut page, key(KeyCode::Enter));
+            assert!(
+                matches!(&reaction, Reaction::Confirm(Confirm { message, .. }) if *message == messages::confirm_replace_profile("Chase")),
+                "{reaction:?}"
+            );
+        }
+
+        #[test]
+        fn a_blank_name_is_an_error() {
+            let mut page = with_profiles(BANK);
+            press(&mut page, ctrl('p'));
+            let reaction = press(&mut page, key(KeyCode::Enter));
+            assert_eq!(
+                reaction,
+                Reaction::Error(messages::PROFILE_NAME_MISSING.to_owned())
+            );
+        }
+
+        #[test]
+        fn a_saved_profile_closes_the_prompt_and_is_picked() {
+            let mut page = with_profiles(BANK);
+            press(&mut page, ctrl('p'));
+            page.profile_saved(&crate::command::Outcome::ImportProfileSaved(ProfileSaved {
+                profile: chase(),
+                replaced: false,
+            }));
+            assert_eq!(
+                (page.save_profile.is_none(), page.picked.as_deref()),
+                (true, Some("Chase"))
+            );
+        }
+
+        #[test]
+        fn d_on_a_profile_asks_to_delete_it() {
+            let mut page = with_profiles(BANK);
+            page.focus = ImportFocus::Profile;
+            press(&mut page, key(KeyCode::Right));
+            let reaction = press(&mut page, ch('d'));
+            assert_eq!(
+                reaction,
+                Reaction::Confirm(Confirm {
+                    message: messages::confirm_delete_profile("Chase"),
+                    command: Command::DeleteImportProfile(chase()),
+                })
+            );
+        }
     }
 }

@@ -62,6 +62,11 @@ id_type!(
     BudgetId
 );
 id_type!(
+    /// Database id of an import profile
+    /// ([`ImportProfile`](crate::import_profiles::ImportProfile)).
+    ImportProfileId
+);
+id_type!(
     /// Database id of an undo point ([`UndoPoint`](crate::undo::UndoPoint)).
     UndoId
 );
@@ -351,6 +356,9 @@ pub enum ValidationError {
     /// A budget can't be saved.
     #[error(transparent)]
     Budget(#[from] crate::budgets::BudgetError),
+    /// An import profile can't be saved.
+    #[error(transparent)]
+    ImportProfile(#[from] crate::import_profiles::ProfileError),
     /// The cleared balance after reconciling doesn't match the statement.
     #[error("{}", crate::messages::reconcile_mismatch(*.statement, *.cleared))]
     Unbalanced {

@@ -38,6 +38,8 @@
 //!   [`SyncTracker`](sync::SyncTracker), which decides what a poll reloads.
 //! - [`dates`]: date parsing and display.
 //! - [`import`]: reading CSV exports and filling in their missing accounts.
+//! - [`import_profiles`]: a bank's saved import settings, picked when
+//!   loading a file.
 //! - [`export`]: writing transactions in a date range to CSV.
 //! - [`bulk`]: matching transactions by description, copying one edit to all
 //!   of them, and regex description renames.
@@ -68,6 +70,7 @@ pub mod empty;
 pub mod export;
 pub mod forms;
 pub mod import;
+pub mod import_profiles;
 pub mod lookahead;
 pub mod matching;
 pub mod messages;
@@ -97,9 +100,9 @@ pub use forms::{
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Budget, BudgetId, Category, CategoryId, DeviceId, LowBalanceLimit,
-    OTHER_CATEGORY, Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId,
-    START_CATEGORY, Transaction, TransactionDraft, TransactionId, UndoId, User, UserId,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, DeviceId, ImportProfileId,
+    LowBalanceLimit, OTHER_CATEGORY, Reconciliation, ReconciliationId, Repeat, RepeatDraft,
+    RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId, UndoId, User, UserId,
     ValidationError, names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};

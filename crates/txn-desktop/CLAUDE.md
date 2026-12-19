@@ -115,6 +115,7 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
 | `save_queue.rs` | `SaveQueue`: one settings save in flight, the newest waiting change sent next; `is_busy()` |
 | `grid.rs` | Window-independent table models (`Grid`) for the Accounts and Transactions pages |
 | `import_flow.rs` | `ImportFlow`: all Import page state as plain Rust (file, CSV options, mapping, `ImportSession`). `load_rows`, `apply` and `from_draft` take the user's transactions and call `ImportSession::set_history` (history isn't in drafts); `set_history` refreshes it after a sync |
+| `import_flow.rs` (profiles) | `ImportFlow::apply_profile(&ImportProfile, history) -> Result<String, String>`: options, columns fitted to the file (`columns_for`), rows loaded with the profile's default account; `Ok(profile_applied)` or the error text (`profile_columns_missing`, read/load errors) |
 | `backup_flow.rs` | Back up / Restore / Delete all data without a window: `write_backup` ("Backed up …" status), `read_backup` (`Backup::from_json`, errors go to the status and nothing is sent), `restore_prompt`/`restored_message` (backup's local date), `ProtectedAction`, `classify` (`BadLogin` becomes `WRONG_PASSWORD` for the dialog, 429 keeps the server text, `Unauthorized` ends the session), `can_submit` |
 | `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
 | `auto_backup_flow.rs` | Automatic backups without a window: `rows(backups)` (`AutoBackupRow { id, line }`, `auto_backup::line` at local dates), `file_name(listed)`, `write_download(path, listed, backup)` (`messages::auto_backup_saved` or "Could not save …") |
@@ -223,6 +224,14 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   `ImportFlow::set_amount_rule` after `load_rows`/`from_draft`, as drafts don't keep it).
   `UserSettings` is no longer `Copy`.
 - Import sets `ImportBatch::with_file_name` so the undo label names the file.
+- **Import profiles** (`ui/import_page.rs`): a Profile `Select` (`profile_choices`: No profile + `Snapshot::import_profiles`)
+  above the read options, Save as profile… (dialog with a name box, prefilled with the picked name; `save_profile`
+  validates, closes, and emits `Command::SaveImportProfile` at once or after a `confirm_replace_profile` alert) and
+  Delete profile (alert, then `Command::DeleteImportProfile`). Picking one (`pick_profile`; with rows loaded a "Reload
+  rows?" alert first) runs `use_profile`: default account input set, `ImportFlow::apply_profile`, `profile_applied`
+  notice or the error in the problems. `picked` stays for later files (`load_text` applies it); `set_data` refreshes
+  the dropdown when the profiles change and drops a deleted one; `command_succeeded(SaveImportProfile)` picks the
+  saved name.
 
 ### Folding, jump bar, checklist (`ui/fold.rs`, `ui/summary_page.rs`, `ui/details_page.rs`, `ui/app.rs`)
 

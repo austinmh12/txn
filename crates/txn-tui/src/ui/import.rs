@@ -31,7 +31,7 @@ const BAD_ROW_LIMIT: usize = 5;
 
 /// How the page works, shown before a file is loaded.
 const HELP: [&str; 8] = [
-    "1. Type the path of a .csv file and press Enter.",
+    "1. Type the path of a .csv file and press Enter (a profile picked before reads it at once).",
     "2. Say whether the first row is a header (Space) and how many rows after it to skip.",
     "3. Pick the column for each field with ↑↓ and ←→ (* = required), then Load rows (Enter or Ctrl+L).",
     "4. Fix or remove the rows that can't be read, choose a default account and answer for",
@@ -88,7 +88,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         u16::try_from(page.problems.len().min(PROBLEM_LIMIT + 1)).unwrap_or(0) + 1
     };
     let [top, problem_area, bottom] = Layout::vertical([
-        Constraint::Length(12),
+        Constraint::Length(13),
         Constraint::Length(problem_rows),
         Constraint::Fill(1),
     ])
@@ -124,6 +124,9 @@ fn render_dialogs(app: &App, frame: &mut Frame, area: Rect) {
     if let Some(close) = &page.close {
         render_close(page, close, frame, area);
     }
+    if let Some(name) = &page.save_profile {
+        render_save_profile(name, frame, area);
+    }
     if let Some(export) = &page.export {
         render_export(export, frame, area);
     }
@@ -154,6 +157,8 @@ fn render_file(page: &ImportPage, frame: &mut Frame, area: Rect) {
         return;
     };
 
+    lines.push(profile_line(page));
+
     let focused = page.focus == ImportFocus::Header;
     let mut header = label(focused, "Header");
     let check = if file.options.has_header {
@@ -183,6 +188,42 @@ fn render_file(page: &ImportPage, frame: &mut Frame, area: Rect) {
 
     frame.render_widget(Paragraph::new(lines), inner);
     set_cursor(frame, cursor);
+}
+
+/// `Profile     ‹ Chase checking ›`: the picker's highlighted entry, marked
+/// "in use" when it is the profile reading the file.
+fn profile_line(page: &ImportPage) -> Line<'static> {
+    let focused = page.focus == ImportFocus::Profile;
+    let mut spans = label(focused, messages::PROFILE_LABEL);
+    let shown = page
+        .highlighted_profile()
+        .map_or(messages::NO_PROFILE, |p| p.name.as_str());
+    if page.profiles().is_empty() {
+        spans.push(Span::styled(
+            format!("{} · Ctrl+P saves one", messages::NO_PROFILE),
+            dim(),
+        ));
+        return Line::from(spans);
+    }
+    let text = if focused {
+        format!("‹ {shown} ›")
+    } else {
+        shown.to_owned()
+    };
+    spans.push(Span::raw(text));
+    let in_use = page
+        .highlighted_profile()
+        .zip(page.picked.as_deref())
+        .is_some_and(|(p, name)| txn_core::names_match(&p.name, name));
+    if in_use {
+        spans.push(Span::styled("  in use", Style::new().fg(Color::Cyan)));
+    } else if focused {
+        spans.push(Span::styled(
+            "  Enter to use",
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    Line::from(spans)
 }
 
 /// One line per field: `Date *      ‹ Posted Date ›`.
@@ -779,6 +820,35 @@ fn render_close(page: &ImportPage, close: &ClosePrompt, frame: &mut Frame, area:
         if x < inner.width {
             frame.set_cursor_position((inner.x + x, inner.y + 1));
         }
+    }
+}
+
+/// The Save as profile dialog (Ctrl+P): the name box.
+fn render_save_profile(name: &str, frame: &mut Frame, area: Rect) {
+    let dialog = popup(area, 70, 7);
+    frame.render_widget(Clear, dialog);
+    let block =
+        panel(messages::SAVE_PROFILE_TITLE, true).border_style(Style::new().fg(Color::Yellow));
+    let inner = block.inner(dialog);
+    let prefix = format!("{}: ", messages::PROFILE_NAME_LABEL);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(prefix.clone(), focus_style(true)),
+            Span::raw(name.to_owned()),
+        ]),
+        Line::default(),
+        Line::from(Span::styled(messages::PROFILE_HINT, dim())),
+        Line::from(Span::styled("Enter save · Esc cancel", dim())),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
+        dialog,
+    );
+    let x = u16::try_from(Span::raw(format!("{prefix}{name}")).width()).unwrap_or(u16::MAX);
+    if x < inner.width {
+        frame.set_cursor_position((inner.x + x, inner.y));
     }
 }
 

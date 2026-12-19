@@ -9,6 +9,7 @@ use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, Tr
 use txn_core::api::{AccountUpdate, BudgetChange, DataReset, LowBalanceChange, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
+use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::messages::{self, with_undo_hint};
 use txn_core::{
     Account, AccountId, Category, CategoryId, Money, Repeat, RepeatDraft, RepeatId, Transaction,
@@ -72,6 +73,10 @@ pub enum Command {
         /// The change to send.
         change: BudgetChange,
     },
+    /// Save an import profile (replacing one of the same name).
+    SaveImportProfile(ImportProfileDraft),
+    /// Delete an import profile.
+    DeleteImportProfile(ImportProfile),
     /// Set or remove an account's low-balance limit.
     SetLowBalanceLimit {
         /// The account.
@@ -191,6 +196,10 @@ pub enum Outcome {
         /// What was sent.
         change: BudgetChange,
     },
+    /// An import profile was saved.
+    ImportProfileSaved(ProfileSaved),
+    /// An import profile was deleted.
+    ImportProfileDeleted(ImportProfile),
     /// An account's low-balance limit was saved or removed.
     LowBalanceSaved {
         /// Name of the account.
@@ -279,6 +288,8 @@ impl Outcome {
                 with_undo_hint(&messages::category_deleted(category, *moved))
             }
             Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
+            Self::ImportProfileSaved(saved) => saved.message(),
+            Self::ImportProfileDeleted(profile) => messages::profile_deleted(&profile.name),
             Self::LowBalanceSaved { name, limit } => messages::low_balance_saved(name, *limit),
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
@@ -316,6 +327,20 @@ fn undoable_if(changed: bool, status: String) -> String {
     } else {
         status
     }
+}
+
+/// Saves an import profile and describes it.
+async fn save_profile(store: &Client, draft: &ImportProfileDraft) -> Result<Outcome, ClientError> {
+    Ok(Outcome::ImportProfileSaved(
+        store.save_import_profile(draft).await?,
+    ))
+}
+
+/// Deletes an import profile and describes it.
+async fn delete_profile(store: &Client, profile: &ImportProfile) -> Result<Outcome, ClientError> {
+    Ok(Outcome::ImportProfileDeleted(
+        store.delete_import_profile(profile.id).await?,
+    ))
 }
 
 /// Saves a reconciliation and describes it.
@@ -399,16 +424,12 @@ impl Command {
                     change,
                 }
             }
+            Self::SaveImportProfile(draft) => save_profile(store, &draft).await?,
+            Self::DeleteImportProfile(profile) => delete_profile(store, &profile).await?,
             Self::SetLowBalanceLimit { id, name, change } => {
                 set_low_balance_limit(store, id, name, change).await?
             }
-            Self::SetAccountTracked { id, tracked } => {
-                let update = AccountUpdate {
-                    tracked: Some(tracked),
-                    ..AccountUpdate::default()
-                };
-                Outcome::AccountTrackingChanged(store.update_account(id, &update).await?)
-            }
+            Self::SetAccountTracked { id, tracked } => set_tracked(store, id, tracked).await?,
             Self::RenameAccount { id, old_name, name } => {
                 let update = AccountUpdate {
                     name: Some(name),
@@ -439,6 +460,17 @@ impl Command {
             Self::Reconcile { account, request } => reconcile(store, account, &request).await?,
         })
     }
+}
+
+/// Runs [`Command::SetAccountTracked`].
+async fn set_tracked(store: &Client, id: AccountId, tracked: bool) -> Result<Outcome, ClientError> {
+    let update = AccountUpdate {
+        tracked: Some(tracked),
+        ..AccountUpdate::default()
+    };
+    Ok(Outcome::AccountTrackingChanged(
+        store.update_account(id, &update).await?,
+    ))
 }
 
 /// Runs [`Command::SetLowBalanceLimit`].
@@ -571,6 +603,21 @@ mod tests {
                 outcome.message(),
                 messages::budget_saved("Groceries", &change)
             );
+        }
+
+        #[test]
+        fn import_profile_saved_says_whether_it_replaced_one() {
+            let outcome = Outcome::ImportProfileSaved(ProfileSaved {
+                profile: ImportProfile {
+                    id: txn_core::ImportProfileId(1),
+                    name: "Chase".into(),
+                    options: txn_core::import::CsvOptions::default(),
+                    columns: txn_core::import::ColumnMap::default(),
+                    default_account: String::new(),
+                },
+                replaced: true,
+            });
+            assert_eq!(outcome.message(), messages::profile_saved("Chase", true));
         }
 
         #[test]

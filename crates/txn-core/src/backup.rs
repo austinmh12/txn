@@ -1,8 +1,9 @@
 //! Full backups of one user's data (Settings → Back up… / Restore…).
 //!
 //! A [`Backup`] is one JSON file holding the user's settings, categories,
-//! accounts, repeats, transactions, reconciliations and budgets (files
-//! made before budgets existed have none: the key is optional). It never contains
+//! accounts, repeats, transactions, reconciliations, budgets and import
+//! profiles (files made before budgets or profiles existed have none: the
+//! keys are optional). It never contains
 //! database ids: accounts and categories are referred to by **name** (unique
 //! per user ignoring case) and repeats by a **file-local id** (1, 2, 3…), so
 //! a backup can be restored into any user. Money is whole cents and dates
@@ -26,7 +27,11 @@
 //!                      "from_cleared": true, "to_cleared": false }],
 //!   "reconciliations": [{ "account": "Checking", "statement_date": "2026-01-31",
 //!                         "balance": 123456, "created_at": "2026-02-02T10:00:00Z" }],
-//!   "budgets": [{ "category": "Groceries", "start_month": "2026-06-01", "amount": 60000 }]
+//!   "budgets": [{ "category": "Groceries", "start_month": "2026-06-01", "amount": 60000 }],
+//!   "import_profiles": [{ "name": "Chase checking",
+//!                         "options": { "has_header": true, "skip_rows": 0 },
+//!                         "columns": { "date": 0, "description": 2, "amount": 3 },
+//!                         "default_account": "Checking" }]
 //! }
 //! ```
 //!
@@ -39,6 +44,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::import_profiles::{ImportProfileDraft, ProfileError};
 use crate::messages;
 use crate::model::{OTHER_CATEGORY, START_CATEGORY, names_match};
 use crate::money::Money;
@@ -83,6 +89,10 @@ pub struct Backup {
     /// month first.
     #[serde(default)]
     pub budgets: Vec<BackupBudget>,
+    /// Every import profile, by name ignoring case (files made before
+    /// profiles existed have none: the key is optional).
+    #[serde(default)]
+    pub import_profiles: Vec<ImportProfileDraft>,
 }
 
 /// A category in a backup.
@@ -369,6 +379,18 @@ pub enum BackupError {
         /// The month.
         start_month: NaiveDate,
     },
+    /// An import profile that can't be saved (blank or long name, required
+    /// columns missing).
+    #[error("{}", messages::backup_bad_profile(*.index, &.error.to_string()))]
+    BadProfile {
+        /// The profile's position (from 1).
+        index: usize,
+        /// What is wrong.
+        error: ProfileError,
+    },
+    /// Two import profiles with one name (ignoring case).
+    #[error("{}", messages::backup_duplicate_profile(.0))]
+    DuplicateProfile(String),
     /// A repeat whose schedule can't be used (`every` of 0 or too large,
     /// or an end before its start).
     #[error("{}", messages::backup_bad_schedule(*.index, .error))]
@@ -405,6 +427,7 @@ impl Backup {
             transactions: Vec::new(),
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            import_profiles: Vec::new(),
         }
     }
 
@@ -468,7 +491,8 @@ impl Backup {
     /// reference to an account, category or repeat that isn't listed
     /// ("Other" and "Start" always exist); a repeat with `every` of 0 or an
     /// end before its start; a budget of "Start", not on the 1st of a
-    /// month, below zero, or a second one of a category for the same month.
+    /// month, below zero, or a second one of a category for the same month;
+    /// an import profile that can't be saved or a second one of the same name.
     pub fn validate(&self) -> Result<(), BackupError> {
         check_header(Some(&self.format), Some(self.version))?;
         let categories = unique_names(
@@ -549,6 +573,20 @@ impl Backup {
                     category: budget.category.trim().to_owned(),
                     start_month: budget.start_month,
                 });
+            }
+        }
+        let mut profile_names = HashSet::new();
+        for (i, profile) in self.import_profiles.iter().enumerate() {
+            profile
+                .validate()
+                .map_err(|error| BackupError::BadProfile {
+                    index: i + 1,
+                    error,
+                })?;
+            if !profile_names.insert(key(&profile.name)) {
+                return Err(BackupError::DuplicateProfile(
+                    profile.name.trim().to_owned(),
+                ));
             }
         }
         Ok(())
@@ -1069,6 +1107,52 @@ mod tests {
                     }
                 })
             );
+        }
+
+        fn profile(name: &str) -> ImportProfileDraft {
+            let mut columns = crate::import::ColumnMap::default();
+            columns.set(crate::import::Field::Date, Some(0));
+            columns.set(crate::import::Field::Description, Some(1));
+            columns.set(crate::import::Field::Amount, Some(2));
+            ImportProfileDraft::new(
+                name,
+                crate::import::CsvOptions::default(),
+                columns,
+                "Checking",
+            )
+        }
+
+        #[test]
+        fn accepts_import_profiles() {
+            assert_eq!(
+                check(|b| b.import_profiles = vec![profile("Chase"), profile("Amex")]),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn refuses_a_profile_without_a_name() {
+            let error = check(|b| b.import_profiles = vec![profile("Chase"), profile(" ")]);
+            assert_eq!(
+                error.map_err(|e| e.to_string()),
+                Err("Import profile 2 in the backup: Give the profile a name".to_owned())
+            );
+        }
+
+        #[test]
+        fn refuses_two_profiles_of_one_name_ignoring_case() {
+            assert_eq!(
+                check(|b| b.import_profiles = vec![profile("Chase"), profile("CHASE")]),
+                Err(BackupError::DuplicateProfile("CHASE".into()))
+            );
+        }
+
+        #[test]
+        fn file_without_profiles_reads() {
+            let mut value = serde_json::to_value(sample()).unwrap();
+            value.as_object_mut().unwrap().remove("import_profiles");
+            let read = Backup::from_json(&value.to_string()).map(|b| b.import_profiles.len());
+            assert_eq!(read, Ok(0));
         }
 
         #[test]

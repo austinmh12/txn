@@ -52,11 +52,12 @@ use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
+use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Budget, Category, CategoryId, Credentials, DeviceId, LowBalanceLimit,
-    Repeat, RepeatDraft, RepeatId, ServerUrl, Snapshot, Transaction, TransactionDraft,
-    TransactionId, UserSettings,
+    Account, AccountId, Budget, Category, CategoryId, Credentials, DeviceId, ImportProfileId,
+    LowBalanceLimit, Repeat, RepeatDraft, RepeatId, ServerUrl, Snapshot, Transaction,
+    TransactionDraft, TransactionId, UserSettings,
 };
 
 pub use error::ClientError;
@@ -569,6 +570,38 @@ impl Client {
     ) -> Result<Option<Budget>> {
         let response: BudgetSaved = self.call(ApiRequest::set_budget(id, change)?).await?;
         Ok(response.budget)
+    }
+
+    // ---- import profiles ----------------------------------------------------
+
+    /// The user's import profiles, by name ignoring case.
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`].
+    pub async fn import_profiles(&self) -> Result<Vec<ImportProfile>> {
+        self.call(ApiRequest::import_profiles()).await
+    }
+
+    /// Saves an import profile, replacing one of the same name ignoring case
+    /// ([`ProfileSaved::replaced`] says so).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 422 (blank or long name, required
+    /// columns missing), or see [`ClientError`].
+    pub async fn save_import_profile(&self, draft: &ImportProfileDraft) -> Result<ProfileSaved> {
+        self.call(ApiRequest::save_import_profile(draft)?).await
+    }
+
+    /// Deletes an import profile and returns it.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 for a missing profile, or see
+    /// [`ClientError`].
+    pub async fn delete_import_profile(&self, id: ImportProfileId) -> Result<ImportProfile> {
+        self.call(ApiRequest::delete_import_profile(id)).await
     }
 
     // ---- accounts -----------------------------------------------------------

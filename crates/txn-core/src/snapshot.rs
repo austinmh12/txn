@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::balances::BalanceSheet;
 use crate::budgets::BudgetsPanel;
 use crate::details::{Details, DetailsView};
+use crate::import_profiles::ImportProfile;
 use crate::lookahead::{Lookahead, LowBalanceWarning};
 use crate::model::{
     Account, AccountId, Budget, Category, CategoryId, LowBalanceLimit, Reconciliation, Repeat,
@@ -37,6 +38,10 @@ pub struct Snapshot {
     /// first (see [`budgets`](crate::budgets)).
     #[serde(default)]
     pub budgets: Vec<Budget>,
+    /// Import profiles, by name ignoring case (see
+    /// [`import_profiles`](crate::import_profiles)).
+    #[serde(default)]
+    pub import_profiles: Vec<ImportProfile>,
     /// Low-balance limits, one per account at most, by account name ignoring
     /// case (see [`lookahead`](crate::lookahead)).
     #[serde(default)]
@@ -265,6 +270,7 @@ mod tests {
             repeats: Vec::new(),
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            import_profiles: Vec::new(),
             low_balance_limits: Vec::new(),
             data_version: 0,
         }
