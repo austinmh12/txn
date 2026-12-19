@@ -221,6 +221,18 @@ pub struct Budget {
     pub amount: Money,
 }
 
+/// An account's low-balance limit: Lookahead and Summary warn on the first
+/// day a tracked account's projected end-of-day balance would drop below
+/// `limit` (see [`lookahead`](crate::lookahead)). At most one per account;
+/// any amount, so a card that owes money can have a negative limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowBalanceLimit {
+    /// The account it watches.
+    pub account: AccountId,
+    /// Warn when the balance is below this.
+    pub limit: Money,
+}
+
 /// A repeating transaction kept as a rule. Its occurrences are ordinary
 /// [`Transaction`]s generated up to [`horizon`](crate::schedule::horizon)
 /// and linked back by [`Transaction::repeat`].

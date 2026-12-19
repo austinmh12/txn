@@ -193,6 +193,7 @@ const ACCOUNTS: &[Key] = &[
         "Reconcile an account with its statement",
         "c reconcile",
     ),
+    k("l", "Low-balance warning: warn below an amount"),
     kf("t", "Track or stop tracking the account", "t track"),
     k("T", "Track every account, or none"),
     kf(
@@ -410,6 +411,7 @@ pub fn can_open(app: &App) -> bool {
         Page::Accounts => {
             let page = &app.accounts;
             page.reconcile.is_none()
+                && page.low_balance.is_none()
                 && page.rename.is_none()
                 && page.prompt.is_none()
                 && !page.filter.editing

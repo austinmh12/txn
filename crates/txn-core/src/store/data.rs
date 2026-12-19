@@ -20,8 +20,8 @@ use super::rows::{
 use super::{Result, StoreError, duplicate_or};
 use crate::accounts::{AccountMerge, AccountsRenamed};
 use crate::api::{
-    AccountUpdate, BudgetChange, DataReset, ReconcileRequest, RestoreSummary, SettingsResponse,
-    Versions,
+    AccountUpdate, BudgetChange, DataReset, LowBalanceChange, ReconcileRequest, RestoreSummary,
+    SettingsResponse, Versions,
 };
 use crate::backup::{
     Backup, BackupAccount, BackupBudget, BackupCategory, BackupReconciliation, BackupRepeat,
@@ -32,9 +32,9 @@ use crate::bulk::{BulkEdit, BulkScope};
 use crate::import::ImportBatch;
 use crate::messages;
 use crate::model::{
-    Account, AccountId, Budget, BudgetId, Category, CategoryId, OTHER_CATEGORY, Reconciliation,
-    Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId,
-    UserId, ValidationError, names_match, require_name,
+    Account, AccountId, Budget, BudgetId, Category, CategoryId, LowBalanceLimit, OTHER_CATEGORY,
+    Reconciliation, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction, TransactionDraft,
+    TransactionId, UserId, ValidationError, names_match, require_name,
 };
 use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
@@ -541,6 +541,81 @@ impl UserStore {
         Ok(saved)
     }
 
+    // ---- low-balance limits -----------------------------------------------
+
+    /// Every low-balance limit, by account name ignoring case.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn low_balance_limits(&self) -> Result<Vec<LowBalanceLimit>> {
+        let rows: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT l.account_id, l.limit_cents
+             FROM low_balance_limits l JOIN accounts a ON a.id = l.account_id
+             WHERE l.user_id = $1 ORDER BY lower(a.name), a.id",
+        )
+        .bind(self.user)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(account, cents)| LowBalanceLimit {
+                account: AccountId(account),
+                limit: Money::from_cents(cents),
+            })
+            .collect())
+    }
+
+    /// Sets (`Some`, replacing any) or removes (`None`; fine when there is
+    /// none) the account's low-balance limit
+    /// (`PUT /accounts/{id}/low-balance`). Untracked accounts may have one;
+    /// they just never warn. Bumps the data version; takes no restore point.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] for a missing account (or another user's).
+    pub async fn set_low_balance_limit(
+        &self,
+        account: AccountId,
+        change: &LowBalanceChange,
+    ) -> Result<Option<LowBalanceLimit>> {
+        let mut tx = self.begin_write().await?;
+        let found: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM accounts WHERE id = $1 AND user_id = $2")
+                .bind(account)
+                .bind(self.user)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Err(StoreError::NotFound {
+                kind: "account",
+                id: account.0,
+            });
+        }
+        if let Some(limit) = change.limit {
+            sqlx::query(
+                "INSERT INTO low_balance_limits (user_id, account_id, limit_cents)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (user_id, account_id)
+                     DO UPDATE SET limit_cents = EXCLUDED.limit_cents",
+            )
+            .bind(self.user)
+            .bind(account)
+            .bind(limit.cents())
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM low_balance_limits WHERE user_id = $1 AND account_id = $2")
+                .bind(self.user)
+                .bind(account)
+                .execute(&mut *tx)
+                .await?;
+        }
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(change.limit.map(|limit| LowBalanceLimit { account, limit }))
+    }
+
     // ---- accounts ---------------------------------------------------------
 
     /// All accounts, alphabetical ignoring case.
@@ -728,7 +803,7 @@ impl UserStore {
     }
 
     /// Loads categories, accounts, transactions, repeats,
-    /// reconciliations and budgets in one go. It does not top up repeats;
+    /// reconciliations, budgets and low-balance limits in one go. It does not top up repeats;
     /// call [`UserStore::extend_repeats`] first. The data version is read
     /// first, so a change saved while loading moves the version past it
     /// and the next poll reloads again.
@@ -738,13 +813,14 @@ impl UserStore {
     /// [`StoreError::Database`] on query failure.
     pub async fn snapshot(&self) -> Result<Snapshot> {
         let data_version = read_data_version(&self.pool, self.user).await?;
-        let (categories, accounts, transactions, repeats, reconciliations, budgets) = tokio::try_join!(
+        let (categories, accounts, transactions, repeats, reconciliations, budgets, limits) = tokio::try_join!(
             self.categories(),
             self.accounts(),
             self.transactions(),
             self.repeats(),
             self.reconciliations(),
-            self.budgets()
+            self.budgets(),
+            self.low_balance_limits()
         )?;
         Ok(Snapshot {
             categories,
@@ -753,6 +829,7 @@ impl UserStore {
             repeats,
             reconciliations,
             budgets,
+            low_balance_limits: limits,
             data_version,
         })
     }
@@ -1426,8 +1503,11 @@ pub(super) async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result
     .bind(user)
     .fetch_all(&mut *conn)
     .await?;
-    let accounts: Vec<Account> = sqlx::query_as(
-        "SELECT id, name, tracked FROM accounts WHERE user_id = $1 ORDER BY lower(name), id",
+    let accounts: Vec<(String, bool, Option<i64>)> = sqlx::query_as(
+        "SELECT a.name, a.tracked, l.limit_cents
+         FROM accounts a
+         LEFT JOIN low_balance_limits l ON l.user_id = a.user_id AND l.account_id = a.id
+         WHERE a.user_id = $1 ORDER BY lower(a.name), a.id",
     )
     .bind(user)
     .fetch_all(&mut *conn)
@@ -1477,9 +1557,10 @@ pub(super) async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result
         .collect();
     backup.accounts = accounts
         .into_iter()
-        .map(|a| BackupAccount {
-            name: a.name,
-            tracked: a.tracked,
+        .map(|(name, tracked, limit)| BackupAccount {
+            name,
+            tracked,
+            low_balance_limit: limit.map(Money::from_cents),
         })
         .collect();
     backup.transactions = transactions
@@ -1674,10 +1755,29 @@ async fn restore_accounts(
     .bind(&tracked)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
+    let ids: IdsByName = rows
         .into_iter()
         .map(|(id, name)| (name_key(&name), id))
-        .collect())
+        .collect();
+    let (limit_ids, limits): (Vec<i64>, Vec<i64>) = backup
+        .accounts
+        .iter()
+        .filter_map(|a| Some((a, a.low_balance_limit?)))
+        .map(|(a, limit)| Ok((lookup(&ids, a.name.trim())?, limit.cents())))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    sqlx::query(
+        "INSERT INTO low_balance_limits (user_id, account_id, limit_cents)
+         SELECT $1, l.account_id, l.limit_cents
+         FROM unnest($2::int8[], $3::int8[]) AS l(account_id, limit_cents)",
+    )
+    .bind(user)
+    .bind(&limit_ids)
+    .bind(&limits)
+    .execute(&mut *conn)
+    .await?;
+    Ok(ids)
 }
 
 /// Inserts the backup's repeats in file order, returning their database ids
@@ -1906,8 +2006,20 @@ async fn merge_into(
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    // Moved sides keep their cleared marks; `from`'s reconciliations go
-    // with it (the foreign key cascades).
+    // `into` takes over `from`'s low-balance limit only when it has none.
+    sqlx::query(
+        "INSERT INTO low_balance_limits (user_id, account_id, limit_cents)
+         SELECT user_id, $3, limit_cents FROM low_balance_limits
+         WHERE user_id = $1 AND account_id = $2
+         ON CONFLICT (user_id, account_id) DO NOTHING",
+    )
+    .bind(user)
+    .bind(from)
+    .bind(into)
+    .execute(&mut *conn)
+    .await?;
+    // Moved sides keep their cleared marks; `from`'s reconciliations and
+    // low-balance limit go with it (the foreign keys cascade).
     sqlx::query("DELETE FROM accounts WHERE id = $1 AND user_id = $2")
         .bind(from)
         .bind(user)

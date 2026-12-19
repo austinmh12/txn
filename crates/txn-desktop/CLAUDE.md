@@ -382,3 +382,20 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   `SaveQueue`, `failure_focus`, `Page` ↔ `StartPage`, draft paths) are unit tested.
 - Settings page panels: text goes in a `flex_1().min_w_0()` div so it wraps, and buttons get
   `flex_shrink_0()` so they stay inside the panel.
+
+### Low-balance warnings (`ui/accounts_page.rs`, `ui/lookahead_page.rs`, `ui/summary_page.rs`, `grid.rs`)
+
+- **Accounts:** each account row has Rename and `messages::LOW_BALANCE_BUTTON` ("Low balance…").
+  `open_low_balance(id)` opens a dialog titled `low_balance_title(name)` with one box
+  (`LOW_BALANCE_LIMIT_LABEL`, prefilled by `lookahead::LowBalanceForm::new`), `LOW_BALANCE_LIMIT_HINT`,
+  `LOW_BALANCE_UNTRACKED` for an untracked account, the refused text, and Save (Enter too).
+  `save_low_balance` runs `LowBalanceForm::to_change`: an error stays in the dialog; otherwise it emits
+  `Command::SetLowBalanceLimit { id, name, change }` (status `Outcome::LowBalanceSaved` →
+  `messages::low_balance_saved`); `command_succeeded` closes the dialog.
+- **Lookahead:** a Low balance panel (`style::low_balance_panel`: `LOW_BALANCE_TITLE`, one
+  `LowBalanceWarning::text(today)` line each in the Bad text colour, hidden when empty) above the grid;
+  `grid::lookahead_grid(&lookahead, limits)` marks `GridCell::low` cells (`Lookahead::is_low`), which
+  `ui/table.rs` paints in the Bad cell colour and bold. Every accepted Days value emits
+  `LookaheadDaysChanged(days)`; `TxnApp` passes it to `SummaryPage::set_lookahead_days`.
+- **Summary:** the same panel under the jump bar from `Snapshot::low_balance_warnings(today,
+  lookahead_days)` (`low_balance_lines`; starts at `DEFAULT_DAYS`); not a foldable section.

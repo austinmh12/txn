@@ -9,6 +9,7 @@ pub mod devices;
 pub mod export;
 pub mod import;
 pub mod lookahead;
+pub mod low_balance;
 pub mod month_picker;
 pub mod reconcile;
 pub mod rename;

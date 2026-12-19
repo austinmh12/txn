@@ -4,6 +4,7 @@
 //! The gpui table delegate only draws a [`Grid`]; everything about which
 //! columns and cells exist is decided (and unit tested) here.
 
+use txn_core::LowBalanceLimit;
 use txn_core::lookahead::Lookahead;
 use txn_core::{
     BalanceRow, BalanceSheet, Money, SortColumn, Tone, Transaction, TransactionView, account_cell,
@@ -39,6 +40,9 @@ pub struct GridCell {
     pub text: String,
     /// Background tone; `None` for plain cells.
     pub tone: Option<Tone>,
+    /// Below the account's low-balance limit (Lookahead): drawn in the Bad
+    /// colour and bold, whatever the tone.
+    pub low: bool,
 }
 
 impl GridCell {
@@ -46,6 +50,7 @@ impl GridCell {
         Self {
             text: text.into(),
             tone: None,
+            low: false,
         }
     }
 
@@ -53,6 +58,7 @@ impl GridCell {
         Self {
             text: amount.to_string(),
             tone: Some(amount.tone()),
+            low: false,
         }
     }
 }
@@ -192,14 +198,24 @@ pub fn balance_grid(sheet: &BalanceSheet) -> Grid {
 
 /// The Lookahead page grid: Date and one column per tracked account (no
 /// Total), one row per day from today, oldest first.
-pub fn lookahead_grid(lookahead: &Lookahead) -> Grid {
+///
+/// Balance cells below the account's low-balance limit are marked `low`
+/// ([`Lookahead::is_low`]).
+pub fn lookahead_grid(lookahead: &Lookahead, limits: &[LowBalanceLimit]) -> Grid {
     let columns = std::iter::once(date_column())
         .chain(lookahead.accounts.iter().map(|a| money_column(&a.name)))
         .collect();
     let rows = lookahead
         .rows
         .iter()
-        .map(|row| balance_row(row, None))
+        .enumerate()
+        .map(|(r, row)| {
+            let mut grid_row = balance_row(row, None);
+            for (c, cell) in grid_row.cells.iter_mut().skip(1).enumerate() {
+                cell.low = lookahead.is_low(r, c, limits);
+            }
+            grid_row
+        })
         .collect();
     Grid { columns, rows }
 }
@@ -416,21 +432,21 @@ mod tests {
         #[test]
         fn has_date_and_tracked_account_columns_without_total() {
             assert_eq!(
-                names(&lookahead_grid(&lookahead(2))),
+                names(&lookahead_grid(&lookahead(2), &[])),
                 ["Date", "Checking", "Card"]
             );
         }
 
         #[test]
         fn has_one_row_per_day_from_today_oldest_first() {
-            let grid = lookahead_grid(&lookahead(2));
+            let grid = lookahead_grid(&lookahead(2), &[]);
             let dates: Vec<&str> = grid.rows.iter().map(|r| r.cells[0].text.as_str()).collect();
             assert_eq!(dates, ["12/8/2026", "12/9/2026", "12/10/2026"]);
         }
 
         #[test]
         fn shows_each_days_end_balances() {
-            let grid = lookahead_grid(&lookahead(2));
+            let grid = lookahead_grid(&lookahead(2), &[]);
             assert_eq!(texts(&grid.rows[0]), ["12/8/2026", "$0.00", "$0.00"]);
             assert_eq!(texts(&grid.rows[1]), ["12/9/2026", "$100.00", "$0.00"]);
             assert_eq!(texts(&grid.rows[2]), ["12/10/2026", "$70.00", "$30.00"]);
@@ -438,32 +454,49 @@ mod tests {
 
         #[test]
         fn colours_balances_by_tone() {
-            let grid = lookahead_grid(&lookahead(2));
+            let grid = lookahead_grid(&lookahead(2), &[]);
             assert_eq!(grid.rows[2].cells[1].tone, Some(Tone::Positive));
             assert_eq!(grid.rows[0].cells[1].tone, Some(Tone::Zero));
         }
 
         #[test]
         fn leaves_date_cells_uncoloured() {
-            let grid = lookahead_grid(&lookahead(2));
+            let grid = lookahead_grid(&lookahead(2), &[]);
             assert_eq!(grid.rows[0].cells[0].tone, None);
         }
 
         #[test]
         fn right_aligns_balance_columns() {
-            let grid = lookahead_grid(&lookahead(2));
+            let grid = lookahead_grid(&lookahead(2), &[]);
             assert_eq!(grid.columns[0].align, Align::Left);
             assert_eq!(grid.columns[1].align, Align::Right);
         }
 
         #[test]
         fn keeps_the_date_column_sticky() {
-            assert!(lookahead_grid(&lookahead(1)).columns[0].sticky);
+            assert!(lookahead_grid(&lookahead(1), &[]).columns[0].sticky);
+        }
+
+        #[test]
+        fn marks_cells_below_the_limit_low() {
+            let limits = [LowBalanceLimit {
+                account: txn_core::AccountId(1),
+                limit: Money::from_cents(8_000),
+            }];
+            let grid = lookahead_grid(&lookahead(2), &limits);
+            let low: Vec<bool> = grid.rows.iter().map(|r| r.cells[1].low).collect();
+            assert_eq!(low, [true, false, true]);
+        }
+
+        #[test]
+        fn marks_nothing_low_without_limits() {
+            let grid = lookahead_grid(&lookahead(2), &[]);
+            assert!(grid.rows.iter().flat_map(|r| &r.cells).all(|c| !c.low));
         }
 
         #[test]
         fn rows_are_not_records() {
-            let grid = lookahead_grid(&lookahead(1));
+            let grid = lookahead_grid(&lookahead(1), &[]);
             assert!(grid.rows.iter().all(|r| r.id == 0));
         }
     }

@@ -1078,6 +1078,60 @@ mod categories {
     }
 }
 
+mod low_balance {
+    use super::*;
+
+    async fn checking_id(app: &Router) -> i64 {
+        let body = create_transaction(app, "Utilities").await;
+        body["from"]["id"].as_i64().unwrap()
+    }
+
+    async fn put_limit(app: &Router, id: i64, body: Value) -> (StatusCode, Value) {
+        send(
+            app,
+            Method::PUT,
+            &format!("/api/accounts/{id}/low-balance"),
+            Some(body),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn set_answers_the_saved_limit_and_snapshot_lists_it() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = checking_id(&app).await;
+        let (status, body) = put_limit(&app, id, json!({ "limit": 10000 })).await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(
+            (status, body, &snapshot["low_balance_limits"]),
+            (
+                StatusCode::OK,
+                json!({ "limit": { "account": id, "limit": 10000 } }),
+                &json!([{ "account": id, "limit": 10000 }])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn null_removes_and_answers_null() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = checking_id(&app).await;
+        put_limit(&app, id, json!({ "limit": 10000 })).await;
+        let (status, body) = put_limit(&app, id, json!({ "limit": null })).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({ "limit": null })));
+    }
+
+    #[tokio::test]
+    async fn missing_account_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = put_limit(&app, 999_999, json!({ "limit": 1 })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
 mod budgets {
     use super::*;
 
@@ -1640,6 +1694,7 @@ mod snapshot {
                 "repeats": [],
                 "reconciliations": [],
                 "budgets": [],
+                "low_balance_limits": [],
                 "data_version": 1,
             })
         );

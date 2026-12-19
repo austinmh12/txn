@@ -11,7 +11,10 @@
 //! (the page only asks the app to toggle one, `FoldToggled`, and is told the
 //! result by `set_settings`). A jump bar under the month picker scrolls to a
 //! section, unfolding it first. While any "Getting started" step is open
-//! and the user hasn't hidden it, a checklist tops the page.
+//! and the user hasn't hidden it, a checklist tops the page. Under the jump
+//! bar, a Low balance panel lists the first day each tracked account would
+//! drop below its limit within the Lookahead page's window
+//! ([`Snapshot::low_balance_warnings`]); it is hidden when there are none.
 
 use std::rc::Rc;
 
@@ -30,6 +33,7 @@ use txn_core::budgets::{BudgetBar, BudgetsPanel};
 use txn_core::chart::{Axis, ChartSelection, ChartSeries, compact_dollars};
 use txn_core::checklist::{Checklist, Step};
 use txn_core::empty;
+use txn_core::lookahead::DEFAULT_DAYS;
 use txn_core::messages::{
     BUDGETS_TITLE, CHECKLIST_TITLE, HIDE_CHECKLIST, JUMP_TO, NOT_CHARTED_TICK, go_to_page,
 };
@@ -45,7 +49,8 @@ use crate::ui::fold::{FoldToggled, SectionMarks, fold_panel};
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
 use crate::ui::palette::{active_palette, cell_colors, to_hsla};
 use crate::ui::style::{
-    change_cell, empty_state, header_cell, panel, series_color, sheet_row, swatch, text_cell,
+    change_cell, empty_state, header_cell, low_balance_panel, panel, series_color, sheet_row,
+    swatch, text_cell,
 };
 use crate::ui::{PageEvent, row_id};
 
@@ -65,6 +70,8 @@ pub struct SummaryPage {
     loaded: bool,
     /// Where the sections are, for the jump bar.
     marks: SectionMarks,
+    /// The Lookahead page's days: how far ahead low-balance warnings look.
+    lookahead_days: u32,
     picker: Entity<MonthPicker>,
     /// The Details section below the balances; follows `month`.
     details: Entity<DetailsPage>,
@@ -121,6 +128,7 @@ impl SummaryPage {
             settings: UserSettings::default(),
             loaded: false,
             marks,
+            lookahead_days: DEFAULT_DAYS,
             picker,
             details,
             _subscriptions: subscriptions,
@@ -147,6 +155,23 @@ impl SummaryPage {
         self.details
             .update(cx, |details, cx| details.set_folded(&settings.folded, cx));
         cx.notify();
+    }
+
+    /// Looks `days` ahead for low-balance warnings (the Lookahead page's
+    /// value).
+    pub fn set_lookahead_days(&mut self, days: u32, cx: &mut Context<Self>) {
+        self.lookahead_days = days;
+        cx.notify();
+    }
+
+    /// The low-balance warning lines; empty hides the panel.
+    pub fn low_balance_lines(&self) -> Vec<String> {
+        let today = today();
+        self.data
+            .low_balance_warnings(today, self.lookahead_days)
+            .iter()
+            .map(|w| w.text(today))
+            .collect()
     }
 
     /// Whether `section` is folded.
@@ -656,6 +681,7 @@ impl Render for SummaryPage {
                     .children(checklist)
                     .child(self.picker.clone())
                     .child(jump_bar(cx))
+                    .children(low_balance_panel(&self.low_balance_lines(), cx))
                     .child(
                         h_flex()
                             .items_start()
@@ -726,6 +752,60 @@ mod tests {
             .detach();
         });
         events
+    }
+
+    mod low_balance {
+        use super::*;
+
+        fn with_rent(page: &Entity<SummaryPage>, cx: &mut VisualTestContext, in_days: u64) {
+            let checking = account(1, "Checking", true);
+            let landlord = account(2, "Landlord", false);
+            let when = today()
+                .checked_add_days(chrono::Days::new(in_days))
+                .unwrap();
+            let data = Rc::new(Snapshot {
+                transactions: vec![txn(1, when, 5_000, &checking, &landlord)],
+                accounts: vec![checking, landlord],
+                low_balance_limits: vec![txn_core::LowBalanceLimit {
+                    account: AccountId(1),
+                    limit: Money::ZERO,
+                }],
+                ..Snapshot::default()
+            });
+            page.update_in(cx, |page, window, cx| page.set_data(data, window, cx));
+        }
+
+        fn lines(page: &Entity<SummaryPage>, cx: &mut VisualTestContext) -> Vec<String> {
+            page.read_with(cx, |page, _| page.low_balance_lines())
+        }
+
+        #[gpui_kit::test]
+        fn warns_inside_the_lookahead_window(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            with_rent(&page, cx, 3);
+            assert_eq!(lines(&page, cx).len(), 1);
+        }
+
+        #[gpui_kit::test]
+        fn nothing_beyond_the_window(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            with_rent(&page, cx, 20);
+            assert_eq!(lines(&page, cx), Vec::<String>::new());
+        }
+
+        #[gpui_kit::test]
+        fn follows_the_lookahead_days(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            with_rent(&page, cx, 20);
+            page.update_in(cx, |page, _, cx| page.set_lookahead_days(30, cx));
+            assert_eq!(lines(&page, cx).len(), 1);
+        }
+
+        #[gpui_kit::test]
+        fn nothing_without_limits(cx: &mut TestAppContext) {
+            let (page, cx) = mount(cx);
+            assert_eq!(lines(&page, cx), Vec::<String>::new());
+        }
     }
 
     #[gpui_kit::test]

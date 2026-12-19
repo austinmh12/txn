@@ -11,16 +11,16 @@ use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest, RecoveryCodes,
-    SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
+    AccountUpdate, BudgetChange, DataReset, LowBalanceChange, PasswordChange, ReconcileRequest,
+    RecoveryCodes, SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
 };
 use txn_core::auto_backup::AutoBackup;
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Backup, BackupCounts, Category, DeviceId, Repeat, RepeatDraft, RepeatId,
-    Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
+    Account, AccountId, Backup, BackupCounts, Category, DeviceId, Money, Repeat, RepeatDraft,
+    RepeatId, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;
@@ -100,6 +100,13 @@ pub enum Command {
         category: Category,
         /// The entry to set or remove.
         change: BudgetChange,
+    },
+    /// Set (or remove) an account's low-balance limit.
+    SetLowBalanceLimit {
+        /// The account, for the status message.
+        account: Account,
+        /// The limit to save.
+        change: LowBalanceChange,
     },
     /// Mark an account tracked (`true`) or untracked.
     SetAccountTracked(AccountId, bool),
@@ -302,6 +309,13 @@ pub enum Outcome {
         /// Transactions moved to "Other".
         moved: u64,
     },
+    /// An account's low-balance limit was set or removed.
+    LowBalanceSaved {
+        /// Name of the account.
+        account: String,
+        /// The limit now, if any.
+        limit: Option<Money>,
+    },
     /// A budget entry of `category` was set or removed.
     BudgetSaved {
         /// Name of the category.
@@ -459,6 +473,9 @@ impl Outcome {
                 messages::with_undo_hint(&messages::category_deleted(category, *moved))
             }
             Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
+            Self::LowBalanceSaved { account, limit } => {
+                messages::low_balance_saved(account, *limit)
+            }
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
             }
@@ -493,22 +510,22 @@ impl Outcome {
             Self::Restored {
                 created_on, counts, ..
             } => messages::restored(*created_on, counts),
-            Self::SettingsSaved(SettingChange::StartPage(page), _) => {
-                format!("Startup tab set to {}", page.title())
-            }
-            Self::SettingsSaved(SettingChange::PieSlices(slices), _) => {
-                messages::pie_slices_set(*slices)
-            }
-            Self::SettingsSaved(SettingChange::AmountWords(words), _) => {
-                messages::amount_words_set(words)
-            }
-            Self::SettingsSaved(SettingChange::Folding | SettingChange::ChecklistHidden, _) => {
-                return None;
-            }
+            Self::SettingsSaved(change, _) => return settings_message(change),
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
             Self::Undone(summary) => messages::undone(&summary.point),
         };
         Some(text)
+    }
+}
+
+/// Status text after saving a setting (none for folding or hiding the
+/// checklist).
+fn settings_message(change: &SettingChange) -> Option<String> {
+    match change {
+        SettingChange::StartPage(page) => Some(format!("Startup tab set to {}", page.title())),
+        SettingChange::PieSlices(slices) => Some(messages::pie_slices_set(*slices)),
+        SettingChange::AmountWords(words) => Some(messages::amount_words_set(words)),
+        SettingChange::Folding | SettingChange::ChecklistHidden => None,
     }
 }
 
@@ -621,6 +638,13 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
             Outcome::BudgetSaved {
                 category: category.name.clone(),
                 change: *change,
+            }
+        }
+        Command::SetLowBalanceLimit { account, change } => {
+            client.set_low_balance_limit(account.id, change).await?;
+            Outcome::LowBalanceSaved {
+                account: account.name.clone(),
+                limit: change.limit,
             }
         }
         Command::SetAccountTracked(id, tracked) => {

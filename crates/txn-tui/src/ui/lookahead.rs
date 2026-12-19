@@ -6,19 +6,37 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
-use txn_core::lookahead::{Lookahead, MAX_DAYS};
-use txn_core::{empty, format_date};
+use txn_core::lookahead::{Lookahead, LowBalanceWarning, MAX_DAYS};
+use txn_core::{empty, format_date, messages};
 
 use crate::app::App;
 use crate::ui::accounts::{DATE_WIDTH, MONEY_WIDTH, truncate};
 use crate::ui::{SELECTED, money_cell, panel, render_empty};
 
+/// Style of a balance below its account's low-balance limit, and of the
+/// warning lines.
+pub const LOW_BALANCE: Style = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+
+/// The "Low balance" lines (title plus one per warning), or nothing.
+pub fn warning_lines(warnings: &[LowBalanceWarning], app: &App) -> Vec<Line<'static>> {
+    if warnings.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![Line::from(Span::styled(
+        format!(" ⚠ {}", messages::LOW_BALANCE_TITLE),
+        LOW_BALANCE,
+    ))];
+    lines.extend(warnings.iter().map(|w| {
+        Line::from(Span::styled(
+            format!("   {}", w.text(app.today)),
+            Style::new().fg(Color::Red),
+        ))
+    }));
+    lines
+}
+
 /// Draws the Lookahead page.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
-    let [top_area, grid_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    render_days_input(app, frame, top_area);
-
     let page = &app.lookahead;
     // At most MAX_DAYS + 1 rows, so building on each draw is cheap and always
     // reflects the latest data, date and applied days.
@@ -28,6 +46,17 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         app.today,
         page.days,
     );
+    let limits = &app.data.low_balance_limits;
+    let warnings = warning_lines(&table.warnings(limits), app);
+    let warnings_height = u16::try_from(warnings.len()).unwrap_or(u16::MAX);
+    let [top_area, warnings_area, grid_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(warnings_height),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    render_days_input(app, frame, top_area);
+    frame.render_widget(Paragraph::new(warnings), warnings_area);
 
     // Show as many account columns as fit, starting at the scrolled-to one.
     let spare = grid_area.width.saturating_sub(2 + DATE_WIDTH + 1);
@@ -42,9 +71,18 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Cell::from(Line::from(name).right_aligned())
     }));
 
-    let rows = table.rows.iter().map(|row| {
+    let rows = table.rows.iter().enumerate().map(|(r, row)| {
         let mut cells = vec![Cell::from(format_date(row.date))];
-        cells.extend(row.balances[shown.clone()].iter().map(|b| money_cell(*b)));
+        cells.extend(shown.clone().map(|c| {
+            let balance = row.balances[c];
+            if table.is_low(r, c, limits) {
+                Cell::from(
+                    Line::from(Span::styled(balance.to_string(), LOW_BALANCE)).right_aligned(),
+                )
+            } else {
+                money_cell(balance)
+            }
+        }));
         Row::new(cells)
     });
 

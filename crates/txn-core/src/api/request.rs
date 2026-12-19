@@ -6,8 +6,8 @@
 use serde::Serialize;
 
 use super::{
-    AccountUpdate, BudgetChange, ErrorResponse, MergeRequest, NameRequest, PasswordChange,
-    ReconcileRequest, TwoFactorVerify,
+    AccountUpdate, BudgetChange, ErrorResponse, LowBalanceChange, MergeRequest, NameRequest,
+    PasswordChange, ReconcileRequest, TwoFactorVerify,
 };
 use crate::accounts::{RenameAccounts, TrackAll};
 use crate::auto_backup::AutoBackupId;
@@ -414,6 +414,20 @@ impl ApiRequest {
     /// [`ApiError::Encode`] if the body cannot be serialized.
     pub fn set_budget(id: CategoryId, change: &BudgetChange) -> Result<Self, ApiError> {
         Self::with_json(Method::Put, &format!("/categories/{id}/budget"), change)
+    }
+
+    /// `PUT /api/accounts/{id}/low-balance`: sets (or, with `limit: None`,
+    /// removes) the account's low-balance limit, answered with
+    /// [`LowBalanceSaved`](super::LowBalanceSaved).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn set_low_balance_limit(
+        id: AccountId,
+        change: &LowBalanceChange,
+    ) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/accounts/{id}/low-balance"), change)
     }
 
     /// `PATCH /api/accounts/{id}` sending only the fields set in `update`.

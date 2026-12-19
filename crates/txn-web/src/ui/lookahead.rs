@@ -1,20 +1,31 @@
 //! Lookahead page: each tracked account's end-of-day balance for today and
 //! the next few days.
 
-use txn_core::empty;
-use txn_core::format_date;
 use txn_core::lookahead::MAX_DAYS;
+use txn_core::{Money, empty, format_date, messages};
 use yew::prelude::*;
 
-use super::widgets::{empty_row, money_cell};
-use super::{PageProps, input_value};
+use super::widgets::empty_row;
+use super::{Ctx, input_value};
+use crate::state::format::money_class;
 use crate::state::lookahead::LookaheadState;
+use crate::state::low_balance::{cell_class, table_warning_lines};
+
+/// Props of the Lookahead page.
+#[derive(Properties, Clone, PartialEq)]
+pub struct LookaheadProps {
+    /// Shared app context.
+    pub ctx: Ctx,
+    /// The page state, kept by the app shell so Summary warns for the same
+    /// window.
+    pub state: UseStateHandle<LookaheadState>,
+}
 
 /// The Lookahead page.
 #[component]
-pub fn LookaheadPage(props: &PageProps) -> Html {
+pub fn LookaheadPage(props: &LookaheadProps) -> Html {
     let ctx = &props.ctx;
-    let state = use_state(LookaheadState::default);
+    let state = props.state.clone();
     let on_days = {
         let state = state.clone();
         Callback::from(move |event: InputEvent| {
@@ -27,6 +38,14 @@ pub fn LookaheadPage(props: &PageProps) -> Html {
     let table = state.table(&ctx.data, ctx.today);
     let error = state.error_text();
     let columns = table.accounts.len() + 1;
+    let warnings = table_warning_lines(&table, &ctx.data, ctx.today);
+    let cell = |row: usize, column: usize, amount: Money| {
+        html! {
+            <td class={classes!("money", money_class(amount), cell_class(&table, row, column, &ctx.data))}>
+                { amount.to_string() }
+            </td>
+        }
+    };
     html! {
         <section class="panel scroll lookahead">
             <h2>{ "Lookahead" }</h2>
@@ -42,6 +61,7 @@ pub fn LookaheadPage(props: &PageProps) -> Html {
             if let Some(error) = error {
                 <p class="note error">{ error }</p>
             }
+            { low_balance_list(&warnings) }
             <table class="sheet grid">
                 <thead>
                     <tr>
@@ -50,10 +70,10 @@ pub fn LookaheadPage(props: &PageProps) -> Html {
                     </tr>
                 </thead>
                 <tbody>
-                    { for table.rows.iter().map(|row| html! {
+                    { for table.rows.iter().enumerate().map(|(r, row)| html! {
                         <tr class={classes!((row.date == ctx.today).then_some("today"))}>
                             <td>{ format_date(row.date) }</td>
-                            { for row.balances.iter().map(|b| money_cell(*b)) }
+                            { for row.balances.iter().enumerate().map(|(c, b)| cell(r, c, *b)) }
                         </tr>
                     }) }
                     if table.accounts.is_empty() {
@@ -62,5 +82,20 @@ pub fn LookaheadPage(props: &PageProps) -> Html {
                 </tbody>
             </table>
         </section>
+    }
+}
+
+/// The "Low balance" list (Lookahead and Summary); nothing when empty.
+pub fn low_balance_list(lines: &[String]) -> Html {
+    if lines.is_empty() {
+        return Html::default();
+    }
+    html! {
+        <div class="low-balance" role="alert">
+            <h3>{ messages::LOW_BALANCE_TITLE }</h3>
+            <ul>
+                { for lines.iter().map(|line| html! { <li class="text-bad">{ line.clone() }</li> }) }
+            </ul>
+        </div>
     }
 }

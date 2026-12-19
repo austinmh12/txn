@@ -54,7 +54,7 @@ use crate::ui::countdown::repeat_every;
 use crate::ui::entry_page::EntryPage;
 use crate::ui::fold::FoldToggled;
 use crate::ui::import_page::ImportPage;
-use crate::ui::lookahead_page::LookaheadPage;
+use crate::ui::lookahead_page::{LookaheadDaysChanged, LookaheadPage};
 use crate::ui::repeats_page::RepeatsPage;
 use crate::ui::settings_page::{
     AutoBackupRequested, AutoBackupsRequested, BackUpRequested, ChangePasswordRequested,
@@ -317,6 +317,13 @@ impl TxnApp {
         subscriptions.extend(Self::subscribe_undo(&settings, window, cx));
         subscriptions.extend(Self::subscribe_auto_backups(&settings, window, cx));
         subscriptions.extend(Self::subscribe_summary(&summary, &settings, cx));
+        let days_target = summary.clone();
+        subscriptions.push(cx.subscribe(
+            &lookahead,
+            move |_, _, event: &LookaheadDaysChanged, cx| {
+                days_target.update(cx, |page, cx| page.set_lookahead_days(event.0, cx));
+            },
+        ));
         settings.update(cx, |page, cx| page.set_backend(backend.clone(), window, cx));
         let mut this = Self {
             backend,

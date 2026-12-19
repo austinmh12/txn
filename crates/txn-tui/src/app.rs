@@ -547,6 +547,7 @@ impl App {
             Command::RenameAccount(..) | Command::MergeAccounts(..) => self.accounts.prompt = None,
             Command::RenameAccounts(_) => self.accounts.rename = None,
             Command::Reconcile { .. } => self.accounts.reconcile = None,
+            Command::SetLowBalanceLimit { .. } => self.accounts.low_balance = None,
             Command::ImportTransactions { .. } => {
                 if let Err(message) = self.import.imported() {
                     self.status = Some(Status::error(message));

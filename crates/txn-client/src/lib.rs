@@ -44,9 +44,9 @@ use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll
 use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
-    PasswordChange, RecoveryCodes, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse,
-    SessionsEnded, SettingsResponse, SignInResponse, SignedInDevice, TrackedResponse,
-    TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
+    LowBalanceChange, LowBalanceSaved, PasswordChange, RecoveryCodes, RepeatDeleted, RepeatSaved,
+    RestoreSummary, SessionResponse, SessionsEnded, SettingsResponse, SignInResponse,
+    SignedInDevice, TrackedResponse, TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
 };
 use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
@@ -54,8 +54,9 @@ use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, Update
 use txn_core::import::ImportBatch;
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Budget, Category, CategoryId, Credentials, DeviceId, Repeat, RepeatDraft,
-    RepeatId, ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
+    Account, AccountId, Budget, Category, CategoryId, Credentials, DeviceId, LowBalanceLimit,
+    Repeat, RepeatDraft, RepeatId, ServerUrl, Snapshot, Transaction, TransactionDraft,
+    TransactionId, UserSettings,
 };
 
 pub use error::ClientError;
@@ -534,6 +535,24 @@ impl Client {
     pub async fn delete_category(&self, id: CategoryId) -> Result<u64> {
         let response: DeleteCategoryResponse = self.call(ApiRequest::delete_category(id)).await?;
         Ok(response.moved)
+    }
+
+    /// Sets (or, with `limit: None`, removes) the account's low-balance
+    /// limit. Returns the saved limit, or `None` after a removal.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 (missing account), or see
+    /// [`ClientError`].
+    pub async fn set_low_balance_limit(
+        &self,
+        id: AccountId,
+        change: &LowBalanceChange,
+    ) -> Result<Option<LowBalanceLimit>> {
+        let response: LowBalanceSaved = self
+            .call(ApiRequest::set_low_balance_limit(id, change)?)
+            .await?;
+        Ok(response.limit)
     }
 
     /// Sets (or, with `amount: None`, removes) one entry of the category's
