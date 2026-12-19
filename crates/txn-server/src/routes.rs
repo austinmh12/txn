@@ -15,6 +15,7 @@ use txn_core::api::{
     SignInResponse, SignedInDevice, TrackedResponse, TwoFactorSetup, TwoFactorStatus,
     TwoFactorVerify, Versions,
 };
+use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
@@ -385,6 +386,20 @@ pub async fn restore(
     let summary = store.restore(&request.backup).await?;
     tracing::info!(username = %user.username, "restored a backup");
     Ok(Json(summary))
+}
+
+/// The user's automatic backups, newest first.
+pub async fn automatic_backups(Session { store, .. }: Session) -> ApiResult<Json<Vec<AutoBackup>>> {
+    Ok(Json(store.automatic_backups().await?))
+}
+
+/// One of the user's automatic backups, to download or to send back to
+/// [`restore`] (which asks for the password).
+pub async fn automatic_backup(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<AutoBackupId>,
+) -> ApiResult<Json<Backup>> {
+    Ok(Json(store.automatic_backup(id).await?))
 }
 
 // ---- two-factor sign-in ---------------------------------------------------

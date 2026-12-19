@@ -2,6 +2,7 @@
 //! every interface.
 
 mod accounts;
+mod auto_backup;
 mod backup;
 mod budgets;
 mod categories;
@@ -21,6 +22,7 @@ mod two_factor;
 mod undo;
 
 pub use accounts::*;
+pub use auto_backup::*;
 pub use backup::*;
 pub use budgets::*;
 pub use categories::*;

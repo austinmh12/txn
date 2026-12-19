@@ -66,6 +66,11 @@ id_type!(
     UndoId
 );
 id_type!(
+    /// Database id of an automatic backup
+    /// ([`AutoBackup`](crate::auto_backup::AutoBackup)).
+    AutoBackupId
+);
+id_type!(
     /// Database id of a remembered device
     /// ([`RememberedDevice`](crate::api::RememberedDevice)).
     DeviceId

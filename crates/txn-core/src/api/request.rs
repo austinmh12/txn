@@ -10,6 +10,7 @@ use super::{
     PasswordChange, ReconcileRequest, TwoFactorVerify,
 };
 use crate::accounts::{RenameAccounts, TrackAll};
+use crate::auto_backup::AutoBackupId;
 use crate::backup::Backup;
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
@@ -310,6 +311,21 @@ impl ApiRequest {
     /// [`ApiError::Encode`] if the body cannot be serialized.
     pub fn restore(password: &str, backup: &Backup) -> Result<Self, ApiError> {
         Self::with_json(Method::Post, "/restore", &RestoreBody { password, backup })
+    }
+
+    /// `GET /api/backups/automatic`: the user's automatic backups, newest
+    /// first, answered with `Vec<`[`AutoBackup`](crate::auto_backup::AutoBackup)`>`.
+    #[must_use]
+    pub fn automatic_backups() -> Self {
+        Self::new(Method::Get, "/backups/automatic")
+    }
+
+    /// `GET /api/backups/automatic/{id}`: automatic backup `id`, answered
+    /// with its [`Backup`] (to save, or to send back with
+    /// [`restore`](Self::restore)).
+    #[must_use]
+    pub fn automatic_backup(id: AutoBackupId) -> Self {
+        Self::new(Method::Get, &format!("/backups/automatic/{id}"))
     }
 
     /// `GET /api/undo`: the user's restore points, newest first, answered

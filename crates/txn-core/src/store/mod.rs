@@ -5,6 +5,7 @@
 //! (categories, accounts, transactions, repeats, settings) belongs to one user
 //! and goes through [`UserStore`], from [`Store::for_user`].
 
+mod auto_backups;
 mod data;
 mod error;
 mod rows;
@@ -17,6 +18,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
+pub use self::auto_backups::AutoBackupRun;
 pub use self::data::UserStore;
 pub use self::error::StoreError;
 pub use self::secrets::SessionToken;

@@ -1,4 +1,5 @@
-//! Settings page: Back up, Restore and Delete all data.
+//! Settings page: Back up, Restore, Undo, Automatic backups and Delete all
+//! data.
 //!
 //! Back up downloads the server's backup. Restore reads a chosen file, then
 //! asks for the password in a dialog, as Delete all data does (which also
@@ -7,8 +8,10 @@
 use chrono::Local;
 use txn_core::Backup;
 use txn_core::api::{DataReset, RestoreSummary};
+use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::messages::{
-    BACK_UP_BUTTON, PASSWORD_LABEL, RESTORE_BUTTON, UNDO, UNDO_BUTTON, data_reset,
+    AUTO_BACKUPS_BUTTON, AUTO_BACKUPS_HINT, AUTO_BACKUPS_TITLE, BACK_UP_BUTTON, DOWNLOAD_BUTTON,
+    PASSWORD_LABEL, RESTORE, RESTORE_BUTTON, UNDO, UNDO_BUTTON, data_reset,
 };
 use txn_core::undo::{UndoPoint, UndoSummary};
 use wasm_bindgen_futures::spawn_local;
@@ -20,6 +23,9 @@ use super::widgets::Modal;
 use super::{Ctx, input_value};
 use crate::http;
 use crate::state::api::ApiRequest;
+use crate::state::auto_backups::{
+    AutoBackupAction, AutoBackupDialog, download_file, list_request as auto_list_request,
+};
 use crate::state::backup::{
     BACKUP_MIME, DialogKind, PasswordDialog, backup_file, read_backup, restored_status,
 };
@@ -57,6 +63,10 @@ fn back_up(ctx: &Ctx) {
 pub fn DataSection(props: &DataSectionProps) -> Html {
     let dialog = use_state(|| None::<PasswordDialog>);
     let undo = use_state(|| None::<UndoDialog>);
+    let automatic = use_state(|| None::<AutoBackupDialog>);
+    // Bumped when the automatic backups dialog opens or closes so a late
+    // answer is dropped.
+    let auto_generation = use_mut_ref(|| 0_u32);
     // Bumped when the undo dialog opens or closes so a late list is dropped.
     let generation = use_mut_ref(|| 0_u32);
     let ctx = &props.ctx;
@@ -317,6 +327,147 @@ pub fn DataSection(props: &DataSectionProps) -> Html {
         }
     });
 
+    let on_open_automatic = {
+        let (automatic, generation, ctx) =
+            (automatic.clone(), auto_generation.clone(), ctx.clone());
+        Callback::from(move |_: MouseEvent| {
+            *generation.borrow_mut() += 1;
+            let ticket = *generation.borrow();
+            automatic.set(Some(AutoBackupDialog::loading()));
+            let (automatic, generation, ctx) = (automatic.clone(), generation.clone(), ctx.clone());
+            spawn_local(async move {
+                let result = http::fetch_json::<Vec<AutoBackup>>(&auto_list_request()).await;
+                if *generation.borrow() != ticket {
+                    return;
+                }
+                match result {
+                    Ok(backups) => {
+                        let mut loaded = AutoBackupDialog::loading();
+                        loaded.loaded(backups);
+                        automatic.set(Some(loaded));
+                    }
+                    Err(error) => {
+                        automatic.set(None);
+                        ctx.failed(&error);
+                    }
+                }
+            });
+        })
+    };
+    let on_automatic_close = {
+        let (automatic, generation) = (automatic.clone(), auto_generation.clone());
+        Callback::from(move |()| {
+            if automatic.as_ref().is_some_and(|open| open.busy.is_none()) {
+                *generation.borrow_mut() += 1;
+                automatic.set(None);
+            }
+        })
+    };
+    let on_automatic_action = {
+        let (automatic, generation, dialog, ctx) = (
+            automatic.clone(),
+            auto_generation,
+            dialog.clone(),
+            ctx.clone(),
+        );
+        Callback::from(move |(id, action): (AutoBackupId, AutoBackupAction)| {
+            let Some(mut next) = (*automatic).clone() else {
+                return;
+            };
+            let Some(request) = next.begin(id, action) else {
+                return;
+            };
+            let Some(listed) = next.backup(id).copied() else {
+                return;
+            };
+            automatic.set(Some(next.clone()));
+            let ticket = *generation.borrow();
+            let (automatic, generation, dialog, ctx) = (
+                automatic.clone(),
+                generation.clone(),
+                dialog.clone(),
+                ctx.clone(),
+            );
+            spawn_local(async move {
+                let result = http::fetch_json::<Backup>(&request).await;
+                if *generation.borrow() != ticket {
+                    return;
+                }
+                match result {
+                    Ok(backup) => {
+                        next.finished();
+                        match action {
+                            AutoBackupAction::Download => {
+                                let offset = *Local::now().offset();
+                                let file = download_file(&backup, &listed, offset);
+                                match download(&file.file_name, BACKUP_MIME, &file.json) {
+                                    Ok(()) => ctx.notify.emit(Status::success(file.message)),
+                                    Err(error) => ctx.notify.emit(Status::error(&error)),
+                                }
+                                automatic.set(Some(next));
+                            }
+                            AutoBackupAction::Restore => {
+                                *generation.borrow_mut() += 1;
+                                automatic.set(None);
+                                dialog.set(Some(PasswordDialog::restore(backup, &ctx.data)));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if next.failed(&error) {
+                            automatic.set(None);
+                            ctx.session_lost.emit(());
+                        } else {
+                            automatic.set(Some(next));
+                        }
+                    }
+                }
+            });
+        })
+    };
+    let automatic_modal = automatic.as_ref().map(|open| {
+        let offset = *Local::now().offset();
+        let busy = open.busy;
+        let rows = open.rows(offset).into_iter().map(|row| {
+            let id = row.id;
+            let on_download = on_automatic_action.reform(move |_: MouseEvent| (id, AutoBackupAction::Download));
+            let on_restore = on_automatic_action.reform(move |_: MouseEvent| (id, AutoBackupAction::Restore));
+            let is = |action| (busy == Some((id, action))).to_string();
+            html! {
+                <li class="undo-row">
+                    <span class="undo-what">{ row.line }</span>
+                    <button type="button" onclick={on_download} disabled={busy.is_some()}
+                        aria-busy={is(AutoBackupAction::Download)}>{ DOWNLOAD_BUTTON }</button>
+                    <button type="button" onclick={on_restore} disabled={busy.is_some()}
+                        aria-busy={is(AutoBackupAction::Restore)}>{ RESTORE }</button>
+                </li>
+            }
+        });
+        html! {
+            <Modal label={AUTO_BACKUPS_TITLE} on_close={on_automatic_close.clone()}>
+                <div class="panel">
+                    <h2>{ AUTO_BACKUPS_TITLE }</h2>
+                    <p class="note">{ AUTO_BACKUPS_HINT }</p>
+                    if open.is_loading() {
+                        <p class="note">{ "Loading…" }</p>
+                    }
+                    if let Some(note) = open.empty_note() {
+                        <p class="note">{ note }</p>
+                    }
+                    if let Some(error) = &open.error {
+                        <p class="note error" role="alert">{ error.clone() }</p>
+                    }
+                    <ul class="undo-list">{ for rows }</ul>
+                    <div class="buttons">
+                        <button type="button" onclick={on_automatic_close.reform(|_: MouseEvent| ())}>
+                            { "Close" }
+                        </button>
+                    </div>
+                </div>
+            </Modal>
+        }
+    });
+
     let modal = dialog.as_ref().map(|open| {
         let label = open.confirm_label();
         html! {
@@ -371,10 +522,12 @@ pub fn DataSection(props: &DataSectionProps) -> Html {
                         <input type="file" accept=".json,application/json" onchange={on_file} />
                     </label>
                     <button onclick={on_open_undo}>{ UNDO_BUTTON }</button>
+                    <button onclick={on_open_automatic}>{ AUTO_BACKUPS_BUTTON }</button>
                 </div>
                 <p class="note">
                     { "Undo reverses a recent bulk change, such as a merge, a rename or an import." }
                 </p>
+                <p class="note">{ AUTO_BACKUPS_HINT }</p>
             </section>
             <section class="panel danger-zone">
                 <h2>{ "Delete all data" }</h2>
@@ -386,6 +539,7 @@ pub fn DataSection(props: &DataSectionProps) -> Html {
             </section>
             { for modal }
             { for undo_modal }
+            { for automatic_modal }
         </>
     }
 }

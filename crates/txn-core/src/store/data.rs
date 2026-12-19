@@ -278,7 +278,7 @@ impl UserStore {
     /// user's row. Every write takes it first, so one user's writes run one
     /// at a time (no deadlock between the version bump and row locks), and
     /// a restore point read inside it sees no half-finished change.
-    async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    pub(super) async fn begin_write(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
             .bind(self.user)
@@ -1494,7 +1494,7 @@ fn undo_point((id, kind, label, created_at, since): UndoRow) -> UndoPoint {
 /// Everything of `user`'s as a [`Backup`] (see [`UserStore::backup`]),
 /// read inside the caller's database transaction: a read-only one for a
 /// backup file, or a write that is about to take a restore point.
-async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result<Backup> {
+pub(super) async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result<Backup> {
     let settings = read_settings(&mut *conn, user).await?;
     let categories: Vec<Category> = sqlx::query_as(
         "SELECT id, name, is_protected FROM categories WHERE user_id = $1

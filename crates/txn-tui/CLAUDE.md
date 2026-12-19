@@ -134,6 +134,16 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   matches, category delete, repeat edit/delete, non-empty import) are wrapped in
   `messages::with_undo_hint` in `Outcome::message`. The import batch carries the file name
   (`ImportBatch::with_file_name`) for the restore point label.
+- Automatic backups (Settings item `SettingsItem::AutoBackups` after Undo…, `a` or Enter on it): opens
+  `pages/auto_backups.rs` `AutoBackupsDialog` at once ("Loading…") and returns `Command::LoadAutoBackups`
+  (`Outcome::AutoBackups`, `SettingsPage::auto_backups_loaded`). Drawn by `ui/settings.rs` `render_auto_backups_dialog`
+  (`AUTO_BACKUPS_HINT`, one `auto_backup::line` per backup with local dates, or `NO_AUTO_BACKUPS`; keys
+  `AUTO_BACKUPS_KEYS`). ↑↓/Home/End choose; `s`/Enter opens the Back up… path prompt on top with
+  `auto_backup::file_name` and sets `SettingsPage::download`, so its Enter sends `Command::DownloadAutoBackup { backup, path }`
+  (`Outcome::BackedUp`; `App::finish_download` writes it and says `messages::auto_backup_saved`; Esc on the prompt goes
+  back to the list); `r` sends `Command::FetchAutoBackup` (`Outcome::AutoBackupFetched`), and
+  `SettingsPage::auto_backup_fetched` closes the list and opens the normal Restore confirmation (`open_restore`, shared with
+  reading a file). Esc closes; every other key is swallowed.
 - Edit dialog bulk scope: Ctrl+L toggles "Only this and later ones" (`TransactionsPage::only_this_and_later`,
   only while Ctrl+B "Also apply" is on; reset when the dialog opens). `apply_label` uses
   `bulk::apply_label_for` with the form as typed; saving uses `BulkEdit::plan_in` and sends

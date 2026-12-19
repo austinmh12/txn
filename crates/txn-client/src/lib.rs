@@ -48,6 +48,7 @@ use txn_core::api::{
     RestoreSummary, SessionResponse, SessionsEnded, SettingsResponse, SignInResponse,
     SignedInDevice, TrackedResponse, TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
 };
+use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
@@ -457,6 +458,27 @@ impl Client {
     /// See [`ClientError`].
     pub async fn backup(&self) -> Result<Backup> {
         self.call(ApiRequest::backup()).await
+    }
+
+    /// The user's automatic backups (taken by the server once a day),
+    /// newest first.
+    ///
+    /// # Errors
+    ///
+    /// See [`ClientError`].
+    pub async fn automatic_backups(&self) -> Result<Vec<AutoBackup>> {
+        self.call(ApiRequest::automatic_backups()).await
+    }
+
+    /// Automatic backup `id`, to save as a file or pass to
+    /// [`restore`](Self::restore).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 for a missing one, or see
+    /// [`ClientError`].
+    pub async fn automatic_backup(&self, id: AutoBackupId) -> Result<Backup> {
+        self.call(ApiRequest::automatic_backup(id)).await
     }
 
     /// Replaces all this user's data and settings with `backup`, after the

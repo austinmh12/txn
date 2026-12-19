@@ -8,6 +8,7 @@
 //! `Authorization: Bearer <token>` or the session cookie (see [`session`]).
 //! Every data route works on the signed-in user's own data only.
 
+pub mod auto_backups;
 pub mod error;
 mod routes;
 pub mod session;
@@ -69,6 +70,8 @@ pub fn router_with(state: AppState) -> Router {
             "/restore",
             post(routes::restore).layer(DefaultBodyLimit::max(RESTORE_BODY_LIMIT)),
         )
+        .route("/backups/automatic", get(routes::automatic_backups))
+        .route("/backups/automatic/{id}", get(routes::automatic_backup))
         .route("/undo", get(routes::undo_points))
         .route("/undo/{id}", post(routes::undo))
         .route(
