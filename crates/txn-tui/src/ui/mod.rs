@@ -1605,6 +1605,46 @@ mod tests {
         }
 
         #[test]
+        fn the_net_worth_chart_shows_when_not_folded() {
+            let text = screen(&draw(&on_part(0)));
+            assert!(text.contains("┌ Net worth · "), "{text}");
+        }
+
+        #[test]
+        fn the_net_worth_chart_says_where_it_ends_up() {
+            let app = on_part(0);
+            let line = app.data.net_worth(app.today).line().unwrap();
+            let text = screen(&draw(&app));
+            assert!(text.contains(&line), "{text}");
+        }
+
+        #[test]
+        fn a_folded_net_worth_chart_is_not_drawn() {
+            let app = folded(&[txn_core::SummarySection::NetWorth]);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Balances · November") && !text.contains("┌ Net worth"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn the_net_worth_chart_fills_the_space_of_a_folded_chart() {
+            let app = folded(&[txn_core::SummarySection::Chart]);
+            let text = screen(&draw(&app));
+            assert!(text.contains("┌ Net worth · "), "{text}");
+        }
+
+        #[test]
+        fn the_tall_layout_draws_the_net_worth_chart_beside_the_chart() {
+            let text = screen(&draw_sized(&on_part(1), 160, 41));
+            assert!(
+                text.contains("Balances · November") && text.contains("┌ Net worth · "),
+                "{text}"
+            );
+        }
+
+        #[test]
         fn a_folded_budgets_panel_is_not_drawn() {
             let mut app = budgeted();
             app.page = Page::Summary;

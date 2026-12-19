@@ -217,6 +217,11 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   Some(version))` (settings are read back after the app's own save) records it too, so its own changes
   don't cause a reload. `apply_settings` leaves the pie box alone while it is the selected Settings item.
 
+- Net worth (`ui/summary.rs::render_net_worth`): inside the Balances part, right of the accounts table with the chart,
+  `Snapshot::net_worth(app.today)` as one Braille line (`series_color(0)`) titled `NetWorth::title()` with `NetWorth::line()`
+  as the bottom title; x labels are the first and last `NetWorth::label`, y labels `compact_dollars`. With both charts open
+  they are stacked when the area has `STACKED_CHARTS_HEIGHT` (20) rows, else side by side (the 12-row tall layout); either
+  takes the whole area when the other is folded. Nothing to chart → `empty::net_worth`. No hover in a terminal.
 - Summary folding (`UserSettings::folded`, saved per user): `SummaryPart::section()` maps Balances/Month/Year to the
   `SummarySection` of the same name; `next_open(forward, settings)` skips folded parts. `SummaryPage::handle_key` takes
   `&UserSettings`: `f` folds the focused part (`SettingChange::Folding`, focus moves to the next open part), `u` unfolds every
@@ -226,10 +231,10 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   to draw and key: `page.part` unless folded (by `f`, Settings or a sync from another device, since `apply_settings` replaces
   `preferences`), then the next open one, `None` when all three are folded: the page then draws just
   `messages::ALL_PARTS_FOLDED` and only month keys, `u` and `q` work. Folded parts show as `▸ Month` in the parts line; the tall
-  layout leaves a folded Balances part out; inside Balances a folded Chart or Budgets is not drawn (no key for these two, only
+  layout leaves a folded Balances part out; inside Balances a folded Chart, Net worth or Budgets is not drawn (no key for these three, only
   the Settings item). Footer hints end with `f fold · u unfold all` (`messages::FOLD_KEYS`).
 - Settings item `SettingsItem::FoldedSections` (after the amount words): title `FOLDED_SECTIONS_LABEL: folded_sections(..)`,
-  a row of five `[x] Label` boxes, then the hint. ←/→ move `SettingsPage::fold_cursor` over `SummarySection::ALL`, Space or
+  a row of six `[x] Label` boxes, then the hint. ←/→ move `SettingsPage::fold_cursor` over `SummarySection::ALL`, Space or
   Enter toggles that section and saves at once (`SettingChange::Folding`); letters stay page shortcuts. Its title and box row
   are the rows kept in view when scrolling.
 - Section line: `ui/details.rs` draws `Details::section_line(section, &budgets)` over each section's heading row of the Month
