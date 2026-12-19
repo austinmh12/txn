@@ -173,6 +173,10 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   draft). `load_rows` reports `messages::filled_from_history`; the first data after restoring a
   draft appends it to the "Restored…" status. The preview shows History accounts and categories
   like the default account (cyan) plus a grey `messages::FROM_HISTORY` label.
+- Import transfers: `ImportFocus::Transfers` (after Answer, only while `transfer_offers()` is non-empty):
+  ↑↓ `transfer_selected`, Enter/`k` `keep_one_transfer` (`transfer_kept`), `b`/Delete `keep_both` (`BOTH_KEPT`;
+  focus moves to Rows when none are left), `a` `keep_all_transfers` (`transfers_kept`). `loaded_message` adds
+  `transfers_found`. `ui/import.rs::render_transfers` draws the panel between the rows to fix and the preview.
 - F12 (`app::SYNC_KEY`) is checked before dialogs and pages and returns `Command::Sync`
   (reloads the snapshot and the settings, reports `txn_core::sync::SYNCED`; `Outcome::Synced`
   carries the `SettingsResponse`, which `App::complete` applies). `Command::Reload` is the silent

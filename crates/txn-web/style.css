@@ -1338,6 +1338,39 @@ input.skip-rows.invalid {
   outline: 2px solid var(--danger);
 }
 
+/* Import: possible transfers (ui/import.rs transfers). */
+.transfer-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.transfer-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+}
+
+.transfer-list .offer {
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.transfer-list .actions {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.transfer-list .kept {
+  color: var(--muted);
+}
+
 /* Dialogs (ui/widgets.rs Modal): every edit on the web, and Close import.
    The backdrop scrolls when a dialog is taller than the screen; the page
    behind stops scrolling. */

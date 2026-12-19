@@ -348,6 +348,7 @@ pub fn ImportPage(props: &ImportProps) -> Html {
                 </ul>
             }
             { for state.session.as_ref().map(|session| bad_rows(state, session, &send)) }
+            { for state.session.as_ref().map(|session| transfers(session, &send)) }
             { for bad_row_editor(ctx, state, &send) }
             { for rename_panel }
             { for row_editor(ctx, state, &send) }
@@ -764,6 +765,54 @@ fn bad_rows(state: &ImportState, session: &ImportSession, send: &Callback<Import
                 </tr>
                 { for rows }
             </table></div>
+        </section>
+    }
+}
+
+/// The possible transfers: the hint, Keep one transfer for all, then each
+/// offer with Keep one transfer / Keep both (or the kept label).
+fn transfers(session: &ImportSession, send: &Callback<ImportAction>) -> Html {
+    let offers = session.transfer_offers();
+    if offers.is_empty() {
+        return Html::default();
+    }
+    let open = offers.iter().any(|offer| !offer.keep_one);
+    let items = offers.iter().map(|offer| {
+        let key = offer.key;
+        let keep = if offer.keep_one {
+            html! { <span class="kept">{ messages::TRANSFER_KEPT }</span> }
+        } else {
+            html! {
+                <button class="primary"
+                    onclick={send.reform(move |_: MouseEvent| ImportAction::KeepOneTransfer(key))}>
+                    { messages::KEEP_ONE_TRANSFER }
+                </button>
+            }
+        };
+        html! {
+            <li>
+                <span class="offer">{ offer.text() }</span>
+                <span class="actions">
+                    { keep }
+                    <button onclick={send.reform(move |_: MouseEvent| ImportAction::KeepBoth(key))}>
+                        { messages::KEEP_BOTH }
+                    </button>
+                </span>
+            </li>
+        }
+    });
+    html! {
+        <section class="panel transfers">
+            <h2>{ format!("{} · {}", messages::TRANSFERS_TITLE, plural(offers.len(), "offer")) }</h2>
+            <p class="hint">{ messages::TRANSFERS_HINT }</p>
+            if open {
+                <div class="buttons">
+                    <button onclick={send.reform(|_: MouseEvent| ImportAction::KeepAllTransfers)}>
+                        { messages::KEEP_ALL_TRANSFERS }
+                    </button>
+                </div>
+            }
+            <ul class="transfer-list">{ for items }</ul>
         </section>
     }
 }

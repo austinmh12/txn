@@ -85,6 +85,20 @@ crypto crates out of the other modules. Check with
    store saves every side on it cleared. `ImportBatch::file_name` (optional, serde default;
    set with `with_file_name`) labels the import's restore point.
 
+6. Transfers (`import/transfers.rs`, a child module re-exported from `import`): `ImportSession::transfer_offers()
+   -> Vec<TransferOffer { key: TransferKey { from, to: TransferLeg::{Row(line), Saved(TransactionId)} }, amount,
+   from_account, to_account, from_half/to_half: TransferHalf { line, date, memo }, keep_one }>` (`text()` →
+   `messages::transfer_offer`/`transfer_half`). A pair: same amount, ≤ `TRANSFER_MATCH_DAYS` (5) apart, money leaving
+   tracked account A in one half and arriving in tracked B ≠ A in the other, each half's other side untracked (or
+   missing) or already B/A; not two saved ones; greedy by closest date, each half once. Tracked = the default account
+   or tracked in the transactions given to `set_history` (which also feeds the saved halves, `#[serde(skip)]`).
+   `keep_one_transfer(key)`, `keep_both(key)` (drops the offer), `keep_all_transfers() -> usize`,
+   `open_transfer_count()`; answers are `transfer_choices` in the session (serde default, so drafts keep them).
+   Kept rows leave `missing()`; `plan` saves one draft at the pair's first row (From half's date, memo, category; a
+   saved half's cleared mark), adds a saved half's id to `ImportBatch::replaces` (serde default) and counts
+   `ImportPlan::transfers`. `import_transactions` deletes `replaces` first in the same database transaction
+   (`NotFound` if one is gone or another user's) and takes the restore point. Texts: `messages/transfers.rs`.
+
 `ImportDraft` is the JSON form of an unfinished import. Each UI stores it (desktop and tui
 on disk, web in browser storage). `ImportSession::to_csv` writes a "Save copy".
 
