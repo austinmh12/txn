@@ -8,8 +8,10 @@ use crate::balances::BalanceSheet;
 use crate::budgets::BudgetsPanel;
 use crate::details::{Details, DetailsView};
 use crate::import_profiles::ImportProfile;
+use crate::lookahead::{Lookahead, LowBalanceWarning};
 use crate::model::{
-    Account, AccountId, Budget, Category, CategoryId, Reconciliation, Repeat, RepeatId, Transaction,
+    Account, AccountId, Budget, Category, CategoryId, LowBalanceLimit, Reconciliation, Repeat,
+    RepeatId, Transaction,
 };
 use crate::money::Money;
 use crate::summary::{Month, MonthSummary};
@@ -40,6 +42,10 @@ pub struct Snapshot {
     /// [`import_profiles`](crate::import_profiles)).
     #[serde(default)]
     pub import_profiles: Vec<ImportProfile>,
+    /// Low-balance limits, one per account at most, by account name ignoring
+    /// case (see [`lookahead`](crate::lookahead)).
+    #[serde(default)]
+    pub low_balance_limits: Vec<LowBalanceLimit>,
     /// The user's data version ([`Versions::data`](crate::api::Versions::data))
     /// read before loading, so a change racing the load is seen by the next
     /// poll. 0 when absent (an older server).
@@ -58,6 +64,19 @@ pub struct CategoryUsage {
 }
 
 impl Snapshot {
+    /// Low-balance warnings for the Lookahead window from `today` through
+    /// `today + days`: the first day each tracked account with a limit ends
+    /// below it (Summary shows these; Lookahead uses
+    /// [`Lookahead::warnings`] on its own table).
+    #[must_use]
+    pub fn low_balance_warnings(&self, today: NaiveDate, days: u32) -> Vec<LowBalanceWarning> {
+        if self.low_balance_limits.is_empty() {
+            return Vec::new();
+        }
+        Lookahead::build(&self.accounts, &self.transactions, today, days)
+            .warnings(&self.low_balance_limits)
+    }
+
     /// The protected "Other" category, if loaded.
     #[must_use]
     pub fn other_category(&self) -> Option<&Category> {
@@ -183,6 +202,52 @@ mod tests {
     use super::*;
     use crate::model::fixtures::{account, category, date, repeat, transaction};
 
+    mod low_balance_warnings {
+        use super::*;
+
+        fn data(limit_cents: Option<i64>) -> Snapshot {
+            let (checking, payee) = (account(1, "Checking"), account(2, "Payee"));
+            let rent = transaction(1, date(2026, 12, 20), "Rent", 5_000, &checking, &payee);
+            Snapshot {
+                accounts: vec![checking, payee],
+                transactions: vec![rent],
+                low_balance_limits: limit_cents
+                    .map(|cents| LowBalanceLimit {
+                        account: AccountId(1),
+                        limit: Money::from_cents(cents),
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Snapshot::default()
+            }
+        }
+
+        #[test]
+        fn warns_inside_the_window() {
+            let warnings = data(Some(0)).low_balance_warnings(date(2026, 12, 18), 14);
+            assert_eq!(
+                warnings.iter().map(|w| w.date).collect::<Vec<_>>(),
+                [date(2026, 12, 20)]
+            );
+        }
+
+        #[test]
+        fn nothing_after_the_window() {
+            assert_eq!(
+                data(Some(0)).low_balance_warnings(date(2026, 12, 18), 1),
+                Vec::new()
+            );
+        }
+
+        #[test]
+        fn nothing_without_limits() {
+            assert_eq!(
+                data(None).low_balance_warnings(date(2026, 12, 18), 14),
+                Vec::new()
+            );
+        }
+    }
+
     fn snapshot() -> Snapshot {
         let (a, b) = (account(1, "Checking"), account(2, "Grid"));
         let utilities = category(2, "Utilities");
@@ -206,6 +271,7 @@ mod tests {
             reconciliations: Vec::new(),
             budgets: Vec::new(),
             import_profiles: Vec::new(),
+            low_balance_limits: Vec::new(),
             data_version: 0,
         }
     }

@@ -1,7 +1,7 @@
 //! Accounts page: account list (tracked/rename) and the per-day balance grid.
 
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed};
-use txn_core::api::TrackedResponse;
+use txn_core::api::{LowBalanceSaved, TrackedResponse};
 use txn_core::empty;
 use txn_core::{Account, BalanceSheet, format_date, messages};
 use yew::prelude::*;
@@ -11,6 +11,7 @@ use super::widgets::{Modal, empty_row, money_cell, rename_modal};
 use super::{PageProps, confirm, input_checked, input_value, on_input};
 use crate::state::accounts::{AccountsState, PatternAction, RenamePlan, toggle_tracked_request};
 use crate::state::api::ApiRequest;
+use crate::state::low_balance::LowBalanceDialog;
 use crate::state::status::Status;
 
 /// The Accounts page.
@@ -27,6 +28,88 @@ pub fn AccountsPage(props: &PageProps) -> Html {
         let reconciling = reconciling.clone();
         Callback::from(move |()| reconciling.set(false))
     };
+
+    let low_balance = use_state(|| None::<LowBalanceDialog>);
+    let start_low_balance = |account: &Account| {
+        let low_balance = low_balance.clone();
+        let account = account.clone();
+        let data = ctx.data.clone();
+        Callback::from(move |_: MouseEvent| {
+            low_balance.set(Some(LowBalanceDialog::open(&account, &data)));
+        })
+    };
+    let close_low_balance = {
+        let low_balance = low_balance.clone();
+        Callback::from(move |()| low_balance.set(None))
+    };
+    let on_low_balance_limit = {
+        let low_balance = low_balance.clone();
+        Callback::from(move |event: InputEvent| {
+            let mut next = (*low_balance).clone();
+            if let Some(dialog) = &mut next {
+                dialog.set_limit(input_value(&event));
+            }
+            low_balance.set(next);
+        })
+    };
+    let on_low_balance_save = {
+        let low_balance = low_balance.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let Some(dialog) = &*low_balance else {
+                return;
+            };
+            match dialog.save() {
+                Ok(call) => {
+                    let low_balance = low_balance.clone();
+                    ctx.submit(Ok(call.request), move |_: LowBalanceSaved| {
+                        low_balance.set(None);
+                        call.message
+                    });
+                }
+                Err(error) => {
+                    let mut next = dialog.clone();
+                    next.refuse(&error);
+                    low_balance.set(Some(next));
+                }
+            }
+        })
+    };
+    let low_balance_dialog = low_balance.as_ref().map(|dialog| {
+        let title = dialog.title();
+        html! {
+            <Modal label={title.clone()} on_close={close_low_balance.clone()}>
+                <form class="panel" onsubmit={on_low_balance_save.clone()}>
+                    <h2>{ title }</h2>
+                    <table class="form">
+                        <tr>
+                            <th>{ messages::LOW_BALANCE_LIMIT_LABEL }</th>
+                            <td>
+                                <input type="text" class="money" inputmode="decimal"
+                                    aria-label={messages::LOW_BALANCE_LIMIT_LABEL}
+                                    value={dialog.form.limit.clone()}
+                                    oninput={on_low_balance_limit.clone()} />
+                                <p class="note">{ messages::LOW_BALANCE_LIMIT_HINT }</p>
+                                if let Some(note) = dialog.note() {
+                                    <p class="note">{ note }</p>
+                                }
+                            </td>
+                        </tr>
+                    </table>
+                    if let Some(error) = &dialog.error {
+                        <p class="note error" role="alert">{ error.clone() }</p>
+                    }
+                    <div class="buttons">
+                        <button type="submit" class="primary">{ "Save" }</button>
+                        <button type="button" onclick={close_low_balance.reform(|_: MouseEvent| ())}>
+                            { "Cancel" }
+                        </button>
+                    </div>
+                </form>
+            </Modal>
+        }
+    });
 
     let change = |apply: fn(&mut AccountsState)| {
         let state = state.clone();
@@ -212,6 +295,7 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                 <td>{ account.name.clone() }</td>
                 <td class="actions">
                     <button onclick={start_rename(account)}>{ "Rename" }</button>
+                    <button onclick={start_low_balance(account)}>{ messages::LOW_BALANCE_BUTTON }</button>
                 </td>
             </tr>
         }
@@ -266,6 +350,7 @@ pub fn AccountsPage(props: &PageProps) -> Html {
                 </table></div>
                 <p class="note">{ "Renaming an account to another account's name merges them." }</p>
                 { for rename_dialog }
+                { for low_balance_dialog }
             </section>
             <section class="panel grow scroll">
                 <h2>

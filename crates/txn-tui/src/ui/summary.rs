@@ -22,8 +22,8 @@ use crate::app::App;
 use crate::pages::month_picker;
 use crate::pages::summary::SummaryPart;
 use crate::ui::{
-    SELECTED, change_style, details, go_hints as go_page_hints, header_row, panel, render_empty,
-    render_prompt, series_color,
+    SELECTED, change_style, details, go_hints as go_page_hints, header_row, lookahead, panel,
+    render_empty, render_prompt, series_color,
 };
 
 const SWATCH_WIDTH: u16 = 1;
@@ -71,12 +71,20 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let checklist_height = checklist.as_ref().map_or(0, |lines| {
         u16::try_from(lines.len() + 2).unwrap_or(u16::MAX)
     });
-    let [checklist_area, head, body] = Layout::vertical([
+    // Low-balance warnings for the Lookahead page's window, above the month.
+    let warnings = lookahead::warning_lines(
+        &app.data.low_balance_warnings(app.today, app.lookahead.days),
+        app,
+    );
+    let warnings_height = u16::try_from(warnings.len()).unwrap_or(u16::MAX);
+    let [checklist_area, warnings_area, head, body] = Layout::vertical([
         Constraint::Length(checklist_height),
+        Constraint::Length(warnings_height),
         Constraint::Length(2),
         Constraint::Fill(1),
     ])
     .areas(area);
+    frame.render_widget(Paragraph::new(warnings), warnings_area);
     if let Some(lines) = checklist {
         let block = panel(
             &format!(

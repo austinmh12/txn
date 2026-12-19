@@ -6,10 +6,11 @@
 use serde::Serialize;
 
 use super::{
-    AccountUpdate, BudgetChange, ErrorResponse, MergeRequest, NameRequest, PasswordChange,
-    ReconcileRequest, TwoFactorVerify,
+    AccountUpdate, BudgetChange, ErrorResponse, LowBalanceChange, MergeRequest, NameRequest,
+    PasswordChange, ReconcileRequest, TwoFactorVerify,
 };
 use crate::accounts::{RenameAccounts, TrackAll};
+use crate::auto_backup::AutoBackupId;
 use crate::backup::Backup;
 use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
@@ -314,6 +315,21 @@ impl ApiRequest {
         Self::with_json(Method::Post, "/restore", &RestoreBody { password, backup })
     }
 
+    /// `GET /api/backups/automatic`: the user's automatic backups, newest
+    /// first, answered with `Vec<`[`AutoBackup`](crate::auto_backup::AutoBackup)`>`.
+    #[must_use]
+    pub fn automatic_backups() -> Self {
+        Self::new(Method::Get, "/backups/automatic")
+    }
+
+    /// `GET /api/backups/automatic/{id}`: automatic backup `id`, answered
+    /// with its [`Backup`] (to save, or to send back with
+    /// [`restore`](Self::restore)).
+    #[must_use]
+    pub fn automatic_backup(id: AutoBackupId) -> Self {
+        Self::new(Method::Get, &format!("/backups/automatic/{id}"))
+    }
+
     /// `GET /api/undo`: the user's restore points, newest first, answered
     /// with `Vec<`[`UndoPoint`](crate::undo::UndoPoint)`>`.
     #[must_use]
@@ -424,6 +440,20 @@ impl ApiRequest {
     #[must_use]
     pub fn delete_import_profile(id: ImportProfileId) -> Self {
         Self::new(Method::Delete, &format!("/import-profiles/{id}"))
+    }
+
+    /// `PUT /api/accounts/{id}/low-balance`: sets (or, with `limit: None`,
+    /// removes) the account's low-balance limit, answered with
+    /// [`LowBalanceSaved`](super::LowBalanceSaved).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn set_low_balance_limit(
+        id: AccountId,
+        change: &LowBalanceChange,
+    ) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/accounts/{id}/low-balance"), change)
     }
 
     /// `PATCH /api/accounts/{id}` sending only the fields set in `update`.

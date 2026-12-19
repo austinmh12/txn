@@ -4,6 +4,10 @@
 //! The page is read-only. The days value is parsed by
 //! [`txn_core::lookahead::parse_days`] and the table built by
 //! [`Lookahead::build`]; this view only mirrors them into an input and a table.
+//! Above the table, a Low balance panel lists [`Lookahead::warnings`] for
+//! the user's limits, and cells below a limit are drawn in the Bad colour.
+//! Each accepted "Days" value is announced with [`LookaheadDaysChanged`] so
+//! the Summary page warns over the same window.
 
 use std::rc::Rc;
 
@@ -21,7 +25,7 @@ use txn_core::lookahead::{DEFAULT_DAYS, Lookahead, parse_days};
 use crate::dates::today;
 use crate::grid::lookahead_grid;
 use crate::ui::PageEvent;
-use crate::ui::style::{empty_state, field, panel};
+use crate::ui::style::{empty_state, field, low_balance_panel, panel};
 use crate::ui::table::GridDelegate;
 
 /// The Lookahead page view.
@@ -34,10 +38,18 @@ pub struct LookaheadPage {
     /// box losing focus acts (and reports an error) only once.
     committed: String,
     table: Entity<TableState<GridDelegate>>,
+    /// Low-balance warning lines for the current table.
+    warnings: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<PageEvent> for LookaheadPage {}
+
+/// The user applied a new "Days" value; the Summary page's warnings use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookaheadDaysChanged(pub u32);
+
+impl EventEmitter<LookaheadDaysChanged> for LookaheadPage {}
 
 impl LookaheadPage {
     /// Creates the page looking [`DEFAULT_DAYS`] ahead.
@@ -67,6 +79,7 @@ impl LookaheadPage {
             days_input,
             committed,
             table,
+            warnings: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -83,6 +96,12 @@ impl LookaheadPage {
         self.days
     }
 
+    /// The low-balance warning lines shown above the table.
+    #[cfg(test)]
+    fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// Applies the typed "Days" value: rebuilds the table, or keeps the
     /// current one and reports why the value was refused.
     pub fn apply_days(&mut self, cx: &mut Context<Self>) {
@@ -95,19 +114,27 @@ impl LookaheadPage {
             Ok(days) => {
                 self.days = days;
                 self.refresh_grid(cx);
+                cx.emit(LookaheadDaysChanged(days));
             }
             Err(error) => cx.emit(PageEvent::Error(error.to_string())),
         }
     }
 
     fn refresh_grid(&mut self, cx: &mut Context<Self>) {
+        let today = today();
         let lookahead = Lookahead::build(
             &self.data.accounts,
             &self.data.transactions,
-            today(),
+            today,
             self.days,
         );
-        let grid = lookahead_grid(&lookahead);
+        let limits = &self.data.low_balance_limits;
+        self.warnings = lookahead
+            .warnings(limits)
+            .iter()
+            .map(|w| w.text(today))
+            .collect();
+        let grid = lookahead_grid(&lookahead, limits);
         self.table.update(cx, |table, cx| {
             table.delegate_mut().grid = grid;
             table.refresh(cx);
@@ -144,6 +171,7 @@ impl Render for LookaheadPage {
                         .child(field("Days", Input::new(&self.days_input).small())),
                 ),
             )
+            .children(low_balance_panel(&self.warnings, cx))
             .child(
                 panel("Balances Ahead", cx)
                     .flex_1()
@@ -304,6 +332,56 @@ mod tests {
         h.press_enter();
         h.page.update_in(h.cx, |page, _, cx| page.apply_days(cx));
         assert_eq!(h.events.borrow().len(), 1);
+    }
+
+    fn with_limit(h: &mut Harness<'_>, cents: i64) {
+        let checking = account(1, "Checking", true);
+        let employer = account(2, "Employer", false);
+        let data = Rc::new(Snapshot {
+            transactions: vec![txn(1, today(), 10_000, &employer, &checking)],
+            accounts: vec![checking, employer],
+            low_balance_limits: vec![txn_core::LowBalanceLimit {
+                account: txn_core::AccountId(1),
+                limit: txn_core::Money::from_cents(cents),
+            }],
+            ..Snapshot::default()
+        });
+        h.page
+            .update_in(h.cx, |page, window, cx| page.set_data(data, window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn warns_when_a_balance_drops_below_its_limit(cx: &mut TestAppContext) {
+        let mut h = mount(cx);
+        with_limit(&mut h, 20_000);
+        let warnings = h.page.read_with(h.cx, |page, _| page.warnings().to_vec());
+        assert_eq!(
+            warnings,
+            ["Checking is $100.00 today, below its $200.00 limit"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn no_warnings_above_the_limit(cx: &mut TestAppContext) {
+        let mut h = mount(cx);
+        with_limit(&mut h, 5_000);
+        assert_eq!(h.page.read_with(h.cx, |page, _| page.warnings().len()), 0);
+    }
+
+    #[gpui_kit::test]
+    fn applying_days_announces_them(cx: &mut TestAppContext) {
+        let mut h = mount(cx);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        h.cx.update(|_, cx| {
+            cx.subscribe(&h.page, move |_, event: &LookaheadDaysChanged, _| {
+                sink.borrow_mut().push(event.0);
+            })
+            .detach();
+        });
+        h.type_days("5");
+        h.press_enter();
+        assert_eq!(seen.borrow().as_slice(), [5]);
     }
 
     #[gpui_kit::test]

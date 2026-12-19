@@ -3,6 +3,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod auto_backups;
 pub mod backup;
 pub mod budgets;
 pub mod categories;
@@ -15,6 +16,7 @@ pub mod export;
 pub mod format;
 pub mod import;
 pub mod lookahead;
+pub mod low_balance;
 pub mod month;
 pub mod pages;
 pub mod pie;

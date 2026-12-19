@@ -72,6 +72,10 @@ SettingsPage ──ProtectedRequested{DeleteAll | Restore(Backup), password}─�
              ◄── protected_finished(Ok | Err(text for the dialog)); a restore also calls settings_restored
 SettingsPage ──UndoListRequested──► TxnApp ──► Backend::undo_points ──► SettingsPage::show_undo (UndoDialog)
 UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──► TxnApp ──► Backend::undo ──► undo_finished + reload
+SettingsPage ──AutoBackupsRequested──► TxnApp ──► Backend::automatic_backups ──► SettingsPage::show_auto_backups
+AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBackupRequested──► TxnApp ──► Backend::automatic_backup
+             ──► Download: prompt_for_new_path + write_download; Restore: close_auto_backups + request_restore (normal password dialog)
+             ◄── auto_backup_finished(error) re-enables the list
 ```
 
 - `ui/shell.rs`: `Shell` is the window's content. It owns the tokio `Handle` and the
@@ -114,6 +118,8 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
 | `import_flow.rs` (profiles) | `ImportFlow::apply_profile(&ImportProfile, history) -> Result<String, String>`: options, columns fitted to the file (`columns_for`), rows loaded with the profile's default account; `Ok(profile_applied)` or the error text (`profile_columns_missing`, read/load errors) |
 | `backup_flow.rs` | Back up / Restore / Delete all data without a window: `write_backup` ("Backed up …" status), `read_backup` (`Backup::from_json`, errors go to the status and nothing is sent), `restore_prompt`/`restored_message` (backup's local date), `ProtectedAction`, `classify` (`BadLogin` becomes `WRONG_PASSWORD` for the dialog, 429 keeps the server text, `Unauthorized` ends the session), `can_submit` |
 | `export_flow.rs` | Export transactions helpers: `date_text` (picker date → `ExportForm` box, blank = no limit) and `write_export` (writes `Export::csv`, returns the `transactions_exported` notice or a "Could not save" error) |
+| `auto_backup_flow.rs` | Automatic backups without a window: `rows(backups)` (`AutoBackupRow { id, line }`, `auto_backup::line` at local dates), `file_name(listed)`, `write_download(path, listed, backup)` (`messages::auto_backup_saved` or "Could not save …") |
+| `ui/auto_backups_dialog.rs` | `AutoBackupsDialog`: content of Settings → Your data → Automatic backups… (`AUTO_BACKUPS_HINT`, rows with Download / Restore, or `NO_AUTO_BACKUPS`, Close). Emits `AutoBackupsEvent::{Download, Restore}(AutoBackup)`, then stays busy until `finished(error)` |
 | `undo_flow.rs` | Undo list without a window: `now()` (local time as `FixedOffset`), `rows(points, now)` (`UndoRow`: label, `undo_time`, `changes_since`), `confirmation(points, id, now)` (`messages::confirm_undo`) |
 | `ui/undo_dialog.rs` | `UndoDialog`: content of the Undo dialog (Settings → Your data → Undo…). Lists restore points newest first with an Undo button each, or `NO_UNDO`; Undo swaps in the confirmation with Cancel / Undo; emits `UndoEvent::Confirm(UndoPoint)`; `rejected(message)` shows an error and allows a retry |
 | `import_draft.rs` | `DraftStore` plus `path_for(dir, server, username)`: one draft per server + username, `<config dir>/txn-desktop/import-draft-<readable>-<fnv1a hash>.json` (username case-insensitive), `.bad` on corruption |
@@ -385,3 +391,20 @@ UndoDialog ──Confirm(point)──► SettingsPage ──UndoRequested──�
   `SaveQueue`, `failure_focus`, `Page` ↔ `StartPage`, draft paths) are unit tested.
 - Settings page panels: text goes in a `flex_1().min_w_0()` div so it wraps, and buttons get
   `flex_shrink_0()` so they stay inside the panel.
+
+### Low-balance warnings (`ui/accounts_page.rs`, `ui/lookahead_page.rs`, `ui/summary_page.rs`, `grid.rs`)
+
+- **Accounts:** each account row has Rename and `messages::LOW_BALANCE_BUTTON` ("Low balance…").
+  `open_low_balance(id)` opens a dialog titled `low_balance_title(name)` with one box
+  (`LOW_BALANCE_LIMIT_LABEL`, prefilled by `lookahead::LowBalanceForm::new`), `LOW_BALANCE_LIMIT_HINT`,
+  `LOW_BALANCE_UNTRACKED` for an untracked account, the refused text, and Save (Enter too).
+  `save_low_balance` runs `LowBalanceForm::to_change`: an error stays in the dialog; otherwise it emits
+  `Command::SetLowBalanceLimit { id, name, change }` (status `Outcome::LowBalanceSaved` →
+  `messages::low_balance_saved`); `command_succeeded` closes the dialog.
+- **Lookahead:** a Low balance panel (`style::low_balance_panel`: `LOW_BALANCE_TITLE`, one
+  `LowBalanceWarning::text(today)` line each in the Bad text colour, hidden when empty) above the grid;
+  `grid::lookahead_grid(&lookahead, limits)` marks `GridCell::low` cells (`Lookahead::is_low`), which
+  `ui/table.rs` paints in the Bad cell colour and bold. Every accepted Days value emits
+  `LookaheadDaysChanged(days)`; `TxnApp` passes it to `SummaryPage::set_lookahead_days`.
+- **Summary:** the same panel under the jump bar from `Snapshot::low_balance_warnings(today,
+  lookahead_days)` (`low_balance_lines`; starts at `DEFAULT_DAYS`); not a foldable section.

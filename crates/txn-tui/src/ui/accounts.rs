@@ -12,6 +12,7 @@ use txn_core::{empty, format_date, messages};
 
 use crate::app::App;
 use crate::fields::name_suggestions;
+use crate::pages::low_balance::LowBalanceDialog;
 use crate::pages::reconcile::{ReconcileDialog, ReconcileField, ReconcileList};
 use crate::ui::{
     RenameKind, SELECTED, money_cell, panel, popup, render_empty, render_prompt, render_rename,
@@ -107,6 +108,48 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     }
     if let Some(dialog) = &page.reconcile {
         render_reconcile(app, frame, area, dialog);
+    }
+    if let Some(dialog) = &page.low_balance {
+        render_low_balance(frame, area, dialog);
+    }
+}
+
+/// The Low balance dialog: the "Warn below" box, its hint and, for an
+/// untracked account, why it never warns.
+fn render_low_balance(frame: &mut Frame, area: Rect, dialog: &LowBalanceDialog) {
+    const LABEL: usize = 12;
+    let rect = popup(area, 64, 9);
+    frame.render_widget(Clear, rect);
+    let block = panel(&messages::low_balance_title(&dialog.account.name), true);
+    let inner = block.inner(rect);
+    let hint = Style::new().fg(Color::DarkGray);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::raw(format!("{:<LABEL$}", messages::LOW_BALANCE_LIMIT_LABEL)),
+            Span::styled(
+                format!("{:<12}", dialog.form.limit),
+                Style::new().add_modifier(Modifier::UNDERLINED),
+            ),
+        ]),
+        Line::from(Span::styled(messages::LOW_BALANCE_LIMIT_HINT, hint)),
+    ];
+    if !dialog.account.tracked {
+        lines.push(Line::from(Span::styled(
+            messages::LOW_BALANCE_UNTRACKED,
+            Style::new().fg(Color::Yellow),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Enter/Ctrl+S save · blank = no warning · Esc close",
+        hint,
+    )));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        rect,
+    );
+    let x = u16::try_from(dialog.form.limit.chars().count() + LABEL).unwrap_or(u16::MAX);
+    if x < inner.width {
+        frame.set_cursor_position((inner.x + x, inner.y));
     }
 }
 

@@ -193,6 +193,7 @@ const ACCOUNTS: &[Key] = &[
         "Reconcile an account with its statement",
         "c reconcile",
     ),
+    k("l", "Low-balance warning: warn below an amount"),
     kf("t", "Track or stop tracking the account", "t track"),
     k("T", "Track every account, or none"),
     kf(
@@ -262,6 +263,7 @@ const SETTINGS: &[Key] = &[
     k("b", "Back up all data to a file"),
     k("r", "Restore from a backup file"),
     k("u", "Undo a recent bulk change"),
+    k("a", "Automatic backups: download or restore one"),
     k("d, Delete", "Delete all data (asks for your password)"),
     k("s", "Sign out"),
     k("Enter", "Do what the selected item says"),
@@ -418,6 +420,7 @@ pub fn can_open(app: &App) -> bool {
         Page::Accounts => {
             let page = &app.accounts;
             page.reconcile.is_none()
+                && page.low_balance.is_none()
                 && page.rename.is_none()
                 && page.prompt.is_none()
                 && !page.filter.editing
@@ -449,6 +452,7 @@ pub fn can_open(app: &App) -> bool {
                 && page.two_factor_dialog.is_none()
                 && page.backup.is_none()
                 && page.undo.is_none()
+                && page.auto_backups.is_none()
                 && page.restore_path.is_none()
                 && page.restore.is_none()
                 && page.delete.is_none()

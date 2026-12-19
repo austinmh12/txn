@@ -6,7 +6,7 @@
 
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError, SignIn, SignInOptions};
-use txn_core::api::{AccountUpdate, SettingsResponse, Versions};
+use txn_core::api::{AccountUpdate, LowBalanceChange, SettingsResponse, Versions};
 use txn_core::bulk::BulkEdit;
 use txn_core::import::ImportBatch;
 use txn_core::messages::{BAD_LOGIN, NOT_SIGNED_IN, server_unreachable};
@@ -439,6 +439,32 @@ mod import_profiles {
 
 mod accounts {
     use super::*;
+
+    #[tokio::test]
+    async fn set_and_remove_a_low_balance_limit() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let txn = client
+            .create_transaction(&txn_draft("Shop", "Food"))
+            .await
+            .unwrap();
+        let change = |cents: Option<i64>| LowBalanceChange {
+            limit: cents.map(Money::from_cents),
+        };
+        let saved = client
+            .set_low_balance_limit(txn.from.id, &change(Some(5_000)))
+            .await
+            .unwrap();
+        let listed = client.snapshot().await.unwrap().low_balance_limits;
+        let removed = client
+            .set_low_balance_limit(txn.from.id, &change(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            (saved.into_iter().collect::<Vec<_>>(), removed),
+            (listed, None)
+        );
+    }
 
     #[tokio::test]
     async fn update_track_merge_and_rename() {
@@ -1152,5 +1178,42 @@ mod signed_in_devices {
             (ended, matches!(lost, ClientError::Unauthorized)),
             (1, true)
         );
+    }
+}
+
+mod automatic_backups {
+    use txn_core::auto_backup::AutoBackupId;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn lists_downloads_and_restores_one() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        client.create_category("Gas").await.unwrap();
+        server
+            .db
+            .store()
+            .take_automatic_backups(chrono::Utc::now())
+            .await
+            .unwrap();
+        let listed = client.automatic_backups().await.unwrap();
+        let backup = client.automatic_backup(listed[0].id).await.unwrap();
+        client.reset_all(TEST_PASSWORD).await.unwrap();
+        let summary = client.restore(TEST_PASSWORD, &backup).await.unwrap();
+        assert_eq!(
+            (listed.len(), summary.restored, listed[0].counts),
+            (1, backup.counts(), backup.counts())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_one_is_a_404() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        assert!(matches!(
+            client.automatic_backup(AutoBackupId(999)).await,
+            Err(ClientError::Server { status: 404, .. })
+        ));
     }
 }

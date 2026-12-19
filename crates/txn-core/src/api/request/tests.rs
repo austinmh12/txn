@@ -208,6 +208,32 @@ mod accounts {
     use super::*;
 
     #[test]
+    fn set_low_balance_limit_puts_cents() {
+        let request = ApiRequest::set_low_balance_limit(
+            AccountId(3),
+            &LowBalanceChange {
+                limit: Some(Money::from_cents(10_000)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/accounts/3/low-balance"),
+                json!({ "limit": 10_000 })
+            )
+        );
+    }
+
+    #[test]
+    fn set_low_balance_limit_sends_null_to_remove() {
+        let request =
+            ApiRequest::set_low_balance_limit(AccountId(3), &LowBalanceChange { limit: None })
+                .unwrap();
+        assert_eq!(body_json(request.body.as_deref()), json!({ "limit": null }));
+    }
+
+    #[test]
     fn update_patches_account_path_with_only_tracked() {
         let update = AccountUpdate {
             tracked: Some(false),
@@ -538,6 +564,28 @@ mod is_unauthorized {
     #[test]
     fn network_errors_are_not() {
         assert!(!ApiError::Network("offline".into()).is_unauthorized());
+    }
+}
+
+mod automatic_backups {
+    use super::*;
+    use crate::auto_backup::AutoBackupId;
+
+    #[test]
+    fn list_gets_backups_automatic() {
+        assert_eq!(
+            route(&ApiRequest::automatic_backups()),
+            (Method::Get, "/api/backups/automatic")
+        );
+    }
+
+    #[test]
+    fn one_gets_it_by_id_without_a_body() {
+        let request = ApiRequest::automatic_backup(AutoBackupId(4));
+        assert_eq!(
+            (route(&request), request.body.as_deref()),
+            ((Method::Get, "/api/backups/automatic/4"), None)
+        );
     }
 }
 

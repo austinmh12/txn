@@ -216,6 +216,7 @@ fn dialog_hint(app: &App) -> &'static str {
             "y undo · n/Esc back to the list"
         }
         Page::Settings if app.settings.undo.is_some() => "↑↓ choose · Enter undo… · Esc close",
+        Page::Settings if app.settings.auto_backups.is_some() => settings::AUTO_BACKUPS_KEYS,
         Page::Settings if app.settings.restore_path.is_some() => {
             "Type the backup file path · Enter choose · Esc cancel"
         }
@@ -269,6 +270,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         }
         SettingsItem::Undo => {
             "↑↓ select · Enter/u undo a recent bulk change · b back up · d delete all data · q quit"
+        }
+        SettingsItem::AutoBackups => {
+            "↑↓ select · Enter/a automatic backups · b back up · u undo · q quit"
         }
         SettingsItem::DeleteAll => {
             "↑↓ select · Enter/d delete all data · b back up · s sign out · q quit"
@@ -740,6 +744,86 @@ mod tests {
 
     fn fg_at(buffer: &Buffer, needle: &str) -> Option<Color> {
         buffer[find(buffer, needle)].fg.into()
+    }
+
+    mod low_balance {
+        use super::*;
+        use txn_core::{AccountId, LowBalanceLimit, Money};
+
+        const WARNING: &str =
+            "Empower Checking drops to $299.18 on 12/1/2026 (in 7 days), below its $300.00 limit";
+
+        /// Loaded data with a $300 limit on Empower Checking, which drops to
+        /// $299.18 on 12/1 (in 7 days), on `page`.
+        fn limited(page: Page) -> App {
+            let mut data = data();
+            data.low_balance_limits = vec![LowBalanceLimit {
+                account: AccountId(1),
+                limit: Money::from_cents(30_000),
+            }];
+            let mut app = App::new(today());
+            app.set_data(data);
+            app.preferences.checklist_hidden = true;
+            app.page = page;
+            app
+        }
+
+        #[test]
+        fn summary_shows_the_warning() {
+            let text = screen(&draw(&limited(Page::Summary)));
+            assert!(text.contains(WARNING), "{text}");
+        }
+
+        #[test]
+        fn summary_follows_the_lookahead_days() {
+            let mut app = limited(Page::Summary);
+            app.lookahead.days = 3;
+            let text = screen(&draw(&app));
+            assert!(!text.contains("Low balance"), "{text}");
+        }
+
+        #[test]
+        fn summary_has_no_warning_without_limits() {
+            let mut app = limited(Page::Summary);
+            app.data.low_balance_limits.clear();
+            let text = screen(&draw(&app));
+            assert!(!text.contains("Low balance"), "{text}");
+        }
+
+        #[test]
+        fn lookahead_shows_the_warning() {
+            let text = screen(&draw(&limited(Page::Lookahead)));
+            assert!(text.contains(WARNING), "{text}");
+        }
+
+        #[test]
+        fn lookahead_colours_low_cells_red() {
+            let buffer = draw(&limited(Page::Lookahead));
+            let (_, warning_row) = find(&buffer, WARNING);
+            let low = lines(&buffer)
+                .iter()
+                .enumerate()
+                .skip(usize::from(warning_row) + 1)
+                .find_map(|(y, line)| {
+                    let byte = line.find("$299.18")?;
+                    let x = line[..byte].chars().count();
+                    Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
+                })
+                .unwrap();
+            assert_eq!(buffer[low].fg, Color::Red);
+        }
+
+        #[test]
+        fn l_opens_the_dialog_on_accounts() {
+            let mut app = limited(Page::Accounts);
+            app.handle_key(key(KeyCode::Right));
+            app.handle_key(ch('l'));
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("Low balance: Empower Checking") && text.contains("300.00"),
+                "{text}"
+            );
+        }
     }
 
     mod empty_states {
@@ -3178,8 +3262,8 @@ soon,PAYROLL,1500
         fn on_delete_all() -> App {
             let mut app = on_change_password();
             // Two-factor sign-in, Signed-in devices, Back up, Restore, Undo,
-            // Delete all data.
-            for _ in 0..6 {
+            // Automatic backups, Delete all data.
+            for _ in 0..7 {
                 app.handle_key(key(KeyCode::Down));
             }
             app
@@ -3284,6 +3368,31 @@ soon,PAYROLL,1500
         }
 
         #[test]
+        fn automatic_backups_dialog_lists_them_with_the_keys() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            app.settings
+                .auto_backups_loaded(vec![txn_core::auto_backup::AutoBackup {
+                    id: txn_core::auto_backup::AutoBackupId(1),
+                    created_at: chrono::DateTime::UNIX_EPOCH,
+                    counts: txn_core::BackupCounts::default(),
+                }]);
+            let text = screen(&draw(&app));
+            assert!(
+                text.contains("0 transactions") && text.contains("r restore"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn automatic_backups_dialog_says_when_there_are_none() {
+            let mut app = on_page();
+            app.handle_key(ch('a'));
+            app.settings.auto_backups_loaded(vec![]);
+            assert!(screen(&draw(&app)).contains("No automatic backups yet"));
+        }
+
+        #[test]
         fn delete_all_is_marked_when_selected() {
             assert!(row_with(&on_delete_all(), "Delete all data").contains('▸'));
         }
@@ -3317,7 +3426,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn sign_out_is_listed() {
-            assert!(screen(&draw_sized(&on_page(), 160, 45)).contains("Sign out"));
+            assert!(screen(&draw_sized(&on_page(), 160, 50)).contains("Sign out"));
         }
 
         #[test]
@@ -3564,7 +3673,7 @@ soon,PAYROLL,1500
         #[test]
         fn short_terminal_shows_a_scrollbar_only_when_clipped() {
             let clipped = screen(&draw_sized(&on_page(), 160, 20));
-            let fits = screen(&draw_sized(&on_page(), 160, 45));
+            let fits = screen(&draw_sized(&on_page(), 160, 50));
             assert!(clipped.contains('▼') && !fits.contains('▼'), "{clipped}");
         }
 

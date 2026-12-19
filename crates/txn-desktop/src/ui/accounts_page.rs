@@ -1,5 +1,7 @@
 //! Accounts page: per-day running balances of every account, plus controls
-//! to mark accounts tracked/untracked and rename them.
+//! to mark accounts tracked/untracked and rename them. Each account's
+//! "Low balance…" button opens a dialog setting the amount Lookahead and
+//! Summary warn below ([`LowBalanceForm`]).
 
 use std::rc::Rc;
 
@@ -17,6 +19,7 @@ use gpui_kit::{
 };
 use txn_core::accounts::{AccountRename, MergePreview, TrackAll, confirm_merge, merge_target};
 use txn_core::empty;
+use txn_core::lookahead::LowBalanceForm;
 use txn_core::messages::{self, capitalise};
 use txn_core::{Account, AccountId, BalanceSheet, Snapshot, filter_by_name};
 
@@ -27,6 +30,9 @@ use crate::ui::reconcile_dialog::{ReconcileDialog, ReconcileEvent};
 use crate::ui::style::{empty_state, field, header_cell, panel, sheet_row, text_cell};
 use crate::ui::table::GridDelegate;
 use crate::ui::{PageEvent, row_id};
+
+/// Width of each account row's buttons (Rename, Low balance…).
+const ACTIONS_WIDTH: f32 = 180.;
 
 /// The Accounts page view.
 pub struct AccountsPage {
@@ -47,6 +53,11 @@ pub struct AccountsPage {
     reconcile: Entity<ReconcileDialog>,
     /// Whether the Reconcile dialog is open.
     reconciling: bool,
+    /// The open low-balance dialog's form (account and typed limit).
+    low_balance: Option<LowBalanceForm>,
+    /// Why the low-balance dialog's last Save was refused.
+    low_balance_error: Option<String>,
+    low_balance_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -67,7 +78,21 @@ impl AccountsPage {
         let rename_pattern = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon.*"));
         let rename_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Amazon"));
         let reconcile = cx.new(|cx| ReconcileDialog::new(window, cx));
+        let low_balance_input = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. 100.00"));
         let subscriptions = vec![
+            cx.subscribe_in(
+                &low_balance_input,
+                window,
+                |this, input, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        if let Some(form) = this.low_balance.as_mut() {
+                            form.limit = input.read(cx).value().to_string();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => this.save_low_balance(cx),
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            ),
             cx.subscribe_in(
                 &reconcile,
                 window,
@@ -128,6 +153,9 @@ impl AccountsPage {
             renaming_by_pattern: false,
             reconcile,
             reconciling: false,
+            low_balance: None,
+            low_balance_error: None,
+            low_balance_input,
             _subscriptions: subscriptions,
         }
     }
@@ -158,6 +186,10 @@ impl AccountsPage {
         }
         if matches!(command, Command::Reconcile { .. }) {
             self.close_reconcile(window, cx);
+        }
+        if matches!(command, Command::SetLowBalanceLimit { .. }) && self.low_balance.is_some() {
+            self.low_balance = None;
+            window.close_dialog(cx);
         }
         if matches!(command, Command::RenameAccounts(_)) && self.renaming_by_pattern {
             self.renaming_by_pattern = false;
@@ -209,6 +241,98 @@ impl AccountsPage {
             self.reconciling = false;
             window.close_dialog(cx);
         }
+    }
+
+    /// Opens the low-balance dialog of account `id`, prefilled with its
+    /// current limit.
+    pub fn open_low_balance(&mut self, id: AccountId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.data.accounts.iter().find(|a| a.id == id) else {
+            return;
+        };
+        let form = LowBalanceForm::new(id, &self.data.low_balance_limits);
+        let (name, tracked) = (account.name.clone(), account.tracked);
+        self.low_balance_input.update(cx, |input, cx| {
+            input.set_value(form.limit.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        self.low_balance = Some(form);
+        self.low_balance_error = None;
+        let input = self.low_balance_input.clone();
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let error = page
+                .upgrade()
+                .and_then(|entity| entity.read(cx).low_balance_error.clone());
+            let muted = cx.theme().muted_foreground;
+            let danger = cx.theme().danger;
+            let on_save = page.clone();
+            let on_close = page.clone();
+            dialog
+                .title(messages::low_balance_title(&name))
+                .w(px(460.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(field(messages::LOW_BALANCE_LIMIT_LABEL, Input::new(&input)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(messages::LOW_BALANCE_LIMIT_HINT),
+                        )
+                        .children((!tracked).then(|| {
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(messages::LOW_BALANCE_UNTRACKED)
+                        }))
+                        .children(error.map(|text| div().text_xs().text_color(danger).child(text)))
+                        .child(
+                            Button::new("save-low-balance")
+                                .primary()
+                                .label("Save")
+                                .on_click(move |_, _, cx| {
+                                    let _ = on_save.update(cx, Self::save_low_balance);
+                                }),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = on_close.update(cx, |page, _| page.low_balance = None);
+                })
+        });
+    }
+
+    /// Saves the low-balance dialog: asks the app to set the limit, or
+    /// shows why the typed amount was refused.
+    pub fn save_low_balance(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.low_balance else {
+            return;
+        };
+        match form.to_change() {
+            Ok(change) => {
+                self.low_balance_error = None;
+                let name = self
+                    .data
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == form.account)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                cx.emit(PageEvent::Run(Command::SetLowBalanceLimit {
+                    id: form.account,
+                    name,
+                    change,
+                }));
+            }
+            Err(error) => self.low_balance_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// The open low-balance dialog's form and error, for tests.
+    #[cfg(test)]
+    fn low_balance_state(&self) -> (Option<&LowBalanceForm>, Option<&str>) {
+        (self.low_balance.as_ref(), self.low_balance_error.as_deref())
     }
 
     /// Opens the dialog renaming every account whose name matches a pattern.
@@ -438,14 +562,26 @@ impl AccountsPage {
                 ),
             )
             .child(
-                h_flex().w(px(80.)).px_1().child(
-                    Button::new(row_id("rename-account", id))
-                        .label("Rename")
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.start_rename(id, window, cx);
-                        })),
-                ),
+                h_flex()
+                    .w(px(ACTIONS_WIDTH))
+                    .gap_1()
+                    .px_1()
+                    .child(
+                        Button::new(row_id("rename-account", id))
+                            .label("Rename")
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_rename(id, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(row_id("low-balance", id))
+                            .label(messages::LOW_BALANCE_BUTTON)
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_low_balance(id, window, cx);
+                            })),
+                    ),
             )
     }
     /// Filter box, Rename… and Track all / Untrack all above the account list.
@@ -535,14 +671,14 @@ impl Render for AccountsPage {
                     )
                     .child(
                         panel("Accounts", cx)
-                            .w(px(400.))
+                            .w(px(500.))
                             .max_h_full()
                             .child(self.render_tools(cx))
                             .child(
                                 sheet_row(cx)
                                     .child(header_cell("Account", None, Align::Left, cx))
                                     .child(header_cell("Tracked", Some(80.), Align::Left, cx))
-                                    .child(header_cell("", Some(80.), Align::Left, cx)),
+                                    .child(header_cell("", Some(ACTIONS_WIDTH), Align::Left, cx)),
                             )
                             .child(
                                 div()
@@ -633,6 +769,112 @@ mod tests {
         dialog.update(cx, |_, cx| cx.emit(ReconcileEvent::Finish(command.clone())));
         cx.run_until_parked();
         assert_eq!(events.borrow().as_slice(), [PageEvent::Run(command)]);
+    }
+
+    mod low_balance {
+        use super::*;
+        use txn_core::api::LowBalanceChange;
+        use txn_core::{LowBalanceLimit, Money};
+
+        /// The page in a real window (dialogs need its Root), with a $100
+        /// limit on Checking, and its events.
+        fn open(
+            cx: &mut TestAppContext,
+        ) -> (
+            Entity<AccountsPage>,
+            Rc<RefCell<Vec<PageEvent>>>,
+            &mut VisualTestContext,
+        ) {
+            cx.update(gpui_kit::init);
+            let (window, page) = cx.update(|cx| {
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| AccountsPage::new(window, cx))
+                })
+                .unwrap()
+            });
+            let cx = VisualTestContext::from_window(window, cx).into_mut();
+            let data = Rc::new(Snapshot {
+                accounts: vec![account(1, "Checking", true)],
+                low_balance_limits: vec![LowBalanceLimit {
+                    account: AccountId(1),
+                    limit: Money::from_cents(10_000),
+                }],
+                ..Snapshot::default()
+            });
+            page.update_in(cx, |page, window, cx| page.set_data(data, window, cx));
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&page, move |_, event: &PageEvent, _| {
+                    sink.borrow_mut().push(event.clone());
+                })
+                .detach();
+            });
+            page.update_in(cx, |page, window, cx| {
+                page.open_low_balance(AccountId(1), window, cx);
+            });
+            (page, events, cx)
+        }
+
+        fn type_limit(page: &Entity<AccountsPage>, cx: &mut VisualTestContext, text: &str) {
+            page.update_in(cx, |page, _, cx| {
+                if let Some(form) = page.low_balance.as_mut() {
+                    form.limit = text.to_owned();
+                }
+                page.save_low_balance(cx);
+            });
+            cx.run_until_parked();
+        }
+
+        #[gpui_kit::test]
+        fn opens_prefilled_with_the_current_limit(cx: &mut TestAppContext) {
+            let (page, _, cx) = open(cx);
+            let limit = page.read_with(cx, |page, _| {
+                page.low_balance_state().0.map(|f| f.limit.clone())
+            });
+            assert_eq!(limit.as_deref(), Some("100.00"));
+        }
+
+        #[gpui_kit::test]
+        fn saving_runs_the_command(cx: &mut TestAppContext) {
+            let (page, events, cx) = open(cx);
+            type_limit(&page, cx, "50");
+            assert_eq!(
+                events.borrow().as_slice(),
+                [PageEvent::Run(Command::SetLowBalanceLimit {
+                    id: AccountId(1),
+                    name: "Checking".into(),
+                    change: LowBalanceChange {
+                        limit: Some(Money::from_cents(5_000)),
+                    },
+                })]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn a_bad_amount_stays_with_its_error(cx: &mut TestAppContext) {
+            let (page, events, cx) = open(cx);
+            type_limit(&page, cx, "lots");
+            let error = page.read_with(cx, |page, _| page.low_balance_state().1.map(str::to_owned));
+            assert_eq!(
+                (error.as_deref(), events.borrow().len()),
+                (Some(messages::LOW_BALANCE_BAD_AMOUNT), 0)
+            );
+        }
+
+        #[gpui_kit::test]
+        fn success_closes_the_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = open(cx);
+            let command = Command::SetLowBalanceLimit {
+                id: AccountId(1),
+                name: "Checking".into(),
+                change: LowBalanceChange { limit: None },
+            };
+            page.update_in(cx, |page, window, cx| {
+                page.command_succeeded(&command, window, cx);
+            });
+            assert!(page.read_with(cx, |page, _| page.low_balance_state().0.is_none()));
+        }
     }
 
     #[gpui_kit::test]

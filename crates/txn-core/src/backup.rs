@@ -110,6 +110,9 @@ pub struct BackupAccount {
     /// Whether it counts toward balance totals.
     #[serde(default = "yes")]
     pub tracked: bool,
+    /// Its low-balance limit, if it has one (absent in older files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_balance_limit: Option<Money>,
 }
 
 const fn yes() -> bool {
@@ -734,10 +737,12 @@ mod tests {
                 BackupAccount {
                     name: "Checking".into(),
                     tracked: true,
+                    low_balance_limit: Some(Money::from_cents(10_000)),
                 },
                 BackupAccount {
                     name: "Landlord".into(),
                     tracked: false,
+                    low_balance_limit: None,
                 },
             ],
             repeats: vec![BackupRepeat {
@@ -840,6 +845,37 @@ mod tests {
                 v.as_object_mut().unwrap().remove("budgets");
             });
             assert_eq!(Backup::from_json(&text).map(|b| b.budgets.len()), Ok(0));
+        }
+
+        #[test]
+        fn writes_low_balance_limits_in_cents() {
+            let value: serde_json::Value =
+                serde_json::from_str(&sample().to_json_pretty()).unwrap();
+            assert_eq!(
+                value["accounts"][0]["low_balance_limit"],
+                serde_json::json!(10_000)
+            );
+        }
+
+        #[test]
+        fn leaves_out_missing_low_balance_limits() {
+            let value: serde_json::Value =
+                serde_json::from_str(&sample().to_json_pretty()).unwrap();
+            assert!(value["accounts"][1].get("low_balance_limit").is_none());
+        }
+
+        #[test]
+        fn file_without_low_balance_limits_reads() {
+            let text = json_with(|v| {
+                v["accounts"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("low_balance_limit");
+            });
+            assert_eq!(
+                Backup::from_json(&text).map(|b| b.accounts[0].low_balance_limit),
+                Ok(None)
+            );
         }
 
         #[test]

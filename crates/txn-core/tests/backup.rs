@@ -6,7 +6,9 @@
 #![expect(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 
 use chrono::NaiveDate;
-use txn_core::api::{AccountUpdate, BudgetChange, DataReset, ReconcileRequest, RestoreSummary};
+use txn_core::api::{
+    AccountUpdate, BudgetChange, DataReset, LowBalanceChange, ReconcileRequest, RestoreSummary,
+};
 use txn_core::backup::{Backup, BackupCounts, BackupError, BackupItem};
 use txn_core::colors::{Palette, Rgb};
 use txn_core::import::{ColumnMap, CsvOptions, Field};
@@ -109,6 +111,15 @@ async fn fill(store: &UserStore) {
         .unwrap();
     add_repeats(store).await;
     add_budgets(store).await;
+    store
+        .set_low_balance_limit(
+            checking,
+            &LowBalanceChange {
+                limit: Some(Money::from_cents(25_000)),
+            },
+        )
+        .await
+        .unwrap();
     add_import_profiles(store).await;
 }
 
@@ -488,6 +499,7 @@ mod restore {
             .map(|name| txn_core::backup::BackupAccount {
                 name: name.into(),
                 tracked: true,
+                low_balance_limit: None,
             })
             .to_vec();
         backup.transactions = (1..=12_000)

@@ -43,6 +43,7 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, px,
 };
 use txn_core::api::PasswordChange;
+use txn_core::auto_backup::AutoBackup;
 use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::parse_pie_slices;
@@ -50,7 +51,8 @@ use txn_core::messages::RESTORE;
 use txn_core::messages::pie_slices_set;
 use txn_core::messages::{AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL, amount_words_set};
 use txn_core::messages::{
-    BACK_UP_BUTTON, RESTORE_BUTTON, UNDO, UNDO_BUTTON, confirm_delete_all_data,
+    AUTO_BACKUPS_BUTTON, AUTO_BACKUPS_HINT, AUTO_BACKUPS_TITLE, BACK_UP_BUTTON, RESTORE_BUTTON,
+    UNDO, UNDO_BUTTON, confirm_delete_all_data,
 };
 use txn_core::undo::UndoPoint;
 use txn_core::{
@@ -62,6 +64,7 @@ use crate::backend::Backend;
 use crate::backup_flow::{ProtectedAction, read_backup, restore_prompt};
 use crate::settings::{THEMES, theme_label, theme_mode};
 use crate::ui::app::Page;
+use crate::ui::auto_backups_dialog::{AutoBackupsDialog, AutoBackupsEvent};
 use crate::ui::choice::{Choice, page_choices};
 use crate::ui::palette::{apply_accent, from_hsla, set_active_palette, to_hsla};
 use crate::ui::password_dialog::{PasswordDialog, PasswordEvent, PasswordPrompt};
@@ -84,6 +87,12 @@ struct OpenPrompt {
 /// The open undo dialog.
 struct OpenUndo {
     dialog: Entity<UndoDialog>,
+    _subscription: Subscription,
+}
+
+/// The open automatic backups dialog.
+struct OpenAutoBackups {
+    dialog: Entity<AutoBackupsDialog>,
     _subscription: Subscription,
 }
 
@@ -120,6 +129,8 @@ pub struct SettingsPage {
     return_to_delete: bool,
     /// The undo dialog, while one is open.
     undo: Option<OpenUndo>,
+    /// The automatic backups dialog, while one is open.
+    auto_backups: Option<OpenAutoBackups>,
     /// The "Two-factor sign-in" panel.
     two_factor: Entity<TwoFactorPanel>,
     /// The "Signed-in devices" panel.
@@ -188,6 +199,21 @@ impl EventEmitter<UndoListRequested> for SettingsPage {}
 pub struct UndoRequested(pub UndoPoint);
 
 impl EventEmitter<UndoRequested> for SettingsPage {}
+
+/// Automatic backups… was pressed: the app fetches the list and answers
+/// with [`SettingsPage::show_auto_backups`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoBackupsRequested;
+
+impl EventEmitter<AutoBackupsRequested> for SettingsPage {}
+
+/// Download or Restore was pressed on an automatic backup: the app fetches
+/// it, then saves it or calls [`SettingsPage::request_restore`], and
+/// answers with [`SettingsPage::auto_backup_finished`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoBackupRequested(pub AutoBackupsEvent);
+
+impl EventEmitter<AutoBackupRequested> for SettingsPage {}
 
 /// The server no longer knows the session (found by the two-factor panel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +313,7 @@ impl SettingsPage {
             prompt: None,
             return_to_delete: false,
             undo: None,
+            auto_backups: None,
             two_factor: two_factor_panel(&mut subscriptions, cx),
             sessions: sessions_panel(&mut subscriptions, cx),
             _subscriptions: subscriptions,
@@ -640,6 +667,63 @@ impl SettingsPage {
         self.undo.as_ref().map(|open| open.dialog.clone())
     }
 
+    /// Asks the app for the automatic backups; the list opens when they
+    /// arrive.
+    pub fn request_auto_backups(cx: &mut Context<Self>) {
+        cx.emit(AutoBackupsRequested);
+    }
+
+    /// Opens the automatic backups dialog listing `backups` (newest first).
+    pub fn show_auto_backups(
+        &mut self,
+        backups: Vec<AutoBackup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_auto_backups(window, cx);
+        let dialog = cx.new(|_| AutoBackupsDialog::new(backups));
+        let subscription = cx.subscribe(&dialog, |_, _, event: &AutoBackupsEvent, cx| {
+            cx.emit(AutoBackupRequested(*event));
+        });
+        self.auto_backups = Some(OpenAutoBackups {
+            dialog: dialog.clone(),
+            _subscription: subscription,
+        });
+        let page = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog_box, _, _| {
+            let page = page.clone();
+            dialog_box
+                .title(AUTO_BACKUPS_TITLE)
+                .w(px(560.))
+                .child(dialog.clone())
+                .on_close(move |_, _, cx| {
+                    let _ = page.update(cx, |page, _| page.auto_backups = None);
+                })
+        });
+    }
+
+    /// Closes the automatic backups dialog, if open.
+    pub fn close_auto_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auto_backups.take().is_some() {
+            window.close_dialog(cx);
+        }
+    }
+
+    /// The app is done with a Download or Restore the dialog asked for:
+    /// the buttons work again and `error` (if any) shows.
+    pub fn auto_backup_finished(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        if let Some(open) = &self.auto_backups {
+            open.dialog
+                .update(cx, |dialog, cx| dialog.finished(error, cx));
+        }
+    }
+
+    /// The open automatic backups dialog.
+    #[cfg(test)]
+    pub fn auto_backups_dialog(&self) -> Option<Entity<AutoBackupsDialog>> {
+        self.auto_backups.as_ref().map(|open| open.dialog.clone())
+    }
+
     /// Asks for confirmation and the password before deleting all data.
     pub fn request_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = PasswordPrompt {
@@ -973,6 +1057,14 @@ impl SettingsPage {
                         Button::new("undo")
                             .label(UNDO_BUTTON)
                             .on_click(cx.listener(|_, _, _, cx| Self::request_undo_list(cx))),
+                    ],
+                ))
+                .child(row(
+                    AUTO_BACKUPS_HINT.to_owned(),
+                    vec![
+                        Button::new("auto-backups")
+                            .label(AUTO_BACKUPS_BUTTON)
+                            .on_click(cx.listener(|_, _, _, cx| Self::request_auto_backups(cx))),
                     ],
                 ))
                 .child(row(
@@ -2076,6 +2168,99 @@ mod tests {
                 page.undo_finished(Ok(()), window, cx);
             });
             assert!(!has_dialog(cx));
+        }
+
+        fn auto_backup() -> AutoBackup {
+            AutoBackup {
+                id: txn_core::auto_backup::AutoBackupId(3),
+                created_at: chrono::DateTime::UNIX_EPOCH,
+                counts: txn_core::BackupCounts::default(),
+            }
+        }
+
+        #[gpui_kit::test]
+        fn automatic_backups_asks_the_app_for_the_list(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = Rc::new(RefCell::new(0));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&page, move |_, _: &AutoBackupsRequested, _| {
+                    *sink.borrow_mut() += 1;
+                })
+                .detach();
+            });
+            page.update_in(cx, |_, _, cx| SettingsPage::request_auto_backups(cx));
+            cx.run_until_parked();
+            assert_eq!(*seen.borrow(), 1);
+        }
+
+        #[gpui_kit::test]
+        fn showing_automatic_backups_opens_their_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.show_auto_backups(vec![auto_backup()], window, cx);
+            });
+            assert!(has_dialog(cx));
+        }
+
+        #[gpui_kit::test]
+        fn restore_in_the_list_asks_the_app(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let sink = seen.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&page, move |_, event: &AutoBackupRequested, _| {
+                    sink.borrow_mut().push(*event);
+                })
+                .detach();
+            });
+            page.update_in(cx, |page, window, cx| {
+                page.show_auto_backups(vec![auto_backup()], window, cx);
+            });
+            let dialog = page.read_with(cx, |page, _| page.auto_backups_dialog().unwrap());
+            dialog.update(cx, |dialog, cx| dialog.restore(auto_backup().id, cx));
+            assert_eq!(
+                seen.borrow().as_slice(),
+                [AutoBackupRequested(
+                    AutoBackupsEvent::Restore(auto_backup())
+                )]
+            );
+        }
+
+        #[gpui_kit::test]
+        fn a_failed_fetch_shows_in_the_list(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            page.update_in(cx, |page, window, cx| {
+                page.show_auto_backups(vec![auto_backup()], window, cx);
+                page.auto_backup_finished(Some("Not found".into()), cx);
+            });
+            let dialog = page.read_with(cx, |page, _| page.auto_backups_dialog().unwrap());
+            let error = dialog.read_with(cx, |dialog, _| dialog.error().map(str::to_owned));
+            assert_eq!(
+                (has_dialog(cx), error.as_deref()),
+                (true, Some("Not found"))
+            );
+        }
+
+        #[gpui_kit::test]
+        fn restoring_one_swaps_the_list_for_the_password_dialog(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_root(cx);
+            let seen = protected(&page, cx);
+            page.update_in(cx, |page, window, cx| {
+                page.show_auto_backups(vec![auto_backup()], window, cx);
+                page.close_auto_backups(window, cx);
+                page.request_restore(sample_backup(), window, cx);
+            });
+            type_password(&page, cx, "secret");
+            dialog(&page, cx).update(cx, PasswordDialog::submit);
+            cx.run_until_parked();
+            assert_eq!(
+                (
+                    page.read_with(cx, |page, _| page.auto_backups_dialog().is_none()),
+                    seen.borrow().len()
+                ),
+                (true, 1)
+            );
         }
 
         #[gpui_kit::test]

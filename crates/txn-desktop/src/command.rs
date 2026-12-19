@@ -6,13 +6,13 @@
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, BudgetChange, DataReset, ReconcileRequest};
+use txn_core::api::{AccountUpdate, BudgetChange, DataReset, LowBalanceChange, ReconcileRequest};
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::messages::{self, with_undo_hint};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, Repeat, RepeatDraft, RepeatId, Transaction,
+    Account, AccountId, Category, CategoryId, Money, Repeat, RepeatDraft, RepeatId, Transaction,
     TransactionDraft, TransactionId,
 };
 
@@ -77,6 +77,15 @@ pub enum Command {
     SaveImportProfile(ImportProfileDraft),
     /// Delete an import profile.
     DeleteImportProfile(ImportProfile),
+    /// Set or remove an account's low-balance limit.
+    SetLowBalanceLimit {
+        /// The account.
+        id: AccountId,
+        /// Its name, for the status message.
+        name: String,
+        /// The change to send.
+        change: LowBalanceChange,
+    },
     /// Include or exclude an account from balance totals.
     SetAccountTracked {
         /// Account to change.
@@ -191,6 +200,13 @@ pub enum Outcome {
     ImportProfileSaved(ProfileSaved),
     /// An import profile was deleted.
     ImportProfileDeleted(ImportProfile),
+    /// An account's low-balance limit was saved or removed.
+    LowBalanceSaved {
+        /// Name of the account.
+        name: String,
+        /// The limit now in place.
+        limit: Option<Money>,
+    },
     /// An account was renamed from `old_name`.
     AccountRenamed {
         /// Name before the rename.
@@ -274,6 +290,7 @@ impl Outcome {
             Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
             Self::ImportProfileSaved(saved) => saved.message(),
             Self::ImportProfileDeleted(profile) => messages::profile_deleted(&profile.name),
+            Self::LowBalanceSaved { name, limit } => messages::low_balance_saved(name, *limit),
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
             }
@@ -409,13 +426,10 @@ impl Command {
             }
             Self::SaveImportProfile(draft) => save_profile(store, &draft).await?,
             Self::DeleteImportProfile(profile) => delete_profile(store, &profile).await?,
-            Self::SetAccountTracked { id, tracked } => {
-                let update = AccountUpdate {
-                    tracked: Some(tracked),
-                    ..AccountUpdate::default()
-                };
-                Outcome::AccountTrackingChanged(store.update_account(id, &update).await?)
+            Self::SetLowBalanceLimit { id, name, change } => {
+                set_low_balance_limit(store, id, name, change).await?
             }
+            Self::SetAccountTracked { id, tracked } => set_tracked(store, id, tracked).await?,
             Self::RenameAccount { id, old_name, name } => {
                 let update = AccountUpdate {
                     name: Some(name),
@@ -448,9 +462,33 @@ impl Command {
     }
 }
 
+/// Runs [`Command::SetAccountTracked`].
+async fn set_tracked(store: &Client, id: AccountId, tracked: bool) -> Result<Outcome, ClientError> {
+    let update = AccountUpdate {
+        tracked: Some(tracked),
+        ..AccountUpdate::default()
+    };
+    Ok(Outcome::AccountTrackingChanged(
+        store.update_account(id, &update).await?,
+    ))
+}
+
+/// Runs [`Command::SetLowBalanceLimit`].
+async fn set_low_balance_limit(
+    store: &Client,
+    id: AccountId,
+    name: String,
+    change: LowBalanceChange,
+) -> Result<Outcome, ClientError> {
+    store.set_low_balance_limit(id, &change).await?;
+    Ok(Outcome::LowBalanceSaved {
+        name,
+        limit: change.limit,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use txn_core::Money;
 
     use super::*;
     use crate::fixtures::{account, category, date, rent_repeat, txn};
@@ -580,6 +618,18 @@ mod tests {
                 replaced: true,
             });
             assert_eq!(outcome.message(), messages::profile_saved("Chase", true));
+        }
+
+        #[test]
+        fn low_balance_saved_uses_the_core_wording() {
+            let outcome = Outcome::LowBalanceSaved {
+                name: "Checking".into(),
+                limit: Some(Money::from_cents(10_000)),
+            };
+            assert_eq!(
+                outcome.message(),
+                messages::low_balance_saved("Checking", Some(Money::from_cents(10_000)))
+            );
         }
 
         #[test]

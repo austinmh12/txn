@@ -11,16 +11,17 @@ use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, BudgetChange, DataReset, PasswordChange, ReconcileRequest, RecoveryCodes,
-    SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
+    AccountUpdate, BudgetChange, DataReset, LowBalanceChange, PasswordChange, ReconcileRequest,
+    RecoveryCodes, SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
 };
+use txn_core::auto_backup::AutoBackup;
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Backup, BackupCounts, Category, DeviceId, Repeat, RepeatDraft, RepeatId,
-    Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
+    Account, AccountId, Backup, BackupCounts, Category, DeviceId, Money, Repeat, RepeatDraft,
+    RepeatId, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;
@@ -105,6 +106,13 @@ pub enum Command {
     SaveImportProfile(ImportProfileDraft),
     /// Delete an import profile.
     DeleteImportProfile(ImportProfile),
+    /// Set (or remove) an account's low-balance limit.
+    SetLowBalanceLimit {
+        /// The account, for the status message.
+        account: Account,
+        /// The limit to save.
+        change: LowBalanceChange,
+    },
     /// Mark an account tracked (`true`) or untracked.
     SetAccountTracked(AccountId, bool),
     /// Rename an account to the given name.
@@ -164,6 +172,18 @@ pub enum Command {
     ChangePassword(PasswordChange),
     /// Fetch the restore points for the Undo… list.
     LoadUndo,
+    /// Fetch the list of automatic backups.
+    LoadAutoBackups,
+    /// Fetch an automatic backup and write it to `path`.
+    DownloadAutoBackup {
+        /// The backup, as listed.
+        backup: AutoBackup,
+        /// The file to write, as typed.
+        path: String,
+    },
+    /// Fetch an automatic backup to restore it (the Restore password
+    /// dialog then opens with it).
+    FetchAutoBackup(AutoBackup),
     /// Fetch the two-factor status and remembered devices.
     LoadTwoFactor,
     /// Fetch the signed-in devices (the user's sessions).
@@ -294,6 +314,13 @@ pub enum Outcome {
         /// Transactions moved to "Other".
         moved: u64,
     },
+    /// An account's low-balance limit was set or removed.
+    LowBalanceSaved {
+        /// Name of the account.
+        account: String,
+        /// The limit now, if any.
+        limit: Option<Money>,
+    },
     /// A budget entry of `category` was set or removed.
     BudgetSaved {
         /// Name of the category.
@@ -368,6 +395,10 @@ pub enum Outcome {
     PasswordChanged,
     /// The restore points, newest first.
     UndoPoints(Vec<UndoPoint>),
+    /// The automatic backups, newest first.
+    AutoBackups(Vec<AutoBackup>),
+    /// An automatic backup was fetched to restore.
+    AutoBackupFetched(Box<Backup>),
     /// A restore point was undone.
     Undone(UndoSummary),
     /// The two-factor status and devices.
@@ -405,6 +436,8 @@ impl Outcome {
             Self::Reloaded
             | Self::BackedUp(_)
             | Self::UndoPoints(_)
+            | Self::AutoBackups(_)
+            | Self::AutoBackupFetched(_)
             | Self::TwoFactor(_)
             | Self::Devices(_)
             | Self::TwoFactorSetup(_)
@@ -451,6 +484,9 @@ impl Outcome {
             Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
             Self::ImportProfileSaved(saved) => saved.message(),
             Self::ImportProfileDeleted(profile) => messages::profile_deleted(&profile.name),
+            Self::LowBalanceSaved { account, limit } => {
+                messages::low_balance_saved(account, *limit)
+            }
             Self::AccountRenamed { old_name, account } => {
                 messages::account_renamed(old_name, account)
             }
@@ -485,22 +521,22 @@ impl Outcome {
             Self::Restored {
                 created_on, counts, ..
             } => messages::restored(*created_on, counts),
-            Self::SettingsSaved(SettingChange::StartPage(page), _) => {
-                format!("Startup tab set to {}", page.title())
-            }
-            Self::SettingsSaved(SettingChange::PieSlices(slices), _) => {
-                messages::pie_slices_set(*slices)
-            }
-            Self::SettingsSaved(SettingChange::AmountWords(words), _) => {
-                messages::amount_words_set(words)
-            }
-            Self::SettingsSaved(SettingChange::Folding | SettingChange::ChecklistHidden, _) => {
-                return None;
-            }
+            Self::SettingsSaved(change, _) => return settings_message(change),
             Self::PasswordChanged => messages::PASSWORD_CHANGED.to_owned(),
             Self::Undone(summary) => messages::undone(&summary.point),
         };
         Some(text)
+    }
+}
+
+/// Status text after saving a setting (none for folding or hiding the
+/// checklist).
+fn settings_message(change: &SettingChange) -> Option<String> {
+    match change {
+        SettingChange::StartPage(page) => Some(format!("Startup tab set to {}", page.title())),
+        SettingChange::PieSlices(slices) => Some(messages::pie_slices_set(*slices)),
+        SettingChange::AmountWords(words) => Some(messages::amount_words_set(words)),
+        SettingChange::Folding | SettingChange::ChecklistHidden => None,
     }
 }
 
@@ -548,6 +584,9 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         | Command::SignOut
         | Command::BackUp { .. }
         | Command::LoadUndo
+        | Command::LoadAutoBackups
+        | Command::DownloadAutoBackup { .. }
+        | Command::FetchAutoBackup(_)
         | Command::LoadTwoFactor
         | Command::LoadDevices
         | Command::SignOutOtherDevices
@@ -617,6 +656,13 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         }
         Command::DeleteImportProfile(profile) => {
             Outcome::ImportProfileDeleted(client.delete_import_profile(profile.id).await?)
+        }
+        Command::SetLowBalanceLimit { account, change } => {
+            client.set_low_balance_limit(account.id, change).await?;
+            Outcome::LowBalanceSaved {
+                account: account.name.clone(),
+                limit: change.limit,
+            }
         }
         Command::SetAccountTracked(id, tracked) => {
             let update = AccountUpdate {
@@ -736,6 +782,13 @@ async fn execute_account(
         }
         Command::BackUp { .. } => Outcome::BackedUp(Box::new(client.backup().await?)),
         Command::LoadUndo => Outcome::UndoPoints(client.undo_points().await?),
+        Command::LoadAutoBackups => Outcome::AutoBackups(client.automatic_backups().await?),
+        Command::DownloadAutoBackup { backup, .. } => {
+            Outcome::BackedUp(Box::new(client.automatic_backup(backup.id).await?))
+        }
+        Command::FetchAutoBackup(backup) => {
+            Outcome::AutoBackupFetched(Box::new(client.automatic_backup(backup.id).await?))
+        }
         Command::LoadTwoFactor => Outcome::TwoFactor(client.two_factor().await?),
         Command::LoadDevices => Outcome::Devices(client.signed_in_devices().await?),
         Command::SignOutOtherDevices => {

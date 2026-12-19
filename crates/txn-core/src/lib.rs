@@ -16,7 +16,8 @@
 //!   tables.
 //! - [`accounts`]: Track/Untrack All and merging renamed accounts.
 //! - [`balances`]: running per-day account balances.
-//! - [`lookahead`]: tracked accounts' balances for today and the next N days.
+//! - [`lookahead`]: tracked accounts' balances for today and the next N days,
+//!   and low-balance warnings.
 //! - [`summary`]: start/end and daily balances of a month (Summary page) and [`Month`].
 //! - [`chart`]: the Summary chart's plotted accounts, colours and y axis.
 //! - [`checklist`]: the Summary page's first-run "Getting started" checklist.
@@ -27,6 +28,7 @@
 //! - [`reconcile`]: the Reconcile dialog: ticking an account's uncleared
 //!   transactions until they match a statement.
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
+//! - [`auto_backup`]: the server's daily automatic backups listed in Settings.
 //! - [`messages`]: status lines and confirmation prompts.
 //! - [`signin`]: the sign-in form, server address and password rules.
 //! - [`two_factor`]: two-factor sign-in's shared parts (code input, QR code,
@@ -54,6 +56,7 @@
 
 pub mod accounts;
 pub mod api;
+pub mod auto_backup;
 pub mod backup;
 pub mod balances;
 pub mod budgets;
@@ -98,8 +101,8 @@ pub use forms::{
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
     Account, AccountId, Budget, BudgetId, Category, CategoryId, DeviceId, ImportProfileId,
-    OTHER_CATEGORY, Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId,
-    START_CATEGORY, Transaction, TransactionDraft, TransactionId, UndoId, User, UserId,
+    LowBalanceLimit, OTHER_CATEGORY, Reconciliation, ReconciliationId, Repeat, RepeatDraft,
+    RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId, UndoId, User, UserId,
     ValidationError, names_match, require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
@@ -112,8 +115,8 @@ pub use signin::{
 pub use snapshot::{CategoryUsage, Snapshot, total};
 #[cfg(feature = "db")]
 pub use store::{
-    SESSION_IDLE_DAYS, SecretKey, SecretKeyError, SessionToken, Store, StoreError, UserStore,
-    Verified,
+    AutoBackupRun, SESSION_IDLE_DAYS, SecretKey, SecretKeyError, SessionToken, Store, StoreError,
+    UserStore, Verified,
 };
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{

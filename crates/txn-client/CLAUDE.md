@@ -30,7 +30,9 @@ the server and the web app.
   `settings_version`), `save_settings(&UserSettings)`, `change_password(current, new)`.
 - Sync: `versions() -> Versions` (`GET /api/version`, polled every `txn_core::sync::POLL_INTERVAL`
   and fed to `txn_core::sync::SyncTracker`); `snapshot()` carries `Snapshot::data_version`.
-- Backup: `backup() -> Backup`, `restore(password, &Backup) -> RestoreSummary`,
+- Backup: `backup() -> Backup`, `automatic_backups() -> Vec<AutoBackup>` (newest first),
+  `automatic_backup(AutoBackupId) -> Backup` (404 for a missing one; restore it with `restore`),
+  `restore(password, &Backup) -> RestoreSummary`,
   `reset_all(password) -> DataReset` (`POST /api/data/reset`). A wrong password is
   `ClientError::BadLogin` (show `messages::WRONG_PASSWORD` in the dialog; not signed out); 429
   while locked.
@@ -48,6 +50,9 @@ the server and the web app.
   -> ProfileSaved` (replaces one of the same name ignoring case; 422 for a bad draft),
   `delete_import_profile(id) -> ImportProfile` (404 when missing); also in `snapshot()`
   (`Snapshot::import_profiles`).
+  Low-balance limits: `set_low_balance_limit(account_id, &LowBalanceChange) -> Option<LowBalanceLimit>`
+  (`None` after a removal; 404 for a missing account); they come with `snapshot()`
+  (`Snapshot::low_balance_limits`).
   Undo: `undo_points() -> Vec<UndoPoint>` (newest first), `undo(UndoId) -> UndoSummary` (404 for
   a missing point).
 - Timeouts: 10 s to connect, 120 s per request.

@@ -51,7 +51,7 @@ pub const NOT_A_BACKUP: &str = "This file isn't a backup made by this app";
 
 /// `"1,234 transactions, 3 repeats, 12 accounts and 20 categories"`, with
 /// `", 20 categories and 6 budgets"` at the end when there are budgets.
-fn backup_contents(counts: &BackupCounts) -> String {
+pub(super) fn backup_contents(counts: &BackupCounts) -> String {
     list_and(&[
         plural(counts.transactions, "transaction"),
         plural(counts.repeats, "repeat"),
@@ -333,6 +333,7 @@ mod tests {
             reconciliations: Vec::new(),
             budgets: Vec::new(),
             import_profiles: Vec::new(),
+            low_balance_limits: Vec::new(),
             data_version: 0,
         };
         assert_eq!(

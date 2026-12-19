@@ -31,6 +31,7 @@
 //! | `PATCH /accounts` | [`TrackAll`](crate::accounts::TrackAll) | [`TrackedResponse`] |
 //! | `POST /accounts/rename` | [`RenameAccounts`](crate::accounts::RenameAccounts) | [`AccountsRenamed`](crate::accounts::AccountsRenamed) |
 //! | `POST /accounts/{id}/merge` | [`MergeRequest`] | [`AccountMerge`](crate::accounts::AccountMerge) |
+//! | `PUT /accounts/{id}/low-balance` | [`LowBalanceChange`] | [`LowBalanceSaved`] (`limit` is `null` after a removal) |
 //! | `POST /accounts/{id}/reconcile` | [`ReconcileRequest`] | [`ReconcileResponse`] |
 //! | `GET/POST /transactions`, `PUT/DELETE /transactions/{id}` | `TransactionDraft` | `Transaction` |
 //! | `PUT /transactions/bulk` | [`BulkEdit`](crate::bulk::BulkEdit) | [`BulkEdited`](crate::bulk::BulkEdited) |
@@ -41,6 +42,8 @@
 //! | `POST /data/reset` | [`ResetRequest`] | [`DataReset`] |
 //! | `GET /backup` | | [`Backup`](crate::backup::Backup) |
 //! | `POST /restore` | [`RestoreRequest`] (up to 64 MB) | [`RestoreSummary`] |
+//! | `GET /backups/automatic` | | `Vec<`[`AutoBackup`](crate::auto_backup::AutoBackup)`>`, newest first (at most 14) |
+//! | `GET /backups/automatic/{id}` | | [`Backup`](crate::backup::Backup) (404 for a missing or another user's) |
 //! | `GET /undo` | | `Vec<`[`UndoPoint`](crate::undo::UndoPoint)`>`, newest first |
 //! | `POST /undo/{id}` | | [`UndoSummary`](crate::undo::UndoSummary) |
 //!
@@ -79,6 +82,12 @@
 //! replaces the settings and loads the backup: on any failure nothing
 //! changes.
 //!
+//! Automatic backups ([`auto_backup`](crate::auto_backup)): the server
+//! takes one per user each UTC day and keeps the newest 14. Downloading one
+//! is `GET /backups/automatic/{id}`; restoring one sends that backup to
+//! `POST /restore` like a file, so it asks for the password the same way.
+//! Restore and `POST /data/reset` keep them.
+//!
 //! Undo ([`undo`](crate::undo)): the bulk changes (`POST /accounts/{id}/merge`,
 //! `POST /accounts/rename`, `PUT /transactions/bulk` and
 //! `PUT /transactions/{id}/matching` when they list any transactions,
@@ -101,6 +110,11 @@
 //! same month; `amount: null` deletes the entry for exactly that month (404
 //! when there is none). Another user's category answers 404; "Start", or
 //! a negative amount, answers 422. It is not an undoable bulk change.
+//!
+//! `PUT /accounts/{id}/low-balance` sets (`limit`: any amount) or removes
+//! (`limit: null`; fine when there is none) the account's low-balance limit
+//! ([`lookahead`](crate::lookahead)). Another user's account answers 404.
+//! It is not an undoable bulk change.
 //!
 //! `PUT /transactions/{id}/matching` with scope `this_and_later` copies only
 //! to listed transactions dated on or after the edited one's date as saved,
@@ -143,7 +157,9 @@ use serde::{Deserialize, Serialize};
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::backup::{Backup, BackupCounts};
-use crate::model::{AccountId, Budget, DeviceId, Reconciliation, Repeat, TransactionId};
+use crate::model::{
+    AccountId, Budget, DeviceId, LowBalanceLimit, Reconciliation, Repeat, TransactionId,
+};
 use crate::money::Money;
 use crate::settings::UserSettings;
 
@@ -490,6 +506,21 @@ pub struct BudgetChange {
 pub struct BudgetSaved {
     /// The entry as saved, or `None` when the change removed one.
     pub budget: Option<Budget>,
+}
+
+/// Body of `PUT /accounts/{id}/low-balance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowBalanceChange {
+    /// Warn below this amount, or `None` for no warning.
+    #[serde(default)]
+    pub limit: Option<Money>,
+}
+
+/// Response to `PUT /accounts/{id}/low-balance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowBalanceSaved {
+    /// The limit as saved, or `None` when the change removed it.
+    pub limit: Option<LowBalanceLimit>,
 }
 
 /// Response to importing transactions.

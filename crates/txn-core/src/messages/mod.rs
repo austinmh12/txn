@@ -2,6 +2,7 @@
 //! every interface.
 
 mod accounts;
+mod auto_backup;
 mod backup;
 mod budgets;
 mod categories;
@@ -9,6 +10,7 @@ mod checklist;
 mod empty;
 mod import;
 mod import_profiles;
+mod low_balance;
 mod reconcile;
 mod repeats;
 mod sessions;
@@ -21,6 +23,7 @@ mod two_factor;
 mod undo;
 
 pub use accounts::*;
+pub use auto_backup::*;
 pub use backup::*;
 pub use budgets::*;
 pub use categories::*;
@@ -28,6 +31,7 @@ pub use checklist::*;
 pub use empty::*;
 pub use import::*;
 pub use import_profiles::*;
+pub use low_balance::*;
 pub use reconcile::*;
 pub use repeats::*;
 pub use sessions::*;

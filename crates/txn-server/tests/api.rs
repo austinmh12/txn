@@ -1157,6 +1157,60 @@ mod import_profiles {
     }
 }
 
+mod low_balance {
+    use super::*;
+
+    async fn checking_id(app: &Router) -> i64 {
+        let body = create_transaction(app, "Utilities").await;
+        body["from"]["id"].as_i64().unwrap()
+    }
+
+    async fn put_limit(app: &Router, id: i64, body: Value) -> (StatusCode, Value) {
+        send(
+            app,
+            Method::PUT,
+            &format!("/api/accounts/{id}/low-balance"),
+            Some(body),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn set_answers_the_saved_limit_and_snapshot_lists_it() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = checking_id(&app).await;
+        let (status, body) = put_limit(&app, id, json!({ "limit": 10000 })).await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(
+            (status, body, &snapshot["low_balance_limits"]),
+            (
+                StatusCode::OK,
+                json!({ "limit": { "account": id, "limit": 10000 } }),
+                &json!([{ "account": id, "limit": 10000 }])
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn null_removes_and_answers_null() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = checking_id(&app).await;
+        put_limit(&app, id, json!({ "limit": 10000 })).await;
+        let (status, body) = put_limit(&app, id, json!({ "limit": null })).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({ "limit": null })));
+    }
+
+    #[tokio::test]
+    async fn missing_account_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = put_limit(&app, 999_999, json!({ "limit": 1 })).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
 mod budgets {
     use super::*;
 
@@ -1720,6 +1774,7 @@ mod snapshot {
                 "reconciliations": [],
                 "budgets": [],
                 "import_profiles": [],
+                "low_balance_limits": [],
                 "data_version": 1,
             })
         );
@@ -3174,5 +3229,130 @@ mod signed_in_devices {
         let app = router(db.store());
         let (status, _) = send(&app, Method::DELETE, "/api/sessions", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+mod automatic_backups {
+    use super::*;
+    use chrono::Utc;
+
+    /// Runs the server's background check once, now.
+    async fn take(db: &TestDb) -> txn_core::AutoBackupRun {
+        txn_server::auto_backups::run_once(&db.store(), Utc::now())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_background_check_backs_up_every_user_once_a_day() {
+        let db = TestDb::new().await;
+        db.user("alice").await;
+        db.user("bob").await;
+        let first = take(&db).await.taken;
+        let again = take(&db).await.taken;
+        assert_eq!((first, again), (2, 0));
+    }
+
+    #[tokio::test]
+    async fn lists_them_with_their_counts() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_category(&app, "Food").await;
+        take(&db).await;
+        let list = get(&app, "/api/backups/automatic").await;
+        assert_eq!(
+            (
+                list.as_array().unwrap().len(),
+                list[0]["counts"]["categories"].clone()
+            ),
+            (1, json!(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn downloads_one_as_a_backup_that_restores() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        create_category(&app, "Food").await;
+        take(&db).await;
+        let list = get(&app, "/api/backups/automatic").await;
+        let backup = get(&app, &format!("/api/backups/automatic/{}", list[0]["id"])).await;
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/api/data/reset",
+            Some(json!({ "password": TEST_PASSWORD })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, summary) = send(
+            &app,
+            Method::POST,
+            "/api/restore",
+            Some(json!({ "password": TEST_PASSWORD, "backup": backup })),
+        )
+        .await;
+        assert_eq!(
+            (status, summary["restored"]["categories"].clone()),
+            (StatusCode::OK, json!(3))
+        );
+        assert_eq!(
+            get(&app, "/api/backups/automatic")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn another_users_is_not_found() {
+        let db = TestDb::new().await;
+        db.user("bob").await;
+        let alice = app(&db).await;
+        let bob = with_token(
+            router(db.store()),
+            &sign_in(&router(db.store()), "bob").await,
+        );
+        take(&db).await;
+        let list = get(&alice, "/api/backups/automatic").await;
+        let uri = format!("/api/backups/automatic/{}", list[0]["id"]);
+        let (status, _) = send(&bob, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(&bob, "/api/backups/automatic")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_one_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(&app, Method::GET, "/api/backups/automatic/999", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn needs_a_session() {
+        let db = TestDb::new().await;
+        let app = router(db.store());
+        let (status, _) = send(&app, Method::GET, "/api/backups/automatic", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn reading_them_leaves_the_versions() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let before = get(&app, "/api/version").await;
+        take(&db).await;
+        get(&app, "/api/backups/automatic").await;
+        assert_eq!(get(&app, "/api/version").await, before);
     }
 }
