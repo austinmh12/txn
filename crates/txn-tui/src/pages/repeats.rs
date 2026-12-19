@@ -1,14 +1,25 @@
-//! Repeats page: a table of repeats with an edit form and delete.
+//! Repeats page: a table of repeats with an edit form and delete, and the
+//! suggested repeats found in the history (make one a repeat or dismiss it).
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use txn_core::{Repeat, RepeatColumn, RepeatView, Snapshot, messages};
+use txn_core::{Repeat, RepeatColumn, RepeatSuggestion, RepeatView, Snapshot, messages};
 
 use crate::command::Command;
 use crate::editor::{FormEditor, RepeatEditor};
 use crate::pages::move_selection;
 use crate::reaction::{Confirm, Reaction};
 use crate::text::is_plain;
+
+/// Which list of the Repeats page takes the keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RepeatsFocus {
+    /// The Repeats table.
+    #[default]
+    Table,
+    /// The suggested repeats under it (only while there are some).
+    Suggestions,
+}
 
 /// State of the Repeats page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -21,6 +32,10 @@ pub struct RepeatsPage {
     pub view: RepeatView,
     /// Index into [`RepeatColumn::ALL`] of the header chosen with ←/→.
     pub cursor: usize,
+    /// Which list takes the keys; Tab switches while there are suggestions.
+    pub focus: RepeatsFocus,
+    /// Highlighted suggestion.
+    pub suggestion: usize,
 }
 
 impl RepeatsPage {
@@ -34,9 +49,17 @@ impl RepeatsPage {
         RepeatColumn::ALL[self.cursor % RepeatColumn::ALL.len()]
     }
 
+    /// Whether the suggestions take the keys: they are focused and there
+    /// are some on `today`.
+    pub fn suggestions_focused(&self, data: &Snapshot, today: NaiveDate) -> bool {
+        self.focus == RepeatsFocus::Suggestions && !data.repeat_suggestions(today).is_empty()
+    }
+
     /// Handles a key: arrows move, ←/→ pick a header and `s` sorts by it,
     /// `e`/Enter edits and `d`/Delete deletes (with confirmation). New repeats
-    /// are made on the Entry page. While the form is open keys go to the form.
+    /// are made on the Entry page. While there are suggestions Tab/Shift-Tab
+    /// switch to them (see [`Self::handle_suggestion_key`]). While the form is
+    /// open keys go to the form.
     pub fn handle_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
         if let Some(editor) = &mut self.editor {
             let reaction = editor.handle_key(key, data);
@@ -45,6 +68,19 @@ impl RepeatsPage {
                 return Reaction::Handled;
             }
             return reaction;
+        }
+        let suggestions = data.repeat_suggestions(today);
+        if !suggestions.is_empty() {
+            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) && is_plain(key) {
+                self.focus = match self.focus {
+                    RepeatsFocus::Table => RepeatsFocus::Suggestions,
+                    RepeatsFocus::Suggestions => RepeatsFocus::Table,
+                };
+                return Reaction::Handled;
+            }
+            if self.focus == RepeatsFocus::Suggestions {
+                return self.handle_suggestion_key(key, &suggestions);
+            }
         }
         if move_selection(&mut self.selected, data.repeats.len(), key) {
             return Reaction::Handled;
@@ -79,6 +115,40 @@ impl RepeatsPage {
             _ => return Reaction::Ignored,
         }
         Reaction::Handled
+    }
+
+    /// Keys while the suggestions are focused: arrows move, `m`/Enter makes
+    /// the selected one a repeat and `x` dismisses it.
+    fn handle_suggestion_key(
+        &mut self,
+        key: &KeyEvent,
+        suggestions: &[RepeatSuggestion],
+    ) -> Reaction {
+        if move_selection(&mut self.suggestion, suggestions.len(), key) {
+            return Reaction::Handled;
+        }
+        if !is_plain(key) {
+            return Reaction::Ignored;
+        }
+        let Some(selected) = suggestions.get(self.suggestion) else {
+            return Reaction::Ignored;
+        };
+        match key.code {
+            KeyCode::Char('m') | KeyCode::Enter => {
+                Reaction::Run(Command::AcceptSuggestion(selected.clone()))
+            }
+            KeyCode::Char('x') => Reaction::Run(Command::DismissSuggestion(selected.clone())),
+            _ => Reaction::Ignored,
+        }
+    }
+
+    /// Keeps the suggestion selection inside a list of `suggestions`; with
+    /// none left the table takes the keys again.
+    pub fn clamp_suggestions(&mut self, suggestions: usize) {
+        self.suggestion = self.suggestion.min(suggestions.saturating_sub(1));
+        if suggestions == 0 {
+            self.focus = RepeatsFocus::Table;
+        }
     }
 
     /// Keeps the selection inside a table of `repeats` rows.
@@ -246,5 +316,155 @@ mod tests {
         };
         page.clamp(2);
         assert_eq!(page.selected, 1);
+    }
+
+    mod suggestions {
+        use super::*;
+        use crate::test_support::{with_suggestion, with_suggestions};
+
+        fn focused(data: &Snapshot) -> RepeatsPage {
+            let mut page = RepeatsPage::default();
+            page.handle_key(&key(KeyCode::Tab), data, today());
+            page
+        }
+
+        fn first(data: &Snapshot) -> RepeatSuggestion {
+            data.repeat_suggestions(today()).remove(0)
+        }
+
+        #[test]
+        fn tab_focuses_the_suggestions_when_there_are_some() {
+            assert_eq!(focused(&with_suggestion()).focus, RepeatsFocus::Suggestions);
+        }
+
+        #[test]
+        fn tab_again_goes_back_to_the_table() {
+            let data = with_suggestion();
+            let mut page = focused(&data);
+            page.handle_key(&key(KeyCode::Tab), &data, today());
+            assert_eq!(page.focus, RepeatsFocus::Table);
+        }
+
+        #[test]
+        fn shift_tab_switches_too() {
+            let mut page = RepeatsPage::default();
+            page.handle_key(&key(KeyCode::BackTab), &with_suggestion(), today());
+            assert_eq!(page.focus, RepeatsFocus::Suggestions);
+        }
+
+        #[test]
+        fn m_makes_the_selected_suggestion_a_repeat() {
+            let data = with_suggestion();
+            let mut page = focused(&data);
+            assert_eq!(
+                page.handle_key(&ch('m'), &data, today()),
+                Reaction::Run(Command::AcceptSuggestion(first(&data)))
+            );
+        }
+
+        #[test]
+        fn enter_makes_it_a_repeat_too() {
+            let data = with_suggestion();
+            let mut page = focused(&data);
+            assert_eq!(
+                page.handle_key(&key(KeyCode::Enter), &data, today()),
+                Reaction::Run(Command::AcceptSuggestion(first(&data)))
+            );
+        }
+
+        #[test]
+        fn x_dismisses_the_selected_suggestion() {
+            let data = with_suggestion();
+            let mut page = focused(&data);
+            assert_eq!(
+                page.handle_key(&ch('x'), &data, today()),
+                Reaction::Run(Command::DismissSuggestion(first(&data)))
+            );
+        }
+
+        #[test]
+        fn down_selects_the_next_suggestion() {
+            let data = with_suggestions();
+            let mut page = focused(&data);
+            page.handle_key(&key(KeyCode::Down), &data, today());
+            let netflix = data.repeat_suggestions(today()).remove(1);
+            assert_eq!(
+                page.handle_key(&ch('m'), &data, today()),
+                Reaction::Run(Command::AcceptSuggestion(netflix))
+            );
+        }
+
+        #[test]
+        fn down_in_the_suggestions_leaves_the_table_selection() {
+            let data = with_suggestions();
+            let mut page = focused(&data);
+            page.handle_key(&key(KeyCode::Down), &data, today());
+            assert_eq!((page.selected, page.suggestion), (0, 1));
+        }
+
+        #[test]
+        fn d_in_the_suggestions_deletes_nothing() {
+            let data = with_suggestion();
+            let mut page = focused(&data);
+            assert_eq!(page.handle_key(&ch('d'), &data, today()), Reaction::Ignored);
+        }
+
+        #[test]
+        fn m_on_the_table_does_nothing() {
+            let mut page = RepeatsPage::default();
+            assert_eq!(
+                page.handle_key(&ch('m'), &with_suggestion(), today()),
+                Reaction::Ignored
+            );
+        }
+
+        #[test]
+        fn suggestion_keys_without_suggestions_go_to_the_table() {
+            let mut page = RepeatsPage {
+                focus: RepeatsFocus::Suggestions,
+                ..RepeatsPage::default()
+            };
+            page.handle_key(&ch('e'), &with_repeats(), today());
+            assert!(page.editor.is_some());
+        }
+
+        #[test]
+        fn clamp_suggestions_keeps_the_selection_in_range() {
+            let mut page = RepeatsPage {
+                focus: RepeatsFocus::Suggestions,
+                suggestion: 3,
+                ..RepeatsPage::default()
+            };
+            page.clamp_suggestions(2);
+            assert_eq!(
+                (page.focus, page.suggestion),
+                (RepeatsFocus::Suggestions, 1)
+            );
+        }
+
+        #[test]
+        fn clamp_suggestions_returns_to_the_table_when_none_are_left() {
+            let mut page = RepeatsPage {
+                focus: RepeatsFocus::Suggestions,
+                ..RepeatsPage::default()
+            };
+            page.clamp_suggestions(0);
+            assert_eq!(page.focus, RepeatsFocus::Table);
+        }
+
+        #[test]
+        fn suggestions_focused_only_with_suggestions() {
+            let page = RepeatsPage {
+                focus: RepeatsFocus::Suggestions,
+                ..RepeatsPage::default()
+            };
+            assert_eq!(
+                (
+                    page.suggestions_focused(&with_suggestion(), today()),
+                    page.suggestions_focused(&with_repeats(), today())
+                ),
+                (true, false)
+            );
+        }
     }
 }

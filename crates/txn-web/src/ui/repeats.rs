@@ -1,16 +1,20 @@
-//! The Repeats page: sortable columns, and Edit (in a modal)
-//! and Delete for each repeat.
+//! The Repeats page: the "Suggested repeats" list (Make repeat / Dismiss),
+//! sortable columns, and Edit (in a modal) and Delete for each repeat.
 
-use txn_core::api::{RepeatDeleted, RepeatSaved};
+use txn_core::api::{RepeatDeleted, RepeatSaved, SuggestionAccepted};
 use txn_core::empty;
 use txn_core::schedule::Interval;
+use txn_core::suggest::SuggestionKey;
 use txn_core::{Repeat, RepeatColumn, RepeatView, messages};
 use yew::prelude::*;
 
 use super::widgets::{Modal, account_input, amount_cell, category_input, empty_row, save_hint};
 use super::{Ctx, PageProps, confirm, on_input, on_select};
 use crate::state::api::ApiRequest;
-use crate::state::repeats::{RepeatAction, RepeatEditor, delete_prompt, repeat_header};
+use crate::state::repeats::{
+    RepeatAction, RepeatEditor, SuggestionRow, accept_request, accepted_status, delete_prompt,
+    dismiss_request, dismissed_status, repeat_header, suggestion_rows,
+};
 
 /// The fields and buttons of the Edit Repeat form.
 fn repeat_form(
@@ -108,7 +112,52 @@ fn repeat_form(
     }
 }
 
-/// The Repeats page: the repeats table and its Edit Repeat dialog.
+/// The "Suggested repeats" panel; nothing when there are no suggestions.
+fn suggestions_panel(ctx: &Ctx) -> Html {
+    let rows = suggestion_rows(&ctx.data, ctx.today);
+    if rows.is_empty() {
+        return Html::default();
+    }
+    let row = |row: SuggestionRow| {
+        let accept = {
+            let ctx = ctx.clone();
+            let suggestion = row.suggestion.clone();
+            Callback::from(move |_: MouseEvent| {
+                ctx.submit(accept_request(&suggestion), |saved: SuggestionAccepted| {
+                    accepted_status(&saved)
+                });
+            })
+        };
+        let dismiss = {
+            let ctx = ctx.clone();
+            let suggestion = row.suggestion;
+            Callback::from(move |_: MouseEvent| {
+                let message = dismissed_status(&suggestion);
+                ctx.submit(dismiss_request(&suggestion), move |_: SuggestionKey| {
+                    message
+                });
+            })
+        };
+        html! {
+            <li class="suggestion-row">
+                <span class="suggestion-text">{ row.text }</span>
+                <span class="suggestion-buttons">
+                    <button class="primary" onclick={accept}>{ messages::MAKE_REPEAT_BUTTON }</button>
+                    <button onclick={dismiss}>{ messages::DISMISS_SUGGESTION_BUTTON }</button>
+                </span>
+            </li>
+        }
+    };
+    html! {
+        <section class="panel suggestions">
+            <h2>{ messages::SUGGESTIONS_TITLE }</h2>
+            <p class="note">{ messages::SUGGESTIONS_HINT }</p>
+            <ul class="suggestion-list">{ for rows.into_iter().map(row) }</ul>
+        </section>
+    }
+}
+
+/// The Repeats page: the suggestions, the repeats table and its Edit Repeat dialog.
 #[component]
 pub fn RepeatsPage(props: &PageProps) -> Html {
     let ctx = &props.ctx;
@@ -159,6 +208,8 @@ pub fn RepeatsPage(props: &PageProps) -> Html {
         })
     };
     html! {
+        <>
+        { suggestions_panel(ctx) }
         <section class="panel">
             <h2>{ "Repeats" }</h2>
             <div class="table-scroll"><table class="sheet">
@@ -188,5 +239,6 @@ pub fn RepeatsPage(props: &PageProps) -> Html {
                 </Modal>
             }
         </section>
+        </>
     }
 }

@@ -60,7 +60,7 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
 | `settings.rs` | Device-only `settings.toml` in `<config dir>/txn-tui/`: `remember_server` / `remember_username` (the old `remember_host` is read as a fallback; old `start_page`/`sync_minutes` keys are ignored) and `devices = {json}` (`RememberedDevices`: the "Remember this device" tokens per server + username, one JSON line; `remember_device`/`forget_device` save). Never a password or an authenticator key. Lenient `key = "value"` parser |
 | `draft.rs` | Import draft persistence, one file per server + username: `DraftStore::for_user(dir, &ServerUrl, username)` → `<config dir>/txn-tui/import-draft-<host>-<user>-<fnv1a hash>.json` (username lower-cased; the FNV-1a hash is stable across Rust versions, don't change it); an unreadable file is moved to `.json.bad`. `DraftStore::new(dir)` (plain `import-draft.json`) is test-only |
 | `ui/` | ratatui drawing, one file per page plus `form.rs` (transaction and repeat forms) and `signin.rs` (the sign-in screen, takes `&SignInScreen`). `ui/mod.rs` has the shared layout, tabs, status line and dialogs |
-| `test_support.rs` | Unit-test fixtures: `key`/`ch`/`ctrl`/`alt` key events, `today`, sample `data()` snapshot |
+| `test_support.rs` | Unit-test fixtures: `key`/`ch`/`ctrl`/`alt` key events, `today`, sample `data()` snapshot, `with_suggestion()`/`with_suggestions()` (one/two repeat suggestions) |
 
 ## Conventions
 
@@ -79,9 +79,20 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   `FormEditor::checkbox` with `messages::cleared_on`), Space toggles, they bind `EntryForm::from_cleared`
   / `to_cleared`.
 - Repeats page keys: ↑↓ select, ←/→ pick a header and `s` sorts by it, `e`/Enter edit, `d`/Delete delete
-  (with confirmation); no Tab switch and no `n`. Edit Repeat: Tab/Shift-Tab fields, ←/→ or
+  (with confirmation); no `n`. Tab/Shift-Tab switch only while there are suggestions (below). Edit Repeat: Tab/Shift-Tab fields, ←/→ or
   Space on Repeat changes the unit, Ctrl+S or Enter on Save saves (`Command::UpdateRepeat`),
   Esc cancels; saving replaces the upcoming transactions (`messages::repeat_updated`).
+- Suggested repeats (Repeats page): `Snapshot::repeat_suggestions(today)` (dismissed ones already left out) is drawn
+  by `ui/repeats.rs::render_suggestions` under the table only when non-empty: panel `SUGGESTIONS_TITLE (n)`, the wrapped
+  dim `SUGGESTIONS_HINT`, the key line `m MAKE_REPEAT_BUTTON · x DISMISS_SUGGESTION_BUTTON`, one `describe_suggestion`
+  line each (height capped at half the column, at least 6). `RepeatsPage::focus` (`RepeatsFocus::Table`/`Suggestions`,
+  Tab/Shift-Tab, `suggestions_focused`) and `suggestion` (selection); `App::set_data` calls `clamp_suggestions`, which
+  returns focus to the table when none are left. Focused: ↑↓/PgUp/PgDn/Home/End select, `m`/Enter sends
+  `Command::AcceptSuggestion(s)` (`Client::accept_suggestion(&s.accept())` → `Outcome::SuggestionAccepted`,
+  `messages::suggestion_accepted`), `x` sends `Command::DismissSuggestion(s)` (`dismiss_suggestion(&s.key())` →
+  `Outcome::SuggestionDismissed`, `messages::suggestion_dismissed`); no confirmation, both reload the snapshot, errors
+  are the usual error status. `help.rs`: `repeats_keys` (footer `SUGGESTIONS` keys while focused, `TO_SUGGESTIONS` Tab
+  entry while there are some) and a "Repeats · Suggested repeats" overlay section.
 - Two-factor sign-in code step (`SignInStep::Code`, drawn by `ui/signin.rs::render_code`): "Authentication code" box
   (6 digits or a recovery code, checked by core `parse_code`; a bad one shows `CODE_MISSING`/`CODE_INVALID` and sends
   nothing) and the "Remember this device for 30 days" tick box. Tab/↑↓ switch, Space ticks, Enter signs in, Esc goes

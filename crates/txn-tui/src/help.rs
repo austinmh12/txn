@@ -7,6 +7,8 @@
 
 use std::cell::Cell;
 
+use txn_core::messages;
+
 use crate::app::{App, Page};
 use crate::editor::Field;
 use crate::pages::import::ImportFocus;
@@ -162,6 +164,43 @@ const REPEATS: &[Key] = &[
     kf("d, Delete", "Delete it (asks first)", "d delete"),
     QUIT,
 ];
+
+/// Tab on the Repeats table while there are suggested repeats.
+const TO_SUGGESTIONS: Key = kf(
+    "Tab, Shift-Tab",
+    "Switch to the suggested repeats (if any)",
+    "Tab suggestions",
+);
+
+/// Keys while the suggested repeats are focused.
+const SUGGESTIONS: &[Key] = &[
+    kf(
+        "↑/↓, PgUp/PgDn, Home/End",
+        "Select a suggested repeat",
+        "↑↓ select",
+    ),
+    kf(
+        "m, Enter",
+        "Make the selected one a repeat",
+        "m make repeat",
+    ),
+    kf("x", "Dismiss it so it isn't suggested again", "x dismiss"),
+    kf("Tab, Shift-Tab", "Back to the repeats", "Tab repeats"),
+    QUIT,
+];
+
+/// The Repeats page's keys: the suggestions' while they are focused, else
+/// the table's (with Tab while there are suggestions).
+fn repeats_keys(app: &App) -> Vec<Key> {
+    if app.repeats.suggestions_focused(&app.data, app.today) {
+        return SUGGESTIONS.to_vec();
+    }
+    let mut keys = REPEATS.to_vec();
+    if !app.data.repeat_suggestions(app.today).is_empty() {
+        keys.insert(keys.len() - 1, TO_SUGGESTIONS);
+    }
+    keys
+}
 
 const CATEGORIES: &[Key] = &[
     kf("↑/↓, PgUp/PgDn, Home/End", "Select a category", "↑↓ select"),
@@ -352,7 +391,7 @@ pub fn page_keys(app: &App) -> Option<Vec<Key>> {
     Some(match app.page {
         Page::Summary => summary_keys(app.summary.focused(&app.preferences)),
         Page::Lookahead => LOOKAHEAD.to_vec(),
-        Page::Repeats => REPEATS.to_vec(),
+        Page::Repeats => repeats_keys(app),
         Page::Categories => CATEGORIES.to_vec(),
         Page::Accounts => ACCOUNTS.to_vec(),
         Page::Transactions => TRANSACTIONS.to_vec(),
@@ -390,7 +429,18 @@ pub fn sections(app: &App) -> Vec<(String, Vec<Key>)> {
             (page.to_owned(), TRANSACTIONS.to_vec()),
             (format!("{page} · filters"), TRANSACTIONS_FILTERS.to_vec()),
         ],
-        Page::Lookahead | Page::Repeats | Page::Categories | Page::Accounts => {
+        Page::Repeats => {
+            let mut table = REPEATS.to_vec();
+            table.insert(table.len() - 1, TO_SUGGESTIONS);
+            vec![
+                (page.to_owned(), table),
+                (
+                    format!("{page} · {}", messages::SUGGESTIONS_TITLE),
+                    SUGGESTIONS.to_vec(),
+                ),
+            ]
+        }
+        Page::Lookahead | Page::Categories | Page::Accounts => {
             vec![(page.to_owned(), page_keys(app).unwrap_or_default())]
         }
     };
@@ -590,6 +640,38 @@ mod tests {
             assert!(width <= 100, "{width}: {footer}");
             app.handle_key(key(KeyCode::Tab));
         }
+    }
+
+    #[test]
+    fn repeats_footer_offers_tab_only_with_suggestions() {
+        let plain = footer(&page_keys(&loaded(Page::Repeats)).unwrap());
+        let mut app = loaded(Page::Repeats);
+        app.set_data(crate::test_support::with_suggestion());
+        let with = footer(&page_keys(&app).unwrap());
+        assert_eq!(
+            (plain.contains("Tab"), with.contains("Tab suggestions")),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn repeats_footer_lists_the_suggestion_keys_while_they_are_focused() {
+        let mut app = loaded(Page::Repeats);
+        app.set_data(crate::test_support::with_suggestion());
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(
+            footer(&page_keys(&app).unwrap()),
+            "↑↓ select · m make repeat · x dismiss · Tab repeats · q quit · ? help"
+        );
+    }
+
+    #[test]
+    fn repeats_help_has_a_suggested_repeats_section() {
+        let titles: Vec<String> = sections(&loaded(Page::Repeats))
+            .into_iter()
+            .map(|(title, _)| title)
+            .collect();
+        assert!(titles.contains(&"Repeats · Suggested repeats".to_owned()));
     }
 
     #[test]

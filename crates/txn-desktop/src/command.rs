@@ -12,8 +12,8 @@ use txn_core::import::ImportBatch;
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::messages::{self, with_undo_hint};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, Money, Repeat, RepeatDraft, RepeatId, Transaction,
-    TransactionDraft, TransactionId,
+    Account, AccountId, Category, CategoryId, Money, Repeat, RepeatDraft, RepeatId,
+    RepeatSuggestion, Transaction, TransactionDraft, TransactionId,
 };
 
 /// A change to the database requested by a page.
@@ -30,6 +30,11 @@ pub enum Command {
     UpdateRepeat(RepeatId, RepeatDraft),
     /// Delete a repeat and its upcoming transactions.
     DeleteRepeat(Repeat),
+    /// Make a repeat suggestion a repeat, attaching its past transactions
+    /// (boxed to keep commands small).
+    AcceptSuggestion(Box<RepeatSuggestion>),
+    /// Stop suggesting a repeat (boxed to keep commands small).
+    DismissSuggestion(Box<RepeatSuggestion>),
     /// Give every transaction matching a pattern a new description.
     RenameDescriptions {
         /// The pattern and new description, for the status message.
@@ -196,6 +201,17 @@ pub enum Outcome {
         /// What was sent.
         change: BudgetChange,
     },
+    /// A repeat suggestion became a repeat.
+    SuggestionAccepted {
+        /// The new repeat.
+        repeat: Repeat,
+        /// Past transactions attached to it.
+        attached: usize,
+        /// Upcoming transactions saved for it.
+        created: usize,
+    },
+    /// A repeat suggestion was dismissed.
+    SuggestionDismissed(Box<RepeatSuggestion>),
     /// An import profile was saved.
     ImportProfileSaved(ProfileSaved),
     /// An import profile was deleted.
@@ -264,6 +280,12 @@ impl Outcome {
             Self::RepeatDeleted { repeat, removed } => {
                 with_undo_hint(&messages::repeat_deleted(repeat, *removed))
             }
+            Self::SuggestionAccepted {
+                repeat,
+                attached,
+                created,
+            } => messages::suggestion_accepted(repeat, *attached, *created),
+            Self::SuggestionDismissed(suggestion) => messages::suggestion_dismissed(suggestion),
             Self::DescriptionsRenamed {
                 changed,
                 description,
@@ -384,6 +406,8 @@ impl Command {
                 removed: store.delete_repeat(repeat.id).await?,
                 repeat,
             },
+            Self::AcceptSuggestion(suggestion) => accept_suggestion(store, &suggestion).await?,
+            Self::DismissSuggestion(suggestion) => dismiss_suggestion(store, suggestion).await?,
             Self::RenameDescriptions { rename, bulk } => Outcome::DescriptionsRenamed {
                 changed: store.bulk_edit(&bulk).await?,
                 description: rename.description.trim().to_owned(),
@@ -471,6 +495,28 @@ async fn set_tracked(store: &Client, id: AccountId, tracked: bool) -> Result<Out
     Ok(Outcome::AccountTrackingChanged(
         store.update_account(id, &update).await?,
     ))
+}
+
+/// Runs [`Command::AcceptSuggestion`].
+async fn accept_suggestion(
+    store: &Client,
+    suggestion: &RepeatSuggestion,
+) -> Result<Outcome, ClientError> {
+    let (repeat, attached, created) = store.accept_suggestion(&suggestion.accept()).await?;
+    Ok(Outcome::SuggestionAccepted {
+        repeat,
+        attached,
+        created,
+    })
+}
+
+/// Runs [`Command::DismissSuggestion`].
+async fn dismiss_suggestion(
+    store: &Client,
+    suggestion: Box<RepeatSuggestion>,
+) -> Result<Outcome, ClientError> {
+    store.dismiss_suggestion(&suggestion.key()).await?;
+    Ok(Outcome::SuggestionDismissed(suggestion))
 }
 
 /// Runs [`Command::SetLowBalanceLimit`].
@@ -618,6 +664,41 @@ mod tests {
                 replaced: true,
             });
             assert_eq!(outcome.message(), messages::profile_saved("Chase", true));
+        }
+
+        fn rent_suggestion() -> RepeatSuggestion {
+            RepeatSuggestion {
+                memo: "Rent".into(),
+                amount: Money::from_cents(120_000),
+                category: "Housing".into(),
+                from: "Empower Checking".into(),
+                to: "Landlord".into(),
+                start: date(2026, 10, 1),
+                last: date(2026, 12, 1),
+                transactions: vec![TransactionId(1), TransactionId(2), TransactionId(3)],
+            }
+        }
+
+        #[test]
+        fn suggestion_accepted_counts_past_and_new_transactions() {
+            let outcome = Outcome::SuggestionAccepted {
+                repeat: rent_repeat(),
+                attached: 3,
+                created: 12,
+            };
+            assert_eq!(
+                outcome.message(),
+                messages::suggestion_accepted(&rent_repeat(), 3, 12)
+            );
+        }
+
+        #[test]
+        fn suggestion_dismissed_names_the_suggestion() {
+            let outcome = Outcome::SuggestionDismissed(Box::new(rent_suggestion()));
+            assert_eq!(
+                outcome.message(),
+                "\"Rent\" ($1,200.00) won't be suggested again"
+            );
         }
 
         #[test]

@@ -1775,6 +1775,7 @@ mod snapshot {
                 "budgets": [],
                 "import_profiles": [],
                 "low_balance_limits": [],
+                "dismissed_suggestions": [],
                 "data_version": 1,
             })
         );
