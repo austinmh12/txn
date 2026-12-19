@@ -3356,3 +3356,101 @@ mod automatic_backups {
         assert_eq!(get(&app, "/api/version").await, before);
     }
 }
+
+mod repeat_suggestions {
+    use super::*;
+    use chrono::{Datelike, Months, NaiveDate};
+
+    /// The 1st of this month and the two before, oldest first.
+    fn months() -> Vec<String> {
+        let today = chrono::Local::now().date_naive();
+        let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+        (0..3)
+            .rev()
+            .map(|back| (first - Months::new(back)).to_string())
+            .collect()
+    }
+
+    /// Rent paid on the 1st of the last three months.
+    async fn pay_rent(app: &Router) {
+        for date in months() {
+            let body = json!({
+                "date": date,
+                "memo": "Rent",
+                "amount": 120_000,
+                "category": "Housing",
+                "from_account": "Checking",
+                "to_account": "Landlord",
+            });
+            let (status, saved) = send(app, Method::POST, "/api/transactions", Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{saved}");
+        }
+    }
+
+    async fn suggestion(app: &Router) -> txn_core::RepeatSuggestion {
+        let snapshot: txn_core::Snapshot =
+            serde_json::from_value(get(app, "/api/snapshot").await).unwrap();
+        let today = chrono::Local::now().date_naive();
+        snapshot.repeat_suggestions(today).remove(0)
+    }
+
+    #[tokio::test]
+    async fn accepting_saves_the_repeat_with_its_past() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        pay_rent(&app).await;
+        let accept = serde_json::to_value(suggestion(&app).await.accept()).unwrap();
+        let (status, body) =
+            send(&app, Method::POST, "/api/repeats/suggestions", Some(accept)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["attached"], 3);
+        assert_eq!(body["repeat"]["start"], json!(months()[0]));
+    }
+
+    #[tokio::test]
+    async fn accepting_another_users_transactions_is_not_found() {
+        let db = TestDb::new().await;
+        let alice = app(&db).await;
+        pay_rent(&alice).await;
+        let accept = serde_json::to_value(suggestion(&alice).await.accept()).unwrap();
+        db.user("bob").await;
+        let bob = router(db.store());
+        let token = sign_in(&bob, "bob").await;
+        let bob = with_token(bob, &token);
+        let (status, _) = send(&bob, Method::POST, "/api/repeats/suggestions", Some(accept)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn dismissing_answers_the_key_and_the_snapshot_lists_it() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/repeats/suggestions/dismissed",
+            Some(json!({ "memo": " Rent ", "amount": 120_000 })),
+        )
+        .await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        let key = json!({ "memo": "rent", "amount": 120_000 });
+        assert_eq!(
+            (status, &body, &snapshot["dismissed_suggestions"]),
+            (StatusCode::OK, &key, &json!([key]))
+        );
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_blank_description_is_unprocessable() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(
+            &app,
+            Method::POST,
+            "/api/repeats/suggestions/dismissed",
+            Some(json!({ "memo": "  ", "amount": 1 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}

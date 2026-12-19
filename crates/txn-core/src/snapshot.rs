@@ -14,6 +14,7 @@ use crate::model::{
     RepeatId, Transaction,
 };
 use crate::money::Money;
+use crate::suggest::{self, RepeatSuggestion, SuggestionKey};
 use crate::summary::{Month, MonthSummary};
 
 /// All stored data, loaded together after every change.
@@ -46,6 +47,9 @@ pub struct Snapshot {
     /// case (see [`lookahead`](crate::lookahead)).
     #[serde(default)]
     pub low_balance_limits: Vec<LowBalanceLimit>,
+    /// Repeat suggestions the user dismissed (see [`suggest`](crate::suggest)).
+    #[serde(default)]
+    pub dismissed_suggestions: Vec<SuggestionKey>,
     /// The user's data version ([`Versions::data`](crate::api::Versions::data))
     /// read before loading, so a change racing the load is seen by the next
     /// poll. 0 when absent (an older server).
@@ -64,6 +68,18 @@ pub struct CategoryUsage {
 }
 
 impl Snapshot {
+    /// Monthly payments that could become repeats on `today` (see
+    /// [`suggest`](crate::suggest)), without dismissed ones.
+    #[must_use]
+    pub fn repeat_suggestions(&self, today: NaiveDate) -> Vec<RepeatSuggestion> {
+        suggest::suggestions(
+            &self.transactions,
+            &self.repeats,
+            &self.dismissed_suggestions,
+            today,
+        )
+    }
+
     /// Low-balance warnings for the Lookahead window from `today` through
     /// `today + days`: the first day each tracked account with a limit ends
     /// below it (Summary shows these; Lookahead uses
@@ -272,6 +288,7 @@ mod tests {
             budgets: Vec::new(),
             import_profiles: Vec::new(),
             low_balance_limits: Vec::new(),
+            dismissed_suggestions: Vec::new(),
             data_version: 0,
         }
     }

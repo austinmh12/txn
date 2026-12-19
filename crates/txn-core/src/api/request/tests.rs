@@ -445,6 +445,37 @@ mod repeats {
     }
 
     #[test]
+    fn accept_suggestion_posts_the_repeat_and_transactions() {
+        let accept = crate::suggest::AcceptSuggestion {
+            repeat: draft(),
+            transactions: vec![
+                crate::model::TransactionId(3),
+                crate::model::TransactionId(7),
+            ],
+        };
+        let request = ApiRequest::accept_suggestion(&accept).unwrap();
+        assert_eq!(route(&request), (Method::Post, "/api/repeats/suggestions"));
+        assert_eq!(
+            body_json(request.body.as_deref())["transactions"],
+            json!([3, 7])
+        );
+    }
+
+    #[test]
+    fn dismiss_suggestion_posts_the_key() {
+        let key = crate::suggest::SuggestionKey::new("Rent", crate::money::Money::from_cents(500));
+        let request = ApiRequest::dismiss_suggestion(&key).unwrap();
+        assert_eq!(
+            route(&request),
+            (Method::Post, "/api/repeats/suggestions/dismissed")
+        );
+        assert_eq!(
+            body_json(request.body.as_deref()),
+            json!({ "memo": "rent", "amount": 500 })
+        );
+    }
+
+    #[test]
     fn update_repeat_puts_to_its_id() {
         let request = ApiRequest::update_repeat(RepeatId(4), &draft()).unwrap();
         assert_eq!(route(&request), (Method::Put, "/api/repeats/4"));

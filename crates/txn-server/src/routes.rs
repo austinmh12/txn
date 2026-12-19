@@ -12,14 +12,15 @@ use txn_core::api::{
     ImportResponse, LowBalanceChange, LowBalanceSaved, MergeRequest, NameRequest, PasswordChange,
     PasswordRequest, RecoveryCodes, RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest,
     RestoreSummary, SessionResponse, SessionsEnded, SettingsResponse, SignInRequest,
-    SignInResponse, SignedInDevice, TrackedResponse, TwoFactorSetup, TwoFactorStatus,
-    TwoFactorVerify, Versions,
+    SignInResponse, SignedInDevice, SuggestionAccepted, TrackedResponse, TwoFactorSetup,
+    TwoFactorStatus, TwoFactorVerify, Versions,
 };
 use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
+use txn_core::suggest::{AcceptSuggestion, SuggestionKey};
 use txn_core::two_factor::{TwoFactorError, device_label};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
@@ -709,6 +710,30 @@ pub async fn update_repeat(
 ) -> ApiResult<Json<RepeatSaved>> {
     let (repeat, created) = store.update_repeat(id, &draft, today()).await?;
     Ok(Json(RepeatSaved { repeat, created }))
+}
+
+/// Makes a repeat suggestion a repeat, attaching its past transactions.
+pub async fn accept_suggestion(
+    Session { store, .. }: Session,
+    ApiJson(accept): ApiJson<AcceptSuggestion>,
+) -> ApiResult<Created<SuggestionAccepted>> {
+    let (repeat, attached, created) = store.accept_suggestion(&accept, today()).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(SuggestionAccepted {
+            repeat,
+            attached,
+            created,
+        }),
+    ))
+}
+
+/// Dismisses a repeat suggestion so it is not suggested again.
+pub async fn dismiss_suggestion(
+    Session { store, .. }: Session,
+    ApiJson(key): ApiJson<SuggestionKey>,
+) -> ApiResult<Json<SuggestionKey>> {
+    Ok(Json(store.dismiss_suggestion(&key).await?))
 }
 
 pub async fn delete_repeat(

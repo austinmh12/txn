@@ -118,6 +118,11 @@ pub fn router_with(state: AppState) -> Router {
             put(routes::update_transaction).delete(routes::delete_transaction),
         )
         .route("/repeats", post(routes::create_repeat))
+        .route("/repeats/suggestions", post(routes::accept_suggestion))
+        .route(
+            "/repeats/suggestions/dismissed",
+            post(routes::dismiss_suggestion),
+        )
         .route(
             "/repeats/{id}",
             put(routes::update_repeat).delete(routes::delete_repeat),

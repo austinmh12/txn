@@ -27,6 +27,7 @@
 //!   Summary pages).
 //! - [`reconcile`]: the Reconcile dialog: ticking an account's uncleared
 //!   transactions until they match a statement.
+//! - [`suggest`]: repeat suggestions: monthly payments found in the history.
 //! - [`snapshot`]: all loaded data plus Entry-page views (today, upcoming, totals).
 //! - [`auto_backup`]: the server's daily automatic backups listed in Settings.
 //! - [`messages`]: status lines and confirmation prompts.
@@ -84,6 +85,7 @@ pub mod signin;
 pub mod snapshot;
 #[cfg(feature = "db")]
 pub mod store;
+pub mod suggest;
 pub mod summary;
 pub mod sync;
 pub mod table;
@@ -118,6 +120,7 @@ pub use store::{
     AutoBackupRun, SESSION_IDLE_DAYS, SecretKey, SecretKeyError, SessionToken, Store, StoreError,
     UserStore, Verified,
 };
+pub use suggest::{AcceptSuggestion, RepeatSuggestion, SuggestionKey};
 pub use summary::{MONTH_NAMES, Month, MonthSummary, Movement, SummaryLine, picker_years};
 pub use table::{
     RepeatColumn, RepeatView, SortColumn, SortDirection, TextSearch, TransactionFilter,

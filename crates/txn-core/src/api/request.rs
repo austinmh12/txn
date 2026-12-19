@@ -21,6 +21,7 @@ use crate::model::{
 };
 use crate::settings::UserSettings;
 use crate::signin::Credentials;
+use crate::suggest::{AcceptSuggestion, SuggestionKey};
 use crate::undo::UndoId;
 
 /// Path prefix of every API route.
@@ -541,6 +542,27 @@ impl ApiRequest {
     #[must_use]
     pub fn delete_repeat(id: RepeatId) -> Self {
         Self::new(Method::Delete, &format!("/repeats/{id}"))
+    }
+
+    /// `POST /api/repeats/suggestions`: makes a repeat suggestion a repeat,
+    /// answered with [`SuggestionAccepted`](super::SuggestionAccepted).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn accept_suggestion(accept: &AcceptSuggestion) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/repeats/suggestions", accept)
+    }
+
+    /// `POST /api/repeats/suggestions/dismissed`: dismisses a repeat
+    /// suggestion for good, answered with the stored
+    /// [`SuggestionKey`].
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn dismiss_suggestion(key: &SuggestionKey) -> Result<Self, ApiError> {
+        Self::with_json(Method::Post, "/repeats/suggestions/dismissed", key)
     }
 
     /// `PUT /api/transactions/bulk`: copy `bulk`'s fields onto its transactions.

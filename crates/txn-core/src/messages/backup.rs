@@ -334,6 +334,7 @@ mod tests {
             budgets: Vec::new(),
             import_profiles: Vec::new(),
             low_balance_limits: Vec::new(),
+            dismissed_suggestions: Vec::new(),
             data_version: 0,
         };
         assert_eq!(
