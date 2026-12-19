@@ -85,9 +85,15 @@ fn single_day_sits_in_the_middle() {
 
 #[test]
 fn index_ticks_place_labels_at_their_points() {
-    let ticks = geometry().index_ticks(vec![(0, "Jan 2026".to_owned()), (29, "Dec 2026".to_owned())]);
+    let ticks = geometry().index_ticks(vec![
+        (0, "Jan 2026".to_owned()),
+        (29, "Dec 2026".to_owned()),
+    ]);
     assert_eq!(
-        ticks.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>(),
+        ticks
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect::<Vec<_>>(),
         ["Jan 2026", "Dec 2026"]
     );
     assert!((ticks[0].0 - LEFT).abs() < 1e-9 && (ticks[1].0 - (WIDTH - RIGHT)).abs() < 1e-9);
@@ -95,5 +101,9 @@ fn index_ticks_place_labels_at_their_points() {
 
 #[test]
 fn index_ticks_drop_labels_past_the_end() {
-    assert!(geometry().index_ticks(vec![(30, "Later".to_owned())]).is_empty());
+    assert!(
+        geometry()
+            .index_ticks(vec![(30, "Later".to_owned())])
+            .is_empty()
+    );
 }

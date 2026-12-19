@@ -6,7 +6,11 @@
 //! transfers per category or account with comparisons, pies and the
 //! Jan-Dec grid. The whole page scrolls.
 //!
-//! Each of the five sections (Balances, Chart, Budgets, Month, Year) has a
+//! Below the balances and chart, a Net worth panel charts the tracked
+//! accounts' total month by month ([`NetWorth`]).
+//!
+//! Each of the six sections (Balances, Chart, Net worth, Budgets, Month,
+//! Year) has a
 //! heading that folds it; which are folded is the user's `folded` setting
 //! (the page only asks the app to toggle one, `FoldToggled`, and is told the
 //! result by `set_settings`). A jump bar under the month picker scrolls to a
@@ -35,8 +39,10 @@ use txn_core::checklist::{Checklist, Step};
 use txn_core::empty;
 use txn_core::lookahead::DEFAULT_DAYS;
 use txn_core::messages::{
-    BUDGETS_TITLE, CHECKLIST_TITLE, HIDE_CHECKLIST, JUMP_TO, NOT_CHARTED_TICK, go_to_page,
+    BUDGETS_TITLE, CHECKLIST_TITLE, HIDE_CHECKLIST, JUMP_TO, NET_WORTH_TITLE, NOT_CHARTED_TICK,
+    go_to_page,
 };
+use txn_core::net_worth::{NET_WORTH_LABELS, NetWorth};
 use txn_core::{
     AccountId, Money, Month, MonthSummary, Movement, Snapshot, StartPage, SummarySection,
     UserSettings,
@@ -241,6 +247,12 @@ impl SummaryPage {
         self.data.month_summary(self.month)
     }
 
+    /// The tracked accounts' total month by month up to today (the Net
+    /// worth section).
+    pub fn net_worth(&self) -> NetWorth {
+        self.data.net_worth(today())
+    }
+
     /// Whether the Budgets panel is shown: with bars, or as the "no budgets
     /// yet" state.
     pub fn has_budgets_panel(&self) -> bool {
@@ -368,6 +380,61 @@ fn balance_chart(
         .p_2()
         .child(legend)
         .child(div().h(px(340.)).child(chart))
+}
+
+/// One month of the Net worth chart: its axis label, core's hover text and
+/// the total in dollars.
+struct NetWorthMonth {
+    label: SharedString,
+    hover: SharedString,
+    total: f64,
+}
+
+/// The tracked accounts' total month by month as one line, with core's
+/// hover text as the tooltip title and line (now and the change since the
+/// first month) above; the empty state when there is nothing to chart.
+fn net_worth_chart(data: &Snapshot, worth: &NetWorth, cx: &mut Context<SummaryPage>) -> Div {
+    if worth.is_empty() {
+        return div().child(empty_state(empty::net_worth(data), "empty-net-worth", cx));
+    }
+    let dark = cx.theme().is_dark();
+    let axis = worth.axis();
+    let months: Vec<NetWorthMonth> = worth
+        .points
+        .iter()
+        .enumerate()
+        .map(|(i, point)| NetWorthMonth {
+            label: worth.label(i).unwrap_or_default().into(),
+            hover: worth.hover(i).unwrap_or_default().into(),
+            total: dollars(point.total),
+        })
+        .collect();
+    let labels = worth.x_labels(NET_WORTH_LABELS).len();
+    let chart = AreaChart::new(months)
+        .id("net-worth")
+        .x(|month: &NetWorthMonth| month.label.clone())
+        .x_tick_count(labels)
+        .y_domain(dollars(axis.min), dollars(axis.max))
+        .y_tick_count(axis.ticks().len())
+        .y_tick_format(|value| compact_dollars(from_dollars(value)))
+        .tooltip_title(|month: &NetWorthMonth| month.hover.clone())
+        .tooltip_value(|_, _, value| from_dollars(value).to_string().into())
+        .y(|month: &NetWorthMonth| month.total)
+        .stroke(series_color(0, dark))
+        .fill(transparent_black())
+        .linear()
+        .name(NET_WORTH_TITLE);
+    v_flex()
+        .gap_2()
+        .p_2()
+        .children(worth.line().map(|line| {
+            div()
+                .px_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(line)
+        }))
+        .child(div().h(px(260.)).child(chart))
 }
 
 /// Name | Start | End cells, the end coloured by how the balance moved.
@@ -546,6 +613,23 @@ fn jump_bar(cx: &mut Context<SummaryPage>) -> Div {
 }
 
 impl SummaryPage {
+    /// The Net worth section: its fold panel with the chart unless folded.
+    fn net_worth_panel(&self, cx: &mut Context<Self>) -> Div {
+        let worth = self.net_worth();
+        let folded = self.is_folded(SummarySection::NetWorth);
+        fold_panel(
+            SummarySection::NetWorth,
+            worth.title(),
+            folded,
+            &self.marks,
+            toggler(SummarySection::NetWorth, cx),
+            cx,
+        )
+        .when(!folded, |panel| {
+            panel.child(net_worth_chart(&self.data, &worth, cx))
+        })
+    }
+
     /// The balances table: a chart tick box, name, start and end per tracked account.
     fn accounts_table(
         data: &Snapshot,
@@ -666,6 +750,7 @@ impl Render for SummaryPage {
         .when(!chart_folded, |panel| {
             panel.child(balance_chart(&self.data, &summary, &series, cx).children(reset))
         });
+        let net_worth = self.net_worth_panel(cx);
         let checklist = self
             .checklist_visible()
             .then(|| checklist_view(&Checklist::build(&self.data), cx));
@@ -696,6 +781,7 @@ impl Render for SummaryPage {
                             )
                             .child(chart),
                     )
+                    .child(net_worth)
                     .child(self.details.clone()),
             )
     }
@@ -850,6 +936,24 @@ mod tests {
 
     fn show(page: &Entity<SummaryPage>, cx: &mut VisualTestContext, shown: Month) {
         page.update_in(cx, |page, window, cx| page.set_month(shown, window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn net_worth_charts_the_tracked_total_up_to_today(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        let worth = page.read_with(cx, |page, _| page.net_worth());
+        assert_eq!(
+            (worth.points.len(), worth.points.last().map(|p| p.total)),
+            (24, Some(Money::from_cents(7_500)))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_page_draws_the_net_worth_panel(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        cx.run_until_parked();
+        let title = page.read_with(cx, |page, _| page.net_worth().title());
+        assert!(title.starts_with("Net worth · "), "{title}");
     }
 
     #[gpui_kit::test]
@@ -1077,7 +1181,7 @@ mod tests {
             let (page, cx) = mount(cx);
             let folded =
                 page.read_with(cx, |page, _| SummarySection::ALL.map(|s| page.is_folded(s)));
-            assert_eq!(folded, [false; 5]);
+            assert_eq!(folded, [false; SummarySection::ALL.len()]);
         }
 
         #[gpui_kit::test]
