@@ -3128,8 +3128,8 @@ mod tests {
         #[gpui_kit::test]
         fn kept_transfer_imports_one_replacing_the_saved_half(cx: &mut TestAppContext) {
             let (page, events, cx) = mount_card(cx);
-            page.update(cx, |page, cx| page.keep_all_transfers(cx));
-            page.update(cx, |page, cx| page.import(cx));
+            page.update(cx, ImportPage::keep_all_transfers);
+            page.update(cx, ImportPage::import);
             let replaces = events.borrow().iter().find_map(|event| match event {
                 PageEvent::Run(Command::ImportTransactions { batch, .. }) => {
                     Some(batch.replaces.clone())
