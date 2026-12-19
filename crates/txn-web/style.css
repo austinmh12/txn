@@ -547,6 +547,15 @@ td[data-tip] {
   align-items: center;
 }
 
+.net-worth {
+  margin-top: 12px;
+}
+
+.net-worth-line {
+  margin: 0 8px 4px;
+  color: var(--muted);
+}
+
 .panel.folded h2 {
   margin-bottom: -8px;
   border-bottom: none;
