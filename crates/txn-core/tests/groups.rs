@@ -390,7 +390,7 @@ mod data {
             .await
             .unwrap();
         store.reset_all().await.unwrap();
-        assert!(store.category_groups().await.unwrap().is_empty());
+        assert_eq!(store.category_groups().await.unwrap(), Vec::new());
     }
 
     #[tokio::test]
