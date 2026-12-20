@@ -43,11 +43,11 @@ use serde::de::DeserializeOwned;
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::request::{self, ApiRequest};
 use txn_core::api::{
-    AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
-    LowBalanceChange, LowBalanceSaved, PasswordChange, RecoveryCodes, RepeatDeleted, RepeatSaved,
-    RestoreSummary, SessionResponse, SessionsEnded, SettingsResponse, SignInResponse,
-    SignedInDevice, SuggestionAccepted, TrackedResponse, TwoFactorSetup, TwoFactorStatus,
-    TwoFactorVerify, Versions,
+    AccountUpdate, BudgetChange, BudgetSaved, CategoryGroupChange, CategoryGrouped, DataReset,
+    DeleteCategoryResponse, GroupBudgetSaved, ImportResponse, LowBalanceChange, LowBalanceSaved,
+    PasswordChange, RecoveryCodes, RepeatDeleted, RepeatSaved, RestoreSummary, SessionResponse,
+    SessionsEnded, SettingsResponse, SignInResponse, SignedInDevice, SuggestionAccepted,
+    TrackedResponse, TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
 };
 use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
@@ -57,9 +57,9 @@ use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved}
 use txn_core::suggest::{AcceptSuggestion, SuggestionKey};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Budget, Category, CategoryId, Credentials, DeviceId, ImportProfileId,
-    LowBalanceLimit, Repeat, RepeatDraft, RepeatId, ServerUrl, Snapshot, Transaction,
-    TransactionDraft, TransactionId, UserSettings,
+    Account, AccountId, Budget, Category, CategoryGroup, CategoryGroupId, CategoryId, Credentials,
+    DeviceId, GroupBudget, ImportProfileId, LowBalanceLimit, Repeat, RepeatDraft, RepeatId,
+    ServerUrl, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings,
 };
 
 pub use error::ClientError;
@@ -571,6 +571,69 @@ impl Client {
         change: &BudgetChange,
     ) -> Result<Option<Budget>> {
         let response: BudgetSaved = self.call(ApiRequest::set_budget(id, change)?).await?;
+        Ok(response.budget)
+    }
+
+    // ---- category groups --------------------------------------------------
+
+    /// Moves the category into the named group (created when new) or, with
+    /// `group: None`, out of its group. Returns the group it is in now.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 (missing category), or see
+    /// [`ClientError`].
+    pub async fn set_category_group(
+        &self,
+        id: CategoryId,
+        change: &CategoryGroupChange,
+    ) -> Result<Option<CategoryGroup>> {
+        let response: CategoryGrouped = self
+            .call(ApiRequest::set_category_group(id, change)?)
+            .await?;
+        Ok(response.group)
+    }
+
+    /// Renames a group.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 (missing group), 409 (name taken)
+    /// or 422 (blank), or see [`ClientError`].
+    pub async fn rename_category_group(
+        &self,
+        id: CategoryGroupId,
+        name: &str,
+    ) -> Result<CategoryGroup> {
+        self.call(ApiRequest::rename_category_group(id, name)?)
+            .await
+    }
+
+    /// Deletes a group (its categories stay, ungrouped), returning it as it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 (missing group), or see
+    /// [`ClientError`].
+    pub async fn delete_category_group(&self, id: CategoryGroupId) -> Result<CategoryGroup> {
+        self.call(ApiRequest::delete_category_group(id)).await
+    }
+
+    /// Sets (or, with `amount: None`, removes) one entry of the group's
+    /// monthly budget. Returns the saved entry, or `None` after a removal.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 (missing group or entry) or 422
+    /// (negative amount), or see [`ClientError`].
+    pub async fn set_group_budget(
+        &self,
+        id: CategoryGroupId,
+        change: &BudgetChange,
+    ) -> Result<Option<GroupBudget>> {
+        let response: GroupBudgetSaved =
+            self.call(ApiRequest::set_group_budget(id, change)?).await?;
         Ok(response.budget)
     }
 

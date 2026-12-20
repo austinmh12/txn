@@ -16,8 +16,8 @@ use crate::bulk::{BulkEdit, UpdateWithMatching};
 use crate::import::ImportBatch;
 use crate::import_profiles::ImportProfileDraft;
 use crate::model::{
-    AccountId, CategoryId, DeviceId, ImportProfileId, RepeatDraft, RepeatId, TransactionDraft,
-    TransactionId,
+    AccountId, CategoryGroupId, CategoryId, DeviceId, ImportProfileId, RepeatDraft, RepeatId,
+    TransactionDraft, TransactionId,
 };
 use crate::settings::UserSettings;
 use crate::signin::Credentials;
@@ -417,6 +417,56 @@ impl ApiRequest {
     /// [`ApiError::Encode`] if the body cannot be serialized.
     pub fn set_budget(id: CategoryId, change: &BudgetChange) -> Result<Self, ApiError> {
         Self::with_json(Method::Put, &format!("/categories/{id}/budget"), change)
+    }
+
+    /// `PUT /api/categories/{id}/group`: moves the category into the named
+    /// group (created when new) or, with `group: None`, out of its group;
+    /// answered with [`CategoryGrouped`](super::CategoryGrouped).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn set_category_group(
+        id: CategoryId,
+        change: &super::CategoryGroupChange,
+    ) -> Result<Self, ApiError> {
+        Self::with_json(Method::Put, &format!("/categories/{id}/group"), change)
+    }
+
+    /// `PUT /api/category-groups/{id}` with `{ "name": name }`, answered
+    /// with the renamed `CategoryGroup`.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn rename_category_group(id: CategoryGroupId, name: &str) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Put,
+            &format!("/category-groups/{id}"),
+            &name_request(name),
+        )
+    }
+
+    /// `DELETE /api/category-groups/{id}`, answered with the deleted
+    /// `CategoryGroup`.
+    #[must_use]
+    pub fn delete_category_group(id: CategoryGroupId) -> Self {
+        Self::new(Method::Delete, &format!("/category-groups/{id}"))
+    }
+
+    /// `PUT /api/category-groups/{id}/budget`: sets (or, with `amount:
+    /// None`, removes) one entry of the group's monthly budget, answered with
+    /// [`GroupBudgetSaved`](super::GroupBudgetSaved).
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::Encode`] if the body cannot be serialized.
+    pub fn set_group_budget(id: CategoryGroupId, change: &BudgetChange) -> Result<Self, ApiError> {
+        Self::with_json(
+            Method::Put,
+            &format!("/category-groups/{id}/budget"),
+            change,
+        )
     }
 
     /// `GET /api/import-profiles`: the user's import profiles, by name.

@@ -62,6 +62,14 @@ id_type!(
     BudgetId
 );
 id_type!(
+    /// Database id of a [`CategoryGroup`].
+    CategoryGroupId
+);
+id_type!(
+    /// Database id of a [`GroupBudget`] entry.
+    GroupBudgetId
+);
+id_type!(
     /// Database id of an import profile
     /// ([`ImportProfile`](crate::import_profiles::ImportProfile)).
     ImportProfileId
@@ -117,6 +125,35 @@ impl Category {
     pub fn is_start(&self) -> bool {
         self.is_protected && self.name == START_CATEGORY
     }
+}
+
+/// A named set of categories, e.g. "Food" over "Groceries" and
+/// "Restaurants" (see [`groups`](crate::groups)). A category sits in at most
+/// one group; the built-ins may sit in one too.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CategoryGroup {
+    /// Database id.
+    pub id: CategoryGroupId,
+    /// Display name, unique per user ignoring case.
+    pub name: String,
+    /// The categories in the group, by name ignoring case.
+    #[serde(default)]
+    pub categories: Vec<CategoryId>,
+}
+
+/// One entry of a group's monthly budget, like [`Budget`] for a category:
+/// `amount` a month from `start_month` on, until the group's next entry
+/// (zero = no budget from that month on).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBudget {
+    /// Database id.
+    pub id: GroupBudgetId,
+    /// The group it limits.
+    pub group: CategoryGroupId,
+    /// The first day of the first month it applies to.
+    pub start_month: NaiveDate,
+    /// Monthly spending limit, zero or more.
+    pub amount: Money,
 }
 
 /// A place money moves from or to: a bank account, card, loan or payee.
@@ -485,6 +522,30 @@ pub(crate) mod fixtures {
         Budget {
             id: BudgetId(id),
             category: category.clone(),
+            start_month: start,
+            amount: Money::from_cents(cents),
+        }
+    }
+
+    /// A group named `name` holding `categories`.
+    pub fn group(id: i64, name: &str, categories: &[&Category]) -> CategoryGroup {
+        CategoryGroup {
+            id: CategoryGroupId(id),
+            name: name.to_owned(),
+            categories: categories.iter().map(|c| c.id).collect(),
+        }
+    }
+
+    /// A group budget entry: `cents` a month for `group` from the month of `start`.
+    pub fn group_budget(
+        id: i64,
+        group: &CategoryGroup,
+        start: NaiveDate,
+        cents: i64,
+    ) -> GroupBudget {
+        GroupBudget {
+            id: GroupBudgetId(id),
+            group: group.id,
             start_month: start,
             amount: Money::from_cents(cents),
         }

@@ -8,6 +8,7 @@
 mod auto_backups;
 mod data;
 mod error;
+mod groups;
 mod rows;
 mod secrets;
 mod sessions;

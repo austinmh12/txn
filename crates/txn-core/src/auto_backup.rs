@@ -84,6 +84,7 @@ mod tests {
                 categories: 20,
                 reconciliations: 0,
                 budgets: 0,
+                groups: 0,
             },
         }
     }

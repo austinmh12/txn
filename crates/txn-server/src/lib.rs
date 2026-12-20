@@ -83,6 +83,15 @@ pub fn router_with(state: AppState) -> Router {
             put(routes::rename_category).delete(routes::delete_category),
         )
         .route("/categories/{id}/budget", put(routes::set_budget))
+        .route("/categories/{id}/group", put(routes::set_category_group))
+        .route(
+            "/category-groups/{id}",
+            put(routes::rename_category_group).delete(routes::delete_category_group),
+        )
+        .route(
+            "/category-groups/{id}/budget",
+            put(routes::set_group_budget),
+        )
         .route(
             "/import-profiles",
             get(routes::list_import_profiles).put(routes::save_import_profile),

@@ -1,9 +1,9 @@
 //! Full backups of one user's data (Settings → Back up… / Restore…).
 //!
 //! A [`Backup`] is one JSON file holding the user's settings, categories,
-//! accounts, repeats, transactions, reconciliations, budgets and import
-//! profiles (files made before budgets or profiles existed have none: the
-//! keys are optional). It never contains
+//! accounts, repeats, transactions, reconciliations, budgets, category
+//! groups (with their budgets) and import profiles (files made before
+//! budgets, groups or profiles existed have none: the keys are optional). It never contains
 //! database ids: accounts and categories are referred to by **name** (unique
 //! per user ignoring case) and repeats by a **file-local id** (1, 2, 3…), so
 //! a backup can be restored into any user. Money is whole cents and dates
@@ -28,6 +28,8 @@
 //!   "reconciliations": [{ "account": "Checking", "statement_date": "2026-01-31",
 //!                         "balance": 123456, "created_at": "2026-02-02T10:00:00Z" }],
 //!   "budgets": [{ "category": "Groceries", "start_month": "2026-06-01", "amount": 60000 }],
+//!   "category_groups": [{ "name": "Food", "categories": ["Groceries", "Dining"] }],
+//!   "group_budgets": [{ "group": "Food", "start_month": "2026-06-01", "amount": 90000 }],
 //!   "import_profiles": [{ "name": "Chase checking",
 //!                         "options": { "has_header": true, "skip_rows": 0 },
 //!                         "columns": { "date": 0, "description": 2, "amount": 3 },
@@ -89,6 +91,14 @@ pub struct Backup {
     /// month first.
     #[serde(default)]
     pub budgets: Vec<BackupBudget>,
+    /// Every category group with its categories (by name), groups by name
+    /// ignoring case.
+    #[serde(default)]
+    pub category_groups: Vec<BackupGroup>,
+    /// Every group budget entry, by group name ignoring case, then oldest
+    /// month first.
+    #[serde(default)]
+    pub group_budgets: Vec<BackupGroupBudget>,
     /// Every import profile, by name ignoring case (files made before
     /// profiles existed have none: the key is optional).
     #[serde(default)]
@@ -214,6 +224,28 @@ pub struct BackupBudget {
     pub amount: Money,
 }
 
+/// A category group in a backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupGroup {
+    /// Name, unique ignoring case.
+    pub name: String,
+    /// Names of its categories (each in one group at most; "Other" and
+    /// "Start" allowed).
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
+/// A group budget entry in a backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupGroupBudget {
+    /// Group name.
+    pub group: String,
+    /// First day of the first month it applies to.
+    pub start_month: NaiveDate,
+    /// Monthly amount in cents, zero or more.
+    pub amount: Money,
+}
+
 /// How many rows of each kind a backup (or the user's current data) has.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupCounts {
@@ -227,9 +259,12 @@ pub struct BackupCounts {
     pub categories: usize,
     /// Reconciliations.
     pub reconciliations: usize,
-    /// Budget entries.
+    /// Budget entries, of categories and groups.
     #[serde(default)]
     pub budgets: usize,
+    /// Category groups.
+    #[serde(default)]
+    pub groups: usize,
 }
 
 impl BackupCounts {
@@ -243,7 +278,8 @@ impl BackupCounts {
             accounts: snapshot.accounts.len(),
             categories: snapshot.categories.len(),
             reconciliations: snapshot.reconciliations.len(),
-            budgets: snapshot.budgets.len(),
+            budgets: snapshot.budgets.len() + snapshot.group_budgets.len(),
+            groups: snapshot.category_groups.len(),
         }
     }
 }
@@ -263,6 +299,10 @@ pub enum BackupItem {
     Reconciliation,
     /// An entry of `budgets`.
     Budget,
+    /// An entry of `category_groups`.
+    Group,
+    /// An entry of `group_budgets`.
+    GroupBudget,
 }
 
 impl BackupItem {
@@ -276,6 +316,8 @@ impl BackupItem {
             Self::Transaction => "Transaction",
             Self::Reconciliation => "Reconciliation",
             Self::Budget => "Budget",
+            Self::Group => "Group",
+            Self::GroupBudget => "Group budget",
         }
     }
 
@@ -289,6 +331,8 @@ impl BackupItem {
             Self::Transaction => "transaction",
             Self::Reconciliation => "reconciliation",
             Self::Budget => "budget",
+            Self::Group => "group",
+            Self::GroupBudget => "group budget",
         }
     }
 }
@@ -379,6 +423,21 @@ pub enum BackupError {
         /// The month.
         start_month: NaiveDate,
     },
+    /// A category listed in two groups (ignoring case).
+    #[error("{}", messages::backup_grouped_twice(.0))]
+    GroupedTwice(String),
+    /// A group budget not on the 1st of a month or below zero (its
+    /// position, from 1).
+    #[error("{}", messages::backup_bad_group_budget(*.0))]
+    BadGroupBudget(usize),
+    /// Two budgets of one group (ignoring case) from the same month.
+    #[error("{}", messages::backup_duplicate_group_budget(.group, crate::summary::Month::containing(*.start_month)))]
+    DuplicateGroupBudget {
+        /// The group (as written the second time).
+        group: String,
+        /// The month.
+        start_month: NaiveDate,
+    },
     /// An import profile that can't be saved (blank or long name, required
     /// columns missing).
     #[error("{}", messages::backup_bad_profile(*.index, &.error.to_string()))]
@@ -427,6 +486,8 @@ impl Backup {
             transactions: Vec::new(),
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            category_groups: Vec::new(),
+            group_budgets: Vec::new(),
             import_profiles: Vec::new(),
         }
     }
@@ -470,7 +531,8 @@ impl Backup {
             accounts: self.accounts.len(),
             categories: self.categories.len(),
             reconciliations: self.reconciliations.len(),
-            budgets: self.budgets.len(),
+            budgets: self.budgets.len() + self.group_budgets.len(),
+            groups: self.category_groups.len(),
         }
     }
 
@@ -575,6 +637,7 @@ impl Backup {
                 });
             }
         }
+        self.validate_groups(&refs)?;
         let mut profile_names = HashSet::new();
         for (i, profile) in self.import_profiles.iter().enumerate() {
             profile
@@ -587,6 +650,56 @@ impl Backup {
                 return Err(BackupError::DuplicateProfile(
                     profile.name.trim().to_owned(),
                 ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Backup {
+    /// The group rules of [`Backup::validate`]: unique, non-blank group
+    /// names; listed categories known and in one group at most; group
+    /// budgets of listed groups, on a 1st, not negative, one per month.
+    fn validate_groups(&self, refs: &Refs) -> Result<(), BackupError> {
+        let groups = unique_names(
+            BackupItem::Group,
+            self.category_groups.iter().map(|g| g.name.as_str()),
+        )?;
+        let mut grouped = HashSet::new();
+        for (i, group) in self.category_groups.iter().enumerate() {
+            for category in &group.categories {
+                if !refs.category_known(category) {
+                    return Err(BackupError::MissingName {
+                        item: BackupItem::Group,
+                        index: i + 1,
+                        kind: BackupItem::Category,
+                        name: category.clone(),
+                    });
+                }
+                if !grouped.insert(key(category_or_other(category))) {
+                    return Err(BackupError::GroupedTwice(category.trim().to_owned()));
+                }
+            }
+        }
+        let mut months = HashSet::new();
+        for (i, budget) in self.group_budgets.iter().enumerate() {
+            let index = i + 1;
+            if !groups.contains(&key(&budget.group)) {
+                return Err(BackupError::MissingName {
+                    item: BackupItem::GroupBudget,
+                    index,
+                    kind: BackupItem::Group,
+                    name: budget.group.clone(),
+                });
+            }
+            if budget.start_month.day() != 1 || budget.amount.is_negative() {
+                return Err(BackupError::BadGroupBudget(index));
+            }
+            if !months.insert((key(&budget.group), budget.start_month)) {
+                return Err(BackupError::DuplicateGroupBudget {
+                    group: budget.group.trim().to_owned(),
+                    start_month: budget.start_month,
+                });
             }
         }
         Ok(())
@@ -954,6 +1067,110 @@ mod tests {
             assert_eq!(sample().validate(), Ok(()));
         }
 
+        fn grouped(edit: impl FnOnce(&mut Backup)) -> Result<(), BackupError> {
+            check(|b| {
+                b.category_groups = vec![BackupGroup {
+                    name: "Home".into(),
+                    categories: vec!["Housing".into(), "other".into()],
+                }];
+                b.group_budgets = vec![BackupGroupBudget {
+                    group: "home".into(),
+                    start_month: date(2026, 1, 1),
+                    amount: Money::from_cents(100),
+                }];
+                edit(b);
+            })
+        }
+
+        #[test]
+        fn accepts_groups_with_built_ins() {
+            assert_eq!(grouped(|_| {}), Ok(()));
+        }
+
+        #[test]
+        fn refuses_a_group_of_an_unknown_category() {
+            assert!(matches!(
+                grouped(|b| b.category_groups[0].categories.push("Travel".into())),
+                Err(BackupError::MissingName {
+                    item: BackupItem::Group,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn refuses_a_category_in_two_groups() {
+            let error = grouped(|b| {
+                b.category_groups.push(BackupGroup {
+                    name: "Bills".into(),
+                    categories: vec!["HOUSING".into()],
+                });
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "The backup puts the category \"HOUSING\" in more than one group"
+            );
+        }
+
+        #[test]
+        fn refuses_two_groups_of_one_name() {
+            assert!(matches!(
+                grouped(|b| b.category_groups.push(BackupGroup {
+                    name: "HOME".into(),
+                    categories: Vec::new(),
+                })),
+                Err(BackupError::DuplicateName {
+                    item: BackupItem::Group,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn refuses_a_budget_of_an_unknown_group() {
+            assert!(matches!(
+                grouped(|b| b.group_budgets[0].group = "Away".into()),
+                Err(BackupError::MissingName {
+                    item: BackupItem::GroupBudget,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn refuses_a_group_budget_off_the_first() {
+            assert_eq!(
+                grouped(|b| b.group_budgets[0].start_month = date(2026, 1, 2)),
+                Err(BackupError::BadGroupBudget(1))
+            );
+        }
+
+        #[test]
+        fn refuses_a_group_budget_twice_in_a_month() {
+            assert!(matches!(
+                grouped(|b| {
+                    let again = b.group_budgets[0].clone();
+                    b.group_budgets.push(again);
+                }),
+                Err(BackupError::DuplicateGroupBudget { .. })
+            ));
+        }
+
+        #[test]
+        fn file_without_groups_reads() {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&sample().to_json_pretty()).unwrap();
+            let object = value.as_object_mut().unwrap();
+            object.remove("category_groups");
+            object.remove("group_budgets");
+            let text = value.to_string();
+            assert_eq!(
+                Backup::from_json(&text).map(|b| b.category_groups.len()),
+                Ok(0)
+            );
+        }
+
         #[test]
         fn refuses_a_blank_account_name() {
             assert_eq!(
@@ -1231,6 +1448,7 @@ mod tests {
                 categories: 3,
                 reconciliations: 1,
                 budgets: 2,
+                groups: 0,
             }
         );
     }

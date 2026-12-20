@@ -5,13 +5,13 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::balances::BalanceSheet;
-use crate::budgets::BudgetsPanel;
+use crate::budgets::{BudgetBook, BudgetsPanel};
 use crate::details::{Details, DetailsView};
 use crate::import_profiles::ImportProfile;
 use crate::lookahead::{Lookahead, LowBalanceWarning};
 use crate::model::{
-    Account, AccountId, Budget, Category, CategoryId, LowBalanceLimit, Reconciliation, Repeat,
-    RepeatId, Transaction,
+    Account, AccountId, Budget, Category, CategoryGroup, CategoryId, GroupBudget, LowBalanceLimit,
+    Reconciliation, Repeat, RepeatId, Transaction,
 };
 use crate::money::Money;
 use crate::suggest::{self, RepeatSuggestion, SuggestionKey};
@@ -39,6 +39,14 @@ pub struct Snapshot {
     /// first (see [`budgets`](crate::budgets)).
     #[serde(default)]
     pub budgets: Vec<Budget>,
+    /// Category groups with their members, by name ignoring case (see
+    /// [`groups`](crate::groups)).
+    #[serde(default)]
+    pub category_groups: Vec<CategoryGroup>,
+    /// Group budget entries, by group name ignoring case, then oldest month
+    /// first.
+    #[serde(default)]
+    pub group_budgets: Vec<GroupBudget>,
     /// Import profiles, by name ignoring case (see
     /// [`import_profiles`](crate::import_profiles)).
     #[serde(default)]
@@ -210,7 +218,18 @@ impl Snapshot {
     /// no category has a budget that month.
     #[must_use]
     pub fn budgets_panel(&self, month: Month, today: NaiveDate) -> Option<BudgetsPanel> {
-        BudgetsPanel::build(&self.budgets, &self.transactions, month, today)
+        BudgetsPanel::build(self.budget_book(), &self.transactions, month, today)
+    }
+
+    /// Category and group budgets with the groups: what the Summary budget
+    /// columns and section lines read.
+    #[must_use]
+    pub fn budget_book(&self) -> BudgetBook<'_> {
+        BudgetBook {
+            budgets: &self.budgets,
+            groups: &self.category_groups,
+            group_budgets: &self.group_budgets,
+        }
     }
 }
 
@@ -293,6 +312,8 @@ mod tests {
             repeats: Vec::new(),
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            category_groups: Vec::new(),
+            group_budgets: Vec::new(),
             import_profiles: Vec::new(),
             low_balance_limits: Vec::new(),
             dismissed_suggestions: Vec::new(),

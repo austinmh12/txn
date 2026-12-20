@@ -8,12 +8,13 @@ use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use txn_core::accounts::{AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, BudgetChange, BudgetSaved, CodeRequest, DataReset, DeleteCategoryResponse,
-    ImportResponse, LowBalanceChange, LowBalanceSaved, MergeRequest, NameRequest, PasswordChange,
-    PasswordRequest, RecoveryCodes, RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest,
-    RestoreSummary, SessionResponse, SessionsEnded, SettingsResponse, SignInRequest,
-    SignInResponse, SignedInDevice, SuggestionAccepted, TrackedResponse, TwoFactorSetup,
-    TwoFactorStatus, TwoFactorVerify, Versions,
+    AccountUpdate, BudgetChange, BudgetSaved, CategoryGroupChange, CategoryGrouped, CodeRequest,
+    DataReset, DeleteCategoryResponse, GroupBudgetSaved, ImportResponse, LowBalanceChange,
+    LowBalanceSaved, MergeRequest, NameRequest, PasswordChange, PasswordRequest, RecoveryCodes,
+    RepeatDeleted, RepeatSaved, ResetRequest, RestoreRequest, RestoreSummary, SessionResponse,
+    SessionsEnded, SettingsResponse, SignInRequest, SignInResponse, SignedInDevice,
+    SuggestionAccepted, TrackedResponse, TwoFactorSetup, TwoFactorStatus, TwoFactorVerify,
+    Versions,
 };
 use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
@@ -24,8 +25,9 @@ use txn_core::suggest::{AcceptSuggestion, SuggestionKey};
 use txn_core::two_factor::{TwoFactorError, device_label};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, DeviceId, ImportProfileId, RepeatDraft, RepeatId,
-    Snapshot, StoreError, Transaction, TransactionDraft, TransactionId, User, UserSettings,
+    Account, AccountId, Category, CategoryGroup, CategoryGroupId, CategoryId, DeviceId,
+    ImportProfileId, RepeatDraft, RepeatId, Snapshot, StoreError, Transaction, TransactionDraft,
+    TransactionId, User, UserSettings,
 };
 
 use crate::error::{ApiError, ApiJson, ApiPath};
@@ -551,6 +553,45 @@ pub async fn set_budget(
 ) -> ApiResult<Json<BudgetSaved>> {
     let budget = store.set_budget(id, &change).await?;
     Ok(Json(BudgetSaved { budget }))
+}
+
+// ---- category groups ------------------------------------------------------
+
+/// Moves a category into the named group (created when new) or, with
+/// `group: null`, out of its group.
+pub async fn set_category_group(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<CategoryId>,
+    ApiJson(change): ApiJson<CategoryGroupChange>,
+) -> ApiResult<Json<CategoryGrouped>> {
+    let group = store.set_category_group(id, &change).await?;
+    Ok(Json(CategoryGrouped { group }))
+}
+
+pub async fn rename_category_group(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<CategoryGroupId>,
+    ApiJson(body): ApiJson<NameRequest>,
+) -> ApiResult<Json<CategoryGroup>> {
+    Ok(Json(store.rename_category_group(id, &body.name).await?))
+}
+
+/// Deletes a group (its categories stay, ungrouped), answering it as it was.
+pub async fn delete_category_group(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<CategoryGroupId>,
+) -> ApiResult<Json<CategoryGroup>> {
+    Ok(Json(store.delete_category_group(id).await?))
+}
+
+/// Sets or removes one entry of the group's monthly budget.
+pub async fn set_group_budget(
+    Session { store, .. }: Session,
+    ApiPath(id): ApiPath<CategoryGroupId>,
+    ApiJson(change): ApiJson<BudgetChange>,
+) -> ApiResult<Json<GroupBudgetSaved>> {
+    let budget = store.set_group_budget(id, &change).await?;
+    Ok(Json(GroupBudgetSaved { budget }))
 }
 
 // ---- import profiles ------------------------------------------------------

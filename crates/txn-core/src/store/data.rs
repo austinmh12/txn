@@ -916,6 +916,8 @@ impl UserStore {
             import_profiles,
             limits,
             dismissed_suggestions,
+            category_groups,
+            group_budgets,
         ) = tokio::try_join!(
             self.categories(),
             self.accounts(),
@@ -925,7 +927,9 @@ impl UserStore {
             self.budgets(),
             self.import_profiles(),
             self.low_balance_limits(),
-            self.dismissed_suggestions()
+            self.dismissed_suggestions(),
+            self.category_groups(),
+            self.group_budgets()
         )?;
         Ok(Snapshot {
             categories,
@@ -934,6 +938,8 @@ impl UserStore {
             repeats,
             reconciliations,
             budgets,
+            category_groups,
+            group_budgets,
             import_profiles,
             low_balance_limits: limits,
             dismissed_suggestions,
@@ -1667,7 +1673,7 @@ fn backup_repeat((repeat, id): (Repeat, u64)) -> BackupRepeat {
 /// Adds one to the user's data version inside the caller's database
 /// transaction, returning the new version. Every write except settings and
 /// topping up repeats calls it once.
-async fn bump_version(conn: &mut PgConnection, user: UserId) -> Result<i64> {
+pub(super) async fn bump_version(conn: &mut PgConnection, user: UserId) -> Result<i64> {
     let version = sqlx::query_scalar(
         "UPDATE users SET data_version = data_version + 1 WHERE id = $1 RETURNING data_version",
     )
@@ -1842,6 +1848,7 @@ pub(super) async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result
         })
         .collect();
     backup.import_profiles = import_profiles.iter().map(ImportProfile::draft).collect();
+    super::groups::read_backup_groups(conn, user, &mut backup).await?;
     Ok(backup)
 }
 
@@ -1920,7 +1927,8 @@ async fn restore_import_profiles(
 /// Replaces `user`'s data (not their settings) with a validated `backup`
 /// inside the caller's database transaction: deletes everything
 /// [`delete_all`] deletes, then inserts the categories, accounts, repeats,
-/// transactions, reconciliations and budgets. Returns what was deleted.
+/// transactions, reconciliations, budgets and category groups. Returns what
+/// was deleted.
 async fn restore_data(conn: &mut PgConnection, user: UserId, backup: &Backup) -> Result<DataReset> {
     let deleted = delete_all(conn, user).await?;
     let categories = restore_categories(conn, user, backup).await?;
@@ -1929,6 +1937,7 @@ async fn restore_data(conn: &mut PgConnection, user: UserId, backup: &Backup) ->
     restore_transactions(conn, user, backup, &categories, &accounts, &repeats).await?;
     restore_reconciliations(conn, user, backup, &accounts).await?;
     restore_budgets(conn, user, backup, &categories).await?;
+    super::groups::restore_groups(conn, user, backup, &categories).await?;
     Ok(deleted)
 }
 
@@ -2005,6 +2014,8 @@ async fn delete_all(conn: &mut PgConnection, user: UserId) -> Result<DataReset> 
     delete("DELETE FROM reconciliations WHERE user_id = $1").await?;
     // Budgets of the built-ins would survive deleting the categories.
     delete("DELETE FROM budgets WHERE user_id = $1").await?;
+    // Groups take their members (built-ins too) and budgets with them.
+    delete("DELETE FROM category_groups WHERE user_id = $1").await?;
     let accounts = delete("DELETE FROM accounts WHERE user_id = $1").await?;
     // The protect trigger would reject the built-ins, so skip them.
     let categories =
@@ -2017,15 +2028,15 @@ async fn delete_all(conn: &mut PgConnection, user: UserId) -> Result<DataReset> 
 }
 
 /// Database ids by name key (trimmed, lower case), as restored.
-type IdsByName = HashMap<String, i64>;
+pub(super) type IdsByName = HashMap<String, i64>;
 
 /// The key names are looked up by, like [`names_match`].
-fn name_key(name: &str) -> String {
+pub(super) fn name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
 /// Looks up a name the backup was validated to contain.
-fn lookup(ids: &IdsByName, name: &str) -> Result<i64> {
+pub(super) fn lookup(ids: &IdsByName, name: &str) -> Result<i64> {
     ids.get(&name_key(name)).copied().ok_or_else(|| {
         StoreError::Validation(ValidationError::Blank(format!("\"{}\"", name.trim())))
     })

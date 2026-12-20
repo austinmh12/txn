@@ -33,9 +33,12 @@ use thiserror::Error;
 
 use crate::api::BudgetChange;
 use crate::colors::ColorRole;
-use crate::details::{Details, DetailsView, Flow, Line, Section, Totals};
+use crate::details::{Details, DetailsView, Flow, Line, LineKind, Section, Totals};
+use crate::groups::group_of;
 use crate::messages;
-use crate::model::{Budget, Category, CategoryId, Transaction};
+use crate::model::{
+    Budget, Category, CategoryGroup, CategoryGroupId, CategoryId, GroupBudget, Transaction,
+};
 use crate::money::Money;
 use crate::summary::Month;
 
@@ -48,6 +51,132 @@ pub enum BudgetError {
     /// A budget amount below zero.
     #[error("{}", messages::BUDGET_NEGATIVE)]
     Negative,
+}
+
+/// What a budget limits: one category or a category group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BudgetTarget {
+    /// A category's budget (`PUT /categories/{id}/budget`).
+    Category(CategoryId),
+    /// A group's budget (`PUT /category-groups/{id}/budget`): its
+    /// categories' Debit spending together.
+    Group(CategoryGroupId),
+}
+
+/// Every budget entry with the groups they need: what the Details budget
+/// columns, section lines and the Budgets panel read
+/// ([`Snapshot::budget_book`](crate::Snapshot::budget_book)). A plain
+/// `&[Budget]` converts into a book without groups.
+///
+/// When a group has a budget in a month, its categories' own budgets of
+/// that month still show on their rows but are left out of every total
+/// (section line, Total row, Budgets panel), so nothing counts twice.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BudgetBook<'a> {
+    /// Category budget entries.
+    pub budgets: &'a [Budget],
+    /// The user's groups (for membership).
+    pub groups: &'a [CategoryGroup],
+    /// Group budget entries.
+    pub group_budgets: &'a [GroupBudget],
+}
+
+impl<'a> From<&'a [Budget]> for BudgetBook<'a> {
+    fn from(budgets: &'a [Budget]) -> Self {
+        Self {
+            budgets,
+            ..Self::default()
+        }
+    }
+}
+
+impl<'a, const N: usize> From<&'a [Budget; N]> for BudgetBook<'a> {
+    fn from(budgets: &'a [Budget; N]) -> Self {
+        budgets.as_slice().into()
+    }
+}
+
+impl<'a> From<&'a Vec<Budget>> for BudgetBook<'a> {
+    fn from(budgets: &'a Vec<Budget>) -> Self {
+        budgets.as_slice().into()
+    }
+}
+
+impl BudgetBook<'_> {
+    /// The target's budget for `month` (as [`budget_for`]).
+    #[must_use]
+    pub fn budget_for(&self, target: BudgetTarget, month: Month) -> Option<Money> {
+        match target {
+            BudgetTarget::Category(id) => budget_for(self.budgets, id, month),
+            BudgetTarget::Group(id) => group_budget_for(self.group_budgets, id, month),
+        }
+    }
+
+    /// The target's budget for each month of `year`, January first.
+    fn year_amounts(&self, target: BudgetTarget, year: i32) -> [Option<Money>; 12] {
+        std::array::from_fn(|i| {
+            let number = u32::try_from(i + 1).unwrap_or(1);
+            Month::new(year, number).and_then(|month| self.budget_for(target, month))
+        })
+    }
+
+    /// A category's amounts for `year` with the months its group is
+    /// budgeted blanked: what the totals count for it.
+    fn uncovered_amounts(&self, category: CategoryId, year: i32) -> [Option<Money>; 12] {
+        let mut amounts = self.year_amounts(BudgetTarget::Category(category), year);
+        if let Some(group) = group_of(self.groups, category) {
+            let covered = self.year_amounts(BudgetTarget::Group(group.id), year);
+            for (amount, covered) in amounts.iter_mut().zip(covered) {
+                if covered.is_some() {
+                    *amount = None;
+                }
+            }
+        }
+        amounts
+    }
+
+    /// Each group with at least one entry, once, in `groups` order.
+    fn budgeted_groups(&self) -> impl Iterator<Item = &CategoryGroup> {
+        self.groups
+            .iter()
+            .filter(|g| self.group_budgets.iter().any(|b| b.group == g.id))
+    }
+}
+
+/// The group's budget for `month`: its entry with the latest `start_month`
+/// on or before the month. `None` when there is none or it is zero.
+#[must_use]
+pub fn group_budget_for(
+    budgets: &[GroupBudget],
+    group: CategoryGroupId,
+    month: Month,
+) -> Option<Money> {
+    budgets
+        .iter()
+        .filter(|b| b.group == group && b.start_month <= month.first_day())
+        .max_by_key(|b| b.start_month)
+        .map(|b| b.amount)
+        .filter(|amount| amount.is_positive())
+}
+
+/// The group's budget for the month containing `today` (the Categories
+/// page's Budget column on a group row).
+#[must_use]
+pub fn group_current(
+    budgets: &[GroupBudget],
+    group: CategoryGroupId,
+    today: NaiveDate,
+) -> Option<Money> {
+    group_budget_for(budgets, group, Month::containing(today))
+}
+
+/// One line of the Budget dialog's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetHistoryLine {
+    /// `$600.00 from Jun 2026` ([`messages::budget_entry_text`]).
+    pub text: String,
+    /// What its Remove sends.
+    pub removal: BudgetChange,
 }
 
 /// Whether `category` may have a budget: every category except the
@@ -247,10 +376,9 @@ impl LineBudget {
             .map(|p| messages::budget_ytd_explain(month, &budgeted, p.budget, p.spent))
     }
 
-    /// The figures of a category with `totals`; `None` when it has no
-    /// budget in any month of `month`'s year.
-    fn of(budgets: &[Budget], category: CategoryId, totals: &Totals, month: Month) -> Option<Self> {
-        let amounts = year_budgets(budgets, category, month.year());
+    /// The figures of a row with `totals` and the budget `amounts` of
+    /// `month`'s year; `None` when no month has a budget.
+    fn of(amounts: [Option<Money>; 12], totals: &Totals, month: Month) -> Option<Self> {
         if amounts.iter().all(Option::is_none) {
             return None;
         }
@@ -297,51 +425,86 @@ impl Details {
     }
 
     /// Whether the tables of `section` get the Budget and Left columns:
-    /// it [carries budgets](Self::budgets_apply) and some category has a
-    /// budget in a month of the selected year.
+    /// it [carries budgets](Self::budgets_apply) and some category or group
+    /// has a budget in a month of the selected year.
     #[must_use]
-    pub fn shows_budgets(&self, section: &Section, budgets: &[Budget]) -> bool {
+    pub fn shows_budgets<'b>(&self, section: &Section, budgets: impl Into<BudgetBook<'b>>) -> bool {
         self.total_budget(section, budgets).is_some()
     }
 
     /// The budget figures of `line` (a row of `section`, e.g. from
-    /// [`Details::rows`]). `None` (blank cells, normal shading) unless
-    /// budgets [apply](Self::budgets_apply) and the category has a budget in
-    /// some month of the selected year.
+    /// [`Details::rows`] or [`Details::grouped_rows`]: a group row reads its
+    /// group's budget). `None` (blank cells, normal shading) unless budgets
+    /// [apply](Self::budgets_apply) and the row has a budget in some month of
+    /// the selected year.
     #[must_use]
-    pub fn line_budget(
+    pub fn line_budget<'b>(
         &self,
         section: &Section,
         line: &Line,
-        budgets: &[Budget],
+        budgets: impl Into<BudgetBook<'b>>,
     ) -> Option<LineBudget> {
         if !self.budgets_apply(section) {
             return None;
         }
-        LineBudget::of(budgets, CategoryId(line.id()), &line.totals, self.month)
+        let book = budgets.into();
+        let target = match line.kind {
+            LineKind::Group { id, .. } => BudgetTarget::Group(id),
+            LineKind::Plain | LineKind::Member => BudgetTarget::Category(CategoryId(line.id())),
+        };
+        LineBudget::of(
+            book.year_amounts(target, self.month.year()),
+            &line.totals,
+            self.month,
+        )
     }
 
     /// The section total row's budget figures: for each period, the budgets
-    /// of the categories budgeted in it, against those categories' spending
-    /// only (whether or not their rows are listed). `None` when nothing in
+    /// of the groups and categories budgeted in it, against their spending
+    /// only (whether or not their rows are listed). A category's budget is
+    /// left out of a month its group is budgeted in. `None` when nothing in
     /// the section is budgeted that year.
     #[must_use]
-    pub fn total_budget(&self, section: &Section, budgets: &[Budget]) -> Option<LineBudget> {
+    pub fn total_budget<'b>(
+        &self,
+        section: &Section,
+        budgets: impl Into<BudgetBook<'b>>,
+    ) -> Option<LineBudget> {
         if !self.budgets_apply(section) {
             return None;
         }
-        let parts: Vec<LineBudget> = budgeted_categories(budgets)
-            .into_iter()
-            .filter_map(|category| {
-                let totals = section
-                    .lines
-                    .iter()
-                    .find(|l| l.id() == category.id.0)
-                    .map(|l| l.totals)
-                    .unwrap_or_default();
-                LineBudget::of(budgets, category.id, &totals, self.month)
+        let book = budgets.into();
+        let year = self.month.year();
+        let line_totals = |id: i64| {
+            section
+                .lines
+                .iter()
+                .find(|l| l.id() == id)
+                .map(|l| l.totals)
+                .unwrap_or_default()
+        };
+        let mut parts: Vec<LineBudget> = book
+            .budgeted_groups()
+            .filter_map(|group| {
+                let totals = group_totals(section, group);
+                LineBudget::of(
+                    book.year_amounts(BudgetTarget::Group(group.id), year),
+                    &totals,
+                    self.month,
+                )
             })
             .collect();
+        parts.extend(
+            budgeted_categories(book.budgets)
+                .into_iter()
+                .filter_map(|category| {
+                    LineBudget::of(
+                        book.uncovered_amounts(category.id, year),
+                        &line_totals(category.id.0),
+                        self.month,
+                    )
+                }),
+        );
         if parts.is_empty() {
             return None;
         }
@@ -351,6 +514,19 @@ impl Details {
             by_month: std::array::from_fn(|i| combine(parts.iter().map(|p| p.by_month[i]))),
         })
     }
+}
+
+/// The sums of `group`'s categories in `section`.
+fn group_totals(section: &Section, group: &CategoryGroup) -> Totals {
+    let mut totals = Totals::default();
+    for line in section
+        .lines
+        .iter()
+        .filter(|l| group.categories.iter().any(|c| c.0 == l.id()))
+    {
+        totals.merge(&line.totals);
+    }
+    totals
 }
 
 /// Each category with at least one entry, once, in `budgets` order.
@@ -367,9 +543,9 @@ fn budgeted_categories(budgets: &[Budget]) -> Vec<&Category> {
 /// One bar of the Summary page's Budgets panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BudgetBar {
-    /// The category.
-    pub category: CategoryId,
-    /// Its name.
+    /// The category or group.
+    pub target: BudgetTarget,
+    /// Its name; a group's is [`messages::group_bar_name`] (`Food (group)`).
     pub name: String,
     /// The month's budget against its Debit total. Label it with
     /// [`BudgetProgress::amounts`], fill it to [`BudgetProgress::fill`] and
@@ -392,35 +568,70 @@ pub struct BudgetsPanel {
 impl BudgetsPanel {
     /// The panel for `month`, spending as the Details page counts it
     /// (`today` only matters for the year to date, unused here, so a
-    /// future-dated transaction in the month counts). `None` when no
-    /// category has a budget that month: the panel is hidden.
+    /// future-dated transaction in the month counts): one bar per group and
+    /// per category with a budget that month. `None` when nothing has a
+    /// budget that month: the panel is hidden. The total leaves out the
+    /// categories whose group is budgeted that month (their bars still show).
     #[must_use]
-    pub fn build(
-        budgets: &[Budget],
+    pub fn build<'b>(
+        budgets: impl Into<BudgetBook<'b>>,
         transactions: &[Transaction],
         month: Month,
         today: NaiveDate,
     ) -> Option<Self> {
+        let book = budgets.into();
         let details = Details::build(transactions, month, today, DetailsView::Category);
-        let mut bars: Vec<BudgetBar> = budgeted_categories(budgets)
-            .into_iter()
-            .filter_map(|category| {
-                let budget = budget_for(budgets, category.id, month)?;
-                let spent = details
-                    .debit
-                    .lines
-                    .iter()
-                    .find(|l| l.id() == category.id.0)
-                    .map_or(Money::ZERO, |l| l.totals.month);
-                Some(BudgetBar {
-                    category: category.id,
-                    name: category.name.clone(),
-                    progress: BudgetProgress::new(budget, spent),
-                })
+        let spent_on = |category: CategoryId| {
+            details
+                .debit
+                .lines
+                .iter()
+                .find(|l| l.id() == category.0)
+                .map_or(Money::ZERO, |l| l.totals.month)
+        };
+        // (sort key, bar, counted in the total)
+        let mut bars: Vec<(String, BudgetBar, bool)> = book
+            .budgeted_groups()
+            .filter_map(|group| {
+                let budget = book.budget_for(BudgetTarget::Group(group.id), month)?;
+                let spent = group_totals(&details.debit, group).month;
+                Some((
+                    group.name.to_lowercase(),
+                    BudgetBar {
+                        target: BudgetTarget::Group(group.id),
+                        name: messages::group_bar_name(&group.name),
+                        progress: BudgetProgress::new(budget, spent),
+                    },
+                    true,
+                ))
             })
             .collect();
-        bars.sort_by_cached_key(|b| b.name.to_lowercase());
-        let total = combine(bars.iter().map(|b| Some(b.progress)))?;
+        bars.extend(
+            budgeted_categories(book.budgets)
+                .into_iter()
+                .filter_map(|category| {
+                    let budget = budget_for(book.budgets, category.id, month)?;
+                    let covered = group_of(book.groups, category.id).is_some_and(|g| {
+                        book.budget_for(BudgetTarget::Group(g.id), month).is_some()
+                    });
+                    Some((
+                        category.name.to_lowercase(),
+                        BudgetBar {
+                            target: BudgetTarget::Category(category.id),
+                            name: category.name.clone(),
+                            progress: BudgetProgress::new(budget, spent_on(category.id)),
+                        },
+                        !covered,
+                    ))
+                }),
+        );
+        bars.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = combine(
+            bars.iter()
+                .filter(|(_, _, counted)| *counted)
+                .map(|(_, bar, _)| Some(bar.progress)),
+        )?;
+        let bars = bars.into_iter().map(|(_, bar, _)| bar).collect();
         Some(Self { month, bars, total })
     }
 
@@ -442,11 +653,11 @@ pub enum BudgetFormError {
     Negative,
 }
 
-/// The Budget dialog of one category: Amount and From month.
+/// The Budget dialog of one category or group: Amount and From month.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetForm {
-    /// The category whose budget is being set.
-    pub category: CategoryId,
+    /// The category or group whose budget is being set.
+    pub target: BudgetTarget,
     /// Amount text; blank saves 0, i.e. no budget from `month` on.
     pub amount: String,
     /// The month the amount starts.
@@ -460,12 +671,57 @@ impl BudgetForm {
     pub fn new(category: CategoryId, budgets: &[Budget], today: NaiveDate) -> Self {
         let month = Month::containing(today);
         Self {
-            category,
+            target: BudgetTarget::Category(category),
             amount: budget_for(budgets, category, month)
                 .map(Money::to_input_string)
                 .unwrap_or_default(),
             month,
         }
+    }
+
+    /// A dialog for `group`, like [`BudgetForm::new`].
+    #[must_use]
+    pub fn for_group(group: CategoryGroupId, budgets: &[GroupBudget], today: NaiveDate) -> Self {
+        let month = Month::containing(today);
+        Self {
+            target: BudgetTarget::Group(group),
+            amount: group_budget_for(budgets, group, month)
+                .map(Money::to_input_string)
+                .unwrap_or_default(),
+            month,
+        }
+    }
+
+    /// The dialog's history: the target's entries, oldest month first, each
+    /// with its text and what its Remove sends.
+    #[must_use]
+    pub fn history<'b>(&self, budgets: impl Into<BudgetBook<'b>>) -> Vec<BudgetHistoryLine> {
+        let book = budgets.into();
+        let mut entries: Vec<(NaiveDate, Money)> = match self.target {
+            BudgetTarget::Category(id) => book
+                .budgets
+                .iter()
+                .filter(|b| b.category.id == id)
+                .map(|b| (b.start_month, b.amount))
+                .collect(),
+            BudgetTarget::Group(id) => book
+                .group_budgets
+                .iter()
+                .filter(|b| b.group == id)
+                .map(|b| (b.start_month, b.amount))
+                .collect(),
+        };
+        entries.sort_by_key(|(start, _)| *start);
+        entries
+            .into_iter()
+            .map(|(start_month, amount)| BudgetHistoryLine {
+                text: messages::budget_entry_text(start_month, amount),
+                removal: BudgetChange {
+                    from_month: start_month,
+                    amount: None,
+                },
+            })
+            .collect()
     }
 
     /// What Save sends (`PUT /categories/{id}/budget`).
@@ -1104,7 +1360,7 @@ mod tests {
         #[test]
         fn saves_the_amount_from_the_first_of_the_month() {
             let form = BudgetForm {
-                category: groceries().id,
+                target: BudgetTarget::Category(groceries().id),
                 amount: "650".into(),
                 month: month(2026, 8),
             };
@@ -1120,7 +1376,7 @@ mod tests {
         #[test]
         fn blank_amount_saves_zero() {
             let form = BudgetForm {
-                category: groceries().id,
+                target: BudgetTarget::Category(groceries().id),
                 amount: "  ".into(),
                 month: month(2026, 8),
             };
@@ -1130,7 +1386,7 @@ mod tests {
         #[test]
         fn refuses_text() {
             let form = BudgetForm {
-                category: groceries().id,
+                target: BudgetTarget::Category(groceries().id),
                 amount: "lots".into(),
                 month: month(2026, 8),
             };
@@ -1140,7 +1396,7 @@ mod tests {
         #[test]
         fn refuses_negative() {
             let form = BudgetForm {
-                category: groceries().id,
+                target: BudgetTarget::Category(groceries().id),
                 amount: "-5".into(),
                 month: month(2026, 8),
             };
@@ -1156,6 +1412,151 @@ mod tests {
                     amount: None,
                 }
             );
+        }
+    }
+
+    mod groups {
+        use super::*;
+        use crate::details::RowScope;
+        use crate::model::fixtures::{group, group_budget};
+
+        fn food() -> CategoryGroup {
+            group(20, "Food", &[&groceries(), &fuel()])
+        }
+
+        /// Food: $800 a month from `start`.
+        fn food_budgets(start: NaiveDate) -> Vec<GroupBudget> {
+            vec![group_budget(1, &food(), start, 80_000)]
+        }
+
+        fn group_line(details: &Details, open: bool) -> Line {
+            let opened = if open { vec![food().id] } else { Vec::new() };
+            details
+                .grouped_rows(
+                    &details.debit,
+                    RowScope::Active,
+                    &[],
+                    &[],
+                    &[food()],
+                    &opened,
+                )
+                .into_iter()
+                .find(|l| l.group().is_some())
+                .unwrap()
+        }
+
+        #[test]
+        fn a_group_row_sums_its_categories() {
+            assert_eq!(group_line(&july(), false).totals.month, cents(76_000));
+        }
+
+        #[test]
+        fn a_group_row_reads_the_group_budget() {
+            let budgets = budgets();
+            let groups = [food()];
+            let group_budgets = food_budgets(date(2026, 1, 1));
+            let book = BudgetBook {
+                budgets: &budgets,
+                groups: &groups,
+                group_budgets: &group_budgets,
+            };
+            let d = july();
+            let progress = d
+                .line_budget(&d.debit, &group_line(&d, false), book)
+                .and_then(|b| b.month)
+                .unwrap();
+            assert_eq!(
+                (progress.budget, progress.spent),
+                (cents(80_000), cents(76_000))
+            );
+        }
+
+        #[test]
+        fn the_total_counts_a_budgeted_group_instead_of_its_categories() {
+            let budgets = budgets();
+            let groups = [food()];
+            let group_budgets = food_budgets(date(2026, 1, 1));
+            let book = BudgetBook {
+                budgets: &budgets,
+                groups: &groups,
+                group_budgets: &group_budgets,
+            };
+            let d = july();
+            let month = d
+                .total_budget(&d.debit, book)
+                .and_then(|b| b.month)
+                .unwrap();
+            assert_eq!((month.budget, month.spent), (cents(80_000), cents(76_000)));
+        }
+
+        #[test]
+        fn categories_count_in_months_their_group_has_no_budget() {
+            let budgets = budgets();
+            let groups = [food()];
+            let group_budgets = food_budgets(date(2026, 8, 1));
+            let book = BudgetBook {
+                budgets: &budgets,
+                groups: &groups,
+                group_budgets: &group_budgets,
+            };
+            let d = july();
+            let month = d
+                .total_budget(&d.debit, book)
+                .and_then(|b| b.month)
+                .unwrap();
+            assert_eq!(month.budget, cents(70_000));
+        }
+
+        #[test]
+        fn the_panel_shows_the_group_bar_and_counts_it_once() {
+            let budgets = budgets();
+            let groups = [food()];
+            let group_budgets = food_budgets(date(2026, 1, 1));
+            let book = BudgetBook {
+                budgets: &budgets,
+                groups: &groups,
+                group_budgets: &group_budgets,
+            };
+            let panel =
+                BudgetsPanel::build(book, &transactions(), month(2026, 7), today()).unwrap();
+            assert_eq!(
+                (
+                    panel
+                        .bars
+                        .iter()
+                        .map(|b| b.name.as_str())
+                        .collect::<Vec<_>>(),
+                    panel.total.budget
+                ),
+                (vec!["Food (group)", "Fuel", "Groceries"], cents(80_000))
+            );
+        }
+
+        #[test]
+        fn group_form_prefills_and_lists_its_history() {
+            let group_budgets = food_budgets(date(2026, 1, 1));
+            let form = BudgetForm::for_group(food().id, &group_budgets, today());
+            let book = BudgetBook {
+                group_budgets: &group_budgets,
+                ..BudgetBook::default()
+            };
+            assert_eq!(
+                (
+                    form.amount.as_str(),
+                    form.history(book)
+                        .into_iter()
+                        .map(|l| l.text)
+                        .collect::<Vec<_>>()
+                ),
+                ("800.00", vec!["$800.00 from Jan 2026".to_owned()])
+            );
+        }
+
+        #[test]
+        fn category_form_history_matches_the_entries() {
+            let budgets = budgets();
+            let form = BudgetForm::new(groceries().id, &budgets, today());
+            assert_eq!(form.history(&budgets).len(), 3);
         }
     }
 }

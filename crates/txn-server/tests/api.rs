@@ -1211,6 +1211,110 @@ mod low_balance {
     }
 }
 
+mod category_groups {
+    use super::*;
+
+    async fn put_group(app: &Router, id: i64, group: Value) -> (StatusCode, Value) {
+        send(
+            app,
+            Method::PUT,
+            &format!("/api/categories/{id}/group"),
+            Some(json!({ "group": group })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn grouping_answers_the_group_and_fills_the_snapshot() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        let (status, body) = put_group(&app, id, json!("Food")).await;
+        let snapshot = get(&app, "/api/snapshot").await;
+        assert_eq!(
+            (
+                status,
+                &body["group"]["name"],
+                &snapshot["category_groups"][0]["categories"]
+            ),
+            (StatusCode::OK, &json!("Food"), &json!([id]))
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_budget_and_delete() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let id = create_category(&app, "Groceries").await;
+        let (_, body) = put_group(&app, id, json!("Food")).await;
+        let group = body["group"]["id"].as_i64().unwrap();
+        let (renamed, _) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/category-groups/{group}"),
+            Some(json!({ "name": "Eating" })),
+        )
+        .await;
+        let (budget, saved) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/category-groups/{group}/budget"),
+            Some(json!({ "from_month": "2026-06-10", "amount": 500 })),
+        )
+        .await;
+        let (deleted, gone) = send(
+            &app,
+            Method::DELETE,
+            &format!("/api/category-groups/{group}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (
+                renamed,
+                budget,
+                &saved["budget"]["start_month"],
+                deleted,
+                &gone["name"]
+            ),
+            (
+                StatusCode::OK,
+                StatusCode::OK,
+                &json!("2026-06-01"),
+                StatusCode::OK,
+                &json!("Eating")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_group_is_not_found() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let (status, _) = send(&app, Method::DELETE, "/api/category-groups/999999", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_taken_group_name_conflicts() {
+        let db = TestDb::new().await;
+        let app = app(&db).await;
+        let a = create_category(&app, "Groceries").await;
+        let b = create_category(&app, "Fuel").await;
+        put_group(&app, a, json!("Food")).await;
+        let (_, body) = put_group(&app, b, json!("Car")).await;
+        let car = body["group"]["id"].as_i64().unwrap();
+        let (status, _) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/category-groups/{car}"),
+            Some(json!({ "name": "FOOD" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+}
+
 mod budgets {
     use super::*;
 
