@@ -4,8 +4,9 @@
 
 use chrono::NaiveDate;
 use txn_core::budgets::LineBudget;
+use txn_core::details::toggle_group;
 use txn_core::details::{Details, DetailsView, Line, RowScope, Section};
-use txn_core::{Money, Month, Snapshot};
+use txn_core::{CategoryGroupId, Money, Month, Snapshot};
 
 /// Something the user did in the Details part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,16 +15,20 @@ pub enum DetailsAction {
     View(DetailsView),
     /// The "Show all ..." checkbox (`true` = every row).
     ShowAll(bool),
+    /// A group row's name: show or hide its categories.
+    ToggleGroup(CategoryGroupId),
 }
 
 /// Details part state. It is kept apart from the snapshot, so a sync keeps
 /// the chosen view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailsState {
     /// Whether rows are categories or tracked accounts.
     pub view: DetailsView,
     /// Whether the tables list only active rows or all of them.
     pub scope: RowScope,
+    /// Category groups whose categories are listed under them.
+    pub open_groups: Vec<CategoryGroupId>,
 }
 
 impl DetailsState {
@@ -32,6 +37,7 @@ impl DetailsState {
         Self {
             view: DetailsView::default(),
             scope: RowScope::default(),
+            open_groups: Vec::new(),
         }
     }
 
@@ -42,16 +48,17 @@ impl DetailsState {
             DetailsAction::ShowAll(all) => {
                 self.scope = if all { RowScope::All } else { RowScope::Active };
             }
+            DetailsAction::ToggleGroup(group) => toggle_group(&mut self.open_groups, group),
         }
     }
 
     /// The figures from `data` for `month` and the chosen view.
-    pub fn details(self, data: &Snapshot, today: NaiveDate, month: Month) -> Details {
+    pub fn details(&self, data: &Snapshot, today: NaiveDate, month: Month) -> Details {
         data.details(month, today, self.view)
     }
 
     /// The toggle's buttons in order, as `(label, view, pressed)`.
-    pub fn view_buttons(self) -> [(&'static str, DetailsView, bool); 2] {
+    pub fn view_buttons(&self) -> [(&'static str, DetailsView, bool); 2] {
         DetailsView::ALL.map(|view| (view.label(), view, view == self.view))
     }
 }
@@ -64,18 +71,26 @@ impl Default for DetailsState {
 
 impl DetailsState {
     /// The checkbox's label for the chosen view.
-    pub fn scope_label(self) -> &'static str {
+    pub fn scope_label(&self) -> &'static str {
         RowScope::toggle_label(self.view)
     }
 
     /// Whether the checkbox is ticked (every row listed).
-    pub fn show_all(self) -> bool {
+    pub fn show_all(&self) -> bool {
         self.scope == RowScope::All
     }
 
-    /// The rows of `section` to list under the chosen scope.
-    pub fn rows(self, details: &Details, section: &Section, data: &Snapshot) -> Vec<Line> {
-        details.rows(section, self.scope, &data.categories, &data.accounts)
+    /// The rows of `section` to list under the chosen scope, with category
+    /// groups (open ones followed by their categories).
+    pub fn rows(&self, details: &Details, section: &Section, data: &Snapshot) -> Vec<Line> {
+        details.grouped_rows(
+            section,
+            self.scope,
+            &data.categories,
+            &data.accounts,
+            &data.category_groups,
+            &self.open_groups,
+        )
     }
 }
 

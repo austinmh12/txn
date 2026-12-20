@@ -5,8 +5,8 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState};
-use txn_core::messages;
 use txn_core::groups::CategoryRow;
+use txn_core::messages;
 use txn_core::{budgets, empty};
 
 use crate::app::App;
@@ -113,7 +113,11 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         render_prompt(frame, area, title, &prompt.text);
     }
     if let Some(prompt) = &page.group {
-        let name = prompt.target.as_ref().map(|c| c.name.as_str()).unwrap_or_default();
+        let name = prompt
+            .target
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .unwrap_or_default();
         render_prompt(frame, area, &messages::group_title(name), &prompt.text);
     }
     if let Some(prompt) = &page.group_rename {

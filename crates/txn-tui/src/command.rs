@@ -12,8 +12,8 @@ use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
     AccountUpdate, BudgetChange, CategoryGroupChange, DataReset, LowBalanceChange, PasswordChange,
-    ReconcileRequest,
-    RecoveryCodes, SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
+    ReconcileRequest, RecoveryCodes, SettingsResponse, SignedInDevice, TwoFactorSetup,
+    TwoFactorStatus,
 };
 use txn_core::auto_backup::AutoBackup;
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
@@ -22,9 +22,8 @@ use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved}
 use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
     Account, AccountId, Backup, BackupCounts, Category, CategoryGroup, DeviceId, Money, Repeat,
-    RepeatDraft,
-    RepeatId, RepeatSuggestion, Snapshot, Transaction, TransactionDraft, TransactionId,
-    UserSettings, messages, sync,
+    RepeatDraft, RepeatId, RepeatSuggestion, Snapshot, Transaction, TransactionDraft,
+    TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;

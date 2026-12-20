@@ -108,6 +108,10 @@ const SUMMARY_MONTH_TABLE: &[Key] = &[
     ),
     kf("a", "Rows per category or per account", "a view"),
     kf("s", "Show active rows or all rows", "s rows"),
+    k(
+        "Enter, Space",
+        "On a group row: show or hide its categories",
+    ),
 ];
 
 const SUMMARY_YEAR_TABLE: &[Key] = &[
@@ -222,7 +226,10 @@ const CATEGORIES: &[Key] = &[
         "Group it (a new name makes a group; blank = none)",
         "g group",
     ),
-    k("r, b, d on a group", "Rename, budget or delete the group (categories stay)"),
+    k(
+        "r, b, d on a group",
+        "Rename, budget or delete the group (categories stay)",
+    ),
     QUIT,
 ];
 

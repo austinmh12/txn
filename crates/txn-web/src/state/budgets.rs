@@ -3,8 +3,8 @@
 
 use chrono::NaiveDate;
 use txn_core::api::BudgetChange;
-use txn_core::budgets::{self, BudgetForm, BudgetFormError, BudgetProgress};
-use txn_core::{Category, Snapshot, messages};
+use txn_core::budgets::{self, BudgetForm, BudgetFormError, BudgetProgress, BudgetTarget};
+use txn_core::{Category, CategoryGroup, Snapshot, messages};
 
 use super::api::{ApiError, ApiRequest};
 use super::month::MonthAction;
@@ -23,7 +23,7 @@ pub enum BudgetDialogError {
 /// A request to send and the status to show when it succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetCall {
-    /// `PUT /api/categories/{id}/budget`.
+    /// `PUT /api/categories/{id}/budget` (or the group's).
     pub request: ApiRequest,
     /// Status line after success.
     pub message: String,
@@ -38,12 +38,12 @@ pub struct HistoryRow {
     pub removal: BudgetChange,
 }
 
-/// The open Budget dialog of one category.
+/// The open Budget dialog of one category or group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetDialog {
     /// Amount and From month.
     pub form: BudgetForm,
-    /// Name of the category, for the title and the status.
+    /// Name of the category or group, for the title and the status.
     pub name: String,
     /// Why the last Save was refused.
     pub error: Option<String>,
@@ -60,9 +60,21 @@ impl BudgetDialog {
         })
     }
 
+    /// Opens the dialog for `group`.
+    pub fn open_group(group: &CategoryGroup, data: &Snapshot, today: NaiveDate) -> Self {
+        Self {
+            form: BudgetForm::for_group(group.id, &data.group_budgets, today),
+            name: group.name.clone(),
+            error: None,
+        }
+    }
+
     /// The dialog's heading.
     pub fn title(&self) -> String {
-        messages::budget_title(&self.name)
+        match self.form.target {
+            BudgetTarget::Category(_) => messages::budget_title(&self.name),
+            BudgetTarget::Group(_) => messages::group_budget_title(&self.name),
+        }
     }
 
     /// Types in the Amount field.
@@ -93,11 +105,12 @@ impl BudgetDialog {
 
     /// The category's entries, oldest first, each with its Remove.
     pub fn history(&self, data: &Snapshot) -> Vec<HistoryRow> {
-        budgets::history(&data.budgets, self.form.category)
+        self.form
+            .history(data.budget_book())
             .into_iter()
-            .map(|entry| HistoryRow {
-                label: messages::budget_entry(entry),
-                removal: BudgetForm::removal(entry),
+            .map(|line| HistoryRow {
+                label: line.text,
+                removal: line.removal,
             })
             .collect()
     }
@@ -108,9 +121,15 @@ impl BudgetDialog {
     ///
     /// [`BudgetDialogError::Api`] if the request cannot be encoded.
     pub fn call(&self, change: BudgetChange) -> Result<BudgetCall, BudgetDialogError> {
-        Ok(BudgetCall {
-            request: ApiRequest::set_budget(self.form.category, &change)?,
-            message: messages::budget_saved(&self.name, &change),
+        Ok(match self.form.target {
+            BudgetTarget::Category(id) => BudgetCall {
+                request: ApiRequest::set_budget(id, &change)?,
+                message: messages::budget_saved(&self.name, &change),
+            },
+            BudgetTarget::Group(id) => BudgetCall {
+                request: ApiRequest::set_group_budget(id, &change)?,
+                message: messages::group_budget_saved(&self.name, &change),
+            },
         })
     }
 }

@@ -325,6 +325,12 @@ pub fn category_input(ctx: &Ctx, list_id: &str, value: &str, onchange: Callback<
     name_input(&ctx.data.categories, list_id, value, onchange)
 }
 
+/// A category group name input suggesting the user's groups (the
+/// Categories page's Group… dialog).
+pub fn group_input(ctx: &Ctx, list_id: &str, value: &str, onchange: Callback<String>) -> Html {
+    name_input(&ctx.data.category_groups, list_id, value, onchange)
+}
+
 /// What is still missing before a form can be saved, shown beside its
 /// disabled Save button.
 pub fn save_hint(hint: Option<String>) -> Html {

@@ -2027,3 +2027,24 @@ label.apply-later:has(input:disabled) {
     grid-template-columns: 1fr;
   }
 }
+
+/* Category groups: group rows on the Categories page and the Summary tables. */
+tr.group > th,
+tr.group > td:first-child {
+    font-weight: 600;
+    text-align: left;
+}
+button.group-toggle {
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    color: inherit;
+    cursor: pointer;
+    text-align: left;
+}
+button.group-toggle:hover,
+button.group-toggle:focus-visible {
+    text-decoration: underline;
+}

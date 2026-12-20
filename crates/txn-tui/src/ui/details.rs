@@ -73,11 +73,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
     let mut selected_row = None;
     let mut section_rows = Vec::new();
     let (table, table_area, pie_area) = match part {
-        SummaryPart::Year => (
-            year_table(&details, page, &app.data, active),
-            area,
-            None,
-        ),
+        SummaryPart::Year => (year_table(&details, page, &app.data, active), area, None),
         SummaryPart::Balances | SummaryPart::Month => {
             let budgets = details.shows_budgets(&details.debit, app.data.budget_book());
             let columns = Columns::fit(area.width, budgets);
@@ -87,14 +83,8 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
             } else {
                 (area, None)
             };
-            let (table, row, headings) = month_table(
-                &details,
-                page,
-                &app.data,
-                active,
-                columns,
-                page.selected,
-            );
+            let (table, row, headings) =
+                month_table(&details, page, &app.data, active, columns, page.selected);
             selected_row = row;
             section_rows = headings;
             (table, table_area, pie_area)
