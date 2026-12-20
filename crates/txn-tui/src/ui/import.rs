@@ -10,7 +10,7 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
-use txn_core::import::{BadRow, Field, Filled, ImportSession, Side};
+use txn_core::import::{BadRow, Field, Filled, ImportSession, Side, TransferOffer};
 use txn_core::messages::{self, plural};
 use txn_core::{empty, format_date};
 
@@ -28,6 +28,8 @@ const LABEL_WIDTH: u16 = 14;
 const PROBLEM_LIMIT: usize = 6;
 /// Most bad rows shown at once.
 const BAD_ROW_LIMIT: usize = 5;
+/// Most possible transfers shown at once.
+const TRANSFER_LIMIT: usize = 4;
 
 /// How the page works, shown before a file is loaded.
 const HELP: [&str; 8] = [
@@ -491,18 +493,65 @@ fn render_file_preview(file: &SourceFile, frame: &mut Frame, area: Rect) {
     frame.render_widget(widget, area);
 }
 
-/// The bad rows (if any) above the preview of the readable rows.
+/// The bad rows and the possible transfers (if any) above the preview of
+/// the readable rows.
 fn render_rows(page: &ImportPage, session: &ImportSession, frame: &mut Frame, area: Rect) {
     let bad = session.bad_rows();
-    if bad.is_empty() {
-        render_preview(page, session, frame, area);
-        return;
+    let offers = session.transfer_offers();
+    let bad_height = if bad.is_empty() {
+        0
+    } else {
+        u16::try_from(bad.len().min(BAD_ROW_LIMIT)).unwrap_or(0) + 3
+    };
+    let transfer_height = if offers.is_empty() {
+        0
+    } else {
+        u16::try_from(offers.len().min(TRANSFER_LIMIT)).unwrap_or(0) + 3
+    };
+    let [bad_area, transfer_area, preview_area] = Layout::vertical([
+        Constraint::Length(bad_height),
+        Constraint::Length(transfer_height),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    if !bad.is_empty() {
+        render_bad_rows(page, bad, frame, bad_area);
     }
-    let height = u16::try_from(bad.len().min(BAD_ROW_LIMIT)).unwrap_or(0) + 3;
-    let [bad_area, preview_area] =
-        Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(area);
-    render_bad_rows(page, bad, frame, bad_area);
+    if !offers.is_empty() {
+        render_transfers(page, &offers, frame, transfer_area);
+    }
     render_preview(page, session, frame, preview_area);
+}
+
+/// The possible transfers: the hint, then one offer per line, kept ones
+/// marked [`messages::TRANSFER_KEPT`].
+fn render_transfers(page: &ImportPage, offers: &[TransferOffer], frame: &mut Frame, area: Rect) {
+    let focused = page.focus == ImportFocus::Transfers;
+    let rows = offers.iter().map(|offer| {
+        let state = if offer.keep_one {
+            Span::styled(messages::TRANSFER_KEPT, Style::new().fg(Color::Green))
+        } else {
+            Span::styled(
+                "?",
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )
+        };
+        Row::new([Cell::from(state), Cell::from(offer.text())])
+    });
+    let title = format!(
+        "{} · {} · Enter keep one transfer, b keep both, a all",
+        messages::TRANSFERS_TITLE,
+        plural(offers.len(), "offer")
+    );
+    let table = Table::new(rows, [Constraint::Length(21), Constraint::Fill(1)])
+        .header(Row::new([Cell::from(""), Cell::from(messages::TRANSFERS_HINT)]).style(dim()))
+        .row_highlight_style(SELECTED)
+        .block(panel(&title, focused));
+    let mut state = TableState::default();
+    if focused {
+        state = state.with_selected(Some(page.transfer_selected));
+    }
+    frame.render_stateful_widget(table, area, &mut state);
 }
 
 /// Line | Problem | the row as typed, problem cells in red.

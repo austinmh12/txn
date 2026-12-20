@@ -1005,23 +1005,39 @@ impl UserStore {
     /// [`ImportBatch::untracked_accounts`] are created untracked; other new
     /// account and category names are created as usual. Every side on
     /// [`ImportBatch::cleared_account`] (ignoring case) is saved cleared.
-    /// A non-empty import takes a restore point, labelled with
+    /// Saved transactions in [`ImportBatch::replaces`] (kept transfers) are
+    /// deleted first. A non-empty import takes a restore point, labelled with
     /// [`ImportBatch::file_name`] when given.
     ///
     /// # Errors
     ///
     /// [`StoreError::Validation`] if any draft breaks a rule (nothing is
-    /// saved), or [`StoreError::Database`].
+    /// saved), [`StoreError::NotFound`] if a transaction to replace is gone
+    /// or another user's (nothing is saved), or [`StoreError::Database`].
     pub async fn import_transactions(&self, batch: &ImportBatch) -> Result<usize> {
         for draft in &batch.transactions {
             draft.validate()?;
         }
         let mut tx = self.begin_write().await?;
-        let before = if batch.transactions.is_empty() {
+        let before = if batch.transactions.is_empty() && batch.replaces.is_empty() {
             None
         } else {
             Some(read_backup(&mut tx, self.user).await?)
         };
+        for &id in &batch.replaces {
+            let deleted = sqlx::query("DELETE FROM transactions WHERE id = $1 AND user_id = $2")
+                .bind(id)
+                .bind(self.user)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if deleted == 0 {
+                return Err(StoreError::NotFound {
+                    kind: "transaction",
+                    id: id.0,
+                });
+            }
+        }
         for name in &batch.untracked_accounts {
             sqlx::query(
                 "INSERT INTO accounts (user_id, name, tracked) VALUES ($1, $2, FALSE)

@@ -33,7 +33,7 @@ use txn_core::empty;
 use txn_core::export::ExportForm;
 use txn_core::import::{
     Answer, BadRow, CsvTable, Field, Filled, FilledCategory, ImportError, ImportSession, RowForm,
-    Side, import_exported,
+    Side, TransferKey, TransferOffer, import_exported,
 };
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, find_profile};
 use txn_core::messages::{self, capitalise, plural};
@@ -638,6 +638,12 @@ impl ImportPage {
                     messages::filled_from_history(session.history_filled_count())
                 }) {
                     message = format!("{message}; {filled}");
+                }
+                if let Some(found) = flow
+                    .session()
+                    .and_then(|session| messages::transfers_found(session.open_transfer_count()))
+                {
+                    message = format!("{message}; {found}");
                 }
                 if let Some(session) = flow.session() {
                     self.default_account
@@ -1395,13 +1401,62 @@ impl ImportPage {
             }
             Err(error) => self.problems = problems(&error),
         }
-        let filled = flow
-            .session()
-            .and_then(|session| messages::filled_from_history(session.history_filled_count()));
+        let found = flow.session().map(|session| {
+            [
+                messages::filled_from_history(session.history_filled_count()),
+                messages::transfers_found(session.open_transfer_count()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(". ")
+        });
         self.save_draft(cx);
-        if let Some(message) = filled {
+        if let Some(message) = found.filter(|m| !m.is_empty()) {
             cx.emit(PageEvent::Notice(message));
         }
+        cx.notify();
+    }
+
+    /// Keeps one transfer instead of the two transactions `key` pairs.
+    pub fn keep_one_transfer(&mut self, key: TransferKey, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut() else {
+            return;
+        };
+        let offer = session
+            .transfer_offers()
+            .into_iter()
+            .find(|offer| offer.key == key);
+        session.keep_one_transfer(key);
+        self.save_draft(cx);
+        if let Some(offer) = offer {
+            cx.emit(PageEvent::Notice(messages::transfer_kept(
+                &offer.from_account,
+                &offer.to_account,
+            )));
+        }
+        cx.notify();
+    }
+
+    /// Keeps both transactions `key` pairs; the offer goes away.
+    pub fn keep_both(&mut self, key: TransferKey, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut() else {
+            return;
+        };
+        session.keep_both(key);
+        self.save_draft(cx);
+        cx.emit(PageEvent::Notice(messages::BOTH_KEPT.to_owned()));
+        cx.notify();
+    }
+
+    /// Keeps one transfer for every offer not yet answered.
+    pub fn keep_all_transfers(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut() else {
+            return;
+        };
+        let kept = session.keep_all_transfers();
+        self.save_draft(cx);
+        cx.emit(PageEvent::Notice(messages::transfers_kept(kept)));
         cx.notify();
     }
 
@@ -1917,6 +1972,81 @@ fn bad_rows_list(bad_rows: &[BadRow], cx: &mut Context<ImportPage>) -> Div {
     )
 }
 
+/// The possible transfers: the hint, Keep one transfer for all, then each
+/// offer with Keep one transfer / Keep both (or the kept label).
+fn transfers_list(offers: &[TransferOffer], cx: &mut Context<ImportPage>) -> Div {
+    let open = offers.iter().any(|offer| !offer.keep_one);
+    let rows = offers.iter().enumerate().map(|(index, offer)| {
+        let key = offer.key;
+        let actions = h_flex().gap_1().px_1().flex_shrink_0();
+        let actions = if offer.keep_one {
+            actions.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(messages::TRANSFER_KEPT),
+            )
+        } else {
+            actions.child(
+                Button::new(row_id("keep-one-transfer", index))
+                    .label(messages::KEEP_ONE_TRANSFER)
+                    .xsmall()
+                    .primary()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.keep_one_transfer(key, cx);
+                    })),
+            )
+        };
+        sheet_row(cx)
+            .items_center()
+            .child(text_cell(offer.text(), None, Align::Left))
+            .child(
+                actions.child(
+                    Button::new(row_id("keep-both", index))
+                        .label(messages::KEEP_BOTH)
+                        .xsmall()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.keep_both(key, cx);
+                        })),
+                ),
+            )
+    });
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .gap_2()
+                .px_1()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(messages::TRANSFERS_HINT),
+                )
+                .when(open, |row| {
+                    row.child(
+                        Button::new("keep-all-transfers")
+                            .label(messages::KEEP_ALL_TRANSFERS)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.keep_all_transfers(cx);
+                            })),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("transfers")
+                .max_h(px(180.))
+                .child(v_flex().children(rows))
+                .overflow_y_scrollbar(),
+        )
+}
+
 /// A From/To cell: "?" in the Neutral colour when missing, descriptions in
 /// italics.
 fn account_cell(filled: Filled, asked: bool, colors: CellColors) -> Div {
@@ -2048,6 +2178,20 @@ impl Render for ImportPage {
             panel(format!("Rows to fix · {}", needs_fixing(bad)), cx)
                 .child(bad_rows_list(session.bad_rows(), cx))
         });
+        let offers = session
+            .map(ImportSession::transfer_offers)
+            .unwrap_or_default();
+        let transfers = (!offers.is_empty()).then(|| {
+            panel(
+                format!(
+                    "{} · {}",
+                    messages::TRANSFERS_TITLE,
+                    plural(offers.len(), "offer")
+                ),
+                cx,
+            )
+            .child(transfers_list(&offers, cx))
+        });
         self.flow = flow;
         let export = panel("Export transactions", cx).child(self.render_export(cx));
         v_flex()
@@ -2057,6 +2201,7 @@ impl Render for ImportPage {
             .child(panel("Import CSV", cx).child(form))
             .when(!self.problems.is_empty(), |page| page.child(problems))
             .children(fixes)
+            .children(transfers)
             .child(body)
             .child(export)
     }
@@ -2917,6 +3062,81 @@ mod tests {
                 kept && path.exists()
                     && matches!(events.borrow().last(), Some(PageEvent::Error(_)))
             );
+        }
+    }
+
+    mod transfers {
+        use super::*;
+        use crate::fixtures::{account, date, txn};
+
+        const CARD: &str = "Date,Description,Amount\n11/3/2026,PAYMENT THANK YOU,500.00\n";
+
+        /// The card file loaded with Card as default account, Checking's
+        /// $500 payment already saved two days earlier.
+        fn mount_card(
+            cx: &mut TestAppContext,
+        ) -> (Entity<ImportPage>, Events, &mut VisualTestContext) {
+            let (page, events, cx) = mount(cx);
+            let (bank, payee) = (account(1, "Bank", true), account(2, "Card payment", false));
+            let data = Snapshot {
+                transactions: vec![txn(7, date(2026, 11, 1), 50_000, &bank, &payee)],
+                ..Snapshot::default()
+            };
+            page.update_in(cx, |page, window, cx| {
+                page.set_data(Rc::new(data), window, cx);
+            });
+            open(&page, cx, CARD);
+            page.update_in(cx, |page, window, cx| {
+                page.default_account.set_text("Card", window, cx);
+                page.load_rows(window, cx);
+            });
+            (page, events, cx)
+        }
+
+        fn offers(page: &Entity<ImportPage>, cx: &mut VisualTestContext) -> Vec<TransferOffer> {
+            page.read_with(cx, |page, _| {
+                page.session()
+                    .map(ImportSession::transfer_offers)
+                    .unwrap_or_default()
+            })
+        }
+
+        #[gpui_kit::test]
+        fn loading_reports_the_offer(cx: &mut TestAppContext) {
+            let (_, events, _) = mount_card(cx);
+            assert!(events.borrow().contains(&PageEvent::Notice(
+                "Found 1 possible transfer: keep one transfer instead of two transactions?".into()
+            )));
+        }
+
+        #[gpui_kit::test]
+        fn keep_one_marks_the_offer(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_card(cx);
+            let key = offers(&page, cx)[0].key;
+            page.update(cx, |page, cx| page.keep_one_transfer(key, cx));
+            assert!(offers(&page, cx)[0].keep_one);
+        }
+
+        #[gpui_kit::test]
+        fn keep_both_drops_the_offer(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount_card(cx);
+            let key = offers(&page, cx)[0].key;
+            page.update(cx, |page, cx| page.keep_both(key, cx));
+            assert_eq!(offers(&page, cx), Vec::new());
+        }
+
+        #[gpui_kit::test]
+        fn kept_transfer_imports_one_replacing_the_saved_half(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount_card(cx);
+            page.update(cx, ImportPage::keep_all_transfers);
+            page.update(cx, ImportPage::import);
+            let replaces = events.borrow().iter().find_map(|event| match event {
+                PageEvent::Run(Command::ImportTransactions { batch, .. }) => {
+                    Some(batch.replaces.clone())
+                }
+                _ => None,
+            });
+            assert_eq!(replaces, Some(vec![txn_core::TransactionId(7)]));
         }
     }
 

@@ -378,6 +378,9 @@ fn import_hint(page: &ImportPage) -> &'static str {
         ImportFocus::Answer => {
             "Enter use account · Ctrl+K skip (use description) · Ctrl+A skip all · Tab next · Esc close import"
         }
+        ImportFocus::Transfers => {
+            "↑↓ pick · Enter/k keep one transfer · b keep both · a keep one for all · Tab next · Esc close import"
+        }
         ImportFocus::Rows => "↑↓ pick a row · Enter/e edit it · Tab next · Esc close import",
         ImportFocus::Import => {
             "Enter/Ctrl+S import · Ctrl+R rename descriptions · Ctrl+E export transactions · ↑↓ scroll preview · Tab back · Esc close import"

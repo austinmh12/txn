@@ -241,6 +241,7 @@ mod writes {
                 untracked_accounts: vec!["Cafe".into()],
                 cleared_account: None,
                 file_name: None,
+                replaces: Vec::new(),
             })
             .await
             .unwrap();

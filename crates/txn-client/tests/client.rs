@@ -644,6 +644,7 @@ mod transactions {
                 untracked_accounts: Vec::new(),
                 cleared_account: None,
                 file_name: None,
+                replaces: Vec::new(),
             })
             .await
             .unwrap();

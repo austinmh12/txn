@@ -1272,3 +1272,80 @@ mod profiles {
         );
     }
 }
+
+mod transfers {
+    use txn_core::TransactionId;
+
+    use super::*;
+    use crate::state::tests::fixtures::{account, checking, date, txn};
+
+    const CARD: &str = "Date,Description,Amount\n11/3/2026,PAYMENT THANK YOU,500.00\n";
+
+    /// Checking paid $500 to an untracked payee two days earlier.
+    fn saved() -> Vec<Transaction> {
+        vec![txn(
+            50,
+            date(2026, 11, 1),
+            "ONLINE PAYMENT",
+            50_000,
+            &checking(),
+            &account(9, "CARD PAYMENT", false),
+        )]
+    }
+
+    fn card_state() -> (ImportState, Option<String>) {
+        let mut state = picked(CARD);
+        apply(&mut state, ImportAction::SetDefault("Card".into()));
+        let message = state
+            .apply_with_history(ImportAction::LoadRows, &saved(), &AmountRule::default())
+            .unwrap();
+        (state, message)
+    }
+
+    fn key(state: &ImportState) -> txn_core::import::TransferKey {
+        state.session.as_ref().unwrap().transfer_offers()[0].key
+    }
+
+    #[test]
+    fn load_rows_reports_the_offer() {
+        assert_eq!(
+            card_state().1,
+            Some(
+                "Found 1 possible transfer: keep one transfer instead of two transactions?".into()
+            )
+        );
+    }
+
+    #[test]
+    fn keep_one_says_so_and_saves_the_draft() {
+        let (mut state, _) = card_state();
+        let action = ImportAction::KeepOneTransfer(key(&state));
+        assert_eq!(action.draft_change(), DraftChange::Save);
+        let message = state
+            .apply_with_history(action, &saved(), &AmountRule::default())
+            .unwrap();
+        assert_eq!(
+            message,
+            Some("Keeping one transfer from Empower Checking to Card".into())
+        );
+    }
+
+    #[test]
+    fn keep_both_drops_the_offer() {
+        let (mut state, _) = card_state();
+        let key = key(&state);
+        apply(&mut state, ImportAction::KeepBoth(key));
+        assert_eq!(
+            state.session.as_ref().unwrap().transfer_offers(),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn kept_transfer_replaces_the_saved_half() {
+        let (mut state, _) = card_state();
+        apply(&mut state, ImportAction::KeepAllTransfers);
+        let plan = state.session.as_ref().unwrap().plan(&saved()).unwrap();
+        assert_eq!(plan.batch.replaces, vec![TransactionId(50)]);
+    }
+}

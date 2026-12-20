@@ -20,6 +20,7 @@ mod signin;
 mod summary;
 mod sync;
 mod transactions;
+mod transfers;
 mod two_factor;
 mod undo;
 
@@ -42,6 +43,7 @@ pub use signin::*;
 pub use summary::*;
 pub use sync::*;
 pub use transactions::*;
+pub use transfers::*;
 pub use two_factor::*;
 pub use undo::*;
 

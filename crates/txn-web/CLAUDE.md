@@ -171,6 +171,10 @@ header on its table), and the Details tooltip. `global-setup.ts` builds, copies 
     effect in `SignedInApp` keyed on the snapshot, which also announces the fill once for a
     restored import). History isn't in the draft. The preview shows history-filled accounts
     and categories (`from-history` cell) with the `FROM_HISTORY` label.
+  - Import transfers: `ImportAction::{KeepOneTransfer(TransferKey), KeepBoth(TransferKey), KeepAllTransfers}` (save
+    the draft; notices `transfer_kept`, `BOTH_KEPT`, `transfers_kept`); `refresh_history` adds `transfers_found` to its
+    message. `ui/import.rs` `transfers` draws `section.panel.transfers` (a `ul.transfer-list`, no table, wraps on
+    phones) after the rows to fix.
   - `ui/transactions.rs` scrolls to today once per sign-in: `state::transactions::launch_scroll`
     picks the row (core's `launch_row`) until `scrolled`, an `Rc<Cell<bool>>` owned by
     `SignedInApp` (the page unmounts when you leave it), is set by the effect that calls

@@ -233,6 +233,12 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   the dropdown when the profiles change and drops a deleted one; `command_succeeded(SaveImportProfile)` picks the
   saved name.
 
+- **Import transfers** (`ui/import_page.rs`): a "Possible transfers" panel (`transfers_list`) between Rows to fix
+  and the preview while `ImportSession::transfer_offers()` is non-empty: `TRANSFERS_HINT`, `KEEP_ALL_TRANSFERS`
+  while any is open, one row per offer (`TransferOffer::text`) with `KEEP_ONE_TRANSFER` (or the `TRANSFER_KEPT`
+  label) and `KEEP_BOTH`. `keep_one_transfer`, `keep_both`, `keep_all_transfers` save the draft and emit a notice;
+  `load_rows` and `restore_draft` add `transfers_found`.
+
 ### Folding, jump bar, checklist (`ui/fold.rs`, `ui/summary_page.rs`, `ui/details_page.rs`, `ui/app.rs`)
 
 - The six `SummarySection`s are panels from `fold_panel`: Balances (accounts table), Chart, Net worth,
