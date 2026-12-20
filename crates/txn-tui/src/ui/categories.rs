@@ -104,6 +104,14 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     .block(panel("Help", false));
     frame.render_widget(help, help_area);
 
+    render_prompts(page, frame, area);
+    if let Some(dialog) = &page.budget {
+        render_budget(app, dialog, frame, area);
+    }
+}
+
+/// The add/rename, Group and group rename prompts, whichever is open.
+fn render_prompts(page: &crate::pages::categories::CategoriesPage, frame: &mut Frame, area: Rect) {
     if let Some(prompt) = &page.prompt {
         let title = if prompt.target.is_some() {
             "Rename Category"
@@ -122,9 +130,6 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     }
     if let Some(prompt) = &page.group_rename {
         render_prompt(frame, area, messages::RENAME_GROUP_BUTTON, &prompt.text);
-    }
-    if let Some(dialog) = &page.budget {
-        render_budget(app, dialog, frame, area);
     }
 }
 

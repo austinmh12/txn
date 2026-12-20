@@ -48,6 +48,10 @@ the server and the web app.
   Budgets: `set_budget(category_id, &BudgetChange) -> Option<Budget>` (`None` after a removal;
   404 for a missing category or entry, 422 for Start or a negative amount); the entries come
   with `snapshot()` (`Snapshot::budgets`).
+  Category groups: `set_category_group(category_id, &CategoryGroupChange) -> Option<CategoryGroup>`,
+  `rename_category_group(id, name) -> CategoryGroup`, `delete_category_group(id) -> CategoryGroup`,
+  `set_group_budget(id, &BudgetChange) -> Option<GroupBudget>`; groups and their budgets come with
+  `snapshot()` (`Snapshot::category_groups`, `Snapshot::group_budgets`).
   Import profiles: `import_profiles() -> Vec<ImportProfile>`, `save_import_profile(&ImportProfileDraft)
   -> ProfileSaved` (replaces one of the same name ignoring case; 422 for a bad draft),
   `delete_import_profile(id) -> ImportProfile` (404 when missing); also in `snapshot()`

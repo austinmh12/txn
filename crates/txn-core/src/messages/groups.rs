@@ -13,9 +13,6 @@ fn categories(count: usize) -> String {
     }
 }
 
-/// Heading of the Categories page's Group column.
-pub const GROUP_COLUMN: &str = "Group";
-
 /// Categories page action on a category: opens the Group dialog.
 pub const GROUP_BUTTON: &str = "Group…";
 

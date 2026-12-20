@@ -1877,6 +1877,8 @@ mod snapshot {
                 "repeats": [],
                 "reconciliations": [],
                 "budgets": [],
+                "category_groups": [],
+                "group_budgets": [],
                 "import_profiles": [],
                 "low_balance_limits": [],
                 "dismissed_suggestions": [],

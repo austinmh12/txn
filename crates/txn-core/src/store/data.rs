@@ -1797,8 +1797,6 @@ pub(super) async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result
     .fetch_all(&mut *conn)
     .await?;
 
-    let import_profiles = read_import_profiles(&mut *conn, user).await?;
-
     let repeats: Vec<Repeat> = repeats.into_iter().map(Repeat::from).collect();
     let file_id = |id: RepeatId| {
         repeats
@@ -1847,9 +1845,18 @@ pub(super) async fn read_backup(conn: &mut PgConnection, user: UserId) -> Result
             amount: Money::from_cents(amount),
         })
         .collect();
-    backup.import_profiles = import_profiles.iter().map(ImportProfile::draft).collect();
     super::groups::read_backup_groups(conn, user, &mut backup).await?;
+    backup.import_profiles = read_profile_drafts(conn, user).await?;
     Ok(backup)
+}
+
+/// `user`'s import profiles as backup drafts.
+async fn read_profile_drafts(
+    conn: &mut PgConnection,
+    user: UserId,
+) -> Result<Vec<ImportProfileDraft>> {
+    let profiles = read_import_profiles(&mut *conn, user).await?;
+    Ok(profiles.iter().map(ImportProfile::draft).collect())
 }
 
 /// An `import_profiles` row: id, name, options, columns, default account.
