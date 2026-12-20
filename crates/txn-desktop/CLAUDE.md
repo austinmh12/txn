@@ -353,6 +353,15 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   if that repeat is deleted). Delete confirms with `confirm_delete_repeat(repeat,
   snapshot.repeat_upcoming(id, today))`, then `Command::DeleteRepeat(repeat)`. Statuses come
   from `Outcome::RepeatUpdated/RepeatDeleted` (`messages::repeat_updated/deleted`).
+- **Suggested repeats:** `set_data` keeps `Snapshot::repeat_suggestions(today())` (dismissed ones
+  already left out). When there are any, a `SUGGESTIONS_TITLE` panel above the table shows
+  `SUGGESTIONS_HINT` and one row per suggestion (`describe_suggestion`, `MAKE_REPEAT_BUTTON`,
+  `DISMISS_SUGGESTION_BUTTON`; ids `make-repeat-<i>` / `dismiss-suggestion-<i>`). `make_repeat(i)`
+  emits `Command::AcceptSuggestion(Box<RepeatSuggestion>)` (`Client::accept_suggestion(&s.accept())`,
+  status `Outcome::SuggestionAccepted` → `suggestion_accepted(repeat, attached, created)`, no undo
+  hint: the store takes no restore point); `dismiss_suggestion(i)` emits `Command::DismissSuggestion`
+  (`Client::dismiss_suggestion(&s.key())`, `Outcome::SuggestionDismissed` → `suggestion_dismissed`).
+  `TxnApp::run` reloads afterwards, so the row goes away; errors go to the status bar as usual.
 - The Transactions edit dialog shows `messages::part_of_repeat` above the form when the
   transaction has a `repeat` (`TransactionsPage::repeat_note`).
 

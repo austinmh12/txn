@@ -74,7 +74,7 @@ header on its table), and the Details tooltip. `global-setup.ts` builds, copies 
   (`rest`) is coloured `format::slice_color` = `var(--pie-rest)` (grey, set in both dark
   blocks of `style.css`), shown by `ui/details.rs` `PieFigure` on pointer move or tap.
   It measures the svg through a `NodeRef`: yew delegates events to the app root, so
-  `event.current_target()` is not the svg. A touch `pointerleave` doesn't hide it), plus `month`, `rename`, `repeats` (`RepeatEditor` over core's `RepeatForm` for the Repeats page's Edit Repeat dialog: `RepeatAction`, `save_request` = `update_repeat`, `note(today)`; `repeat_header`; `delete_prompt` = `confirm_delete_repeat` with `Snapshot::repeat_upcoming`), `reconcile` (`ReconcileDialog { form, error, step: Step::{Setup, Ticking(Reconcile)} }` over core's `ReconcileForm`/`Reconcile`: `ReconcileAction`, `apply(action, &snapshot)`, `refresh` after a sync, `finish_request` (`ApiRequest::reconcile`, only when `can_finish`), `finished(count)`; the form is kept on Back), `chart`, `colors`, `theme`, `pages`, `status`,
+  `event.current_target()` is not the svg. A touch `pointerleave` doesn't hide it), plus `month`, `rename`, `repeats` (`RepeatEditor` over core's `RepeatForm` for the Repeats page's Edit Repeat dialog: `RepeatAction`, `save_request` = `update_repeat`, `note(today)`; `repeat_header`; `delete_prompt` = `confirm_delete_repeat` with `Snapshot::repeat_upcoming`; Suggested repeats: `suggestion_rows(data, today) -> SuggestionRow { suggestion, text }` over `Snapshot::repeat_suggestions` (`describe_suggestion`), `accept_request`/`accepted_status` (`ApiRequest::accept_suggestion`, `suggestion_accepted`), `dismiss_request`/`dismissed_status` (`ApiRequest::dismiss_suggestion`, `suggestion_dismissed`)), `reconcile` (`ReconcileDialog { form, error, step: Step::{Setup, Ticking(Reconcile)} }` over core's `ReconcileForm`/`Reconcile`: `ReconcileAction`, `apply(action, &snapshot)`, `refresh` after a sync, `finish_request` (`ApiRequest::reconcile`, only when `can_finish`), `finished(count)`; the form is kept on Back), `chart`, `colors`, `theme`, `pages`, `status`,
   `format`, `error`).
 - **`src/state/api.rs`**: re-exports `ApiRequest`, `ApiError` and `Method` from
   `txn_core::api::request` (shared with `txn-client`; the builders and their tests live
@@ -144,7 +144,10 @@ header on its table), and the Details tooltip. `global-setup.ts` builds, copies 
   - `ui/repeats.rs`: `RepeatsPage`, the Repeats page (sortable headers via
     `RepeatView`/`RepeatColumn`, in a `.table-scroll`), Edit in a `Modal` (status
     `repeat_updated`) and Delete (browser confirm, status `repeat_deleted` with the server's
-    `removed`). The Transactions edit dialog shows `state::transactions::repeat_note`
+    `removed`). Above the table, `suggestions_panel` (hidden when there are none) is a
+    `.panel.suggestions` with `SUGGESTIONS_TITLE`, `SUGGESTIONS_HINT` and one `li.suggestion-row`
+    per suggestion: Make repeat / Dismiss go through `ctx.submit` (reload + status; not
+    undoable, so no undo hint); rows stack on phones. The Transactions edit dialog shows `state::transactions::repeat_note`
     (`messages::part_of_repeat`) for an occurrence of a repeat.
   - `ui/reconcile.rs`: `ReconcileModal`, opened by the Accounts page's "Reconcile…" button
     (mounted while open, so each open starts fresh). Step 1 uses `tracked_account_input`; step 2

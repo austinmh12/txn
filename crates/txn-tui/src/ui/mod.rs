@@ -3147,6 +3147,71 @@ soon,PAYROLL,1500
             );
         }
 
+        fn with_suggestions() -> App {
+            let mut app = loaded();
+            app.set_data(crate::test_support::with_suggestions());
+            app.page = Page::Repeats;
+            app
+        }
+
+        #[test]
+        fn shows_the_suggestions_with_title_and_hint() {
+            let app = with_suggestions();
+            let text = screen(&draw_sized(&app, 160, 40));
+            let lines: Vec<String> = app
+                .data
+                .repeat_suggestions(today())
+                .iter()
+                .map(txn_core::messages::describe_suggestion)
+                .collect();
+            assert!(
+                text.contains(txn_core::messages::SUGGESTIONS_TITLE)
+                    && text.contains("The same description and amount")
+                    && lines.iter().all(|line| text.contains(line.as_str())),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn suggestions_name_their_keys() {
+            let text = screen(&draw_sized(&with_suggestions(), 160, 40));
+            assert!(
+                text.contains(&format!("m {}", txn_core::messages::MAKE_REPEAT_BUTTON))
+                    && text.contains(&format!(
+                        "x {}",
+                        txn_core::messages::DISMISS_SUGGESTION_BUTTON
+                    )),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn no_suggestions_no_list() {
+            let text = screen(&draw_sized(&with_repeat(), 160, 40));
+            assert!(
+                !text.contains(txn_core::messages::SUGGESTIONS_TITLE),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn focused_suggestion_is_highlighted() {
+            let mut app = with_suggestions();
+            app.handle_key(key(KeyCode::Tab));
+            let buffer = draw_sized(&app, 160, 40);
+            let line =
+                txn_core::messages::describe_suggestion(&app.data.repeat_suggestions(today())[0]);
+            let at = find(&buffer, &line);
+            assert!(buffer[at].modifier.contains(Modifier::REVERSED));
+        }
+
+        #[test]
+        fn suggestions_footer_while_focused() {
+            let mut app = with_suggestions();
+            app.handle_key(key(KeyCode::Tab));
+            assert!(screen(&draw(&app)).contains("m make repeat · x dismiss"));
+        }
+
         #[test]
         fn repeats_footer_names_the_keys() {
             let app = with_repeat();

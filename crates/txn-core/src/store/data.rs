@@ -41,6 +41,7 @@ use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
 use crate::settings::UserSettings;
 use crate::snapshot::Snapshot;
+use crate::suggest::{AcceptSuggestion, SuggestionKey};
 use crate::summary::Month;
 use crate::undo::{UNDO_POINTS_KEPT, UndoId, UndoKind, UndoPoint, UndoSummary};
 
@@ -116,7 +117,8 @@ impl UserStore {
     // ---- reset ------------------------------------------------------------
 
     /// Deletes every transaction, repeat, account and user category of
-    /// this user in one database transaction. Their built-in "Other" and "Start"
+    /// this user in one database transaction, and their dismissed repeat
+    /// suggestions. Their built-in "Other" and "Start"
     /// categories are kept; other users are untouched. Their undo points go
     /// too (they no longer apply).
     ///
@@ -126,6 +128,10 @@ impl UserStore {
     pub async fn reset_all(&self) -> Result<DataReset> {
         let mut tx = self.begin_write().await?;
         let reset = delete_all(&mut tx, self.user).await?;
+        sqlx::query("DELETE FROM repeat_suggestion_dismissals WHERE user_id = $1")
+            .bind(self.user)
+            .execute(&mut *tx)
+            .await?;
         delete_undo_points(&mut tx, self.user).await?;
         bump_version(&mut tx, self.user).await?;
         tx.commit().await?;
@@ -909,6 +915,7 @@ impl UserStore {
             budgets,
             import_profiles,
             limits,
+            dismissed_suggestions,
         ) = tokio::try_join!(
             self.categories(),
             self.accounts(),
@@ -917,7 +924,8 @@ impl UserStore {
             self.reconciliations(),
             self.budgets(),
             self.import_profiles(),
-            self.low_balance_limits()
+            self.low_balance_limits(),
+            self.dismissed_suggestions()
         )?;
         Ok(Snapshot {
             categories,
@@ -928,6 +936,7 @@ impl UserStore {
             budgets,
             import_profiles,
             low_balance_limits: limits,
+            dismissed_suggestions,
             data_version,
         })
     }
@@ -1472,6 +1481,131 @@ impl UserStore {
         record_undo(&mut tx, self.user, UndoKind::DeleteRepeat, &label, &before).await?;
         tx.commit().await?;
         Ok(removed)
+    }
+
+    // ---- repeat suggestions -----------------------------------------------
+
+    /// The repeat suggestions the user dismissed, by description then amount.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Database`] on query failure.
+    pub async fn dismissed_suggestions(&self) -> Result<Vec<SuggestionKey>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT memo_key, amount_cents FROM repeat_suggestion_dismissals
+             WHERE user_id = $1 ORDER BY memo_key, amount_cents",
+        )
+        .bind(self.user)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(memo, cents)| SuggestionKey {
+                memo,
+                amount: Money::from_cents(cents),
+            })
+            .collect())
+    }
+
+    /// Remembers that `key`'s description and amount is not a repeat, so it
+    /// is not suggested again (fine when it already was dismissed). The
+    /// description is keyed trimmed and in lower case. Bumps the data
+    /// version; takes no restore point.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Validation`] for a blank description.
+    pub async fn dismiss_suggestion(&self, key: &SuggestionKey) -> Result<SuggestionKey> {
+        let memo = require_name(&key.memo, "Description")?;
+        let key = SuggestionKey::new(memo, key.amount);
+        let mut tx = self.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO repeat_suggestion_dismissals (user_id, memo_key, amount_cents)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.user)
+        .bind(&key.memo)
+        .bind(key.amount.cents())
+        .execute(&mut *tx)
+        .await?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok(key)
+    }
+
+    /// Turns a suggestion into a repeat, in one database transaction: saves
+    /// the repeat, attaches `accept.transactions` to it as its past
+    /// occurrences (left as they are; any dated after `today` are marked
+    /// edited so editing the repeat keeps them), then saves its occurrences
+    /// after the latest attached one through the earlier of its end and
+    /// [`horizon`]`(today)`. Returns the repeat, how many transactions were
+    /// attached and how many were saved.
+    ///
+    /// # Errors
+    ///
+    /// As [`UserStore::create_repeat`]; [`StoreError::Validation`] with
+    /// [`ValidationError::Blank`] when no transactions are given;
+    /// [`StoreError::NotFound`] for a transaction that is missing, another
+    /// user's or already part of a repeat. Nothing is saved then.
+    pub async fn accept_suggestion(
+        &self,
+        accept: &AcceptSuggestion,
+        today: NaiveDate,
+    ) -> Result<(Repeat, usize, usize)> {
+        let draft = &accept.repeat;
+        draft.validate()?;
+        let ids: Vec<i64> = accept.transactions.iter().map(|id| id.0).collect();
+        if ids.is_empty() {
+            return Err(ValidationError::Blank("A past transaction".to_owned()).into());
+        }
+        let mut tx = self.begin_write().await?;
+        let found: Vec<(i64, NaiveDate)> = sqlx::query_as(
+            "SELECT id, date FROM transactions
+             WHERE user_id = $1 AND id = ANY($2) AND repeat_id IS NULL FOR UPDATE",
+        )
+        .bind(self.user)
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        if let Some(missing) = ids
+            .iter()
+            .find(|id| !found.iter().any(|(found, _)| found == *id))
+        {
+            return Err(StoreError::NotFound {
+                kind: "transaction",
+                id: *missing,
+            });
+        }
+        let latest = found
+            .iter()
+            .map(|(_, date)| *date)
+            .max()
+            .unwrap_or_else(|| draft.start());
+        let through = horizon(today);
+        let dates = draft
+            .rule
+            .dates_in(draft.start(), Some(latest.max(draft.start())), through)
+            .map_err(ValidationError::from)?;
+        let id = write_repeat(&mut tx, self.user, None, draft, through).await?;
+        let attached = sqlx::query(
+            "UPDATE transactions SET repeat_id = $3, repeat_edited = date > $4
+             WHERE user_id = $1 AND id = ANY($2)",
+        )
+        .bind(self.user)
+        .bind(&ids)
+        .bind(id)
+        .bind(today)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let created = insert_occurrences(&mut tx, self.user, id, &dates).await?;
+        bump_version(&mut tx, self.user).await?;
+        tx.commit().await?;
+        Ok((
+            self.repeat(id).await?,
+            usize::try_from(attached).unwrap_or(usize::MAX),
+            created,
+        ))
     }
 
     async fn transaction(&self, id: TransactionId) -> Result<Transaction> {

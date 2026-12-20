@@ -39,6 +39,8 @@
 //! | `POST /transactions/import` | [`ImportBatch`](crate::import::ImportBatch) | [`ImportResponse`] |
 //! | `POST /repeats`, `PUT /repeats/{id}` | `RepeatDraft` | [`RepeatSaved`] (201 for `POST`) |
 //! | `DELETE /repeats/{id}` | | [`RepeatDeleted`] |
+//! | `POST /repeats/suggestions` | [`AcceptSuggestion`](crate::suggest::AcceptSuggestion) | [`SuggestionAccepted`] (201; 404 when a transaction is missing, another user's or already in a repeat) |
+//! | `POST /repeats/suggestions/dismissed` | [`SuggestionKey`](crate::suggest::SuggestionKey) | the [`SuggestionKey`](crate::suggest::SuggestionKey) as stored (trimmed, lower case; 422 for a blank description) |
 //! | `POST /data/reset` | [`ResetRequest`] | [`DataReset`] |
 //! | `GET /backup` | | [`Backup`](crate::backup::Backup) |
 //! | `POST /restore` | [`RestoreRequest`] (up to 64 MB) | [`RestoreSummary`] |
@@ -458,6 +460,18 @@ pub struct RepeatSaved {
     /// The repeat as saved.
     pub repeat: Repeat,
     /// Transactions generated for it now.
+    pub created: usize,
+}
+
+/// Response to making a repeat suggestion a repeat
+/// (`POST /repeats/suggestions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuggestionAccepted {
+    /// The repeat as saved.
+    pub repeat: Repeat,
+    /// Past transactions attached to it.
+    pub attached: usize,
+    /// Transactions generated for it now, after the latest attached one.
     pub created: usize,
 }
 

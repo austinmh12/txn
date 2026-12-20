@@ -1,19 +1,23 @@
 //! Repeats page: the table of repeating transactions (Edit in a dialog,
-//! Delete with confirmation).
+//! Delete with confirmation), and above it the suggested repeats found in the
+//! history (Make repeat / Dismiss).
 
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, px,
 };
 use txn_core::empty;
-use txn_core::messages::confirm_delete_repeat;
-use txn_core::{Repeat, RepeatColumn, RepeatId, RepeatView, Snapshot};
+use txn_core::messages::{
+    DISMISS_SUGGESTION_BUTTON, MAKE_REPEAT_BUTTON, SUGGESTIONS_HINT, SUGGESTIONS_TITLE,
+    confirm_delete_repeat, describe_suggestion,
+};
+use txn_core::{Repeat, RepeatColumn, RepeatId, RepeatSuggestion, RepeatView, Snapshot};
 
 use crate::command::Command;
 use crate::dates::today;
@@ -28,6 +32,9 @@ use crate::ui::{PageEvent, row_id};
 pub struct RepeatsPage {
     data: Rc<Snapshot>,
     repeat_view: RepeatView,
+    /// Monthly payments that could become repeats, worked out on each
+    /// `set_data`.
+    suggestions: Vec<RepeatSuggestion>,
     /// The repeat whose edit dialog is open.
     editing_repeat: Option<RepeatId>,
     repeat_editor: Option<Entity<RepeatEditor>>,
@@ -42,6 +49,7 @@ impl RepeatsPage {
         Self {
             data: Rc::default(),
             repeat_view: RepeatView::default(),
+            suggestions: Vec::new(),
             editing_repeat: None,
             repeat_editor: None,
             editor_subscription: None,
@@ -55,6 +63,7 @@ impl RepeatsPage {
                 editor.set_items(&data.categories, &data.accounts, cx);
             });
         }
+        self.suggestions = data.repeat_suggestions(today());
         self.data = data;
         cx.notify();
     }
@@ -90,6 +99,12 @@ impl RepeatsPage {
             .iter()
             .map(|r| r.memo.clone())
             .collect()
+    }
+
+    /// The suggestion lines, as listed.
+    #[cfg(test)]
+    pub fn suggestion_lines(&self) -> Vec<String> {
+        self.suggestions.iter().map(describe_suggestion).collect()
     }
 
     /// The repeat whose edit dialog is open.
@@ -181,6 +196,84 @@ impl RepeatsPage {
     /// Asks the app to delete the repeat (after the user confirmed).
     pub fn confirm_delete_repeat(repeat: Repeat, cx: &mut Context<Self>) {
         cx.emit(PageEvent::Run(Command::DeleteRepeat(repeat)));
+    }
+
+    /// Asks the app to make the suggestion at `index` a repeat.
+    pub fn make_repeat(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(suggestion) = self.suggestions.get(index) {
+            cx.emit(PageEvent::Run(Command::AcceptSuggestion(Box::new(
+                suggestion.clone(),
+            ))));
+        }
+    }
+
+    /// Asks the app to stop suggesting the suggestion at `index`.
+    pub fn dismiss_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(suggestion) = self.suggestions.get(index) {
+            cx.emit(PageEvent::Run(Command::DismissSuggestion(Box::new(
+                suggestion.clone(),
+            ))));
+        }
+    }
+
+    /// The "Suggested repeats" panel, or `None` when there are none.
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.suggestions.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let rows: Vec<Div> = self
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, suggestion)| {
+                sheet_row(cx)
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(describe_suggestion(suggestion)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .child(
+                                Button::new(row_id("make-repeat", index))
+                                    .label(MAKE_REPEAT_BUTTON)
+                                    .xsmall()
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.make_repeat(index, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(row_id("dismiss-suggestion", index))
+                                    .label(DISMISS_SUGGESTION_BUTTON)
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.dismiss_suggestion(index, cx);
+                                    })),
+                            ),
+                    )
+            })
+            .collect();
+        Some(
+            panel(SUGGESTIONS_TITLE, cx)
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(SUGGESTIONS_HINT),
+                )
+                .children(rows),
+        )
     }
 
     fn render_repeats(&self, cx: &mut Context<Self>) -> Div {
@@ -278,6 +371,7 @@ impl Render for RepeatsPage {
             .size_full()
             .gap_3()
             .p_3()
+            .children(self.render_suggestions(cx))
             .child(self.render_repeats(cx))
     }
 }
@@ -290,7 +384,7 @@ mod tests {
     use txn_core::Money;
 
     use super::*;
-    use crate::fixtures::{account, category, rent_repeat};
+    use crate::fixtures::{account, category, rent_repeat, txn};
     use gpui_kit::WindowOptions;
     use txn_core::RepeatDraft;
     use txn_core::schedule::Interval;
@@ -310,6 +404,53 @@ mod tests {
             ..Snapshot::default()
         })
     }
+    /// The repeats plus a "Gym" payment on the 1st of this month and the two
+    /// before, so it is suggested.
+    fn data_with_a_suggestion() -> Rc<Snapshot> {
+        use chrono::{Datelike as _, Months};
+        let this_month = today().with_day(1).unwrap();
+        let checking = account(1, "Empower Checking", true);
+        let club = account(5, "Gym Club", false);
+        let transactions = (0..3)
+            .map(|back| {
+                let mut paid = txn(
+                    10 + i64::from(back),
+                    this_month - Months::new(back),
+                    4_500,
+                    &checking,
+                    &club,
+                );
+                paid.memo = "Gym Club".into();
+                paid
+            })
+            .collect();
+        let base = data_with_repeats();
+        Rc::new(Snapshot {
+            transactions,
+            ..(*base).clone()
+        })
+    }
+
+    fn mount_with_a_suggestion(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<RepeatsPage>,
+        Rc<RefCell<Vec<PageEvent>>>,
+        &mut VisualTestContext,
+    ) {
+        let (page, events, cx) = mount(cx);
+        page.update_in(cx, |page, window, cx| {
+            page.set_data(data_with_a_suggestion(), window, cx);
+        });
+        (page, events, cx)
+    }
+
+    fn the_suggestion() -> RepeatSuggestion {
+        data_with_a_suggestion()
+            .repeat_suggestions(today())
+            .remove(0)
+    }
+
     /// The page in a window with a Root (dialogs need one), with repeats.
     fn mount(
         cx: &mut TestAppContext,
@@ -342,6 +483,74 @@ mod tests {
 
     fn editor(page: &Entity<RepeatsPage>, cx: &mut VisualTestContext) -> Entity<RepeatEditor> {
         page.read_with(cx, |page, _| page.repeat_editor().unwrap())
+    }
+
+    #[gpui_kit::test]
+    fn no_suggestions_without_a_monthly_payment(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.suggestion_lines()),
+            [] as [std::string::String; 0]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_monthly_payment_is_suggested(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_a_suggestion(cx);
+        assert_eq!(
+            page.read_with(cx, |page, _| page.suggestion_lines()),
+            [describe_suggestion(&the_suggestion())]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn make_repeat_emits_accept_suggestion(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount_with_a_suggestion(cx);
+        page.update_in(cx, |page, _, cx| page.make_repeat(0, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::AcceptSuggestion(Box::new(
+                the_suggestion()
+            )))]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dismiss_emits_dismiss_suggestion(cx: &mut TestAppContext) {
+        let (page, events, cx) = mount_with_a_suggestion(cx);
+        page.update_in(cx, |page, _, cx| page.dismiss_suggestion(0, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow().as_slice(),
+            [PageEvent::Run(Command::DismissSuggestion(Box::new(
+                the_suggestion()
+            )))]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_dismissed_suggestion_is_not_listed(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount_with_a_suggestion(cx);
+        let dismissed = Rc::new(Snapshot {
+            dismissed_suggestions: vec![the_suggestion().key()],
+            ..(*data_with_a_suggestion()).clone()
+        });
+        page.update_in(cx, |page, window, cx| page.set_data(dismissed, window, cx));
+        assert_eq!(
+            page.read_with(cx, |page, _| page.suggestion_lines()),
+            [] as [std::string::String; 0]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_suggestions_panel_renders(cx: &mut TestAppContext) {
+        let (_, _, cx) = mount_with_a_suggestion(cx);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
     }
 
     #[gpui_kit::test]

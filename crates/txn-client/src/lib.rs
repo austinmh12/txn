@@ -46,13 +46,15 @@ use txn_core::api::{
     AccountUpdate, BudgetChange, BudgetSaved, DataReset, DeleteCategoryResponse, ImportResponse,
     LowBalanceChange, LowBalanceSaved, PasswordChange, RecoveryCodes, RepeatDeleted, RepeatSaved,
     RestoreSummary, SessionResponse, SessionsEnded, SettingsResponse, SignInResponse,
-    SignedInDevice, TrackedResponse, TwoFactorSetup, TwoFactorStatus, TwoFactorVerify, Versions,
+    SignedInDevice, SuggestionAccepted, TrackedResponse, TwoFactorSetup, TwoFactorStatus,
+    TwoFactorVerify, Versions,
 };
 use txn_core::auto_backup::{AutoBackup, AutoBackupId};
 use txn_core::backup::Backup;
 use txn_core::bulk::{BulkEdit, BulkEdited, BulkScope, UpdateWithMatching, UpdatedWithMatching};
 use txn_core::import::ImportBatch;
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
+use txn_core::suggest::{AcceptSuggestion, SuggestionKey};
 use txn_core::undo::{UndoId, UndoPoint, UndoSummary};
 use txn_core::{
     Account, AccountId, Budget, Category, CategoryId, Credentials, DeviceId, ImportProfileId,
@@ -771,6 +773,34 @@ impl Client {
     pub async fn delete_repeat(&self, id: RepeatId) -> Result<usize> {
         let response: RepeatDeleted = self.call(ApiRequest::delete_repeat(id)).await?;
         Ok(response.removed)
+    }
+
+    /// Makes a repeat suggestion a repeat, attaching its past transactions.
+    /// Returns the repeat, how many past transactions were attached and how
+    /// many new ones were saved.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 404 (a transaction is gone or already in
+    /// a repeat) or 422, or see [`ClientError`].
+    pub async fn accept_suggestion(
+        &self,
+        accept: &AcceptSuggestion,
+    ) -> Result<(Repeat, usize, usize)> {
+        let response: SuggestionAccepted =
+            self.call(ApiRequest::accept_suggestion(accept)?).await?;
+        Ok((response.repeat, response.attached, response.created))
+    }
+
+    /// Dismisses a repeat suggestion so it is not suggested again. Returns
+    /// the key as stored.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Server`] with 422 (blank description), or see
+    /// [`ClientError`].
+    pub async fn dismiss_suggestion(&self, key: &SuggestionKey) -> Result<SuggestionKey> {
+        self.call(ApiRequest::dismiss_suggestion(key)?).await
     }
 
     /// Copies `bulk`'s fields onto its transactions. Returns how many

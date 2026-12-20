@@ -1218,3 +1218,50 @@ mod automatic_backups {
         ));
     }
 }
+
+mod repeat_suggestions {
+    use chrono::{Datelike, Months};
+    use txn_core::SuggestionKey;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn accept_and_dismiss() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let today = chrono::Local::now().date_naive();
+        let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+        for back in 0..3 {
+            client
+                .create_transaction(&TransactionDraft {
+                    date: first - Months::new(back),
+                    ..txn_draft("Gym", "Health")
+                })
+                .await
+                .unwrap();
+        }
+        let suggestion = client
+            .snapshot()
+            .await
+            .unwrap()
+            .repeat_suggestions(today)
+            .remove(0);
+        let (repeat, attached, _) = client
+            .accept_suggestion(&suggestion.accept())
+            .await
+            .unwrap();
+        let key = client
+            .dismiss_suggestion(&SuggestionKey::new("Coffee", Money::from_cents(450)))
+            .await
+            .unwrap();
+        let snapshot = client.snapshot().await.unwrap();
+        assert_eq!(
+            (
+                repeat.memo.as_str(),
+                attached,
+                snapshot.dismissed_suggestions
+            ),
+            ("Gym", 3, vec![key])
+        );
+    }
+}

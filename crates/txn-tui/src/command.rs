@@ -21,7 +21,8 @@ use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved}
 use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
     Account, AccountId, Backup, BackupCounts, Category, DeviceId, Money, Repeat, RepeatDraft,
-    RepeatId, Snapshot, Transaction, TransactionDraft, TransactionId, UserSettings, messages, sync,
+    RepeatId, RepeatSuggestion, Snapshot, Transaction, TransactionDraft, TransactionId,
+    UserSettings, messages, sync,
 };
 
 use crate::app::Page;
@@ -66,6 +67,10 @@ pub enum Command {
     UpdateRepeat(RepeatId, RepeatDraft),
     /// Delete a repeat and its upcoming transactions.
     DeleteRepeat(Repeat),
+    /// Make a suggested repeat a repeat, attaching its past transactions.
+    AcceptSuggestion(RepeatSuggestion),
+    /// Dismiss a suggested repeat so it isn't suggested again.
+    DismissSuggestion(RepeatSuggestion),
     /// Give every transaction matching a pattern a new description.
     RenameDescriptions {
         /// The pattern and new description, for the status message.
@@ -280,6 +285,17 @@ pub enum Outcome {
         /// Upcoming transactions removed with it.
         removed: usize,
     },
+    /// A suggestion became a repeat.
+    SuggestionAccepted {
+        /// The repeat as saved.
+        repeat: Repeat,
+        /// Past transactions attached to it.
+        attached: usize,
+        /// Transactions generated for it.
+        created: usize,
+    },
+    /// A suggestion was dismissed.
+    SuggestionDismissed(RepeatSuggestion),
     /// `changed` transactions got `description`.
     DescriptionsRenamed {
         /// Transactions changed.
@@ -457,6 +473,12 @@ impl Outcome {
             Self::RepeatDeleted { repeat, removed } => {
                 messages::with_undo_hint(&messages::repeat_deleted(repeat, *removed))
             }
+            Self::SuggestionAccepted {
+                repeat,
+                attached,
+                created,
+            } => messages::suggestion_accepted(repeat, *attached, *created),
+            Self::SuggestionDismissed(suggestion) => messages::suggestion_dismissed(suggestion),
             Self::DescriptionsRenamed {
                 changed,
                 description,
@@ -602,9 +624,11 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
         Command::CreateTransaction(draft) => {
             Outcome::TransactionCreated(client.create_transaction(draft).await?)
         }
-        Command::CreateRepeat(_) | Command::UpdateRepeat(..) | Command::DeleteRepeat(_) => {
-            execute_repeat(client, command).await?
-        }
+        Command::CreateRepeat(_)
+        | Command::UpdateRepeat(..)
+        | Command::DeleteRepeat(_)
+        | Command::AcceptSuggestion(_)
+        | Command::DismissSuggestion(_) => execute_repeat(client, command).await?,
         Command::Reconcile { .. } | Command::RenameAccounts(_) | Command::SetAccountsTracked(_) => {
             execute_bulk_accounts(client, command).await?
         }
@@ -720,7 +744,8 @@ async fn execute_data_change(client: &Client, command: &Command) -> Result<Outco
     })
 }
 
-/// Runs the repeat commands; any other command is a no-op reload.
+/// Runs the repeat and repeat suggestion commands; any other command is a
+/// no-op reload.
 async fn execute_repeat(client: &Client, command: &Command) -> Result<Outcome, ClientError> {
     Ok(match command {
         Command::CreateRepeat(draft) => {
@@ -735,6 +760,19 @@ async fn execute_repeat(client: &Client, command: &Command) -> Result<Outcome, C
             removed: client.delete_repeat(repeat.id).await?,
             repeat: repeat.clone(),
         },
+        Command::AcceptSuggestion(suggestion) => {
+            let (repeat, attached, created) =
+                client.accept_suggestion(&suggestion.accept()).await?;
+            Outcome::SuggestionAccepted {
+                repeat,
+                attached,
+                created,
+            }
+        }
+        Command::DismissSuggestion(suggestion) => {
+            client.dismiss_suggestion(&suggestion.key()).await?;
+            Outcome::SuggestionDismissed(suggestion.clone())
+        }
         _ => Outcome::Reloaded,
     })
 }
@@ -1002,6 +1040,31 @@ mod tests {
             Some(messages::with_undo_hint(&messages::repeat_deleted(
                 &repeat, 12
             )))
+        );
+    }
+
+    #[test]
+    fn accepted_suggestion_reports_the_attached_and_new_transactions() {
+        let repeat = crate::test_support::rent_repeat();
+        let outcome = Outcome::SuggestionAccepted {
+            repeat: repeat.clone(),
+            attached: 3,
+            created: 12,
+        };
+        assert_eq!(
+            outcome.message(),
+            Some(messages::suggestion_accepted(&repeat, 3, 12))
+        );
+    }
+
+    #[test]
+    fn dismissed_suggestion_names_it() {
+        let suggestion = crate::test_support::with_suggestion()
+            .repeat_suggestions(crate::test_support::today())
+            .remove(0);
+        assert_eq!(
+            Outcome::SuggestionDismissed(suggestion.clone()).message(),
+            Some(messages::suggestion_dismissed(&suggestion))
         );
     }
 

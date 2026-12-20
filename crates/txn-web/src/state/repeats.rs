@@ -1,8 +1,10 @@
-//! State of the Repeats page: its Edit dialog, sort headers
-//! and the delete confirmation.
+//! State of the Repeats page: its Edit dialog, sort headers, the delete
+//! confirmation and the "Suggested repeats" list.
 
 use chrono::NaiveDate;
+use txn_core::api::SuggestionAccepted;
 use txn_core::schedule::Interval;
+use txn_core::suggest::RepeatSuggestion;
 use txn_core::{Repeat, RepeatColumn, RepeatForm, RepeatId, RepeatView, Snapshot, messages};
 
 use super::api::ApiRequest;
@@ -105,6 +107,55 @@ pub fn repeat_header(view: RepeatView, column: RepeatColumn) -> String {
 /// upcoming transactions go with it.
 pub fn delete_prompt(data: &Snapshot, repeat: &Repeat, today: NaiveDate) -> String {
     messages::confirm_delete_repeat(repeat, data.repeat_upcoming(repeat.id, today))
+}
+
+/// One line of the "Suggested repeats" list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestionRow {
+    /// The suggestion its buttons act on.
+    pub suggestion: RepeatSuggestion,
+    /// Its description ([`messages::describe_suggestion`]).
+    pub text: String,
+}
+
+/// The suggested repeats on `today` (dismissed ones left out); empty when
+/// the section is hidden.
+pub fn suggestion_rows(data: &Snapshot, today: NaiveDate) -> Vec<SuggestionRow> {
+    data.repeat_suggestions(today)
+        .into_iter()
+        .map(|suggestion| SuggestionRow {
+            text: messages::describe_suggestion(&suggestion),
+            suggestion,
+        })
+        .collect()
+}
+
+/// The request Make repeat sends for `suggestion`.
+///
+/// # Errors
+///
+/// [`UiError::Api`] if the request cannot be encoded.
+pub fn accept_request(suggestion: &RepeatSuggestion) -> Result<ApiRequest, UiError> {
+    Ok(ApiRequest::accept_suggestion(&suggestion.accept())?)
+}
+
+/// Status after Make repeat succeeded.
+pub fn accepted_status(saved: &SuggestionAccepted) -> String {
+    messages::suggestion_accepted(&saved.repeat, saved.attached, saved.created)
+}
+
+/// The request Dismiss sends for `suggestion`.
+///
+/// # Errors
+///
+/// [`UiError::Api`] if the request cannot be encoded.
+pub fn dismiss_request(suggestion: &RepeatSuggestion) -> Result<ApiRequest, UiError> {
+    Ok(ApiRequest::dismiss_suggestion(&suggestion.key())?)
+}
+
+/// Status after Dismiss succeeded.
+pub fn dismissed_status(suggestion: &RepeatSuggestion) -> String {
+    messages::suggestion_dismissed(suggestion)
 }
 
 #[cfg(test)]

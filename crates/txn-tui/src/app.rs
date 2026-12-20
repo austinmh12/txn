@@ -301,6 +301,8 @@ impl App {
         self.accounts.refresh_reconcile(&self.data);
         self.summary.clamp(&self.data);
         self.repeats.clamp(self.data.repeats.len());
+        self.repeats
+            .clamp_suggestions(self.data.repeat_suggestions(self.today).len());
         self.categories.clamp(&self.data);
         if let Some(dialog) = &mut self.categories.budget {
             dialog.clamp(&self.data);
@@ -609,6 +611,8 @@ impl App {
             | Command::Reload
             | Command::DeleteTransaction(_)
             | Command::DeleteRepeat(_)
+            | Command::AcceptSuggestion(_)
+            | Command::DismissSuggestion(_)
             | Command::DeleteCategory(_)
             | Command::SetBudget { .. }
             | Command::DeleteImportProfile(_)
@@ -3626,6 +3630,94 @@ mod tests {
                     "Restored unfinished import of \"bank.csv\" (1 row). \
                      Filled 2 accounts from earlier transactions"
                         .into()
+                )
+            );
+        }
+
+        /// Loaded with one suggestion, on Repeats with the suggestions
+        /// focused.
+        fn on_suggestions() -> App {
+            let mut app = loaded();
+            app.set_data(crate::test_support::with_suggestion());
+            app.page = Page::Repeats;
+            app.handle_key(key(KeyCode::Tab));
+            app
+        }
+
+        fn suggestion() -> txn_core::RepeatSuggestion {
+            crate::test_support::with_suggestion()
+                .repeat_suggestions(today())
+                .remove(0)
+        }
+
+        #[test]
+        fn m_on_a_suggestion_sends_accept() {
+            assert_eq!(
+                on_suggestions().handle_key(ch('m')),
+                Some(Command::AcceptSuggestion(suggestion()))
+            );
+        }
+
+        #[test]
+        fn x_on_a_suggestion_sends_dismiss() {
+            assert_eq!(
+                on_suggestions().handle_key(ch('x')),
+                Some(Command::DismissSuggestion(suggestion()))
+            );
+        }
+
+        #[test]
+        fn accepted_suggestion_reloads_and_says_so() {
+            let mut app = on_suggestions();
+            let command = app.handle_key(ch('m')).unwrap();
+            let repeat = crate::test_support::rent_repeat();
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: Some(data()),
+                    outcome: Outcome::SuggestionAccepted {
+                        repeat: repeat.clone(),
+                        attached: 3,
+                        created: 12,
+                    },
+                }),
+            );
+            assert_eq!(
+                (app.repeats.focus, app.status.map(|s| s.text)),
+                (
+                    crate::pages::repeats::RepeatsFocus::Table,
+                    Some(txn_core::messages::suggestion_accepted(&repeat, 3, 12))
+                )
+            );
+        }
+
+        #[test]
+        fn dismissed_suggestion_says_so() {
+            let mut app = on_suggestions();
+            let command = app.handle_key(ch('x')).unwrap();
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: Some(data()),
+                    outcome: Outcome::SuggestionDismissed(suggestion()),
+                }),
+            );
+            assert_eq!(
+                app.status.map(|s| s.text),
+                Some(txn_core::messages::suggestion_dismissed(&suggestion()))
+            );
+        }
+
+        #[test]
+        fn failed_accept_shows_the_error_and_keeps_the_list() {
+            let mut app = on_suggestions();
+            let command = app.handle_key(ch('m')).unwrap();
+            app.complete(&command, Err("Not found".into()));
+            assert_eq!(
+                (app.repeats.focus, app.status.map(|s| (s.text, s.is_error))),
+                (
+                    crate::pages::repeats::RepeatsFocus::Suggestions,
+                    Some(("Not found".into(), true))
                 )
             );
         }

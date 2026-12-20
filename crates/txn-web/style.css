@@ -1463,6 +1463,41 @@ label.apply-matching small {
   color: var(--danger);
 }
 
+/* Repeats page: "Suggested repeats" above the table (ui/repeats.rs). */
+.panel.suggestions {
+  margin-bottom: 12px;
+}
+
+.suggestion-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 8px;
+}
+
+.suggestion-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 0;
+  border-top: 1px solid var(--gridline);
+}
+
+.suggestion-row:first-child {
+  border-top: none;
+}
+
+.suggestion-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.suggestion-buttons {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
 td.every {
   display: flex;
   gap: 6px;
@@ -1977,6 +2012,12 @@ label.apply-later:has(input:disabled) {
 
 @media (max-width: 700px) {
   .device-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .suggestion-row {
     flex-direction: column;
     align-items: flex-start;
     gap: 4px;

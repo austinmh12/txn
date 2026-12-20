@@ -137,6 +137,7 @@ pub fn data() -> Snapshot {
         budgets: Vec::new(),
         import_profiles: Vec::new(),
         low_balance_limits: Vec::new(),
+        dismissed_suggestions: Vec::new(),
         data_version: 0,
     }
 }
@@ -150,4 +151,43 @@ pub fn budget(id: i64, category: &Category, year: i32, month: u32, cents: i64) -
         start_month: date(year, month, 1),
         amount: Money::from_cents(cents),
     }
+}
+
+/// [`data`] plus "Netflix" ($15.49 from Empower Checking to Nat Grid) paid
+/// on the 5th of September, October and November 2026: one repeat
+/// suggestion.
+pub fn with_suggestion() -> Snapshot {
+    let mut data = data();
+    let checking = account(1, "Empower Checking", true);
+    let grid = account(3, "Nat Grid", false);
+    for (id, month) in [(20, 9), (21, 10), (22, 11)] {
+        data.transactions.push(transaction(
+            id,
+            date(2026, month, 5),
+            "Netflix",
+            1_549,
+            &checking,
+            &grid,
+        ));
+    }
+    data
+}
+
+/// [`with_suggestion`] plus "Gym" ($40.00) on the 2nd of the same months:
+/// two suggestions, Gym first.
+pub fn with_suggestions() -> Snapshot {
+    let mut data = with_suggestion();
+    let checking = account(1, "Empower Checking", true);
+    let grid = account(3, "Nat Grid", false);
+    for (id, month) in [(30, 9), (31, 10), (32, 11)] {
+        data.transactions.push(transaction(
+            id,
+            date(2026, month, 2),
+            "Gym",
+            4_000,
+            &checking,
+            &grid,
+        ));
+    }
+    data
 }

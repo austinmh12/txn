@@ -40,6 +40,8 @@ the server and the web app.
   Wrapper responses are unwrapped (`delete_category` returns the moved count, and so on).
   Repeats: `create_repeat(&RepeatDraft) -> (Repeat, usize)`, `update_repeat(id, &RepeatDraft)
   -> (Repeat, usize)`, `delete_repeat(id) -> usize` (upcoming transactions removed).
+  Repeat suggestions (`Snapshot::repeat_suggestions(today)`): `accept_suggestion(&AcceptSuggestion)
+  -> (Repeat, attached, created)`, `dismiss_suggestion(&SuggestionKey) -> SuggestionKey`.
   Reconcile: `reconcile(account_id, &ReconcileRequest) -> (Reconciliation, usize)` (cleared
   count; 404 for a missing account, 422 for a mismatch).
   Bulk edit: `update_transaction_with_matching(id, &draft, &bulk, BulkScope)`.
