@@ -41,6 +41,9 @@ const BALANCES_HEIGHT: u16 = 12;
 /// show above a focused table: [`BALANCES_HEIGHT`] plus 24 for the table
 /// (14 rows) and its pies below (10); a terminal of 41 rows or more.
 const BALANCES_ABOVE_HEIGHT: u16 = 36;
+/// Chart area rows from which the balances and Net worth charts are stacked
+/// rather than drawn side by side.
+const STACKED_CHARTS_HEIGHT: u16 = 20;
 /// Rows of the accounts table when it has no accounts: borders, header,
 /// Total row and room for the note.
 const EMPTY_TABLE_HEIGHT: u16 = 9;
@@ -220,8 +223,8 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// The balances part: accounts table, Budgets panel and chart (each of the
-/// last two only unless folded). `focused` is whether it has the focus.
+/// The balances part: accounts table, Budgets panel, chart and Net worth
+/// chart (each of the last three only unless folded). `focused` is whether it has the focus.
 fn render_balances(app: &App, frame: &mut Frame, body: Rect, focused: bool) {
     let page = &app.summary;
     let summary = app.data.month_summary(page.picker.month);
@@ -250,9 +253,83 @@ fn render_balances(app: &App, frame: &mut Frame, body: Rect, focused: bool) {
             render_no_budgets(state, frame, budgets_area);
         }
     }
-    if !app.preferences.is_folded(SummarySection::Chart) {
-        render_chart(app, &summary, &series, frame, chart_area);
+    let chart_open = !app.preferences.is_folded(SummarySection::Chart);
+    let net_worth_open = !app.preferences.is_folded(SummarySection::NetWorth);
+    match (chart_open, net_worth_open) {
+        (true, true) => {
+            // Stacked when there is room for two charts, else side by side.
+            let [first, second] = if chart_area.height >= STACKED_CHARTS_HEIGHT {
+                Layout::vertical([Constraint::Fill(1); 2]).areas(chart_area)
+            } else {
+                Layout::horizontal([Constraint::Fill(1); 2])
+                    .spacing(1)
+                    .areas(chart_area)
+            };
+            render_chart(app, &summary, &series, frame, first);
+            render_net_worth(app, frame, second);
+        }
+        (true, false) => render_chart(app, &summary, &series, frame, chart_area),
+        (false, true) => render_net_worth(app, frame, chart_area),
+        (false, false) => {}
     }
+}
+
+/// The Net worth chart: the tracked accounts' total at each month end (today
+/// for this month), with the core line (now and the change since the first
+/// month) at the bottom of the panel; the empty state when there is nothing
+/// to chart.
+fn render_net_worth(app: &App, frame: &mut Frame, area: Rect) {
+    let worth = app.data.net_worth(app.today);
+    let mut block = panel(&worth.title(), false);
+    if let Some(line) = worth.line() {
+        block = block.title_bottom(format!(" {line} "));
+    }
+    if worth.is_empty() {
+        let inner = block.inner(area).inner(Margin::new(1, 1));
+        frame.render_widget(block, area);
+        render_empty(frame, inner, empty::net_worth(&app.data), None);
+        return;
+    }
+    let axis = worth.axis();
+    let points: Vec<(f64, f64)> = (0_u32..)
+        .zip(&worth.points)
+        .map(|(i, point)| (f64::from(i), dollars(point.total)))
+        .collect();
+    let dataset = Dataset::default()
+        .marker(Marker::Braille)
+        .graph_type(GraphType::Line)
+        .style(Style::new().fg(series_color(0)))
+        .data(&points);
+    let last = u32::try_from(worth.points.len().saturating_sub(1))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    // ratatui spreads labels evenly, so only the two ends are labelled.
+    let x_labels: Vec<Span<'_>> = [0, worth.points.len() - 1]
+        .into_iter()
+        .filter_map(|i| worth.label(i))
+        .map(Span::raw)
+        .collect();
+    let y_labels: Vec<Span<'_>> = axis
+        .ticks()
+        .into_iter()
+        .map(|tick| Span::raw(chart::compact_dollars(tick)))
+        .collect();
+    let muted = Style::new().fg(Color::DarkGray);
+    let chart = Chart::new(vec![dataset])
+        .block(block)
+        .x_axis(
+            Axis::default()
+                .style(muted)
+                .bounds([0.0, f64::from(last)])
+                .labels(x_labels),
+        )
+        .y_axis(
+            Axis::default()
+                .style(muted)
+                .bounds([dollars(axis.min), dollars(axis.max)])
+                .labels(y_labels),
+        );
+    frame.render_widget(chart, area);
 }
 
 /// The Budgets panel under the accounts table: a bar per budgeted category

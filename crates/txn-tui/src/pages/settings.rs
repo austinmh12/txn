@@ -1970,7 +1970,7 @@ mod tests {
             press(&mut page, &key(KeyCode::Right));
             press(&mut page, &key(KeyCode::Right));
             let settings = saved(press(&mut page, &ch(' ')));
-            assert_eq!(settings.folded, [SummarySection::Budgets]);
+            assert_eq!(settings.folded, [SummarySection::NetWorth]);
         }
 
         #[test]
@@ -1979,7 +1979,7 @@ mod tests {
             for _ in 0..9 {
                 press(&mut page, &key(KeyCode::Right));
             }
-            assert_eq!(page.fold_cursor, 4);
+            assert_eq!(page.fold_cursor, SummarySection::ALL.len() - 1);
         }
 
         #[test]

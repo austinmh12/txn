@@ -132,6 +132,8 @@ pub enum SummarySection {
     Balances,
     /// The balances chart.
     Chart,
+    /// The Net worth chart (tracked accounts' total month by month).
+    NetWorth,
     /// The Budgets panel (bars).
     Budgets,
     /// The Income, Debit and Transfers month tables (and their pies).
@@ -142,9 +144,10 @@ pub enum SummarySection {
 
 impl SummarySection {
     /// Every section, in page order (also the jump bar's order).
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Balances,
         Self::Chart,
+        Self::NetWorth,
         Self::Budgets,
         Self::Month,
         Self::Year,
@@ -156,6 +159,7 @@ impl SummarySection {
         match self {
             Self::Balances => "balances",
             Self::Chart => "chart",
+            Self::NetWorth => "net_worth",
             Self::Budgets => "budgets",
             Self::Month => "month",
             Self::Year => "year",
@@ -176,6 +180,7 @@ impl SummarySection {
         match self {
             Self::Balances => "Balances",
             Self::Chart => "Chart",
+            Self::NetWorth => crate::messages::NET_WORTH_TITLE,
             Self::Budgets => "Budgets",
             Self::Month => "Month",
             Self::Year => "Year",
@@ -620,7 +625,7 @@ mod tests {
             let settings = folded(&[SummarySection::Chart]);
             assert_eq!(
                 SummarySection::ALL.map(|s| settings.is_folded(s)),
-                [false, true, false, false, false]
+                [false, true, false, false, false, false]
             );
         }
 
@@ -684,7 +689,7 @@ mod tests {
         fn all_is_in_page_order() {
             assert_eq!(
                 SummarySection::ALL.map(SummarySection::key),
-                ["balances", "chart", "budgets", "month", "year"]
+                ["balances", "chart", "net_worth", "budgets", "month", "year"]
             );
         }
 
@@ -692,7 +697,7 @@ mod tests {
         fn labels_are_capitalised() {
             assert_eq!(
                 SummarySection::ALL.map(SummarySection::label),
-                ["Balances", "Chart", "Budgets", "Month", "Year"]
+                ["Balances", "Chart", "Net worth", "Budgets", "Month", "Year"]
             );
         }
 
@@ -703,6 +708,16 @@ mod tests {
                     .into_iter()
                     .all(|s| SummarySection::from_key(s.key()) == Some(s))
             );
+        }
+
+        #[test]
+        fn net_worth_folds_and_is_stored_by_key() {
+            let settings = UserSettings {
+                folded: vec![SummarySection::NetWorth],
+                ..UserSettings::default()
+            };
+            let json = serde_json::to_value(settings).unwrap();
+            assert_eq!(json["folded"], json!(["net_worth"]));
         }
 
         #[test]

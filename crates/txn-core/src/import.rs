@@ -43,9 +43,16 @@ use crate::bulk::{AmountRule, DescriptionRename, RenameError, RenamePreview, des
 use crate::dates::{format_date, parse_date};
 use crate::messages::plural;
 use crate::model::{
-    OTHER_CATEGORY, START_CATEGORY, Transaction, TransactionDraft, ValidationError, names_match,
+    OTHER_CATEGORY, START_CATEGORY, Transaction, TransactionDraft, TransactionId, ValidationError,
+    names_match,
 };
 use crate::money::Money;
+
+mod transfers;
+
+pub use transfers::{
+    TRANSFER_MATCH_DAYS, TransferChoice, TransferHalf, TransferKey, TransferLeg, TransferOffer,
+};
 
 /// Columns a file must have, by their display names.
 pub const REQUIRED_COLUMNS: [&str; 3] = ["Date", "Description", "Amount"];
@@ -865,6 +872,12 @@ pub struct ImportBatch {
     /// "bank.csv"`. Optional: older apps don't send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Saved transactions to delete in the same database transaction,
+    /// because a kept transfer in [`ImportBatch::transactions`] replaces
+    /// them (see [`ImportSession::keep_one_transfer`]). The import fails
+    /// with nothing saved if one no longer exists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<TransactionId>,
 }
 
 impl ImportBatch {
@@ -886,6 +899,9 @@ pub struct ImportPlan {
     pub batch: ImportBatch,
     /// Rows left out because an identical transaction already exists.
     pub duplicates: usize,
+    /// Kept transfers: each is one transaction in the batch instead of two
+    /// (two rows, or a row and a saved transaction it replaces).
+    pub transfers: usize,
 }
 
 /// Parsed rows plus the user's choices for filling in missing accounts.
@@ -901,9 +917,15 @@ pub struct ImportSession {
     /// One `[From, To]` slot per row, kept in step with `rows`.
     answers: Vec<[Option<Answer>; 2]>,
     skip_all: bool,
+    /// The user's answers to transfer offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    transfer_choices: Vec<TransferChoice>,
     /// Not saved: rebuilt by [`ImportSession::set_history`].
     #[serde(skip)]
     history: History,
+    /// Not saved: rebuilt by [`ImportSession::set_history`].
+    #[serde(skip)]
+    saved: transfers::Saved,
     /// Not saved: set by [`ImportSession::set_amount_rule`].
     #[serde(skip)]
     amount_rule: SessionRule,
@@ -921,6 +943,8 @@ struct SessionData {
     answers: Vec<[Option<Answer>; 2]>,
     #[serde(default)]
     skip_all: bool,
+    #[serde(default)]
+    transfer_choices: Vec<TransferChoice>,
 }
 
 impl TryFrom<SessionData> for ImportSession {
@@ -940,7 +964,9 @@ impl TryFrom<SessionData> for ImportSession {
             default_account: data.default_account,
             answers: data.answers,
             skip_all: data.skip_all,
+            transfer_choices: data.transfer_choices,
             history: History::default(),
+            saved: transfers::Saved::default(),
             amount_rule: SessionRule::default(),
         })
     }
@@ -957,7 +983,9 @@ impl ImportSession {
             default_account: String::new(),
             answers,
             skip_all: false,
+            transfer_choices: Vec::new(),
             history: History::default(),
+            saved: transfers::Saved::default(),
             amount_rule: SessionRule::default(),
         }
     }
@@ -969,8 +997,12 @@ impl ImportSession {
     /// restoring a session (history is not saved in a draft) and again after
     /// every sync or reload, so the fill always reflects the current data.
     /// It indexes `transactions` once; later lookups do not scan them.
+    ///
+    /// The same transactions are matched against for transfers (see
+    /// [`ImportSession::transfer_offers`]).
     pub fn set_history(&mut self, transactions: &[Transaction]) {
         self.history = History::new(transactions);
+        self.saved = transfers::Saved::new(transactions);
     }
 
     /// Replaces the rule for which descriptions also need the same amount
@@ -1265,8 +1297,12 @@ impl ImportSession {
         self.missing().count()
     }
 
+    /// Missing sides, leaving out rows of kept transfers (their accounts
+    /// come from the transfer).
     fn missing(&self) -> impl Iterator<Item = (usize, Side)> + '_ {
+        let in_transfers = Self::rows_in_kept_transfers(&self.transfer_matches());
         (0..self.rows.len())
+            .filter(move |i| !in_transfers.contains(i))
             .flat_map(|i| [(i, Side::From), (i, Side::To)])
             .filter(|(i, side)| self.account(*i, *side) == Filled::Missing)
     }
@@ -1529,32 +1565,45 @@ impl ImportSession {
                 .then(|| self.default_account.clone()),
             ..ImportBatch::default()
         };
+        let matches = self.transfer_matches();
+        let transfer_at = transfers::kept_at_first_row(&matches);
+        let in_transfers = Self::rows_in_kept_transfers(&matches);
         let mut errors = Vec::new();
         let mut duplicates = 0;
         let mut memo_accounts: Vec<String> = Vec::new();
         let mut named_accounts: Vec<String> = Vec::new();
         for (index, row) in self.rows.iter().enumerate() {
-            let [from, to] = [Side::From, Side::To].map(|side| self.account(index, side));
-            for filled in [&from, &to] {
-                match filled {
-                    Filled::Memo(name) => memo_accounts.push(name.trim().to_owned()),
-                    other => named_accounts.extend(other.name().map(str::to_owned)),
+            let (draft, replaces) = if let Some((draft, replaces)) =
+                transfer_at.get(&index).and_then(|m| self.transfer_draft(m))
+            {
+                named_accounts.extend([draft.from_account.clone(), draft.to_account.clone()]);
+                (draft, replaces)
+            } else if in_transfers.contains(&index) {
+                continue;
+            } else {
+                let [from, to] = [Side::From, Side::To].map(|side| self.account(index, side));
+                for filled in [&from, &to] {
+                    match filled {
+                        Filled::Memo(name) => memo_accounts.push(name.trim().to_owned()),
+                        other => named_accounts.extend(other.name().map(str::to_owned)),
+                    }
                 }
-            }
-            let draft = TransactionDraft {
-                date: row.date,
-                memo: row.memo.clone(),
-                amount: if row.amount.is_negative() {
-                    -row.amount
-                } else {
-                    row.amount
-                },
-                category: self.category(index).name().to_owned(),
-                from_account: from.name().unwrap_or_default().to_owned(),
-                to_account: to.name().unwrap_or_default().to_owned(),
-                // The store marks the default account's side cleared.
-                from_cleared: false,
-                to_cleared: false,
+                let draft = TransactionDraft {
+                    date: row.date,
+                    memo: row.memo.clone(),
+                    amount: if row.amount.is_negative() {
+                        -row.amount
+                    } else {
+                        row.amount
+                    },
+                    category: self.category(index).name().to_owned(),
+                    from_account: from.name().unwrap_or_default().to_owned(),
+                    to_account: to.name().unwrap_or_default().to_owned(),
+                    // The store marks the default account's side cleared.
+                    from_cleared: false,
+                    to_cleared: false,
+                };
+                (draft, None)
             };
             if let Err(error) = draft.validate() {
                 errors.push(RowError {
@@ -1563,9 +1612,14 @@ impl ImportSession {
                 });
                 continue;
             }
-            if existing.iter().any(|txn| same(txn, &draft)) {
-                duplicates += 1;
-                continue;
+            match replaces {
+                // The saved half goes, so it is no duplicate.
+                Some(id) => batch.replaces.push(id),
+                None if existing.iter().any(|txn| same(txn, &draft)) => {
+                    duplicates += 1;
+                    continue;
+                }
+                None => {}
             }
             batch.transactions.push(draft);
         }
@@ -1582,7 +1636,11 @@ impl ImportSession {
                 batch.untracked_accounts.push(name);
             }
         }
-        Ok(ImportPlan { batch, duplicates })
+        Ok(ImportPlan {
+            batch,
+            duplicates,
+            transfers: transfer_at.len(),
+        })
     }
 }
 

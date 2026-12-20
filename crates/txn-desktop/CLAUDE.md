@@ -233,10 +233,16 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   the dropdown when the profiles change and drops a deleted one; `command_succeeded(SaveImportProfile)` picks the
   saved name.
 
+- **Import transfers** (`ui/import_page.rs`): a "Possible transfers" panel (`transfers_list`) between Rows to fix
+  and the preview while `ImportSession::transfer_offers()` is non-empty: `TRANSFERS_HINT`, `KEEP_ALL_TRANSFERS`
+  while any is open, one row per offer (`TransferOffer::text`) with `KEEP_ONE_TRANSFER` (or the `TRANSFER_KEPT`
+  label) and `KEEP_BOTH`. `keep_one_transfer`, `keep_both`, `keep_all_transfers` save the draft and emit a notice;
+  `load_rows` and `restore_draft` add `transfers_found`.
+
 ### Folding, jump bar, checklist (`ui/fold.rs`, `ui/summary_page.rs`, `ui/details_page.rs`, `ui/app.rs`)
 
-- The five `SummarySection`s are panels from `fold_panel`: Balances (accounts table), Chart, Budgets
-  (all in `SummaryPage`), Month ("Month to Date") and Year ("Year to Date") (in `DetailsPage`).
+- The six `SummarySection`s are panels from `fold_panel`: Balances (accounts table), Chart, Net worth,
+  Budgets (all in `SummaryPage`), Month ("Month to Date") and Year ("Year to Date") (in `DetailsPage`).
   Folded = only the heading bar (`▸`); the body is simply not added. Clicking the bar emits
   `FoldToggled(section)` (`DetailsPage`'s is re-emitted by `SummaryPage`). `TxnApp::subscribe_summary`
   turns it into `SettingsPage::toggle_summary_section`, which flips `UserSettings::folded` and emits
@@ -269,6 +275,11 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   (`✓`/`☐`, title, help, and for open steps a `checklist_go(page)` button per `step.pages()`), and
   "Hide this". Buttons emit `GoToPage(StartPage)` (`TxnApp` switches page); Hide emits `HideChecklist`
   (`SettingsPage::hide_checklist` saves `checklist_hidden = true`).
+
+- **Net worth:** a full-width `fold_panel` between the balances/chart row and the Details section, titled
+  `NetWorth::title()`; `net_worth_chart` draws `SummaryPage::net_worth()` (`Snapshot::net_worth(today())`) as one
+  `AreaChart` line (`series_color(0)`, x labels `NetWorth::label` with `x_tick_count` of `x_labels(NET_WORTH_LABELS)`,
+  tooltip title `NetWorth::hover(i)`, value the total) under the muted `NetWorth::line()`; `empty::net_worth` when empty.
 
 ### Details section of the Summary page (`ui/details_page.rs`)
 

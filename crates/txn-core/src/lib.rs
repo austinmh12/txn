@@ -77,6 +77,7 @@ pub mod matching;
 pub mod messages;
 pub mod model;
 pub mod money;
+pub mod net_worth;
 pub mod reconcile;
 pub mod schedule;
 pub mod sessions;

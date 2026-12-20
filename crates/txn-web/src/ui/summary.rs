@@ -1,11 +1,12 @@
 //! Summary page: one month picker, each tracked account's start and end balance
 //! for that month, a chart of the charted accounts' daily balances, the
-//! Budgets panel, then the Details part ([`DetailsSection`]) for the same month.
+//! Net worth chart (tracked total month by month), the Budgets panel, then the Details part ([`DetailsSection`]) for the same month.
 
 use txn_core::budgets::BudgetsPanel;
 use txn_core::chart::{Axis, ChartSeries};
 use txn_core::checklist::Checklist;
 use txn_core::empty;
+use txn_core::net_worth::NET_WORTH_LABELS;
 use txn_core::{Month, MonthSummary, Movement, SummarySection, UserSettings, messages};
 use web_sys::{ScrollIntoViewOptions, ScrollLogicalPosition};
 use yew::prelude::*;
@@ -142,6 +143,7 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
                     }
                 </section>
             </div>
+            { net_worth_section(ctx, folded(SummarySection::NetWorth), on_edit) }
             { budgets_section(ctx, state.month, folded(SummarySection::Budgets), on_edit) }
             <DetailsSection ctx={ctx.clone()} pie_slices={props.pie_slices} month={state.month}
                 state={state.details} on_action={send.reform(SummaryAction::Details)}
@@ -436,6 +438,118 @@ pub fn BalanceChart(props: &ChartProps) -> Html {
                     { for grid }
                     { for x_labels }
                     { for lines }
+                    { for crosshair }
+                    { for hover_layer }
+                </svg>
+                { for tooltip }
+            </div>
+        </div>
+    }
+}
+
+/// The Net worth section: the tracked accounts' total month by month, with
+/// core's line (now and the change since the first month) under the heading.
+fn net_worth_section(ctx: &Ctx, folded: bool, on_edit: &Callback<SettingsEdit>) -> Html {
+    let worth = ctx.data.net_worth(ctx.today);
+    html! {
+        <section class={classes!("panel", "chart-panel", "net-worth", folded.then_some("folded"))}
+            id={section_id(SummarySection::NetWorth)}>
+            { fold_heading(SummarySection::NetWorth, folded, &worth.title(), html! {}, on_edit) }
+            if !folded {
+                if let Some(line) = worth.line() {
+                    <p class="net-worth-line" title={messages::NET_WORTH_HINT}>{ line }</p>
+                }
+                <NetWorthChart ctx={ctx.clone()} />
+            }
+        </section>
+    }
+}
+
+/// Props of [`NetWorthChart`].
+#[derive(Properties, Clone, PartialEq)]
+pub struct NetWorthProps {
+    /// Shared app context (data, today, empty-state buttons).
+    pub ctx: Ctx,
+}
+
+/// One line through the month-end totals with a hover crosshair and core's
+/// hover text; the empty state when there is nothing to chart.
+#[component]
+pub fn NetWorthChart(props: &NetWorthProps) -> Html {
+    let hovered = use_state(|| None::<usize>);
+    let worth = props.ctx.data.net_worth(props.ctx.today);
+    if worth.is_empty() {
+        return html! {
+            <p class="empty-chart">{ empty_note(&props.ctx, empty::net_worth(&props.ctx.data)) }</p>
+        };
+    }
+    let totals = worth.totals();
+    let count = totals.len();
+    let geometry = ChartGeometry::new(worth.axis(), count);
+    let color = series_color(0);
+    let grid = geometry.y_ticks().into_iter().map(|(y, label)| {
+        html! {
+            <g class="tick">
+                <line x1={LEFT.to_string()} x2={(WIDTH - RIGHT).to_string()}
+                    y1={y.to_string()} y2={y.to_string()} />
+                <text x={(LEFT - 6.0).to_string()} y={y.to_string()} text-anchor="end"
+                    dominant-baseline="middle">{ label }</text>
+            </g>
+        }
+    });
+    let x_labels = geometry
+        .index_ticks(worth.x_labels(NET_WORTH_LABELS))
+        .into_iter()
+        .map(|(x, label)| {
+            html! {
+                <text class="tick" x={x.to_string()} y={(HEIGHT - BOTTOM + 16.0).to_string()}
+                    text-anchor="middle">{ label }</text>
+            }
+        });
+    let hover_layer = (0..count).map(|index| {
+        let (x, width) = geometry.column(index);
+        let hovered = hovered.clone();
+        html! {
+            <rect class="hit" x={x.to_string()} y={TOP.to_string()} width={width.to_string()}
+                height={(HEIGHT - TOP - BOTTOM).to_string()}
+                onmouseenter={Callback::from(move |_: MouseEvent| hovered.set(Some(index)))} />
+        }
+    });
+    let shown = hovered.filter(|index| *index < count);
+    let crosshair = shown.map(|index| {
+        let x = geometry.x(index).to_string();
+        html! {
+            <g class="crosshair">
+                <line x1={x.clone()} x2={x.clone()} y1={TOP.to_string()}
+                    y2={(HEIGHT - BOTTOM).to_string()} />
+                <circle class="dot" cx={x} cy={geometry.y(totals[index]).to_string()} r="4"
+                    style={format!("fill: {color}")} />
+            </g>
+        }
+    });
+    let tooltip = shown.and_then(|index| {
+        let text = worth.hover(index)?;
+        let percent = geometry.percent_x(index);
+        let style = if percent < 50.0 {
+            format!("left: calc({percent:.2}% + 12px)")
+        } else {
+            format!("right: calc({:.2}% + 12px)", 100.0 - percent)
+        };
+        Some(html! { <div class="chart-tooltip" {style}><div class="row">{ text }</div></div> })
+    });
+    let onmouseleave = {
+        let hovered = hovered.clone();
+        Callback::from(move |_: MouseEvent| hovered.set(None))
+    };
+    html! {
+        <div class="balance-chart">
+            <div class="plot" {onmouseleave}>
+                <svg viewBox={format!("0 0 {WIDTH} {HEIGHT}")} role="img"
+                    aria-label={worth.line().unwrap_or_else(|| worth.title())}>
+                    { for grid }
+                    { for x_labels }
+                    <path d={geometry.path(&totals)} fill="none" style={format!("stroke: {color}")}
+                        stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
                     { for crosshair }
                     { for hover_layer }
                 </svg>

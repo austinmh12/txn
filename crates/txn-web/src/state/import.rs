@@ -10,7 +10,7 @@
 use txn_core::bulk::{AmountRule, DescriptionRename, rows_renamed};
 use txn_core::import::{
     Answer, ColumnMap, CsvOptions, CsvTable, Field, ImportDraft, ImportError, ImportSession,
-    RowForm, import_exported, read_csv,
+    RowForm, TransferKey, import_exported, read_csv,
 };
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved, find_profile};
 use txn_core::messages::{self, filled_from_history, plural};
@@ -47,6 +47,12 @@ pub enum ImportAction {
         /// Why.
         error: String,
     },
+    /// Keep one transfer instead of the two transactions an offer pairs.
+    KeepOneTransfer(TransferKey),
+    /// Keep both transactions an offer pairs; the offer goes away.
+    KeepBoth(TransferKey),
+    /// Keep one transfer for every open offer.
+    KeepAllTransfers,
     /// "First row is a header" was ticked or cleared.
     SetHeader(bool),
     /// The "Skip rows" box changed.
@@ -137,6 +143,9 @@ impl ImportAction {
             | Self::SaveRow
             | Self::SaveBadRow
             | Self::RemoveBadRow(_)
+            | Self::KeepOneTransfer(_)
+            | Self::KeepBoth(_)
+            | Self::KeepAllTransfers
             | Self::UseProfile(_) => DraftChange::Save,
             Self::Imported | Self::Discard | Self::SavedCopy => DraftChange::Remove,
             Self::ReadFailed { .. }
@@ -442,7 +451,12 @@ impl ImportState {
         let session = self.session.as_mut()?;
         session.set_amount_rule(rule.clone());
         session.set_history(transactions);
-        filled_from_history(session.history_filled_count())
+        let found = [
+            filled_from_history(session.history_filled_count()),
+            messages::transfers_found(session.open_transfer_count()),
+        ];
+        let found: Vec<String> = found.into_iter().flatten().collect();
+        (!found.is_empty()).then(|| found.join(". "))
     }
 
     /// Applies an action.
@@ -520,6 +534,31 @@ impl ImportState {
             ImportAction::SaveBadRow => self.save_bad_row()?,
             ImportAction::CancelBadRow => self.editing_bad = None,
             ImportAction::RemoveBadRow(index) => self.remove_bad_row(index),
+            transfer @ (ImportAction::KeepOneTransfer(_)
+            | ImportAction::KeepBoth(_)
+            | ImportAction::KeepAllTransfers) => self.answer_transfer(&transfer),
+            rename @ (ImportAction::ToggleRename
+            | ImportAction::RenamePattern(_)
+            | ImportAction::RenameDescription(_)) => self.rename_action(rename),
+            ImportAction::Close => self.closing = true,
+            ImportAction::CancelClose => self.closing = false,
+            ImportAction::UseProfile(name) => self.use_profile(name),
+            ImportAction::OpenSaveProfile => {
+                self.profile_name = Some(self.picked.clone().unwrap_or_default());
+            }
+            ImportAction::ProfileName(text) => {
+                if let Some(name) = &mut self.profile_name {
+                    *name = text;
+                }
+            }
+            ImportAction::CancelSaveProfile => self.profile_name = None,
+        }
+        Ok(())
+    }
+
+    /// Opens or closes Rename descriptions, or edits its boxes.
+    fn rename_action(&mut self, action: ImportAction) {
+        match action {
             ImportAction::ToggleRename => {
                 self.renaming = match self.renaming {
                     Some(_) => None,
@@ -536,20 +575,34 @@ impl ImportState {
                     rename.description = text;
                 }
             }
-            ImportAction::Close => self.closing = true,
-            ImportAction::CancelClose => self.closing = false,
-            ImportAction::UseProfile(name) => self.use_profile(name),
-            ImportAction::OpenSaveProfile => {
-                self.profile_name = Some(self.picked.clone().unwrap_or_default());
-            }
-            ImportAction::ProfileName(text) => {
-                if let Some(name) = &mut self.profile_name {
-                    *name = text;
-                }
-            }
-            ImportAction::CancelSaveProfile => self.profile_name = None,
+            _ => {}
         }
-        Ok(())
+    }
+
+    /// Answers a transfer offer (Keep one transfer, Keep both, or all) and
+    /// sets the notice saying so.
+    fn answer_transfer(&mut self, action: &ImportAction) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        self.notice = match *action {
+            ImportAction::KeepOneTransfer(key) => {
+                let offer = session
+                    .transfer_offers()
+                    .into_iter()
+                    .find(|offer| offer.key == key);
+                session.keep_one_transfer(key);
+                offer.map(|offer| messages::transfer_kept(&offer.from_account, &offer.to_account))
+            }
+            ImportAction::KeepBoth(key) => {
+                session.keep_both(key);
+                Some(messages::BOTH_KEPT.to_owned())
+            }
+            ImportAction::KeepAllTransfers => {
+                Some(messages::transfers_kept(session.keep_all_transfers()))
+            }
+            _ => None,
+        };
     }
 
     /// Starts over with a newly chosen file, keeping the options.

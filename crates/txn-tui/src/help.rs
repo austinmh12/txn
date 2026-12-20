@@ -372,6 +372,15 @@ const IMPORT_FOCUS: &[(&str, &[Key])] = &[
         ],
     ),
     (
+        "Possible transfers",
+        &[
+            k("↑/↓", "Pick a transfer"),
+            k("Enter, k", "Keep one transfer instead of two transactions"),
+            k("b, Delete", "Keep both transactions"),
+            k("a", "Keep one transfer for every open offer"),
+        ],
+    ),
+    (
         "Preview rows",
         &[k("↑/↓, PgUp/PgDn", "Pick a row"), k("Enter, e", "Edit it")],
     ),

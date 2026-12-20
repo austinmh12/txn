@@ -701,7 +701,69 @@ mod import {
             untracked_accounts: vec!["Starbucks".into()],
             cleared_account: None,
             file_name: None,
+            replaces: Vec::new(),
         }
+    }
+
+    /// A batch whose one transfer replaces saved transaction `id`.
+    fn transfer_replacing(id: txn_core::TransactionId) -> ImportBatch {
+        ImportBatch {
+            transactions: vec![draft("", "Checking", "Card")],
+            replaces: vec![id],
+            ..ImportBatch::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn kept_transfer_replaces_the_saved_half() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let saved = store
+            .create_transaction(&draft("", "Checking", "Card payment"))
+            .await
+            .unwrap();
+        store
+            .import_transactions(&transfer_replacing(saved.id))
+            .await
+            .unwrap();
+        let left: Vec<(String, String)> = store
+            .transactions()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.from.name == "Checking")
+            .map(|t| (t.from.name, t.to.name))
+            .collect();
+        assert_eq!(left, vec![("Checking".to_owned(), "Card".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_missing_transaction_saves_nothing() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let before = store.transactions().await.unwrap().len();
+        let result = store
+            .import_transactions(&transfer_replacing(txn_core::TransactionId(999_999)))
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::NotFound { .. }))
+                && store.transactions().await.unwrap().len() == before
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_another_users_transaction_is_not_found() {
+        let db = TestDb::new().await;
+        let store = alice(&db).await;
+        let (_, bob) = db.user("bob").await;
+        let theirs = bob
+            .create_transaction(&draft("", "Checking", "Card payment"))
+            .await
+            .unwrap();
+        let result = store
+            .import_transactions(&transfer_replacing(theirs.id))
+            .await;
+        assert!(matches!(result, Err(StoreError::NotFound { .. })));
     }
 
     async fn tracked(store: &UserStore, name: &str) -> Option<bool> {
@@ -2426,6 +2488,7 @@ mod reconcile {
                 untracked_accounts: Vec::new(),
                 cleared_account: cleared.map(str::to_owned),
                 file_name: None,
+                replaces: Vec::new(),
             }
         }
 

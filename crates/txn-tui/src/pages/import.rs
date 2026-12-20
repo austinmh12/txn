@@ -56,6 +56,9 @@ pub enum ImportFocus {
     Default,
     /// The answer box for the current missing account.
     Answer,
+    /// The possible transfers: ↑↓ pick, Enter/k keep one transfer, b keep
+    /// both, a keep one for all.
+    Transfers,
     /// The preview rows: pick one to edit.
     Rows,
     /// The Import button.
@@ -271,6 +274,8 @@ pub struct ImportPage {
     pub selected: usize,
     /// Highlighted bad row.
     pub bad_selected: usize,
+    /// Highlighted possible transfer.
+    pub transfer_selected: usize,
     /// Open row editor.
     pub row_editor: Option<RowEditor>,
     /// Open description rename dialog (Ctrl+R).
@@ -410,6 +415,9 @@ impl ImportPage {
         parts.push(ImportFocus::Default);
         if session.next_question().is_some() {
             parts.push(ImportFocus::Answer);
+        }
+        if !session.transfer_offers().is_empty() {
+            parts.push(ImportFocus::Transfers);
         }
         parts.extend([ImportFocus::Rows, ImportFocus::Import]);
         parts
@@ -631,6 +639,7 @@ impl ImportPage {
         self.scroll = 0;
         self.selected = 0;
         self.bad_selected = 0;
+        self.transfer_selected = 0;
         self.row_editor = None;
         self.rename = None;
         self.answer.clear();
@@ -758,6 +767,7 @@ impl ImportPage {
                 }
             }
             ImportFocus::BadRows => return self.bad_rows_key(key),
+            ImportFocus::Transfers => return self.transfers_key(key),
             ImportFocus::Default => {
                 if handle_autocomplete_key(
                     &mut self.default_account,
@@ -953,6 +963,43 @@ impl ImportPage {
             _ => return None,
         }
         Some(Reaction::Handled)
+    }
+
+    /// Keys of the possible transfers list.
+    fn transfers_key(&mut self, key: &KeyEvent) -> Option<Reaction> {
+        let session = self.session.as_mut()?;
+        let offers = session.transfer_offers();
+        if move_selection(&mut self.transfer_selected, offers.len(), key) {
+            return Some(Reaction::Handled);
+        }
+        if !is_plain(key) {
+            return None;
+        }
+        if key.code == KeyCode::Char('a') {
+            let kept = session.keep_all_transfers();
+            return Some(Reaction::Notice(messages::transfers_kept(kept)));
+        }
+        let offer = offers.get(self.transfer_selected)?;
+        let reaction = match key.code {
+            KeyCode::Enter | KeyCode::Char('k') => {
+                session.keep_one_transfer(offer.key);
+                Reaction::Notice(messages::transfer_kept(
+                    &offer.from_account,
+                    &offer.to_account,
+                ))
+            }
+            KeyCode::Char('b') | KeyCode::Delete => {
+                session.keep_both(offer.key);
+                Reaction::Notice(messages::BOTH_KEPT.to_owned())
+            }
+            _ => return None,
+        };
+        let left = session.transfer_offers().len();
+        self.transfer_selected = self.transfer_selected.min(left.saturating_sub(1));
+        if left == 0 {
+            self.focus = ImportFocus::Rows;
+        }
+        Some(reaction)
     }
 
     /// Applies `change` now, or asks first when it would discard loaded
@@ -1409,8 +1456,12 @@ fn loaded_message(session: &ImportSession) -> String {
         1 => format!("{loaded}; 1 needs fixing"),
         _ => format!("{loaded}; {bad} need fixing"),
     };
-    match filled_from_history(session.history_filled_count()) {
+    let loaded = match filled_from_history(session.history_filled_count()) {
         Some(filled) => format!("{loaded}. {filled}"),
+        None => loaded,
+    };
+    match messages::transfers_found(session.open_transfer_count()) {
+        Some(found) => format!("{loaded}. {found}"),
         None => loaded,
     }
 }
@@ -3043,6 +3094,92 @@ mod tests {
                     message: messages::confirm_delete_profile("Chase"),
                     command: Command::DeleteImportProfile(chase()),
                 })
+            );
+        }
+    }
+
+    mod transfers {
+        use super::*;
+        use crate::test_support::{account, date, transaction};
+
+        const CARD: &str = "Date,Description,Amount\n11/3/2026,PAYMENT THANK YOU,500.00\n";
+
+        /// The card file, with Checking's payment already saved.
+        fn card_page() -> ImportPage {
+            let checking = account(1, "Empower Checking", true);
+            let payee = account(9, "CARD PAYMENT", false);
+            let mut page = mapping(CARD);
+            page.default_account = "Card".into();
+            page.set_history(&[transaction(
+                50,
+                date(2026, 11, 1),
+                "ONLINE PAYMENT",
+                50_000,
+                &checking,
+                &payee,
+            )]);
+            page.load_rows();
+            page
+        }
+
+        fn offers(page: &ImportPage) -> Vec<txn_core::import::TransferOffer> {
+            page.session.as_ref().unwrap().transfer_offers()
+        }
+
+        #[test]
+        fn loading_says_a_transfer_was_found() {
+            let mut page = card_page();
+            assert!(matches!(
+                page.load_rows(),
+                Reaction::Notice(text) if text.ends_with(
+                    "Found 1 possible transfer: keep one transfer instead of two transactions?"
+                )
+            ));
+        }
+
+        #[test]
+        fn transfers_are_focusable() {
+            assert!(card_page().focusable().contains(&ImportFocus::Transfers));
+        }
+
+        #[test]
+        fn enter_keeps_one_transfer() {
+            let mut page = card_page();
+            page.focus = ImportFocus::Transfers;
+            press(&mut page, key(KeyCode::Enter));
+            assert!(offers(&page)[0].keep_one);
+        }
+
+        #[test]
+        fn b_keeps_both_and_leaves_the_list() {
+            let mut page = card_page();
+            page.focus = ImportFocus::Transfers;
+            press(&mut page, ch('b'));
+            assert_eq!((offers(&page).len(), page.focus), (0, ImportFocus::Rows));
+        }
+
+        #[test]
+        fn a_keeps_all() {
+            let mut page = card_page();
+            page.focus = ImportFocus::Transfers;
+            assert_eq!(
+                press(&mut page, ch('a')),
+                Reaction::Notice("Keeping 1 transfer".into())
+            );
+        }
+
+        #[test]
+        fn kept_transfer_imports_one_replacing_the_saved_half() {
+            let mut page = card_page();
+            page.focus = ImportFocus::Transfers;
+            press(&mut page, key(KeyCode::Enter));
+            let Reaction::Run(Command::ImportTransactions { batch, .. }) = page.import(&data())
+            else {
+                panic!("no import");
+            };
+            assert_eq!(
+                (batch.transactions.len(), batch.replaces),
+                (1, vec![txn_core::TransactionId(50)])
             );
         }
     }

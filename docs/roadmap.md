@@ -106,7 +106,7 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
 
 - [x] **4. Import profiles per bank.** ([#4](https://github.com/austinmh12/txn/issues/4)) Save the column mapping, rows to skip and default account as
   a named profile ("Chase checking") and pick it when loading a file, so a monthly import is one step.
-- [ ] **5. Match transfers across files.** ([#5](https://github.com/austinmh12/txn/issues/5)) A card payment appears in both the checking CSV and the
+- [x] **5. Match transfers across files.** ([#5](https://github.com/austinmh12/txn/issues/5)) A card payment appears in both the checking CSV and the
   card CSV. On import, find the pair (same amount, a few days apart, opposite accounts) and offer to
   keep one transfer instead of two transactions.
 - [x] **6. Suggest repeats from history.** ([#6](https://github.com/austinmh12/txn/issues/6)) When the same description and amount recur monthly (rent,
@@ -117,7 +117,7 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
 
 ### The bigger picture
 
-- [ ] **8. Net worth over time.** ([#8](https://github.com/austinmh12/txn/issues/8)) A chart of the tracked accounts' total, month by month for the
+- [x] **8. Net worth over time.** ([#8](https://github.com/austinmh12/txn/issues/8)) A chart of the tracked accounts' total, month by month for the
   last year or two (the month-end balances already exist).
 - [ ] **9. Category groups.** ([#9](https://github.com/austinmh12/txn/issues/9)) Categories can sit under a group (Food → Groceries, Restaurants);
   Summary totals groups (expandable) and budgets can be set per group.
