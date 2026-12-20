@@ -14,13 +14,13 @@ use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
+use txn_core::Snapshot;
 use txn_core::api::BudgetChange;
-use txn_core::budgets::{self, BudgetForm};
+use txn_core::budgets::{BudgetForm, BudgetHistoryLine, BudgetTarget};
 use txn_core::messages::{
     BUDGET_AMOUNT_HINT, BUDGET_AMOUNT_LABEL, BUDGET_FROM_LABEL, BUDGET_HISTORY_LABEL,
-    BUDGET_REMOVE, NO_BUDGET_HISTORY, budget_entry,
+    BUDGET_REMOVE, NO_BUDGET_HISTORY,
 };
-use txn_core::{Budget, BudgetId, CategoryId, Snapshot};
 
 use crate::dates::today;
 use crate::ui::month_picker::{MonthChanged, MonthPicker};
@@ -39,8 +39,8 @@ pub enum BudgetEvent {
 /// The dialog's content.
 pub struct BudgetDialog {
     form: BudgetForm,
-    /// The category's entries, oldest first.
-    history: Vec<Budget>,
+    /// The category's (or group's) entries, oldest first.
+    history: Vec<BudgetHistoryLine>,
     amount: Entity<InputState>,
     picker: Entity<MonthPicker>,
     /// Why the last Save was refused.
@@ -51,14 +51,18 @@ pub struct BudgetDialog {
 impl EventEmitter<BudgetEvent> for BudgetDialog {}
 
 impl BudgetDialog {
-    /// A dialog for `category`: From is this month, Amount that month's budget.
+    /// A dialog for a category or group: From is this month, Amount that
+    /// month's budget.
     pub fn new(
-        category: CategoryId,
+        target: BudgetTarget,
         data: &Snapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let form = BudgetForm::new(category, &data.budgets, today());
+        let form = match target {
+            BudgetTarget::Category(id) => BudgetForm::new(id, &data.budgets, today()),
+            BudgetTarget::Group(id) => BudgetForm::for_group(id, &data.group_budgets, today()),
+        };
         let amount = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(BUDGET_AMOUNT_HINT);
             input.set_value(form.amount.clone(), window, cx);
@@ -103,16 +107,13 @@ impl BudgetDialog {
     }
 
     fn refresh_history(&mut self, data: &Snapshot) {
-        self.history = budgets::history(&data.budgets, self.form.category)
-            .into_iter()
-            .cloned()
-            .collect();
+        self.history = self.form.history(data.budget_book());
     }
 
     /// The history lines shown, oldest first.
     #[cfg(test)]
     pub fn history_lines(&self) -> Vec<String> {
-        self.history.iter().map(budget_entry).collect()
+        self.history.iter().map(|line| line.text.clone()).collect()
     }
 
     /// The error shown under Save, if any.
@@ -149,10 +150,10 @@ impl BudgetDialog {
         cx.notify();
     }
 
-    /// Reports [`BudgetEvent::Remove`] for the history entry `id`.
-    pub fn remove(&mut self, id: BudgetId, cx: &mut Context<Self>) {
-        if let Some(entry) = self.history.iter().find(|b| b.id == id) {
-            cx.emit(BudgetEvent::Remove(BudgetForm::removal(entry)));
+    /// Reports [`BudgetEvent::Remove`] for history line `index`.
+    pub fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(entry) = self.history.get(index) {
+            cx.emit(BudgetEvent::Remove(entry.removal));
         }
     }
 
@@ -167,28 +168,22 @@ impl BudgetDialog {
                 .child(NO_BUDGET_HISTORY)
                 .into_any_element()
         } else {
-            let rows = self.history.iter().map(|entry| {
-                let id = entry.id;
+            let rows = self.history.iter().enumerate().map(|(index, entry)| {
+                let id = i64::try_from(index).unwrap_or_default();
                 h_flex()
-                    .id(row_id("budget-entry", id.0))
+                    .id(row_id("budget-entry", id))
                     .gap_3()
                     .py_1()
                     .items_center()
                     .border_b_1()
                     .border_color(border)
+                    .child(div().flex_1().min_w_0().text_sm().child(entry.text.clone()))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .child(budget_entry(entry)),
-                    )
-                    .child(
-                        Button::new(row_id("remove-budget", id.0))
+                        Button::new(row_id("remove-budget", id))
                             .label(BUDGET_REMOVE)
                             .xsmall()
                             .danger()
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove(id, cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
                     )
             });
             div()
@@ -274,8 +269,14 @@ mod tests {
     ) {
         cx.update(gpui_kit::init);
         let data = data();
-        let (dialog, cx) =
-            cx.add_window_view(|window, cx| BudgetDialog::new(CategoryId(10), &data, window, cx));
+        let (dialog, cx) = cx.add_window_view(|window, cx| {
+            BudgetDialog::new(
+                BudgetTarget::Category(txn_core::CategoryId(10)),
+                &data,
+                window,
+                cx,
+            )
+        });
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink = events.clone();
         cx.update(|_, cx| {
@@ -362,7 +363,7 @@ mod tests {
     #[gpui_kit::test]
     fn remove_deletes_exactly_that_entry(cx: &mut TestAppContext) {
         let (dialog, events, cx) = mount(cx);
-        dialog.update(cx, |d, cx| d.remove(BudgetId(1), cx));
+        dialog.update(cx, |d, cx| d.remove(0, cx));
         assert_eq!(
             events.borrow().as_slice(),
             [BudgetEvent::Remove(BudgetChange {
@@ -375,7 +376,7 @@ mod tests {
     #[gpui_kit::test]
     fn removing_an_unknown_entry_does_nothing(cx: &mut TestAppContext) {
         let (dialog, events, cx) = mount(cx);
-        dialog.update(cx, |d, cx| d.remove(BudgetId(99), cx));
+        dialog.update(cx, |d, cx| d.remove(99, cx));
         assert!(events.borrow().is_empty());
     }
 

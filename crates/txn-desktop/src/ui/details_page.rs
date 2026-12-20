@@ -17,22 +17,22 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    App, Bounds, Context, Div, EventEmitter, FontWeight, InteractiveElement as _, IntoElement,
-    MouseMoveEvent, ParentElement as _, Pixels, Point, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Pixels, Point,
+    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, canvas,
+    div, point, prelude::FluentBuilder as _, px,
 };
-use txn_core::budgets::{BudgetProgress, LineBudget};
+use txn_core::budgets::{BudgetBook, BudgetProgress, LineBudget};
 use txn_core::colors::ColorRole;
 use txn_core::details::{
     Compare, DEFAULT_PIE_SLICES, Details, DetailsView, Flow, Line, Pie, RING_KEY, RowScope,
-    Section, SectionLine, Slice, Totals,
+    Section, SectionLine, Slice, Totals, toggle_group,
 };
 use txn_core::empty;
 use txn_core::messages::{
     BUDGET_COLUMN, LEFT_COLUMN, SECTION_LINE_SEPARATOR, YTD_BUDGET_COLUMN, YTD_LEFT_COLUMN,
 };
-use txn_core::{Budget, MONTH_NAMES, Money, Month, Snapshot, SummarySection};
+use txn_core::{CategoryGroupId, MONTH_NAMES, Money, Month, Snapshot, SummarySection};
 
 use crate::dates::today;
 use crate::grid::Align;
@@ -64,6 +64,9 @@ pub struct DetailsPage {
     view: DetailsView,
     /// Rows with money this month, or every category/account; kept like `view`.
     scope: RowScope,
+    /// Category groups whose categories are listed under them (clicking a
+    /// group's name toggles it); kept like `view`.
+    open_groups: Vec<CategoryGroupId>,
     /// The pie slice under the mouse, if any (one across all pies).
     hovered: Option<PieHover>,
     /// How many lines each pie shows before "Everything else" (the user's
@@ -88,6 +91,7 @@ impl DetailsPage {
             month: Month::containing(today()),
             view: DetailsView::default(),
             scope: RowScope::default(),
+            open_groups: Vec::new(),
             hovered: None,
             pie_slices: DEFAULT_PIE_SLICES as usize,
             folded: Vec::new(),
@@ -168,14 +172,23 @@ impl DetailsPage {
         shown_pie(section, self.pie_slices)
     }
 
-    /// The rows of `section` listed in both tables under the chosen scope.
+    /// The rows of `section` listed in both tables under the chosen scope,
+    /// with category groups (open ones followed by their categories).
     pub fn rows(&self, details: &Details, section: &Section) -> Vec<Line> {
-        details.rows(
+        details.grouped_rows(
             section,
             self.scope,
             &self.data.categories,
             &self.data.accounts,
+            &self.data.category_groups,
+            &self.open_groups,
         )
+    }
+
+    /// Shows or hides the categories of `group` in both tables.
+    pub fn toggle_group(&mut self, group: CategoryGroupId, cx: &mut Context<Self>) {
+        toggle_group(&mut self.open_groups, group);
+        cx.notify();
     }
 
     /// Records what the mouse is over in `flow`'s pie (`None`: a ring gap,
@@ -605,7 +618,8 @@ fn month_table(
     details: &Details,
     section: &Section,
     rows: &[Line],
-    budgets: &[Budget],
+    budgets: BudgetBook<'_>,
+    page: &Entity<DetailsPage>,
     cx: &App,
 ) -> Div {
     let show = details.shows_budgets(section, budgets);
@@ -642,11 +656,8 @@ fn month_table(
             show,
             budget: details.line_budget(section, line, budgets),
         };
-        let cells = sheet_row(cx).child(text_cell(
-            line.name.clone(),
-            Some(CATEGORY_WIDTH),
-            Align::Left,
-        ));
+        let key = format!("month-name-{}-{i}", section.flow.label());
+        let cells = sheet_row(cx).child(name_cell(line, CATEGORY_WIDTH, key, page));
         table = table.child(month_row(cells, &row, cx));
     }
     let row = MonthRow {
@@ -691,6 +702,24 @@ fn shaded_cell(section: &Section, amount: Money, cx: &App) -> Div {
     })
 }
 
+/// A row's first cell: the name, or for a group a clickable `▸ Food` /
+/// `▾ Food` that shows or hides its categories.
+fn name_cell(line: &Line, width: f32, key: String, page: &Entity<DetailsPage>) -> AnyElement {
+    let Some(group) = line.group() else {
+        return text_cell(line.label(), Some(width), Align::Left).into_any_element();
+    };
+    let page = page.clone();
+    text_cell(line.label(), Some(width), Align::Left)
+        .font_weight(FontWeight::BOLD)
+        .id(SharedString::from(key))
+        .cursor_pointer()
+        .tooltip(|window, cx| Tooltip::new(txn_core::messages::GROUP_TOGGLE_HINT).build(window, cx))
+        .on_click(move |_, _, cx| {
+            page.update(cx, |page, cx| page.toggle_group(group, cx));
+        })
+        .into_any_element()
+}
+
 /// The month number `index` (0 = January) of `year`.
 fn month_at(year: i32, index: usize) -> Option<Month> {
     Month::new(year, u32::try_from(index + 1).ok()?)
@@ -699,7 +728,13 @@ fn month_at(year: i32, index: usize) -> Option<Month> {
 /// Category | January … December | Total, for each section; month cells
 /// shaded by size relative to the section's largest month. A month with a
 /// budget has coloured text instead (Good within, Bad over) and no shading.
-fn year_table(details: &Details, rows: &[Vec<Line>; 3], budgets: &[Budget], cx: &App) -> Div {
+fn year_table(
+    details: &Details,
+    rows: &[Vec<Line>; 3],
+    budgets: BudgetBook<'_>,
+    page: &Entity<DetailsPage>,
+    cx: &App,
+) -> Div {
     let mut table = v_flex()
         .w_full()
         .min_w(px(YEAR_CATEGORY_WIDTH + 13. * YEAR_MONEY_WIDTH));
@@ -724,10 +759,11 @@ fn year_table(details: &Details, rows: &[Vec<Line>; 3], budgets: &[Budget], cx: 
             let line_budget = details.line_budget(section, line, budgets);
             table = table.child(
                 sheet_row(cx)
-                    .child(text_cell(
-                        line.name.clone(),
-                        Some(YEAR_CATEGORY_WIDTH),
-                        Align::Left,
+                    .child(name_cell(
+                        line,
+                        YEAR_CATEGORY_WIDTH,
+                        format!("year-name-{}-{}", section.flow.label(), line.name),
+                        page,
                     ))
                     .children(line.totals.by_month.iter().enumerate().map(|(i, amount)| {
                         match line_budget.and_then(|b| b.by_month[i]) {
@@ -773,6 +809,9 @@ fn year_table(details: &Details, rows: &[Vec<Line>; 3], budgets: &[Budget], cx: 
 impl Render for DetailsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let details = self.details();
+        let page = cx.entity();
+        let data = Rc::clone(&self.data);
+        let budgets = data.budget_book();
         let rows = details
             .sections()
             .map(|section| self.rows(&details, section));
@@ -791,13 +830,13 @@ impl Render for DetailsPage {
             .into_iter()
             .zip(&rows)
             .map(|(section, rows)| {
-                let line = details.section_line(section, &self.data.budgets);
+                let line = details.section_line(section, budgets);
                 v_flex().gap_1().child(section_line_view(&line, cx)).child(
                     h_flex()
                         .flex_wrap()
                         .items_start()
                         .gap_4()
-                        .child(month_table(&details, section, rows, &self.data.budgets, cx))
+                        .child(month_table(&details, section, rows, budgets, &page, cx))
                         .when_some(self.pie(section), |row, pie| {
                             row.child(pie_block(section, pie, self.hover_in(section.flow), cx))
                         }),
@@ -863,11 +902,9 @@ impl Render for DetailsPage {
                             ))
                         } else {
                             panel.child(
-                                div()
-                                    .id("year-grid")
-                                    .w_full()
-                                    .overflow_x_scrollbar()
-                                    .child(year_table(&details, &rows, &self.data.budgets, cx)),
+                                div().id("year-grid").w_full().overflow_x_scrollbar().child(
+                                    year_table(&details, &rows, self.data.budget_book(), &page, cx),
+                                ),
                             )
                         }
                     }),
@@ -911,6 +948,31 @@ mod tests {
         });
         page.update_in(cx, |page, _, cx| page.set_data(data, cx));
         (page, cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_group_row_opens_to_show_its_categories(cx: &mut TestAppContext) {
+        let (page, cx) = mount(cx);
+        page.update_in(cx, |page, _, cx| {
+            let mut data = (*page.data).clone();
+            data.category_groups = vec![txn_core::CategoryGroup {
+                id: CategoryGroupId(5),
+                name: "Misc".into(),
+                categories: vec![txn_core::CategoryId(1)],
+            }];
+            page.set_data(Rc::new(data), cx);
+            page.set_month(month(2020, 4), cx);
+        });
+        let closed = rows(&page, cx, |details| &details.debit);
+        page.update_in(cx, |page, _, cx| page.toggle_group(CategoryGroupId(5), cx));
+        let open = rows(&page, cx, |details| &details.debit);
+        assert_eq!(
+            (closed, open),
+            (
+                vec!["Misc".to_owned()],
+                vec!["Misc".to_owned(), txn_core::OTHER_CATEGORY.to_owned()]
+            )
+        );
     }
 
     #[gpui_kit::test]
