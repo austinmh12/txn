@@ -540,13 +540,12 @@ impl App {
                 self.transactions.editor = None;
             }
             Command::UpdateRepeat(..) => self.repeats.editor = None,
-            Command::CreateCategory(_) | Command::RenameCategory(..) => {
-                self.categories.prompt = None;
-            }
-            // A removal keeps the dialog open to show the shorter history.
-            Command::SetBudget { change, .. } if change.amount.is_some() => {
-                self.categories.budget = None;
-            }
+            Command::CreateCategory(_)
+            | Command::RenameCategory(..)
+            | Command::SetBudget { .. }
+            | Command::SetGroupBudget { .. }
+            | Command::SetCategoryGroup { .. }
+            | Command::RenameGroup(..) => self.categories.saved(command),
             Command::RenameAccount(..) | Command::MergeAccounts(..) => self.accounts.prompt = None,
             Command::RenameAccounts(_) => self.accounts.rename = None,
             Command::Reconcile { .. } => self.accounts.reconcile = None,
@@ -614,7 +613,7 @@ impl App {
             | Command::AcceptSuggestion(_)
             | Command::DismissSuggestion(_)
             | Command::DeleteCategory(_)
-            | Command::SetBudget { .. }
+            | Command::DeleteGroup(_)
             | Command::DeleteImportProfile(_)
             | Command::SetAccountTracked(..)
             | Command::SetAccountsTracked(_) => {}

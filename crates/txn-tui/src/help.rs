@@ -217,6 +217,12 @@ const CATEGORIES: &[Key] = &[
         "Delete it (its transactions go to Other)",
         "d delete",
     ),
+    kf(
+        "g",
+        "Group it (a new name makes a group; blank = none)",
+        "g group",
+    ),
+    k("r, b, d on a group", "Rename, budget or delete the group (categories stay)"),
     QUIT,
 ];
 

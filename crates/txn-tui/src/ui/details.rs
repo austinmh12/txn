@@ -18,7 +18,7 @@ use txn_core::details::{
 use txn_core::{MONTH_NAMES, Money, Snapshot, empty, messages};
 
 use crate::app::App;
-use crate::pages::summary::SummaryPart;
+use crate::pages::summary::{SummaryPage, SummaryPart};
 use crate::ui::{SELECTED, panel, render_empty, rgb_bytes, series_color};
 
 const CATEGORY_WIDTH: u16 = 18;
@@ -74,12 +74,12 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
     let mut section_rows = Vec::new();
     let (table, table_area, pie_area) = match part {
         SummaryPart::Year => (
-            year_table(&details, page.scope, &app.data, active),
+            year_table(&details, page, &app.data, active),
             area,
             None,
         ),
         SummaryPart::Balances | SummaryPart::Month => {
-            let budgets = details.shows_budgets(&details.debit, &app.data.budgets);
+            let budgets = details.shows_budgets(&details.debit, app.data.budget_book());
             let columns = Columns::fit(area.width, budgets);
             let pies = details.sections().iter().any(|s| !s.pie(limit).is_empty());
             let (table_area, pie_area) = if pies {
@@ -89,7 +89,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
             };
             let (table, row, headings) = month_table(
                 &details,
-                page.scope,
+                page,
                 &app.data,
                 active,
                 columns,
@@ -128,7 +128,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, part: SummaryPart) {
         );
     }
     if let Some(explain_area) = explain_area {
-        let lines = explanation(&details, page.scope, &app.data, page.selected);
+        let lines = explanation(&details, page, &app.data, page.selected);
         let text = Paragraph::new(lines)
             .style(Style::new().fg(Color::Gray))
             .wrap(Wrap { trim: true });
@@ -259,7 +259,7 @@ fn view_toggle(active: DetailsView) -> Vec<Span<'static>> {
 /// is highlighted.
 fn month_table<'a>(
     details: &'a Details,
-    scope: RowScope,
+    page: &SummaryPage,
     data: &Snapshot,
     active: bool,
     columns: Columns,
@@ -289,21 +289,21 @@ fn month_table<'a>(
     for section in details.sections() {
         headings.push(rows.len());
         rows.push(section_header(details, section));
-        for line in details.rows(section, scope, &data.categories, &data.accounts) {
-            let figures = details.line_budget(section, &line, &data.budgets);
+        for line in page.rows(details, section, data) {
+            let figures = details.line_budget(section, &line, data.budget_book());
             if selectable == selected {
                 selected_row = Some(rows.len());
             }
             selectable += 1;
             rows.push(Row::new(month_cells(
-                line.name,
+                line.label(),
                 section.flow,
                 &line.totals,
                 columns,
                 figures.map_or((None, None), |f| (f.month, f.year_to_date)),
             )));
         }
-        let figures = details.total_budget(section, &data.budgets);
+        let figures = details.total_budget(section, data.budget_book());
         if selectable == selected {
             selected_row = Some(rows.len());
         }
@@ -352,7 +352,7 @@ fn render_section_lines(
         else {
             continue;
         };
-        let line = section_line_spans(&details.section_line(section, &data.budgets));
+        let line = section_line_spans(&details.section_line(section, data.budget_book()));
         let rect = Rect::new(inner.x, y, inner.width, 1);
         frame.render_widget(Clear, rect);
         frame.render_widget(Paragraph::new(line).style(section_band()), rect);
@@ -384,14 +384,14 @@ fn section_line_spans(line: &SectionLine) -> Line<'static> {
 /// for a budgeted Debit line or total, the month's and year to date's budget.
 fn explanation(
     details: &Details,
-    scope: RowScope,
+    page: &SummaryPage,
     data: &Snapshot,
     selected: usize,
 ) -> Vec<Line<'static>> {
     let mut remaining = selected;
     let mut last = None;
     for section in details.sections() {
-        let lines = details.rows(section, scope, &data.categories, &data.accounts);
+        let lines = page.rows(details, section, data);
         let entries = lines.into_iter().map(Some).chain(std::iter::once(None));
         for line in entries {
             last = Some((section, line.clone()));
@@ -426,8 +426,8 @@ fn explain_row(
         })
         .collect();
     let figures = match line {
-        Some(line) => details.line_budget(section, line, &data.budgets),
-        None => details.total_budget(section, &data.budgets),
+        Some(line) => details.line_budget(section, line, data.budget_book()),
+        None => details.total_budget(section, data.budget_book()),
     };
     if let Some(figures) = figures {
         texts.extend(figures.explain_month(details.month));
@@ -638,7 +638,7 @@ fn legend_lines(pie: &Pie) -> Vec<Line<'static>> {
 /// bold.
 fn year_table<'a>(
     details: &'a Details,
-    scope: RowScope,
+    page: &SummaryPage,
     data: &Snapshot,
     active: bool,
 ) -> Table<'a> {
@@ -651,9 +651,9 @@ fn year_table<'a>(
     for section in details.sections() {
         rows.push(section_header(details, section));
         let color = section_color(section);
-        for line in details.rows(section, scope, &data.categories, &data.accounts) {
-            let figures = details.line_budget(section, &line, &data.budgets);
-            let mut cells = vec![Cell::from(line.name)];
+        for line in page.rows(details, section, data) {
+            let figures = details.line_budget(section, &line, data.budget_book());
+            let mut cells = vec![Cell::from(line.label())];
             cells.extend(line.totals.by_month.iter().enumerate().map(|(i, amount)| {
                 if let Some(p) = figures.as_ref().and_then(|f| f.by_month[i].as_ref()) {
                     return plain(*amount).style(role_style(p.role()));
@@ -670,7 +670,7 @@ fn year_table<'a>(
             cells.push(plain(line.totals.year()).style(Style::new().add_modifier(Modifier::BOLD)));
             rows.push(Row::new(cells));
         }
-        let figures = details.total_budget(section, &data.budgets);
+        let figures = details.total_budget(section, data.budget_book());
         rows.push(total_row(
             &section.total,
             figures.as_ref().map(|f| &f.by_month),

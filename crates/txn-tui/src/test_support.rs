@@ -144,6 +144,17 @@ pub fn data() -> Snapshot {
     }
 }
 
+/// [`data`] with "Groceries" in a group "Food" (id 7).
+pub fn with_food_group() -> Snapshot {
+    let mut data = data();
+    data.category_groups = vec![txn_core::CategoryGroup {
+        id: txn_core::CategoryGroupId(7),
+        name: "Food".into(),
+        categories: vec![txn_core::CategoryId(2)],
+    }];
+    data
+}
+
 /// A budget entry: `cents` a month for `category` from the first of
 /// `year`-`month`.
 pub fn budget(id: i64, category: &Category, year: i32, month: u32, cents: i64) -> Budget {
