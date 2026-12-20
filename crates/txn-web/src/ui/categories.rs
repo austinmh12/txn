@@ -1,17 +1,20 @@
-//! Categories page: list, add, rename and delete ("Other" is locked).
+//! Categories page: list, add, rename and delete ("Other" is locked); put
+//! categories in groups and rename, delete or budget the groups.
 
-use txn_core::api::{BudgetChange, BudgetSaved, DeleteCategoryResponse};
+use serde::de::IgnoredAny;
+use txn_core::api::{BudgetChange, CategoryGrouped, DeleteCategoryResponse};
 use txn_core::budgets;
 use txn_core::empty;
-use txn_core::{Category, filter_by_name, messages};
+use txn_core::groups::{CategoryRow, category_rows};
+use txn_core::{Category, CategoryGroup, messages};
 use yew::prelude::*;
 
 use super::month_picker::MonthPicker;
-use super::widgets::{Modal, empty_note, empty_row, rename_modal};
+use super::widgets::{Modal, empty_note, empty_row, group_input, rename_modal};
 use super::{PageProps, confirm, input_value};
 use crate::state::api::ApiRequest;
 use crate::state::budgets::{BudgetCall, BudgetDialog};
-use crate::state::categories::{CategoryEditor, delete_prompt};
+use crate::state::categories::{CategoryEditor, delete_prompt, group_delete_prompt};
 use crate::state::month::MonthAction;
 
 /// The Categories page.
@@ -149,7 +152,7 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
         let ctx = ctx.clone();
         move |call: BudgetCall, close: bool| {
             let editor = editor.clone();
-            ctx.submit(Ok(call.request), move |_: BudgetSaved| {
+            ctx.submit(Ok(call.request), move |_: IgnoredAny| {
                 if close {
                     let mut next = (*editor).clone();
                     next.close_budget();
@@ -199,21 +202,146 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
         })
     };
 
+    let start_group = |category: &Category| {
+        let editor = editor.clone();
+        let category = category.clone();
+        let data = ctx.data.clone();
+        Callback::from(move |_: MouseEvent| {
+            let mut next = (*editor).clone();
+            next.start_group(&category, &data);
+            editor.set(next);
+        })
+    };
+    let close_group = {
+        let editor = editor.clone();
+        Callback::from(move |()| {
+            let mut next = (*editor).clone();
+            next.close_group();
+            editor.set(next);
+        })
+    };
+    let on_group_text = {
+        let editor = editor.clone();
+        Callback::from(move |text: String| {
+            let mut next = (*editor).clone();
+            next.set_group_text(text);
+            editor.set(next);
+        })
+    };
+    let on_group_save = {
+        let editor = editor.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let Some(dialog) = editor.grouping.clone() else {
+                return;
+            };
+            let editor = editor.clone();
+            ctx.submit(dialog.request(), move |saved: CategoryGrouped| {
+                let mut next = (*editor).clone();
+                next.close_group();
+                editor.set(next);
+                dialog.saved_message(saved.group.as_ref())
+            });
+        })
+    };
+    let start_group_budget = |group: &CategoryGroup| {
+        let editor = editor.clone();
+        let group = group.clone();
+        let (data, today) = (ctx.data.clone(), ctx.today);
+        Callback::from(move |_: MouseEvent| {
+            let mut next = (*editor).clone();
+            next.start_group_budget(&group, &data, today);
+            editor.set(next);
+        })
+    };
+    let start_group_rename = |group: &CategoryGroup| {
+        let editor = editor.clone();
+        let group = group.clone();
+        Callback::from(move |_: MouseEvent| {
+            let mut next = (*editor).clone();
+            next.start_group_rename(&group);
+            editor.set(next);
+        })
+    };
+    let on_group_rename_text = update(CategoryEditor::set_group_rename_text);
+    let cancel_group_rename = {
+        let editor = editor.clone();
+        Callback::from(move |()| {
+            let mut next = (*editor).clone();
+            next.cancel_group_rename();
+            editor.set(next);
+        })
+    };
+    let on_group_rename = {
+        let editor = editor.clone();
+        let ctx = ctx.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let (Some(rename), Some(request)) =
+                (editor.renaming_group.clone(), editor.group_rename_request())
+            else {
+                return;
+            };
+            let editor = editor.clone();
+            ctx.submit(request, move |group: CategoryGroup| {
+                let mut next = (*editor).clone();
+                next.cancel_group_rename();
+                editor.set(next);
+                messages::group_renamed(&rename.original, &group.name)
+            });
+        })
+    };
+    let delete_group = |group: &CategoryGroup| {
+        let ctx = ctx.clone();
+        let group = group.clone();
+        Callback::from(move |_: MouseEvent| {
+            if !confirm(&group_delete_prompt(&ctx.data, &group)) {
+                return;
+            }
+            ctx.submit(
+                Ok(ApiRequest::delete_category_group(group.id)),
+                move |deleted: CategoryGroup| messages::group_deleted(&deleted.name),
+            );
+        })
+    };
+    let group_row = |row: &CategoryRow<'_>, group: &CategoryGroup| {
+        let budget = budgets::group_current(&ctx.data.group_budgets, group.id, ctx.today)
+            .map(|amount| amount.to_string())
+            .unwrap_or_default();
+        html! {
+            <tr class="group">
+                <th scope="row">{ row.label() }</th>
+                <td class="money">{ budget }</td>
+                <td class="actions">
+                    <button onclick={start_group_budget(group)}>{ messages::BUDGET_BUTTON }</button>
+                    <button onclick={start_group_rename(group)}>{ messages::RENAME_GROUP_BUTTON }</button>
+                    <button class="danger" onclick={delete_group(group)}>
+                        { messages::DELETE_GROUP_BUTTON }
+                    </button>
+                </td>
+            </tr>
+        }
+    };
+
     let renaming_id = editor.renaming.as_ref().map(|rename| rename.id);
-    let row = |category: &Category| {
+    let row = |label: String, category: &Category| {
         let budget = budgets::current(&ctx.data.budgets, category.id, ctx.today)
             .map(|amount| amount.to_string())
             .unwrap_or_default();
         let budget_button = budgets::can_budget(category).then(|| {
             html! { <button onclick={start_budget(category)}>{ messages::BUDGET_BUTTON }</button> }
         });
+        let group_button =
+            html! { <button onclick={start_group(category)}>{ messages::GROUP_BUTTON }</button> };
         if category.is_protected {
             html! {
                 <tr class="locked">
-                    <td>{ category.name.clone() }</td>
+                    <td class="name">{ label }</td>
                     <td class="money">{ budget }</td>
                     <td class="actions">
                         { for budget_button }
+                        { group_button }
                         <span class="lock">{ "Locked" }</span>
                     </td>
                 </tr>
@@ -221,10 +349,11 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
         } else {
             html! {
                 <tr class={classes!((renaming_id == Some(category.id)).then_some("selected"))}>
-                    <td>{ category.name.clone() }</td>
+                    <td class="name">{ label }</td>
                     <td class="money">{ budget }</td>
                     <td class="actions">
                         { for budget_button }
+                        { group_button }
                         <button onclick={start_rename(category)}>{ "Rename" }</button>
                         <button class="danger" onclick={delete(category)}>{ "Delete" }</button>
                     </td>
@@ -271,7 +400,43 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
             </Modal>
         }
     });
-    let shown = filter_by_name(&ctx.data.categories, &filter);
+    let group_dialog = editor.grouping.as_ref().map(|dialog| {
+        let title = dialog.title();
+        html! {
+            <Modal label={title.clone()} on_close={close_group.clone()}>
+                <form class="panel" onsubmit={on_group_save.clone()}>
+                    <h2>{ title }</h2>
+                    <table class="form">
+                        <tr>
+                            <th>{ messages::GROUP_LABEL }</th>
+                            <td>
+                                { group_input(ctx, "category-group", &dialog.form.name,
+                                    on_group_text.clone()) }
+                                <p class="note">{ messages::GROUP_HINT }</p>
+                            </td>
+                        </tr>
+                    </table>
+                    <div class="buttons">
+                        <button type="submit" class="primary">{ "Save" }</button>
+                        <button type="button" onclick={close_group.reform(|_: MouseEvent| ())}>
+                            { "Close" }
+                        </button>
+                    </div>
+                </form>
+            </Modal>
+        }
+    });
+    let group_rename_dialog = editor.renaming_group.as_ref().map(|rename| {
+        rename_modal(
+            messages::RENAME_GROUP_BUTTON,
+            rename,
+            on_group_rename_text.clone(),
+            on_group_rename.clone(),
+            &cancel_group_rename,
+            None,
+        )
+    });
+    let shown = category_rows(&ctx.data.categories, &ctx.data.category_groups, &filter);
     let rename_dialog = editor.renaming.as_ref().map(|rename| {
         rename_modal(
             "Rename Category",
@@ -295,7 +460,10 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
                 value={(*filter).clone()} oninput={on_filter} />
             <div class="table-scroll"><table class="sheet">
                 <tr><th>{ "Name" }</th><th class="money">{ messages::BUDGET_COLUMN }</th><th></th></tr>
-                { for shown.iter().copied().map(row) }
+                { for shown.iter().map(|r| match r {
+                    CategoryRow::Group(group) => group_row(r, group),
+                    CategoryRow::Category { category, .. } => row(r.label(), category),
+                }) }
                 if shown.is_empty() {
                     { empty_row(ctx, 3, empty::categories()) }
                 }
@@ -305,6 +473,8 @@ pub fn CategoriesPage(props: &PageProps) -> Html {
             }
             { for rename_dialog }
             { for budget_dialog }
+            { for group_dialog }
+            { for group_rename_dialog }
         </section>
     }
 }

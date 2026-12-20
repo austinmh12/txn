@@ -272,3 +272,45 @@ mod headings {
         );
     }
 }
+
+mod groups {
+    use super::*;
+    use txn_core::{CategoryGroup, CategoryGroupId};
+
+    fn with_group() -> Snapshot {
+        let mut data = data();
+        let ids = data.categories.iter().map(|c| c.id).collect();
+        data.category_groups = vec![CategoryGroup {
+            id: CategoryGroupId(9),
+            name: "Everything".into(),
+            categories: ids,
+        }];
+        data
+    }
+
+    fn labels(state: &DetailsState) -> Vec<String> {
+        let data = with_group();
+        let details = state.details(&data, date(2026, 11, 25), Month::new(2026, 11).unwrap());
+        state
+            .rows(&details, &details.debit, &data)
+            .iter()
+            .map(Line::label)
+            .collect()
+    }
+
+    #[test]
+    fn rows_start_with_the_group_closed() {
+        assert_eq!(labels(&DetailsState::new()), ["▸ Everything"]);
+    }
+
+    #[test]
+    fn toggling_lists_the_groups_categories() {
+        let mut state = DetailsState::new();
+        state.apply(DetailsAction::ToggleGroup(CategoryGroupId(9)));
+        let open = labels(&state);
+        assert_eq!(
+            (open.first().map(String::as_str), open.len() > 1),
+            (Some("▾ Everything"), true)
+        );
+    }
+}

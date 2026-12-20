@@ -96,6 +96,8 @@ pub fn sample_backup() -> txn_core::Backup {
         transactions: Vec::new(),
         reconciliations: Vec::new(),
         budgets: Vec::new(),
+        category_groups: Vec::new(),
+        group_budgets: Vec::new(),
         import_profiles: Vec::new(),
     }
 }

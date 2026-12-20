@@ -57,6 +57,7 @@ mod tests {
             categories: 2,
             reconciliations: 0,
             budgets: 1,
+            groups: 0,
         };
         assert_eq!(
             auto_backup_line(day(), &counts),

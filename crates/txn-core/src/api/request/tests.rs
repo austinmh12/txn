@@ -204,6 +204,66 @@ mod categories {
     }
 }
 
+mod groups {
+    use super::*;
+    use crate::api::CategoryGroupChange;
+    use crate::model::CategoryGroupId;
+
+    #[test]
+    fn set_category_group_puts_the_name() {
+        let request = ApiRequest::set_category_group(
+            CategoryId(4),
+            &CategoryGroupChange {
+                group: Some("Food".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/categories/4/group"),
+                json!({ "group": "Food" })
+            )
+        );
+    }
+
+    #[test]
+    fn rename_category_group_puts_the_name() {
+        let request = ApiRequest::rename_category_group(CategoryGroupId(2), "Eating").unwrap();
+        assert_eq!(
+            (route(&request), body_json(request.body.as_deref())),
+            (
+                (Method::Put, "/api/category-groups/2"),
+                json!({ "name": "Eating" })
+            )
+        );
+    }
+
+    #[test]
+    fn delete_category_group_targets_its_path() {
+        assert_eq!(
+            route(&ApiRequest::delete_category_group(CategoryGroupId(2))),
+            (Method::Delete, "/api/category-groups/2")
+        );
+    }
+
+    #[test]
+    fn set_group_budget_targets_the_group() {
+        let request = ApiRequest::set_group_budget(
+            CategoryGroupId(2),
+            &BudgetChange {
+                from_month: date(2026, 6, 1),
+                amount: Some(Money::from_cents(500)),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            route(&request),
+            (Method::Put, "/api/category-groups/2/budget")
+        );
+    }
+}
+
 mod accounts {
     use super::*;
 

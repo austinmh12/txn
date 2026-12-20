@@ -10,8 +10,8 @@ use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use txn_core::chart::ChartSelection;
 use txn_core::checklist::Checklist;
-use txn_core::details::{DetailsView, RowScope};
-use txn_core::{Snapshot, SummarySection, UserSettings};
+use txn_core::details::{Details, DetailsView, Line, RowScope, Section, toggle_group};
+use txn_core::{CategoryGroupId, Snapshot, SummarySection, UserSettings};
 
 use crate::command::{Command, SettingChange};
 use crate::pages::month_picker::MonthPicker;
@@ -106,48 +106,29 @@ pub struct SummaryPage {
     /// First Month table row shown. Set while drawing (rendering takes
     /// `&App`) so the table scrolls only as far as keeping `selected` in view.
     pub offset: Cell<usize>,
+    /// Category groups whose categories the tables list under them (Enter
+    /// on a group row of the Month table toggles it). Kept like `view`.
+    pub open_groups: Vec<CategoryGroupId>,
 }
 
 /// Selectable rows of the Month table: per section its lines and total.
-pub fn selectable_count(
-    data: &Snapshot,
-    picker: &MonthPicker,
-    view: DetailsView,
-    scope: RowScope,
-    today: NaiveDate,
-) -> usize {
-    let details = data.details(picker.month, today, view);
+pub fn selectable_count(data: &Snapshot, page: &SummaryPage, today: NaiveDate) -> usize {
+    let details = data.details(page.picker.month, today, page.view);
     details
         .sections()
         .iter()
-        .map(|section| {
-            details
-                .rows(section, scope, &data.categories, &data.accounts)
-                .len()
-                + 1
-        })
+        .map(|section| page.rows(&details, section, data).len() + 1)
         .sum()
 }
 
 /// Table rows of a details view: per section a heading, its rows and a
 /// total.
-pub fn row_count(
-    data: &Snapshot,
-    picker: &MonthPicker,
-    view: DetailsView,
-    scope: RowScope,
-    today: NaiveDate,
-) -> usize {
-    let details = data.details(picker.month, today, view);
+pub fn row_count(data: &Snapshot, page: &SummaryPage, today: NaiveDate) -> usize {
+    let details = data.details(page.picker.month, today, page.view);
     details
         .sections()
         .iter()
-        .map(|section| {
-            details
-                .rows(section, scope, &data.categories, &data.accounts)
-                .len()
-                + 2
-        })
+        .map(|section| page.rows(&details, section, data).len() + 2)
         .sum()
 }
 
@@ -164,7 +145,39 @@ impl SummaryPage {
             scroll: 0,
             selected: 0,
             offset: Cell::new(0),
+            open_groups: Vec::new(),
         }
+    }
+
+    /// The rows the tables list for `section`: [`Details::grouped_rows`]
+    /// with this page's scope and open groups.
+    pub fn rows(&self, details: &Details, section: &Section, data: &Snapshot) -> Vec<Line> {
+        details.grouped_rows(
+            section,
+            self.scope,
+            &data.categories,
+            &data.accounts,
+            &data.category_groups,
+            &self.open_groups,
+        )
+    }
+
+    /// The selected Month table line (`None` on a Total row).
+    fn selected_line(&self, data: &Snapshot, today: NaiveDate) -> Option<Line> {
+        let details = data.details(self.picker.month, today, self.view);
+        let mut remaining = self.selected;
+        for section in details.sections() {
+            let rows = self.rows(&details, section, data);
+            if remaining < rows.len() {
+                return rows.into_iter().nth(remaining);
+            }
+            // The Total row.
+            if remaining == rows.len() {
+                return None;
+            }
+            remaining -= rows.len() + 1;
+        }
+        None
     }
 
     /// Keeps the highlighted account in range after the data changed.
@@ -288,13 +301,19 @@ impl SummaryPage {
 
     fn handle_table_key(&mut self, key: &KeyEvent, data: &Snapshot, today: NaiveDate) -> Reaction {
         if self.part == SummaryPart::Month {
-            let rows = selectable_count(data, &self.picker, self.view, self.scope, today);
+            let rows = selectable_count(data, self, today);
             self.selected = self.selected.min(rows.saturating_sub(1));
             if move_selection(&mut self.selected, rows, key) {
                 return Reaction::Handled;
             }
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                && let Some(group) = self.selected_line(data, today).and_then(|l| l.group())
+            {
+                toggle_group(&mut self.open_groups, group);
+                return Reaction::Handled;
+            }
         } else {
-            let rows = row_count(data, &self.picker, self.view, self.scope, today);
+            let rows = row_count(data, self, today);
             if move_selection(&mut self.scroll, rows, key) {
                 return Reaction::Handled;
             }
@@ -308,9 +327,9 @@ impl SummaryPage {
             _ => return Reaction::Ignored,
         }
         // The new rows can be fewer.
-        let rows = row_count(data, &self.picker, self.view, self.scope, today);
+        let rows = row_count(data, self, today);
         self.scroll = self.scroll.min(rows.saturating_sub(1));
-        let selectable = selectable_count(data, &self.picker, self.view, self.scope, today);
+        let selectable = selectable_count(data, self, today);
         self.selected = self.selected.min(selectable.saturating_sub(1));
         Reaction::Handled
     }
@@ -344,6 +363,32 @@ mod tests {
             press(&mut page, k);
         }
         page
+    }
+
+    #[test]
+    fn enter_on_a_group_row_opens_then_closes_it() {
+        let data = crate::test_support::with_food_group();
+        let mut page = SummaryPage::new(today());
+        let settings = UserSettings::default();
+        for k in [key(KeyCode::Tab), key(KeyCode::Down), key(KeyCode::Enter)] {
+            page.handle_key(&k, &data, today(), &settings);
+        }
+        let opened = page.open_groups.clone();
+        page.handle_key(&key(KeyCode::Enter), &data, today(), &settings);
+        assert_eq!(
+            (opened, page.open_groups),
+            (vec![CategoryGroupId(7)], Vec::new())
+        );
+    }
+
+    #[test]
+    fn an_open_group_adds_its_categories_to_the_rows() {
+        let data = crate::test_support::with_food_group();
+        let mut page = SummaryPage::new(today());
+        let closed = selectable_count(&data, &page, today());
+        page.open_groups.push(CategoryGroupId(7));
+        // Groceries is in the Debit and the Transfers section.
+        assert_eq!(selectable_count(&data, &page, today()), closed + 2);
     }
 
     fn charted(page: &SummaryPage, id: i64) -> bool {

@@ -6,14 +6,16 @@
 use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
-use txn_core::api::{AccountUpdate, BudgetChange, DataReset, LowBalanceChange, ReconcileRequest};
+use txn_core::api::{
+    AccountUpdate, BudgetChange, CategoryGroupChange, DataReset, LowBalanceChange, ReconcileRequest,
+};
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
 use txn_core::import::ImportBatch;
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::messages::{self, with_undo_hint};
 use txn_core::{
-    Account, AccountId, Category, CategoryId, Money, Repeat, RepeatDraft, RepeatId,
-    RepeatSuggestion, Transaction, TransactionDraft, TransactionId,
+    Account, AccountId, Category, CategoryGroup, CategoryGroupId, CategoryId, Money, Repeat,
+    RepeatDraft, RepeatId, RepeatSuggestion, Transaction, TransactionDraft, TransactionId,
 };
 
 /// A change to the database requested by a page.
@@ -78,6 +80,31 @@ pub enum Command {
         /// The change to send.
         change: BudgetChange,
     },
+    /// Set, zero or remove one entry of a category group's monthly budget.
+    SetGroupBudget {
+        /// The group (its name is used for the status message).
+        group: CategoryGroup,
+        /// The change to send.
+        change: BudgetChange,
+    },
+    /// Move a category into a group by name (made when new) or out of one.
+    SetCategoryGroup {
+        /// The category (its name is used for the status message).
+        category: Category,
+        /// The group to move it into.
+        change: CategoryGroupChange,
+    },
+    /// Rename a category group.
+    RenameGroup {
+        /// Group to rename.
+        id: CategoryGroupId,
+        /// Its current name, for the status message.
+        old_name: String,
+        /// New name.
+        name: String,
+    },
+    /// Delete a category group (its categories stay, ungrouped).
+    DeleteGroup(CategoryGroup),
     /// Save an import profile (replacing one of the same name).
     SaveImportProfile(ImportProfileDraft),
     /// Delete an import profile.
@@ -201,6 +228,8 @@ pub enum Outcome {
         /// What was sent.
         change: BudgetChange,
     },
+    /// A category group change finished; the text says what happened.
+    GroupChanged(String),
     /// A repeat suggestion became a repeat.
     SuggestionAccepted {
         /// The new repeat.
@@ -310,6 +339,7 @@ impl Outcome {
                 with_undo_hint(&messages::category_deleted(category, *moved))
             }
             Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
+            Self::GroupChanged(text) => text.clone(),
             Self::ImportProfileSaved(saved) => saved.message(),
             Self::ImportProfileDeleted(profile) => messages::profile_deleted(&profile.name),
             Self::LowBalanceSaved { name, limit } => messages::low_balance_saved(name, *limit),
@@ -349,6 +379,39 @@ fn undoable_if(changed: bool, status: String) -> String {
     } else {
         status
     }
+}
+
+/// Runs a budget or category group command.
+async fn run_group_command(store: &Client, command: Command) -> Result<Outcome, ClientError> {
+    Ok(match command {
+        Command::SetBudget { category, change } => {
+            store.set_budget(category.id, &change).await?;
+            Outcome::BudgetSaved {
+                category: category.name,
+                change,
+            }
+        }
+        Command::SetGroupBudget { group, change } => {
+            store.set_group_budget(group.id, &change).await?;
+            Outcome::GroupChanged(messages::group_budget_saved(&group.name, &change))
+        }
+        Command::SetCategoryGroup { category, change } => {
+            let group = store.set_category_group(category.id, &change).await?;
+            Outcome::GroupChanged(messages::category_grouped(
+                &category.name,
+                group.as_ref().map(|g| g.name.as_str()),
+            ))
+        }
+        Command::RenameGroup { id, old_name, name } => {
+            let group = store.rename_category_group(id, &name).await?;
+            Outcome::GroupChanged(messages::group_renamed(&old_name, &group.name))
+        }
+        Command::DeleteGroup(group) => {
+            store.delete_category_group(group.id).await?;
+            Outcome::GroupChanged(messages::group_deleted(&group.name))
+        }
+        _ => Outcome::GroupChanged(String::new()),
+    })
 }
 
 /// Saves an import profile and describes it.
@@ -441,13 +504,11 @@ impl Command {
                 moved: store.delete_category(category.id).await?,
                 category,
             },
-            Self::SetBudget { category, change } => {
-                store.set_budget(category.id, &change).await?;
-                Outcome::BudgetSaved {
-                    category: category.name,
-                    change,
-                }
-            }
+            command @ (Self::SetBudget { .. }
+            | Self::SetGroupBudget { .. }
+            | Self::SetCategoryGroup { .. }
+            | Self::RenameGroup { .. }
+            | Self::DeleteGroup(_)) => run_group_command(store, command).await?,
             Self::SaveImportProfile(draft) => save_profile(store, &draft).await?,
             Self::DeleteImportProfile(profile) => delete_profile(store, &profile).await?,
             Self::SetLowBalanceLimit { id, name, change } => {

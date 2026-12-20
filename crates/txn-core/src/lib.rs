@@ -70,6 +70,7 @@ pub mod details;
 pub mod empty;
 pub mod export;
 pub mod forms;
+pub mod groups;
 pub mod import;
 pub mod import_profiles;
 pub mod lookahead;
@@ -103,10 +104,11 @@ pub use forms::{
 };
 pub use matching::{Named, complete, completions, filter_by_name, find_by_name, suggest};
 pub use model::{
-    Account, AccountId, Budget, BudgetId, Category, CategoryId, DeviceId, ImportProfileId,
-    LowBalanceLimit, OTHER_CATEGORY, Reconciliation, ReconciliationId, Repeat, RepeatDraft,
-    RepeatId, START_CATEGORY, Transaction, TransactionDraft, TransactionId, UndoId, User, UserId,
-    ValidationError, names_match, require_name,
+    Account, AccountId, Budget, BudgetId, Category, CategoryGroup, CategoryGroupId, CategoryId,
+    DeviceId, GroupBudget, GroupBudgetId, ImportProfileId, LowBalanceLimit, OTHER_CATEGORY,
+    Reconciliation, ReconciliationId, Repeat, RepeatDraft, RepeatId, START_CATEGORY, Transaction,
+    TransactionDraft, TransactionId, UndoId, User, UserId, ValidationError, names_match,
+    require_name,
 };
 pub use money::{Money, ParseMoneyError, Tone};
 pub use reconcile::{Reconcile, ReconcileForm, ReconcileFormError, ReconcileRow};

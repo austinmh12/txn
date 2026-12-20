@@ -16,6 +16,7 @@ fn listed(id: i64) -> AutoBackup {
             categories: 2,
             reconciliations: 0,
             budgets: 0,
+            groups: 0,
         },
     }
 }

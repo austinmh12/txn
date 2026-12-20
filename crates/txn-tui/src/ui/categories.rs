@@ -5,6 +5,7 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Clear, Paragraph, Row, Table, TableState};
+use txn_core::groups::CategoryRow;
 use txn_core::messages;
 use txn_core::{budgets, empty};
 
@@ -28,14 +29,24 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(list_area);
     render_filter(frame, filter_area, &page.filter);
 
-    let rows = categories.iter().map(|category| {
-        let mut spans = vec![Span::raw(category.name.as_str())];
-        if category.is_protected {
+    let rows = categories.iter().map(|row| {
+        let (mut spans, budget) = match row {
+            CategoryRow::Group(group) => (
+                vec![Span::styled(
+                    row.label(),
+                    Style::new().add_modifier(Modifier::BOLD),
+                )],
+                budgets::group_current(&app.data.group_budgets, group.id, app.today),
+            ),
+            CategoryRow::Category { category, .. } => (
+                vec![Span::raw(row.label())],
+                budgets::current(&app.data.budgets, category.id, app.today),
+            ),
+        };
+        if row.category().is_some_and(|c| c.is_protected) {
             spans.push(Span::styled(" [locked]", Style::new().fg(Color::DarkGray)));
         }
-        let budget = budgets::current(&app.data.budgets, category.id, app.today)
-            .map(|amount| amount.to_string())
-            .unwrap_or_default();
+        let budget = budget.map(|amount| amount.to_string()).unwrap_or_default();
         Row::new([
             Cell::from(Line::from(spans)),
             Cell::from(Line::from(budget).right_aligned()),
@@ -81,6 +92,9 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         Line::from("r      rename selected category"),
         Line::from("b      set the budget of the selected category"),
         Line::from("d      delete selected category"),
+        Line::from("g      put the selected category in a group"),
+        Line::from("       (a new name makes a group; blank = none)"),
+        Line::from("On a group row: r rename, b budget, d delete"),
         Line::default(),
         Line::from("Deleting a category moves its transactions"),
         Line::from("to \"Other\". \"Other\" and \"Start\""),
@@ -90,6 +104,14 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     .block(panel("Help", false));
     frame.render_widget(help, help_area);
 
+    render_prompts(page, frame, area);
+    if let Some(dialog) = &page.budget {
+        render_budget(app, dialog, frame, area);
+    }
+}
+
+/// The add/rename, Group and group rename prompts, whichever is open.
+fn render_prompts(page: &crate::pages::categories::CategoriesPage, frame: &mut Frame, area: Rect) {
     if let Some(prompt) = &page.prompt {
         let title = if prompt.target.is_some() {
             "Rename Category"
@@ -98,8 +120,16 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         };
         render_prompt(frame, area, title, &prompt.text);
     }
-    if let Some(dialog) = &page.budget {
-        render_budget(app, dialog, frame, area);
+    if let Some(prompt) = &page.group {
+        let name = prompt
+            .target
+            .as_ref()
+            .map(|c| c.name.as_str())
+            .unwrap_or_default();
+        render_prompt(frame, area, &messages::group_title(name), &prompt.text);
+    }
+    if let Some(prompt) = &page.group_rename {
+        render_prompt(frame, area, messages::RENAME_GROUP_BUTTON, &prompt.text);
     }
 }
 
@@ -118,7 +148,7 @@ fn render_budget(app: &App, dialog: &BudgetDialog, frame: &mut Frame, area: Rect
     let height = u16::try_from(history.len().max(1) + 8).unwrap_or(u16::MAX);
     let rect = popup(area, 56, height);
     frame.render_widget(Clear, rect);
-    let block = panel(&messages::budget_title(&dialog.category.name), true);
+    let block = panel(&dialog.title(), true);
     let inner = block.inner(rect);
     let hint = Style::new().fg(Color::DarkGray);
     let label = |text: &str| format!("{text:<12}");
@@ -156,7 +186,7 @@ fn render_budget(app: &App, dialog: &BudgetDialog, frame: &mut Frame, area: Rect
     }
     for (i, entry) in history.iter().enumerate() {
         lines.push(Line::from(vec![
-            Span::raw(format!("{:<34}", messages::budget_entry(entry))),
+            Span::raw(format!("{:<34}", entry.text)),
             control(
                 format!("[ {} ]", messages::BUDGET_REMOVE),
                 dialog.focus == BudgetFocus::Entry(i),

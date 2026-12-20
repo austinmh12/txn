@@ -146,7 +146,7 @@ pub fn SummaryPage(props: &SummaryProps) -> Html {
             { net_worth_section(ctx, folded(SummarySection::NetWorth), on_edit) }
             { budgets_section(ctx, state.month, folded(SummarySection::Budgets), on_edit) }
             <DetailsSection ctx={ctx.clone()} pie_slices={props.pie_slices} month={state.month}
-                state={state.details} on_action={send.reform(SummaryAction::Details)}
+                state={state.details.clone()} on_action={send.reform(SummaryAction::Details)}
                 settings={settings.clone()} on_edit={on_edit.clone()} />
         </div>
     }

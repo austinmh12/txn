@@ -74,9 +74,16 @@ pub fn budget_title(category: &str) -> String {
 /// `No budget from Oct 2026` for a zero entry.
 #[must_use]
 pub fn budget_entry(entry: &Budget) -> String {
-    let month = short_month(Month::containing(entry.start_month));
-    if entry.amount.is_positive() {
-        format!("{} from {month}", entry.amount)
+    budget_entry_text(entry.start_month, entry.amount)
+}
+
+/// [`budget_entry`] from an entry's start month and amount (categories and
+/// groups alike).
+#[must_use]
+pub fn budget_entry_text(start_month: chrono::NaiveDate, amount: Money) -> String {
+    let month = short_month(Month::containing(start_month));
+    if amount.is_positive() {
+        format!("{amount} from {month}")
     } else {
         format!("No budget from {month}")
     }
@@ -88,13 +95,19 @@ pub fn budget_entry(entry: &Budget) -> String {
 /// 2026` (the entry deleted).
 #[must_use]
 pub fn budget_saved(category: &str, change: &BudgetChange) -> String {
+    budget_saved_for(&format!("\"{category}\""), change)
+}
+
+/// [`budget_saved`] for `subject` as written (`"Groceries"` with its
+/// quotes, or `group "Food"`).
+pub(super) fn budget_saved_for(subject: &str, change: &BudgetChange) -> String {
     let month = Month::containing(change.from_month);
     match change.amount {
         Some(amount) if amount.is_positive() => {
-            format!("Budget for \"{category}\" set to {amount} from {month}")
+            format!("Budget for {subject} set to {amount} from {month}")
         }
-        Some(_) => format!("No budget for \"{category}\" from {month}"),
-        None => format!("Budget for \"{category}\" removed from {month}"),
+        Some(_) => format!("No budget for {subject} from {month}"),
+        None => format!("Budget for {subject} removed from {month}"),
     }
 }
 
@@ -433,6 +446,7 @@ mod tests {
             categories: 4,
             reconciliations: 0,
             budgets: 6,
+            groups: 0,
         };
         assert_eq!(
             backed_up(&counts, "b.json"),

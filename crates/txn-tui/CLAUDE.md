@@ -203,6 +203,15 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   text green/red by `BudgetProgress::role` (no fill) (also the Total row). Summary draws the Budgets panel (block bars) under
   the Accounts table only when it has room for a bar and the total line.
 
+- Category groups: the Categories table lists `groups::category_rows` (group rows bold, Budget column
+  `budgets::group_current`). `g` on a category opens a prompt (`CategoriesPage::group`, prefilled by `GroupForm::new`;
+  Enter sends `Command::SetCategoryGroup`, blank = no group). On a group row `r`/Enter renames (`group_rename`,
+  `Command::RenameGroup`), `b` opens `BudgetDialog::for_group` (`Budgeted::Group`, `Command::SetGroupBudget`), `d`
+  confirms `confirm_delete_group` then `Command::DeleteGroup`. Statuses come back as `Outcome::GroupChanged(text)`;
+  `CategoriesPage::saved(command)` closes the prompt/dialog. Summary: `SummaryPage::open_groups` and `rows(details,
+  section, data)` (`Details::grouped_rows`) feed both tables, `selectable_count`/`row_count`; Enter or Space on a group
+  row of the Month table toggles it; cells use `Line::label()` and budgets `Snapshot::budget_book()`.
+
 - Low balance: Accounts page `l` opens `pages/low_balance.rs` `LowBalanceDialog` for the highlighted account (one
   "Warn below" box over `txn_core::lookahead::LowBalanceForm`, prefilled; typing edits it, so letters aren't shortcuts;
   Enter or Ctrl+S saves, a bad amount is an error status and the dialog stays; Esc closes); `ui/accounts.rs::render_low_balance`

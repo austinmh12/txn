@@ -62,6 +62,11 @@ pub(super) fn backup_contents(counts: &BackupCounts) -> String {
         } else {
             String::new()
         },
+        if counts.groups > 0 {
+            plural(counts.groups, "group")
+        } else {
+            String::new()
+        },
     ])
 }
 
@@ -112,10 +117,15 @@ pub fn confirm_delete_all_data(data: &Snapshot) -> String {
         plural(data.repeats.len(), "repeat"),
         plural(data.accounts.len(), "account"),
         categories(user_categories),
-        if data.budgets.is_empty() {
+        if data.budgets.is_empty() && data.group_budgets.is_empty() {
             String::new()
         } else {
-            plural(data.budgets.len(), "budget")
+            plural(data.budgets.len() + data.group_budgets.len(), "budget")
+        },
+        if data.category_groups.is_empty() {
+            String::new()
+        } else {
+            plural(data.category_groups.len(), "group")
         },
     ]);
     format!(
@@ -225,6 +235,24 @@ pub fn backup_duplicate_budget(category: &str, month: Month) -> String {
     format!("The backup lists the budget for \"{category}\" from {month} more than once")
 }
 
+/// Error for a category listed in two groups of a backup.
+#[must_use]
+pub fn backup_grouped_twice(category: &str) -> String {
+    format!("The backup puts the category \"{category}\" in more than one group")
+}
+
+/// Error for a group budget not on the 1st of a month or below zero.
+#[must_use]
+pub fn backup_bad_group_budget(index: usize) -> String {
+    format!("Group budget {index} in the backup must start on the 1st and not be negative")
+}
+
+/// Error for two budgets of a group from the same month.
+#[must_use]
+pub fn backup_duplicate_group_budget(group: &str, month: Month) -> String {
+    format!("The backup lists the budget for group \"{group}\" from {month} more than once")
+}
+
 /// Status after exporting transactions: `Exported 42 transactions to
 /// "transactions.csv"`.
 #[must_use]
@@ -258,6 +286,7 @@ mod tests {
             categories: 20,
             reconciliations: 4,
             budgets: 0,
+            groups: 0,
         }
     }
 
@@ -279,6 +308,7 @@ mod tests {
             categories: 1,
             reconciliations: 1,
             budgets: 0,
+            groups: 0,
         };
         assert_eq!(
             backed_up(&one, "b.json"),
@@ -295,6 +325,7 @@ mod tests {
             categories: 3,
             reconciliations: 0,
             budgets: 0,
+            groups: 0,
         };
         assert_eq!(
             confirm_restore(date(2026, 12, 14), &counts(), &current),
@@ -332,6 +363,8 @@ mod tests {
             repeats: vec![repeat(1, "Rent", 100, date(2026, 1, 1))],
             reconciliations: Vec::new(),
             budgets: Vec::new(),
+            category_groups: Vec::new(),
+            group_budgets: Vec::new(),
             import_profiles: Vec::new(),
             low_balance_limits: Vec::new(),
             dismissed_suggestions: Vec::new(),

@@ -344,6 +344,19 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
 - **Summary:** `Snapshot::budgets_panel(month, today())` (None hides it, unless `empty::budgets` is `Some`: then the panel holds that state) draws a Budgets panel under
   Accounts: name, bar (width `fill()`, colour `role()`), `amounts()`, and a coloured `total_line()`.
 
+### Category groups (`ui/categories_page.rs`, `ui/details_page.rs`)
+
+- **Categories:** rows come from `groups::category_rows` (group rows bold with the group's `group_current` budget and
+  Budget… / Rename (inline, shares `rename_input`; `Command::RenameGroup`) / Delete (alert `confirm_delete_group`,
+  `Command::DeleteGroup`)). Every category row (built-ins too) has **Group…** (`open_group`): a dialog with one box
+  (`GROUP_LABEL`, `GROUP_HINT`, prefilled by `GroupForm::new`), Save or Enter emits `Command::SetCategoryGroup`;
+  `command_succeeded` closes it. `BudgetDialog::new(BudgetTarget, ..)` serves categories and groups
+  (`Command::SetGroupBudget`). Group commands run in `command.rs::run_group_command` and report
+  `Outcome::GroupChanged(text)`.
+- **Details:** `DetailsPage::rows` is `Details::grouped_rows` with `open_groups` (kept through syncs and month changes);
+  a group's name cell (`name_cell`) is clickable (`toggle_group`, tooltip `GROUP_TOGGLE_HINT`) in both tables; budgets
+  read `Snapshot::budget_book()`.
+
 ### Repeats page (`ui/repeats_page.rs`)
 
 - One table of repeats (`RepeatView`/`RepeatColumn`, sortable headers, Next column depends

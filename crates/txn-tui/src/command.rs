@@ -11,8 +11,9 @@ use chrono::NaiveDate;
 use txn_client::{Client, ClientError};
 use txn_core::accounts::{self, AccountMerge, AccountsRenamed, RenameAccounts, TrackAll};
 use txn_core::api::{
-    AccountUpdate, BudgetChange, DataReset, LowBalanceChange, PasswordChange, ReconcileRequest,
-    RecoveryCodes, SettingsResponse, SignedInDevice, TwoFactorSetup, TwoFactorStatus,
+    AccountUpdate, BudgetChange, CategoryGroupChange, DataReset, LowBalanceChange, PasswordChange,
+    ReconcileRequest, RecoveryCodes, SettingsResponse, SignedInDevice, TwoFactorSetup,
+    TwoFactorStatus,
 };
 use txn_core::auto_backup::AutoBackup;
 use txn_core::bulk::{self, BulkEdit, BulkScope, DescriptionRename};
@@ -20,9 +21,9 @@ use txn_core::import::ImportBatch;
 use txn_core::import_profiles::{ImportProfile, ImportProfileDraft, ProfileSaved};
 use txn_core::undo::{UndoPoint, UndoSummary};
 use txn_core::{
-    Account, AccountId, Backup, BackupCounts, Category, DeviceId, Money, Repeat, RepeatDraft,
-    RepeatId, RepeatSuggestion, Snapshot, Transaction, TransactionDraft, TransactionId,
-    UserSettings, messages, sync,
+    Account, AccountId, Backup, BackupCounts, Category, CategoryGroup, DeviceId, Money, Repeat,
+    RepeatDraft, RepeatId, RepeatSuggestion, Snapshot, Transaction, TransactionDraft,
+    TransactionId, UserSettings, messages, sync,
 };
 
 use crate::app::Page;
@@ -107,6 +108,24 @@ pub enum Command {
         /// The entry to set or remove.
         change: BudgetChange,
     },
+    /// Set (or remove) a budget entry of a category group.
+    SetGroupBudget {
+        /// The group, for the status message.
+        group: CategoryGroup,
+        /// The entry to set or remove.
+        change: BudgetChange,
+    },
+    /// Move a category into a group (by name, created when new) or out of one.
+    SetCategoryGroup {
+        /// The category, for the status message.
+        category: Category,
+        /// The group it moves into.
+        change: CategoryGroupChange,
+    },
+    /// Rename a category group.
+    RenameGroup(CategoryGroup, String),
+    /// Delete a category group (its categories stay, ungrouped).
+    DeleteGroup(CategoryGroup),
     /// Save an import profile (replacing one of the same name).
     SaveImportProfile(ImportProfileDraft),
     /// Delete an import profile.
@@ -344,6 +363,8 @@ pub enum Outcome {
         /// What was saved.
         change: BudgetChange,
     },
+    /// A category group change finished; the status text says what happened.
+    GroupChanged(String),
     /// An import profile was saved.
     ImportProfileSaved(ProfileSaved),
     /// An import profile was deleted.
@@ -446,6 +467,7 @@ pub enum Outcome {
 
 impl Outcome {
     /// Status text for the outcome, worded by [`txn_core::messages`].
+    #[expect(clippy::too_many_lines, reason = "one arm per outcome")]
     pub fn message(&self) -> Option<String> {
         let text = match self {
             // Written to its file (and reported) by `App::complete`.
@@ -504,6 +526,7 @@ impl Outcome {
                 messages::with_undo_hint(&messages::category_deleted(category, *moved))
             }
             Self::BudgetSaved { category, change } => messages::budget_saved(category, change),
+            Self::GroupChanged(status) => status.clone(),
             Self::ImportProfileSaved(saved) => saved.message(),
             Self::ImportProfileDeleted(profile) => messages::profile_deleted(&profile.name),
             Self::LowBalanceSaved { account, limit } => {
@@ -674,6 +697,25 @@ pub async fn execute(client: &Client, command: &Command) -> Result<Completion, C
                 category: category.name.clone(),
                 change: *change,
             }
+        }
+        Command::SetGroupBudget { group, change } => {
+            client.set_group_budget(group.id, change).await?;
+            Outcome::GroupChanged(messages::group_budget_saved(&group.name, change))
+        }
+        Command::SetCategoryGroup { category, change } => {
+            let group = client.set_category_group(category.id, change).await?;
+            Outcome::GroupChanged(messages::category_grouped(
+                &category.name,
+                group.as_ref().map(|g| g.name.as_str()),
+            ))
+        }
+        Command::RenameGroup(old, name) => {
+            let group = client.rename_category_group(old.id, name).await?;
+            Outcome::GroupChanged(messages::group_renamed(&old.name, &group.name))
+        }
+        Command::DeleteGroup(group) => {
+            client.delete_category_group(group.id).await?;
+            Outcome::GroupChanged(messages::group_deleted(&group.name))
         }
         Command::SaveImportProfile(draft) => {
             Outcome::ImportProfileSaved(client.save_import_profile(draft).await?)

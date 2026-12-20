@@ -111,6 +111,7 @@ async fn fill(store: &UserStore) {
         .unwrap();
     add_repeats(store).await;
     add_budgets(store).await;
+    add_groups(store).await;
     store
         .set_low_balance_limit(
             checking,
@@ -160,6 +161,46 @@ async fn add_budgets(store: &UserStore) {
             .await
             .unwrap();
     }
+}
+
+/// Groups: "Eating" over "Food" and the built-in "Other" with a budget, and
+/// an empty "Travel".
+async fn add_groups(store: &UserStore) {
+    let categories = store.categories().await.unwrap();
+    let id = |name: &str| categories.iter().find(|c| c.name == name).unwrap().id;
+    for (category, group) in [
+        ("Food", "Eating"),
+        (OTHER_CATEGORY, "eating"),
+        ("Unused", "Travel"),
+    ] {
+        store
+            .set_category_group(
+                id(category),
+                &txn_core::api::CategoryGroupChange {
+                    group: Some(group.into()),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .set_category_group(
+            id("Unused"),
+            &txn_core::api::CategoryGroupChange { group: None },
+        )
+        .await
+        .unwrap();
+    let eating = store.category_groups().await.unwrap()[0].id;
+    store
+        .set_group_budget(
+            eating,
+            &BudgetChange {
+                from_month: date(2, 1),
+                amount: Some(Money::from_cents(80_000)),
+            },
+        )
+        .await
+        .unwrap();
 }
 
 /// Adds a monthly rent repeat with an edited and a deleted occurrence, and

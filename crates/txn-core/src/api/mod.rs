@@ -24,6 +24,10 @@
 //! | `GET/POST /categories`, `PUT /categories/{id}` | [`NameRequest`] | `Category` |
 //! | `DELETE /categories/{id}` | | [`DeleteCategoryResponse`] |
 //! | `PUT /categories/{id}/budget` | [`BudgetChange`] | [`BudgetSaved`] (`budget` is `null` after a removal) |
+//! | `PUT /categories/{id}/group` | [`CategoryGroupChange`] | [`CategoryGrouped`] |
+//! | `PUT /category-groups/{id}` | [`NameRequest`] | `CategoryGroup` |
+//! | `DELETE /category-groups/{id}` | | `CategoryGroup` (as it was) |
+//! | `PUT /category-groups/{id}/budget` | [`BudgetChange`] | [`GroupBudgetSaved`] |
 //! | `GET /import-profiles` | | `Vec<`[`ImportProfile`](crate::import_profiles::ImportProfile)`>`, by name ignoring case |
 //! | `PUT /import-profiles` | [`ImportProfileDraft`](crate::import_profiles::ImportProfileDraft) | [`ProfileSaved`](crate::import_profiles::ProfileSaved) (replaces a profile of the same name ignoring case; 422 for a blank name or missing required columns) |
 //! | `DELETE /import-profiles/{id}` | | the deleted [`ImportProfile`](crate::import_profiles::ImportProfile) (404 for a missing or another user's) |
@@ -113,6 +117,15 @@
 //! when there is none). Another user's category answers 404; "Start", or
 //! a negative amount, answers 422. It is not an undoable bulk change.
 //!
+//! Category groups ([`groups`](crate::groups)): `PUT /categories/{id}/group`
+//! moves a category (the built-ins too) into the group named `group`
+//! (matched ignoring case; a new name creates the group) or, with `null`,
+//! out of its group. `PUT /category-groups/{id}` renames a group (blank 422,
+//! a name taken ignoring case 409), `DELETE /category-groups/{id}` deletes it
+//! (its categories stay, ungrouped; its budget goes), and
+//! `PUT /category-groups/{id}/budget` works like a category's budget.
+//! Another user's group answers 404. None of them takes a restore point.
+//!
 //! `PUT /accounts/{id}/low-balance` sets (`limit`: any amount) or removes
 //! (`limit: null`; fine when there is none) the account's low-balance limit
 //! ([`lookahead`](crate::lookahead)). Another user's account answers 404.
@@ -160,7 +173,8 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::backup::{Backup, BackupCounts};
 use crate::model::{
-    AccountId, Budget, DeviceId, LowBalanceLimit, Reconciliation, Repeat, TransactionId,
+    AccountId, Budget, CategoryGroup, DeviceId, GroupBudget, LowBalanceLimit, Reconciliation,
+    Repeat, TransactionId,
 };
 use crate::money::Money;
 use crate::settings::UserSettings;
@@ -513,6 +527,29 @@ pub struct BudgetChange {
     /// or `None` to delete the entry for exactly that month.
     #[serde(default)]
     pub amount: Option<Money>,
+}
+
+/// Body of `PUT /categories/{id}/group`: the group a category moves into.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryGroupChange {
+    /// The group's name (an existing one matched ignoring case, or a new
+    /// group), or `None` for no group.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Response to `PUT /categories/{id}/group`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryGrouped {
+    /// The group the category is in now (with its members), or `None`.
+    pub group: Option<CategoryGroup>,
+}
+
+/// Response to `PUT /category-groups/{id}/budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBudgetSaved {
+    /// The entry as saved, or `None` when the change removed one.
+    pub budget: Option<GroupBudget>,
 }
 
 /// Response to `PUT /categories/{id}/budget`.

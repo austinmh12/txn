@@ -133,8 +133,8 @@ mod budget {
         let mut editor = CategoryEditor::default();
         editor.start_budget(&category(4, "Food"), &data(), date(2026, 11, 20));
         assert_eq!(
-            editor.budgeting.map(|dialog| dialog.form.category),
-            Some(CategoryId(4))
+            editor.budgeting.map(|dialog| dialog.form.target),
+            Some(txn_core::budgets::BudgetTarget::Category(CategoryId(4)))
         );
     }
 
@@ -151,5 +151,96 @@ mod budget {
         editor.start_budget(&category(4, "Food"), &data(), date(2026, 11, 20));
         editor.close_budget();
         assert_eq!(editor.budgeting, None);
+    }
+}
+
+mod groups {
+    use super::*;
+    use txn_core::{CategoryGroup, CategoryGroupId};
+
+    fn food() -> CategoryGroup {
+        CategoryGroup {
+            id: CategoryGroupId(3),
+            name: "Food".into(),
+            categories: vec![CategoryId(5)],
+        }
+    }
+
+    fn with_food() -> Snapshot {
+        let mut data = data();
+        data.category_groups = vec![food()];
+        data
+    }
+
+    #[test]
+    fn group_dialog_prefills_and_puts_the_typed_name() {
+        let mut editor = CategoryEditor::default();
+        editor.start_group(&category(5, "Subscription"), &with_food());
+        let prefilled = editor.grouping.as_ref().map(|d| d.form.name.clone());
+        editor.set_group_text(" Bills ".into());
+        let request = editor.grouping.as_ref().unwrap().request().unwrap();
+        assert_eq!(
+            (
+                prefilled,
+                request.method,
+                request.path.as_str(),
+                body_json(request.body.as_deref())
+            ),
+            (
+                Some("Food".into()),
+                Method::Put,
+                "/api/categories/5/group",
+                json!({ "group": "Bills" })
+            )
+        );
+    }
+
+    #[test]
+    fn blank_group_sends_null() {
+        let mut editor = CategoryEditor::default();
+        editor.start_group(&category(5, "Subscription"), &data());
+        let request = editor.grouping.as_ref().unwrap().request().unwrap();
+        assert_eq!(body_json(request.body.as_deref()), json!({ "group": null }));
+    }
+
+    #[test]
+    fn group_rename_puts_the_trimmed_name() {
+        let mut editor = CategoryEditor::default();
+        editor.start_group_rename(&food());
+        editor.set_group_rename_text(" Eating ".into());
+        let request = editor.group_rename_request().unwrap().unwrap();
+        assert_eq!(
+            (request.path.as_str(), body_json(request.body.as_deref())),
+            ("/api/category-groups/3", json!({ "name": "Eating" }))
+        );
+    }
+
+    #[test]
+    fn group_budget_dialog_targets_the_group() {
+        let mut editor = CategoryEditor::default();
+        editor.start_group_budget(&food(), &with_food(), date(2026, 12, 1));
+        let dialog = editor.budgeting.unwrap();
+        dialog_set_and_check(dialog);
+    }
+
+    fn dialog_set_and_check(mut dialog: BudgetDialog) {
+        dialog.set_amount("50".into());
+        let call = dialog.save().unwrap();
+        assert_eq!(
+            (dialog.title(), call.request.path.as_str(), call.message),
+            (
+                "Budget for group \"Food\"".to_owned(),
+                "/api/category-groups/3/budget",
+                "Budget for group \"Food\" set to $50.00 from December 2026".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn delete_prompt_says_the_categories_stay() {
+        assert_eq!(
+            group_delete_prompt(&with_food(), &food()),
+            "Delete group \"Food\"? Its 1 category will stay, in no group."
+        );
     }
 }

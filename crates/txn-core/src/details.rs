@@ -7,10 +7,11 @@ use chrono::{Datelike, NaiveDate};
 
 use thiserror::Error;
 
+use crate::budgets::BudgetBook;
 use crate::chart::MAX_SERIES;
 use crate::colors::ColorRole;
 use crate::messages;
-use crate::model::{Account, Budget, Category, Transaction};
+use crate::model::{Account, Category, CategoryGroup, CategoryGroupId, Transaction};
 use crate::money::Money;
 use crate::summary::Month;
 
@@ -245,6 +246,20 @@ impl Totals {
         self.by_month.iter().copied().sum()
     }
 
+    /// Adds every figure of `other` (a group row's totals are its members'
+    /// sums).
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.month += other.month;
+        self.previous_month += other.previous_month;
+        self.same_month_last_year += other.same_month_last_year;
+        self.year_to_date += other.year_to_date;
+        self.all_time += other.all_time;
+        for i in 0..12 {
+            self.by_month[i] += other.by_month[i];
+            self.to_date_by_month[i] += other.to_date_by_month[i];
+        }
+    }
+
     fn add(&mut self, txn: &Transaction, month: Month, today: NaiveDate) {
         if txn.date <= today {
             self.all_time += txn.amount;
@@ -375,22 +390,66 @@ impl Compare {
     }
 }
 
-/// One row of a section: a category or a tracked account, by view.
+/// What a row of a section stands for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineKind {
+    /// A category or tracked account on its own (the default).
+    #[default]
+    Plain,
+    /// A category group (Category view, [`Details::grouped_rows`]): its
+    /// totals are its categories' sums. `open` when its members are listed
+    /// right after it.
+    Group {
+        /// The group.
+        id: CategoryGroupId,
+        /// Whether its categories follow it.
+        open: bool,
+    },
+    /// A category listed under its (open) group.
+    Member,
+}
+
+/// One row of a section: a category or a tracked account, by view, or a
+/// category group ([`Details::grouped_rows`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
-    /// Category or account name.
+    /// Category, account or group name.
     pub name: String,
     /// Its amounts.
     pub totals: Totals,
-    /// Category or account id, which groups the row.
+    /// Whether it is a group, a group's member or a plain row.
+    pub kind: LineKind,
+    /// Category or account id, which groups the row (the group id for a
+    /// group row).
     id: i64,
 }
 
 impl Line {
     /// The id that groups the row: a category id in the Category view, an
-    /// account id in the Account view.
+    /// account id in the Account view, a group id for a group row.
     pub(crate) const fn id(&self) -> i64 {
         self.id
+    }
+
+    /// The row's first cell: the name, `▾ Food` / `▸ Food` for a group
+    /// ([`messages::group_line_label`]) and the name after
+    /// [`messages::MEMBER_INDENT`] for a group's member.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self.kind {
+            LineKind::Plain => self.name.clone(),
+            LineKind::Group { open, .. } => messages::group_line_label(&self.name, open),
+            LineKind::Member => messages::member_label(&self.name),
+        }
+    }
+
+    /// The group of a group row (click or Enter toggles it).
+    #[must_use]
+    pub const fn group(&self) -> Option<CategoryGroupId> {
+        match self.kind {
+            LineKind::Group { id, .. } => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -451,6 +510,7 @@ impl Section {
                 lines.push(Line {
                     name: name.to_owned(),
                     totals: Totals::default(),
+                    kind: LineKind::Plain,
                     id,
                 });
                 lines.len() - 1
@@ -584,7 +644,12 @@ impl Details {
     /// Category view) the month's budget of the budgeted categories, from
     /// [`Details::total_budget`].
     #[must_use]
-    pub fn section_line(&self, section: &Section, budgets: &[Budget]) -> SectionLine {
+    pub fn section_line<'b>(
+        &self,
+        section: &Section,
+        budgets: impl Into<BudgetBook<'b>>,
+    ) -> SectionLine {
+        let budgets = budgets.into();
         let totals = &section.total;
         let compare = Compare::PreviousMonth;
         let change = messages::section_change(
@@ -685,6 +750,7 @@ impl Details {
                         rows.push(Line {
                             name: name.to_owned(),
                             totals: Totals::default(),
+                            kind: LineKind::Plain,
                             id,
                         });
                     }
@@ -693,6 +759,92 @@ impl Details {
                 rows
             }
         }
+    }
+}
+
+impl Details {
+    /// [`Details::rows`] with category groups (Category view only; the
+    /// Account view gives `rows` unchanged): each group with a listed member
+    /// becomes one [`LineKind::Group`] row whose totals are the sums of its
+    /// categories in the section, followed by those members
+    /// ([`LineKind::Member`]) when its id is in `open`. Groups and ungrouped
+    /// rows are mixed alphabetically ignoring case; members stay
+    /// alphabetical. `Active` lists a group when its month total is
+    /// non-zero (members follow the `Active` rule); `All` lists every group,
+    /// empty ones with zero totals.
+    #[must_use]
+    pub fn grouped_rows(
+        &self,
+        section: &Section,
+        scope: RowScope,
+        categories: &[Category],
+        accounts: &[Account],
+        groups: &[CategoryGroup],
+        open: &[CategoryGroupId],
+    ) -> Vec<Line> {
+        let rows = self.rows(section, scope, categories, accounts);
+        if self.view != DetailsView::Category || groups.is_empty() {
+            return rows;
+        }
+        let group_index = |id: i64| {
+            groups
+                .iter()
+                .position(|g| g.categories.iter().any(|c| c.0 == id))
+        };
+        let mut tops: Vec<Vec<Line>> = Vec::new();
+        let mut members: Vec<Vec<Line>> = vec![Vec::new(); groups.len()];
+        for row in rows {
+            match group_index(row.id) {
+                Some(i) => members[i].push(Line {
+                    kind: LineKind::Member,
+                    ..row
+                }),
+                None => tops.push(vec![row]),
+            }
+        }
+        for (group, members) in groups.iter().zip(members) {
+            let mut totals = Totals::default();
+            for line in section
+                .lines
+                .iter()
+                .filter(|l| group.categories.iter().any(|c| c.0 == l.id))
+            {
+                totals.merge(&line.totals);
+            }
+            let listed = match scope {
+                RowScope::Active => totals.month != Money::ZERO,
+                RowScope::All => true,
+            };
+            if !listed {
+                continue;
+            }
+            let is_open = open.contains(&group.id);
+            let mut rows = vec![Line {
+                name: group.name.clone(),
+                totals,
+                kind: LineKind::Group {
+                    id: group.id,
+                    open: is_open,
+                },
+                id: group.id.0,
+            }];
+            if is_open {
+                rows.extend(members);
+            }
+            tops.push(rows);
+        }
+        tops.sort_by_cached_key(|rows| rows.first().map(|l| l.name.to_lowercase()));
+        tops.into_iter().flatten().collect()
+    }
+}
+
+/// Opens `group` when closed and closes it when open: the toggle a Summary
+/// group row's click (or Enter) makes on the page's open-group list.
+pub fn toggle_group(open: &mut Vec<CategoryGroupId>, group: CategoryGroupId) {
+    if let Some(i) = open.iter().position(|g| *g == group) {
+        open.remove(i);
+    } else {
+        open.push(group);
     }
 }
 
@@ -2433,6 +2585,7 @@ mod tests {
 
     mod section_line {
         use super::*;
+        use crate::model::Budget;
         use crate::model::fixtures::budget;
 
         /// Groceries (id 11) budgeted `cents` a month from `start` (2026).
@@ -2633,6 +2786,105 @@ mod tests {
         #[test]
         fn pie_colours_are_unchanged() {
             assert_eq!(Flow::Debit.color(), DEBIT_COLOR);
+        }
+    }
+
+    mod grouped_rows {
+        use super::*;
+        use crate::model::fixtures::{account, category, date, group, transaction};
+
+        fn spend(id: i64, cents: i64, cat: &Category) -> Transaction {
+            let shop = Account {
+                tracked: false,
+                ..account(2, "Shop")
+            };
+            let mut t = transaction(
+                id,
+                date(2026, 7, 3),
+                "x",
+                cents,
+                &account(1, "Checking"),
+                &shop,
+            );
+            t.category = cat.clone();
+            t
+        }
+
+        fn details() -> Details {
+            let txns = [
+                spend(1, 1_000, &category(3, "Groceries")),
+                spend(2, 2_000, &category(4, "Dining")),
+                spend(3, 4_000, &category(5, "Fuel")),
+            ];
+            Details::build(
+                &txns,
+                Month::new(2026, 7).unwrap(),
+                date(2026, 7, 20),
+                DetailsView::Category,
+            )
+        }
+
+        fn food() -> CategoryGroup {
+            group(
+                9,
+                "Food",
+                &[&category(3, "Groceries"), &category(4, "Dining")],
+            )
+        }
+
+        fn labels(open: &[CategoryGroupId]) -> Vec<String> {
+            let d = details();
+            d.grouped_rows(&d.debit, RowScope::Active, &[], &[], &[food()], open)
+                .iter()
+                .map(Line::label)
+                .collect()
+        }
+
+        #[test]
+        fn a_closed_group_hides_its_categories() {
+            assert_eq!(labels(&[]), ["▸ Food", "Fuel"]);
+        }
+
+        #[test]
+        fn an_open_group_lists_its_categories_under_it() {
+            assert_eq!(
+                labels(&[food().id]),
+                [
+                    "▾ Food",
+                    "\u{a0}\u{a0}\u{a0}Dining",
+                    "\u{a0}\u{a0}\u{a0}Groceries",
+                    "Fuel"
+                ]
+            );
+        }
+
+        #[test]
+        fn the_account_view_has_no_groups() {
+            let d = Details::build(
+                &[spend(1, 1_000, &category(3, "Groceries"))],
+                Month::new(2026, 7).unwrap(),
+                date(2026, 7, 20),
+                DetailsView::Account,
+            );
+            let rows = d.grouped_rows(&d.debit, RowScope::Active, &[], &[], &[food()], &[]);
+            assert!(rows.iter().all(|l| l.kind == LineKind::Plain));
+        }
+
+        #[test]
+        fn show_all_lists_an_unused_group() {
+            let d = details();
+            let travel = group(10, "Travel", &[]);
+            let rows = d.grouped_rows(&d.debit, RowScope::All, &[], &[], &[travel], &[]);
+            assert!(rows.iter().any(|l| l.label() == "▸ Travel"));
+        }
+
+        #[test]
+        fn toggle_group_opens_then_closes() {
+            let mut open = Vec::new();
+            toggle_group(&mut open, CategoryGroupId(9));
+            let opened = open.clone();
+            toggle_group(&mut open, CategoryGroupId(9));
+            assert_eq!((opened, open), (vec![CategoryGroupId(9)], Vec::new()));
         }
     }
 }

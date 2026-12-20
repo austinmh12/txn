@@ -389,6 +389,77 @@ mod budgets {
     }
 }
 
+mod category_groups {
+    use super::*;
+    use txn_core::api::{BudgetChange, CategoryGroupChange};
+
+    #[tokio::test]
+    async fn group_rename_budget_and_delete() {
+        let server = Server::start().await;
+        let client = server.sign_in("alice").await;
+        let food = client.create_category("Food").await.unwrap();
+        let group = client
+            .set_category_group(
+                food.id,
+                &CategoryGroupChange {
+                    group: Some("Eating".into()),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let renamed = client
+            .rename_category_group(group.id, "Meals")
+            .await
+            .unwrap();
+        let budget = client
+            .set_group_budget(
+                group.id,
+                &BudgetChange {
+                    from_month: date(1),
+                    amount: Some(Money::from_cents(500)),
+                },
+            )
+            .await
+            .unwrap();
+        let listed = client.snapshot().await.unwrap();
+        let deleted = client.delete_category_group(group.id).await.unwrap();
+        assert_eq!(
+            (
+                renamed.name,
+                budget.is_some(),
+                listed.category_groups.len(),
+                listed.group_budgets.len(),
+                deleted.categories
+            ),
+            ("Meals".into(), true, 1, 1, vec![food.id])
+        );
+    }
+
+    #[tokio::test]
+    async fn another_users_group_is_404() {
+        let server = Server::start().await;
+        let alice = server.sign_in("alice").await;
+        let bob = server.sign_in("bob").await;
+        let food = alice.create_category("Food").await.unwrap();
+        let group = alice
+            .set_category_group(
+                food.id,
+                &CategoryGroupChange {
+                    group: Some("Eating".into()),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let error = bob.delete_category_group(group.id).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::Server { status: 404, .. }),
+            "{error:?}"
+        );
+    }
+}
+
 mod import_profiles {
     use super::*;
     use txn_core::import::{ColumnMap, CsvOptions, Field};

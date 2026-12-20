@@ -1,10 +1,10 @@
 //! The Categories page's Budget dialog: Amount, From month, Save and the
-//! category's budget history with a Remove per entry.
+//! category's (or group's) budget history with a Remove per entry.
 
 use chrono::NaiveDate;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use txn_core::budgets::{self, BudgetForm};
-use txn_core::{Budget, Category, Snapshot};
+use txn_core::budgets::{BudgetForm, BudgetHistoryLine, BudgetTarget};
+use txn_core::{Category, CategoryGroup, Snapshot, messages};
 
 use crate::command::Command;
 use crate::reaction::Reaction;
@@ -23,11 +23,20 @@ pub enum BudgetFocus {
     Entry(usize),
 }
 
-/// State of the Budget dialog of one category.
+/// What the dialog budgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Budgeted {
+    /// A category.
+    Category(Category),
+    /// A category group.
+    Group(CategoryGroup),
+}
+
+/// State of the Budget dialog of one category or group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetDialog {
-    /// The category being budgeted.
-    pub category: Category,
+    /// The category or group being budgeted.
+    pub budgeted: Budgeted,
     /// Amount and From month as typed.
     pub form: BudgetForm,
     /// The focused control.
@@ -39,15 +48,33 @@ impl BudgetDialog {
     pub fn new(category: Category, data: &Snapshot, today: NaiveDate) -> Self {
         let form = BudgetForm::new(category.id, &data.budgets, today);
         Self {
-            category,
+            budgeted: Budgeted::Category(category),
             form,
             focus: BudgetFocus::Amount,
         }
     }
 
-    /// The category's history lines, oldest first.
-    pub fn history<'a>(&self, data: &'a Snapshot) -> Vec<&'a Budget> {
-        budgets::history(&data.budgets, self.category.id)
+    /// Opens the dialog on this month's budget of `group`.
+    pub fn for_group(group: CategoryGroup, data: &Snapshot, today: NaiveDate) -> Self {
+        let form = BudgetForm::for_group(group.id, &data.group_budgets, today);
+        Self {
+            budgeted: Budgeted::Group(group),
+            form,
+            focus: BudgetFocus::Amount,
+        }
+    }
+
+    /// The dialog's title.
+    pub fn title(&self) -> String {
+        match &self.budgeted {
+            Budgeted::Category(category) => messages::budget_title(&category.name),
+            Budgeted::Group(group) => messages::group_budget_title(&group.name),
+        }
+    }
+
+    /// The history lines, oldest first.
+    pub fn history(&self, data: &Snapshot) -> Vec<BudgetHistoryLine> {
+        self.form.history(data.budget_book())
     }
 
     /// The controls in Tab order for a history of `entries` lines.
@@ -129,22 +156,35 @@ impl BudgetDialog {
         }
     }
 
+    /// The command that saves `change` for the budgeted category or group.
+    fn command(&self, change: txn_core::api::BudgetChange) -> Command {
+        debug_assert!(matches!(
+            (&self.budgeted, self.form.target),
+            (Budgeted::Category(_), BudgetTarget::Category(_))
+                | (Budgeted::Group(_), BudgetTarget::Group(_))
+        ));
+        match &self.budgeted {
+            Budgeted::Category(category) => Command::SetBudget {
+                category: category.clone(),
+                change,
+            },
+            Budgeted::Group(group) => Command::SetGroupBudget {
+                group: group.clone(),
+                change,
+            },
+        }
+    }
+
     fn save(&self) -> Reaction {
         match self.form.to_change() {
-            Ok(change) => Reaction::Run(Command::SetBudget {
-                category: self.category.clone(),
-                change,
-            }),
+            Ok(change) => Reaction::Run(self.command(change)),
             Err(error) => Reaction::Error(error.to_string()),
         }
     }
 
     fn remove(&self, data: &Snapshot, index: usize) -> Reaction {
-        match self.history(data).get(index) {
-            Some(entry) => Reaction::Run(Command::SetBudget {
-                category: self.category.clone(),
-                change: BudgetForm::removal(entry),
-            }),
+        match self.history(data).into_iter().nth(index) {
+            Some(entry) => Reaction::Run(self.command(entry.removal)),
             None => Reaction::Handled,
         }
     }
