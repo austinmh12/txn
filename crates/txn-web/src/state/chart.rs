@@ -20,7 +20,8 @@ pub const TOP: f64 = 10.0;
 /// Room below the plot for x labels.
 pub const BOTTOM: f64 = 26.0;
 
-/// Maps days and balances to chart coordinates.
+/// Maps days (or, for the Net worth chart, months) and balances to chart
+/// coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChartGeometry {
     axis: Axis,
@@ -78,6 +79,16 @@ impl ChartGeometry {
                 let date = first.checked_add_days(Days::new(u64::try_from(day).ok()?))?;
                 Some((self.x(day), date.format("%b %-d").to_string()))
             })
+            .collect()
+    }
+
+    /// X positions of labels given by point index (the Net worth chart's
+    /// `NetWorth::x_labels`); indices past the end are dropped.
+    pub fn index_ticks(&self, labels: Vec<(usize, String)>) -> Vec<(f64, String)> {
+        labels
+            .into_iter()
+            .filter(|(index, _)| *index < self.days)
+            .map(|(index, label)| (self.x(index), label))
             .collect()
     }
 

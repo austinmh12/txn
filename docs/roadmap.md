@@ -117,7 +117,7 @@ Suggestions from a review on 2026-12-16, after the readability section shipped. 
 
 ### The bigger picture
 
-- [ ] **8. Net worth over time.** ([#8](https://github.com/austinmh12/txn/issues/8)) A chart of the tracked accounts' total, month by month for the
+- [x] **8. Net worth over time.** ([#8](https://github.com/austinmh12/txn/issues/8)) A chart of the tracked accounts' total, month by month for the
   last year or two (the month-end balances already exist).
 - [ ] **9. Category groups.** ([#9](https://github.com/austinmh12/txn/issues/9)) Categories can sit under a group (Food → Groceries, Restaurants);
   Summary totals groups (expandable) and budgets can be set per group.
