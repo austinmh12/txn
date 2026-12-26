@@ -309,6 +309,7 @@ const SETTINGS: &[Key] = &[
         "←/→, Space",
         "On Folded sections, pick one, fold or unfold it",
     ),
+    k("Space", "On Track new accounts, turn it on or off"),
     k("p", "Change password"),
     k("t", "Two-factor sign-in: set up, turn off, devices"),
     k("v", "Signed-in devices: list, sign out the others"),

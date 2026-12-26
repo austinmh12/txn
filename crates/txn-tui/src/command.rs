@@ -42,6 +42,8 @@ pub enum SettingChange {
     Folding,
     /// The first-run checklist was hidden for good (no status message).
     ChecklistHidden,
+    /// New accounts now start tracked (`true`) or untracked.
+    TrackNewAccounts(bool),
 }
 
 /// An action for the event loop.
@@ -581,6 +583,7 @@ fn settings_message(change: &SettingChange) -> Option<String> {
         SettingChange::StartPage(page) => Some(format!("Startup tab set to {}", page.title())),
         SettingChange::PieSlices(slices) => Some(messages::pie_slices_set(*slices)),
         SettingChange::AmountWords(words) => Some(messages::amount_words_set(words)),
+        SettingChange::TrackNewAccounts(on) => Some(messages::track_new_accounts_set(*on)),
         SettingChange::Folding | SettingChange::ChecklistHidden => None,
     }
 }
@@ -1162,6 +1165,14 @@ mod tests {
         assert_eq!(
             Outcome::SettingsSaved(SettingChange::PieSlices(3), None).message(),
             Some(messages::pie_slices_set(3))
+        );
+    }
+
+    #[test]
+    fn track_new_accounts_change_says_how_they_start() {
+        assert_eq!(
+            Outcome::SettingsSaved(SettingChange::TrackNewAccounts(false), None).message(),
+            Some(messages::track_new_accounts_set(false))
         );
     }
 

@@ -261,6 +261,9 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   a row of six `[x] Label` boxes, then the hint. ←/→ move `SettingsPage::fold_cursor` over `SummarySection::ALL`, Space or
   Enter toggles that section and saves at once (`SettingChange::Folding`); letters stay page shortcuts. Its title and box row
   are the rows kept in view when scrolling.
+- Settings item `SettingsItem::TrackNewAccounts` (after the folded sections): `[x] TRACK_NEW_ACCOUNTS_LABEL` and the hint.
+  Space or Enter flips `UserSettings::track_new_accounts` and saves at once (`SettingChange::TrackNewAccounts(on)`, status
+  `messages::track_new_accounts_set`); letters stay page shortcuts.
 - Section line: `ui/details.rs` draws `Details::section_line(section, &budgets)` over each section's heading row of the Month
   table (`render_section_lines`: a `Clear` + `Paragraph` over the whole row at the heading's screen row from the table's
   offset, because a cell is only as wide as its column). Pieces joined by `SECTION_LINE_SEPARATOR`, coloured by `role_style`
