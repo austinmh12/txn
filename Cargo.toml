@@ -14,7 +14,7 @@ members = [
 default-members = ["crates/txn-core", "crates/txn-server", "crates/txn-tui", "crates/txn-admin", "crates/txn-client"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.94"
 
