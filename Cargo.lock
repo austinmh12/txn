@@ -9164,7 +9164,7 @@ dependencies = [
 
 [[package]]
 name = "txn-admin"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9178,7 +9178,7 @@ dependencies = [
 
 [[package]]
 name = "txn-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "chrono",
@@ -9192,7 +9192,7 @@ dependencies = [
 
 [[package]]
 name = "txn-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -9216,7 +9216,7 @@ dependencies = [
 
 [[package]]
 name = "txn-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9234,7 +9234,7 @@ dependencies = [
 
 [[package]]
 name = "txn-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -9253,7 +9253,7 @@ dependencies = [
 
 [[package]]
 name = "txn-tui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9270,7 +9270,7 @@ dependencies = [
 
 [[package]]
 name = "txn-web"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "gloo-events",
