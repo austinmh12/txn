@@ -29,6 +29,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -49,7 +50,10 @@ use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::parse_pie_slices;
 use txn_core::messages::RESTORE;
 use txn_core::messages::pie_slices_set;
-use txn_core::messages::{AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL, amount_words_set};
+use txn_core::messages::{
+    AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL, TRACK_NEW_ACCOUNTS_HINT, TRACK_NEW_ACCOUNTS_LABEL,
+    amount_words_set, track_new_accounts_set,
+};
 use txn_core::messages::{
     AUTO_BACKUPS_BUTTON, AUTO_BACKUPS_HINT, AUTO_BACKUPS_TITLE, BACK_UP_BUTTON, RESTORE_BUTTON,
     UNDO, UNDO_BUTTON, confirm_delete_all_data,
@@ -528,6 +532,13 @@ impl SettingsPage {
         self.save_and_report(String::new(), cx);
     }
 
+    /// Sets whether accounts made from new names start tracked, and saves
+    /// that.
+    pub fn set_track_new_accounts(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.track_new_accounts = on;
+        self.save_and_report(track_new_accounts_set(on), cx);
+    }
+
     /// Hides the Summary page's "Getting started" checklist for good and
     /// saves that.
     pub fn hide_checklist(&mut self, cx: &mut Context<Self>) {
@@ -979,6 +990,23 @@ impl SettingsPage {
         )
     }
 
+    fn render_new_accounts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        panel("New accounts", cx).w(px(PANEL_WIDTH)).child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(
+                    Checkbox::new("track-new-accounts")
+                        .label(TRACK_NEW_ACCOUNTS_LABEL)
+                        .checked(self.settings.track_new_accounts)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.set_track_new_accounts(*checked, cx);
+                        })),
+                )
+                .child(note(TRACK_NEW_ACCOUNTS_HINT, cx)),
+        )
+    }
+
     fn render_colors(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.pickers.iter().map(|(role, picker)| {
             let role = *role;
@@ -1170,6 +1198,7 @@ impl Render for SettingsPage {
                     .child(self.render_pies(cx))
                     .child(self.render_amount_words(cx))
                     .child(self.render_upcoming_days(cx))
+                    .child(self.render_new_accounts(cx))
                     .child(self.render_colors(cx))
                     .child(self.render_password(cx))
                     .child(self.two_factor.clone())
@@ -1376,6 +1405,44 @@ mod tests {
     fn saved_dark_theme_is_applied_on_open(cx: &mut TestAppContext) {
         let (_, _, cx) = mount(cx, dark());
         assert!(is_dark(cx));
+    }
+
+    #[gpui_kit::test]
+    fn turning_off_track_new_accounts_saves_it(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx, dark());
+        let seen = changes(&page, cx);
+        page.update(cx, |page, cx| page.set_track_new_accounts(false, cx));
+        assert_eq!(
+            last_saved(&seen),
+            Some(UserSettings {
+                track_new_accounts: false,
+                ..dark()
+            })
+        );
+    }
+
+    #[gpui_kit::test]
+    fn turning_off_track_new_accounts_says_how_they_start(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        let seen = changes(&page, cx);
+        page.update(cx, |page, cx| page.set_track_new_accounts(false, cx));
+        assert_eq!(notices(&seen), [track_new_accounts_set(false)]);
+    }
+
+    #[gpui_kit::test]
+    fn track_new_accounts_from_another_device_is_shown(cx: &mut TestAppContext) {
+        let (page, _, cx) = mount(cx, UserSettings::default());
+        page.update_in(cx, |page, window, cx| {
+            page.apply_settings(
+                UserSettings {
+                    track_new_accounts: false,
+                    ..UserSettings::default()
+                },
+                window,
+                cx,
+            );
+        });
+        assert!(!page.read_with(cx, |page, _| page.settings().track_new_accounts));
     }
 
     #[gpui_kit::test]

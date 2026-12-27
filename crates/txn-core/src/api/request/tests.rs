@@ -618,6 +618,7 @@ mod settings {
                     "folded": [],
                     "checklist_hidden": false,
                     "upcoming_days": null,
+                    "track_new_accounts": true,
                 })
             )
         );

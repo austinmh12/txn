@@ -61,6 +61,9 @@ fn custom_settings() -> UserSettings {
         folded: vec![SummarySection::Budgets],
         checklist_hidden: true,
         upcoming_days: Some(45),
+        // On, because `fill` saves these before creating its accounts and
+        // relies on them starting tracked; isolation.rs round-trips `false`.
+        track_new_accounts: true,
     }
 }
 

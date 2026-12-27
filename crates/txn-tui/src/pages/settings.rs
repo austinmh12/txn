@@ -47,6 +47,8 @@ pub enum SettingsItem {
     FoldedSections,
     /// How many days the Entry page's Upcoming Transactions looks ahead.
     UpcomingDays,
+    /// Whether accounts made from new names start tracked.
+    TrackNewAccounts,
     /// Changing the password.
     ChangePassword,
     /// Two-factor sign-in: status, set up, turn off, devices.
@@ -69,12 +71,13 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::StartPage,
         Self::PieSlices,
         Self::AmountWords,
         Self::FoldedSections,
         Self::UpcomingDays,
+        Self::TrackNewAccounts,
         Self::ChangePassword,
         Self::TwoFactor,
         Self::Devices,
@@ -312,6 +315,7 @@ impl SettingsPage {
     /// Enter folds or unfolds it (saved at once); on the upcoming days item
     /// digits edit the box, Enter applies (blank = no limit) and Esc puts
     /// back the saved value;
+    /// on "Track new accounts" Space or Enter turns it on or off (saved at once);
     /// `t`, or Enter on "Two-factor sign-in", opens its dialog (and fetches
     /// the status);
     /// `v`, or Enter on "Signed-in devices", opens their dialog (and
@@ -416,6 +420,16 @@ impl SettingsPage {
                 Reaction::Run(Command::SaveSettings {
                     settings,
                     change: SettingChange::Folding,
+                })
+            }
+            (KeyCode::Char(' ') | KeyCode::Enter, SettingsItem::TrackNewAccounts) => {
+                let on = !preferences.track_new_accounts;
+                Reaction::Run(Command::SaveSettings {
+                    settings: UserSettings {
+                        track_new_accounts: on,
+                        ..preferences.clone()
+                    },
+                    change: SettingChange::TrackNewAccounts(on),
                 })
             }
             _ => Reaction::Ignored,
@@ -883,9 +897,16 @@ mod tests {
         page
     }
 
+    /// Page with "Track new accounts" selected.
+    fn on_track_new_accounts() -> SettingsPage {
+        let mut page = on_upcoming_days();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Change password" selected.
     fn on_change_password() -> SettingsPage {
-        let mut page = on_upcoming_days();
+        let mut page = on_track_new_accounts();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -1190,7 +1211,15 @@ mod tests {
         }
 
         #[test]
-        fn down_from_the_upcoming_days_selects_change_password() {
+        fn down_from_the_upcoming_days_selects_track_new_accounts() {
+            assert_eq!(
+                on_track_new_accounts().selected,
+                SettingsItem::TrackNewAccounts
+            );
+        }
+
+        #[test]
+        fn down_from_track_new_accounts_selects_change_password() {
             assert_eq!(on_change_password().selected, SettingsItem::ChangePassword);
         }
 
@@ -1998,6 +2027,55 @@ mod tests {
             press(&mut page, &key(KeyCode::Enter));
             page.restore_done();
             assert_eq!(page.restore, None);
+        }
+    }
+
+    mod track_new_accounts {
+        use super::*;
+
+        fn toggled(preferences: &UserSettings, pressed: KeyEvent) -> Reaction {
+            on_track_new_accounts().handle_key(&pressed, preferences, &data(), today())
+        }
+
+        #[test]
+        fn space_turns_it_off_and_saves() {
+            assert_eq!(
+                toggled(&UserSettings::default(), ch(' ')),
+                Reaction::Run(Command::SaveSettings {
+                    settings: UserSettings {
+                        track_new_accounts: false,
+                        ..UserSettings::default()
+                    },
+                    change: SettingChange::TrackNewAccounts(false),
+                })
+            );
+        }
+
+        #[test]
+        fn enter_turns_it_back_on() {
+            let off = UserSettings {
+                track_new_accounts: false,
+                pie_slices: 3,
+                ..UserSettings::default()
+            };
+            assert_eq!(
+                toggled(&off, key(KeyCode::Enter)),
+                Reaction::Run(Command::SaveSettings {
+                    settings: UserSettings {
+                        track_new_accounts: true,
+                        ..off.clone()
+                    },
+                    change: SettingChange::TrackNewAccounts(true),
+                })
+            );
+        }
+
+        #[test]
+        fn letters_stay_page_shortcuts() {
+            assert_eq!(
+                toggled(&UserSettings::default(), ch('s')),
+                Reaction::Run(Command::SignOut)
+            );
         }
     }
 

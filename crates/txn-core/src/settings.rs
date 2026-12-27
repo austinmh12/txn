@@ -48,6 +48,12 @@ pub struct UserSettings {
     /// this"), for good. Default false.
     #[serde(deserialize_with = "or_default")]
     pub checklist_hidden: bool,
+    /// "Track new accounts": whether an account the store creates from a
+    /// new name (Entry, edits, repeats, import) starts tracked. Default true,
+    /// also when missing or unreadable. Accounts the import is told to make
+    /// untracked, and those a restore brings back, keep their own flag.
+    #[serde(deserialize_with = "or_true")]
+    pub track_new_accounts: bool,
     /// How many days after today the Entry page's Upcoming Transactions
     /// lists, 1 to [`MAX_UPCOMING_DAYS`]; `None` (the default, also when
     /// missing, 0 or unreadable) lists every future transaction. Larger
@@ -96,6 +102,11 @@ fn clamp_upcoming_days(days: Option<u32>) -> Option<u32> {
     days.filter(|&n| n > 0).map(|n| n.min(MAX_UPCOMING_DAYS))
 }
 
+/// The JSON key of [`UserSettings::track_new_accounts`], which the store
+/// reads inside SQL when it creates an account.
+#[cfg(any(feature = "db", test))]
+pub(crate) const TRACK_NEW_ACCOUNTS_KEY: &str = "track_new_accounts";
+
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
@@ -107,6 +118,7 @@ impl Default for UserSettings {
             folded: Vec::new(),
             checklist_hidden: false,
             upcoming_days: None,
+            track_new_accounts: true,
         }
     }
 }
@@ -389,6 +401,14 @@ fn upcoming_days<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u3
     ))
 }
 
+/// Reads a flag that is on by default: `true` unless the stored value is
+/// `false`. The store's SQL in `account_id` reads
+/// `TRACK_NEW_ACCOUNTS_KEY` the same way.
+fn or_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_bool().unwrap_or(true))
+}
+
 /// Reads `pie_slices`: clamped into range, or the default when unreadable.
 fn pie_slices<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
@@ -447,6 +467,7 @@ mod tests {
                     folded: Vec::new(),
                     checklist_hidden: false,
                     upcoming_days: None,
+                    track_new_accounts: true,
                 }
             );
         }
@@ -837,6 +858,40 @@ mod tests {
         }
     }
 
+    mod track_new_accounts {
+        use super::*;
+
+        #[test]
+        fn is_on_by_default() {
+            assert!(UserSettings::default().track_new_accounts);
+        }
+
+        #[test]
+        fn missing_field_reads_as_on() {
+            assert!(read(json!({ "theme": "dark" })).track_new_accounts);
+        }
+
+        #[test]
+        fn stored_false_is_read() {
+            assert!(!read(json!({ "track_new_accounts": false })).track_new_accounts);
+        }
+
+        #[test]
+        fn unreadable_reads_as_on() {
+            assert!(read(json!({ "track_new_accounts": "no" })).track_new_accounts);
+        }
+
+        #[test]
+        fn is_written_under_its_key() {
+            let json = serde_json::to_value(UserSettings {
+                track_new_accounts: false,
+                ..UserSettings::default()
+            })
+            .unwrap();
+            assert_eq!(json[TRACK_NEW_ACCOUNTS_KEY], json!(false));
+        }
+    }
+
     mod summary_section {
         use super::*;
 
@@ -910,6 +965,7 @@ mod tests {
             folded: vec![SummarySection::Chart, SummarySection::Year],
             checklist_hidden: true,
             upcoming_days: Some(30),
+            track_new_accounts: false,
         };
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(read(json), settings);

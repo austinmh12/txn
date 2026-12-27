@@ -45,6 +45,8 @@ pub enum SettingChange {
     /// Upcoming Transactions now looks this many days ahead (`None`: no
     /// limit).
     UpcomingDays(Option<u32>),
+    /// New accounts now start tracked (`true`) or untracked.
+    TrackNewAccounts(bool),
 }
 
 /// An action for the event loop.
@@ -585,6 +587,7 @@ fn settings_message(change: &SettingChange) -> Option<String> {
         SettingChange::PieSlices(slices) => Some(messages::pie_slices_set(*slices)),
         SettingChange::AmountWords(words) => Some(messages::amount_words_set(words)),
         SettingChange::UpcomingDays(days) => Some(messages::upcoming_days_set(*days)),
+        SettingChange::TrackNewAccounts(on) => Some(messages::track_new_accounts_set(*on)),
         SettingChange::Folding | SettingChange::ChecklistHidden => None,
     }
 }
@@ -1166,6 +1169,14 @@ mod tests {
         assert_eq!(
             Outcome::SettingsSaved(SettingChange::PieSlices(3), None).message(),
             Some(messages::pie_slices_set(3))
+        );
+    }
+
+    #[test]
+    fn track_new_accounts_change_says_how_they_start() {
+        assert_eq!(
+            Outcome::SettingsSaved(SettingChange::TrackNewAccounts(false), None).message(),
+            Some(messages::track_new_accounts_set(false))
         );
     }
 

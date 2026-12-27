@@ -86,6 +86,22 @@ pub fn amount_word_too_long(word: &str) -> String {
     )
 }
 
+/// Settings label of the "Track new accounts" checkbox.
+pub const TRACK_NEW_ACCOUNTS_LABEL: &str = "Track new accounts";
+
+/// Hint next to the "Track new accounts" checkbox.
+pub const TRACK_NEW_ACCOUNTS_HINT: &str = "Accounts made from new names in Entry, Repeats and Import start tracked; turn off if most are payees";
+
+/// Status line after the user changes "Track new accounts".
+#[must_use]
+pub fn track_new_accounts_set(on: bool) -> String {
+    if on {
+        "New accounts start tracked".to_owned()
+    } else {
+        "New accounts start untracked".to_owned()
+    }
+}
+
 /// Status after the Settings page's changes are saved on the server.
 pub const SETTINGS_SAVED: &str = "Settings saved";
 
@@ -178,6 +194,19 @@ mod tests {
         assert_eq!(
             upcoming_days_set(Some(1)),
             "Upcoming Transactions shows the next day"
+        );
+    }
+
+    #[test]
+    fn track_new_accounts_set_when_on() {
+        assert_eq!(track_new_accounts_set(true), "New accounts start tracked");
+    }
+
+    #[test]
+    fn track_new_accounts_set_when_off() {
+        assert_eq!(
+            track_new_accounts_set(false),
+            "New accounts start untracked"
         );
     }
 

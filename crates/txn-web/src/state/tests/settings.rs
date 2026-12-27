@@ -670,3 +670,29 @@ mod folding {
         assert!(saves_quietly(&SettingsEdit::ChecklistHidden(true)));
     }
 }
+
+mod track_new_accounts {
+    use super::*;
+
+    #[test]
+    fn turning_it_off_is_saved() {
+        let next = edited(
+            UserSettings::default(),
+            SettingsEdit::TrackNewAccounts(false),
+        );
+        assert!(!next.track_new_accounts);
+    }
+
+    #[test]
+    fn turning_it_off_says_how_new_accounts_start() {
+        assert_eq!(
+            save_message(&SettingsEdit::TrackNewAccounts(false)),
+            txn_core::messages::track_new_accounts_set(false)
+        );
+    }
+
+    #[test]
+    fn is_not_quiet() {
+        assert!(!saves_quietly(&SettingsEdit::TrackNewAccounts(true)));
+    }
+}

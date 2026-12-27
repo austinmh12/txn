@@ -256,6 +256,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         SettingsItem::UpcomingDays => {
             "Type days (1-365, blank for all) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
         }
+        SettingsItem::TrackNewAccounts => {
+            "Space/Enter turn on or off · ↑↓ select · p password · s sign out · q quit"
+        }
         SettingsItem::ChangePassword => {
             "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
         }
@@ -3294,7 +3297,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn page_shows_what_would_be_deleted() {
-            let text = screen(&draw_sized(&on_page(), 160, 48));
+            let text = screen(&draw_sized(&on_page(), 160, 60));
             assert!(text.contains("3 transactions"), "{text}");
         }
 
@@ -3319,7 +3322,7 @@ soon,PAYROLL,1500
 
         /// Settings page with "Change password" selected.
         fn on_change_password() -> App {
-            let mut app = on_upcoming_days();
+            let mut app = on_track_new_accounts();
             app.handle_key(key(KeyCode::Down));
             app
         }
@@ -3331,11 +3334,26 @@ soon,PAYROLL,1500
             app
         }
 
+        /// Settings page with "Track new accounts" selected.
+        fn on_track_new_accounts() -> App {
+            let mut app = on_upcoming_days();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
         #[test]
         fn upcoming_days_box_is_blank_without_a_limit() {
             assert!(
                 row_with(&on_upcoming_days(), messages::UPCOMING_DAYS_LABEL)
                     .contains("Upcoming Transactions shows the next [] days")
+            );
+        }
+
+        #[test]
+        fn track_new_accounts_is_ticked_by_default() {
+            assert!(
+                row_with(&on_track_new_accounts(), messages::TRACK_NEW_ACCOUNTS_LABEL)
+                    .contains("[x] Track new accounts")
             );
         }
 
@@ -3355,6 +3373,24 @@ soon,PAYROLL,1500
                 footer.contains("Type days (1-365, blank for all)"),
                 "{footer}"
             );
+        }
+
+        #[test]
+        fn track_new_accounts_is_unticked_when_off() {
+            let mut app = on_track_new_accounts();
+            app.preferences.track_new_accounts = false;
+            assert!(
+                row_with(&app, messages::TRACK_NEW_ACCOUNTS_LABEL)
+                    .contains("[ ] Track new accounts")
+            );
+        }
+
+        #[test]
+        fn footer_explains_track_new_accounts() {
+            let footer = lines(&draw_sized(&on_track_new_accounts(), 160, 50))
+                .pop()
+                .unwrap();
+            assert!(footer.contains("Space/Enter turn on or off"), "{footer}");
         }
 
         /// Settings page with the folded sections item selected.
@@ -3497,7 +3533,7 @@ soon,PAYROLL,1500
 
         /// The screen row containing `needle`.
         fn row_with(app: &App, needle: &str) -> String {
-            lines(&draw_sized(app, 160, 48))
+            lines(&draw_sized(app, 160, 60))
                 .into_iter()
                 .find(|line| line.contains(needle))
                 .unwrap_or_else(|| panic!("`{needle}` not on screen"))
@@ -3584,7 +3620,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn sign_out_is_listed() {
-            assert!(screen(&draw_sized(&on_page(), 160, 50)).contains("Sign out"));
+            assert!(screen(&draw_sized(&on_page(), 160, 60)).contains("Sign out"));
         }
 
         #[test]

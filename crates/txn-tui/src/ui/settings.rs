@@ -67,6 +67,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     lines.extend(amount_words_lines(app));
     lines.extend(folded_sections_lines(app));
     lines.extend(upcoming_days_lines(app));
+    lines.extend(track_new_accounts_lines(app));
     lines.extend([
         item_line(
             selected == SettingsItem::ChangePassword,
@@ -445,6 +446,28 @@ fn upcoming_days_lines(app: &App) -> Vec<Line<'static>> {
             Style::new().add_modifier(Modifier::BOLD),
         ),
         Line::from(Span::styled(note, Style::new().fg(Color::DarkGray))),
+        Line::default(),
+    ]
+}
+
+/// The "Track new accounts" item (`[x]` when on), its hint and a blank
+/// line.
+fn track_new_accounts_lines(app: &App) -> Vec<Line<'static>> {
+    let mark = if app.preferences.track_new_accounts {
+        "[x]"
+    } else {
+        "[ ]"
+    };
+    vec![
+        item_line(
+            app.settings.selected == SettingsItem::TrackNewAccounts,
+            format!("{mark} {}", messages::TRACK_NEW_ACCOUNTS_LABEL),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(
+            format!("    {}", messages::TRACK_NEW_ACCOUNTS_HINT),
+            Style::new().fg(Color::DarkGray),
+        )),
         Line::default(),
     ]
 }
