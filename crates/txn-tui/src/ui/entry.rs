@@ -5,7 +5,7 @@ use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table};
-use txn_core::{Money, empty, format_date, total};
+use txn_core::{Money, empty, format_date, messages, total};
 
 use crate::app::App;
 use crate::editor::{Field, FormEditor};
@@ -53,8 +53,9 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         );
     }
 
-    let later = app.data.upcoming(app.today);
-    let title = format!("Upcoming Transactions · {}", total(&later));
+    let days = app.preferences.upcoming_days;
+    let later = app.data.upcoming(app.today, days);
+    let title = format!("{} · {}", messages::upcoming_heading(days), total(&later));
     frame.render_widget(
         transaction_table(&later, None, &title, false),
         upcoming_area,

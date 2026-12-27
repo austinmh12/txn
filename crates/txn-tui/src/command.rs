@@ -42,6 +42,9 @@ pub enum SettingChange {
     Folding,
     /// The first-run checklist was hidden for good (no status message).
     ChecklistHidden,
+    /// Upcoming Transactions now looks this many days ahead (`None`: no
+    /// limit).
+    UpcomingDays(Option<u32>),
 }
 
 /// An action for the event loop.
@@ -581,6 +584,7 @@ fn settings_message(change: &SettingChange) -> Option<String> {
         SettingChange::StartPage(page) => Some(format!("Startup tab set to {}", page.title())),
         SettingChange::PieSlices(slices) => Some(messages::pie_slices_set(*slices)),
         SettingChange::AmountWords(words) => Some(messages::amount_words_set(words)),
+        SettingChange::UpcomingDays(days) => Some(messages::upcoming_days_set(*days)),
         SettingChange::Folding | SettingChange::ChecklistHidden => None,
     }
 }

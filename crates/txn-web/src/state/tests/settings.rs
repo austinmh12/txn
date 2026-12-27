@@ -109,6 +109,112 @@ mod follow {
     }
 }
 
+mod upcoming_days {
+    use txn_core::settings::UpcomingDaysError;
+
+    use super::*;
+
+    fn typed(text: &str) -> UpcomingDaysSetting {
+        let mut setting = UpcomingDaysSetting::new(None);
+        setting.set_text(text.to_owned());
+        setting
+    }
+
+    #[test]
+    fn starts_with_the_users_days() {
+        assert_eq!(UpcomingDaysSetting::new(Some(30)).text, "30");
+    }
+
+    #[test]
+    fn starts_blank_without_a_limit() {
+        assert_eq!(UpcomingDaysSetting::new(None).text, "");
+    }
+
+    #[test]
+    fn invalid_text_shows_the_core_message() {
+        assert_eq!(
+            typed("400").error_text(),
+            Some(UpcomingDaysError.to_string())
+        );
+    }
+
+    #[test]
+    fn blank_text_is_accepted() {
+        assert_eq!(typed("").error_text(), None);
+    }
+
+    #[test]
+    fn new_days_are_saved() {
+        assert_eq!(
+            upcoming_days_commit("30", None),
+            UpcomingDaysCommit::Save(Some(30))
+        );
+    }
+
+    #[test]
+    fn a_blank_box_saves_no_limit() {
+        assert_eq!(
+            upcoming_days_commit("", Some(30)),
+            UpcomingDaysCommit::Save(None)
+        );
+    }
+
+    #[test]
+    fn the_same_days_are_not_saved_again() {
+        assert_eq!(
+            upcoming_days_commit(" 30 ", Some(30)),
+            UpcomingDaysCommit::Unchanged
+        );
+    }
+
+    #[test]
+    fn refused_days_are_an_error() {
+        assert_eq!(
+            upcoming_days_commit("0", None),
+            UpcomingDaysCommit::Invalid(UpcomingDaysError)
+        );
+    }
+
+    #[test]
+    fn saving_reports_the_days() {
+        assert_eq!(
+            save_message(&SettingsEdit::UpcomingDays(Some(30))),
+            txn_core::messages::upcoming_days_set(Some(30))
+        );
+    }
+
+    #[test]
+    fn edited_sets_the_days() {
+        let next = edited(
+            UserSettings::default(),
+            SettingsEdit::UpcomingDays(Some(14)),
+        );
+        assert_eq!(next.upcoming_days, Some(14));
+    }
+
+    #[test]
+    fn remote_days_replace_the_input() {
+        let mut input = UpcomingDaysSetting::new(None);
+        assert!(input.follow(Some(7), false));
+        assert_eq!(input.text, "7");
+    }
+
+    #[test]
+    fn remote_days_are_ignored_while_editing() {
+        let mut input = typed("12");
+        assert!(!input.follow(Some(7), true));
+        assert_eq!(input.text, "12");
+    }
+
+    #[test]
+    fn the_same_days_keep_the_typed_text() {
+        let mut input = UpcomingDaysSetting::new(Some(5));
+        input.set_text("05".into());
+        assert!(!input.follow(Some(5), false));
+        assert_eq!(input.text, "05");
+    }
+}
+
 mod amount_words {
     use txn_core::bulk::AmountWordsError;
 

@@ -493,6 +493,7 @@ mod settings {
             amount_words: vec!["Venmo".into(), "Square".into()],
             folded: vec![SummarySection::Chart, SummarySection::Year],
             checklist_hidden: true,
+            upcoming_days: Some(30),
         }
     }
 

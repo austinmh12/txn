@@ -35,6 +35,9 @@ pub enum Reaction {
     SetPieSlices(u32),
     /// Save these words as the ones that need the same amount to match.
     SetAmountWords(Vec<String>),
+    /// Save how many days Upcoming Transactions looks ahead (`None`: no
+    /// limit).
+    SetUpcomingDays(Option<u32>),
 }
 
 impl Reaction {

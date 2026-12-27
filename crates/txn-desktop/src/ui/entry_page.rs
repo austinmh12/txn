@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use txn_core::empty::{self, EmptyState};
+use txn_core::messages::upcoming_heading;
 use txn_core::{BalanceCheck, Money, Snapshot, Transaction, format_date, total};
 
 use crate::command::Command;
@@ -31,6 +32,8 @@ pub struct EntryPage {
     check: BalanceCheck,
     check_account: AccountInput,
     check_amount: Entity<InputState>,
+    /// The user's [`UserSettings::upcoming_days`](txn_core::UserSettings::upcoming_days).
+    upcoming_days: Option<u32>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -91,8 +94,27 @@ impl EntryPage {
             check: BalanceCheck::default(),
             check_account,
             check_amount,
+            upcoming_days: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Follows the user's upcoming days setting (`None`: no limit).
+    pub fn set_upcoming_days(&mut self, days: Option<u32>, cx: &mut Context<Self>) {
+        if self.upcoming_days != days {
+            self.upcoming_days = days;
+            cx.notify();
+        }
+    }
+
+    /// The Upcoming Transactions list: after today, within the user's days.
+    fn upcoming(&self) -> Vec<&Transaction> {
+        self.data.upcoming(today(), self.upcoming_days)
+    }
+
+    /// The Upcoming Transactions heading, naming the window.
+    fn upcoming_heading(&self) -> String {
+        upcoming_heading(self.upcoming_days)
     }
 
     /// The balance check as typed.
@@ -241,7 +263,7 @@ impl Render for EntryPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let form_date = self.form.read(cx).form().date;
         let on_day = self.data.transactions_on(form_date);
-        let later = self.data.upcoming(today());
+        let later = self.upcoming();
         h_flex()
             .size_full()
             .items_start()
@@ -282,7 +304,7 @@ impl Render for EntryPage {
                         )),
                     )
                     .child(
-                        panel_with_total("Upcoming Transactions", Some(total(&later)), cx)
+                        panel_with_total(self.upcoming_heading(), Some(total(&later)), cx)
                             .flex_1()
                             .min_h_0()
                             .child(transaction_list(
@@ -345,6 +367,58 @@ mod tests {
         assert_eq!(
             compared(&page, cx).map(|c| c.difference),
             Some(Money::from_cents(2_500))
+        );
+    }
+
+    /// The page with transactions 3 and 10 days from today.
+    fn mount_with_later(cx: &mut TestAppContext) -> (Entity<EntryPage>, &mut VisualTestContext) {
+        let (page, cx) = mount(cx);
+        let checking = account(1, "Checking", true);
+        let shop = account(3, "Shop", false);
+        let later = |id, days| {
+            txn(
+                id,
+                today() + chrono::Days::new(days),
+                1_000,
+                &checking,
+                &shop,
+            )
+        };
+        let data = Rc::new(Snapshot {
+            transactions: vec![later(2, 3), later(3, 10)],
+            accounts: vec![checking.clone(), shop.clone()],
+            ..Snapshot::default()
+        });
+        page.update_in(cx, |page, window, cx| page.set_data(data, window, cx));
+        (page, cx)
+    }
+
+    fn upcoming_ids(page: &Entity<EntryPage>, cx: &mut VisualTestContext) -> Vec<i64> {
+        page.read_with(cx, |page, _| {
+            page.upcoming().iter().map(|t| t.id.0).collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn upcoming_lists_every_future_transaction_by_default(cx: &mut TestAppContext) {
+        let (page, cx) = mount_with_later(cx);
+        assert_eq!(upcoming_ids(&page, cx), [2, 3]);
+    }
+
+    #[gpui_kit::test]
+    fn upcoming_follows_the_users_days(cx: &mut TestAppContext) {
+        let (page, cx) = mount_with_later(cx);
+        page.update(cx, |page, cx| page.set_upcoming_days(Some(5), cx));
+        assert_eq!(upcoming_ids(&page, cx), [2]);
+    }
+
+    #[gpui_kit::test]
+    fn upcoming_heading_names_the_days(cx: &mut TestAppContext) {
+        let (page, cx) = mount_with_later(cx);
+        page.update(cx, |page, cx| page.set_upcoming_days(Some(5), cx));
+        assert_eq!(
+            page.read_with(cx, |page, _| page.upcoming_heading()),
+            "Upcoming Transactions (next 5 days)"
         );
     }
 

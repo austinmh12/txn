@@ -617,6 +617,7 @@ mod settings {
                     "amount_words": ["PayPal"],
                     "folded": [],
                     "checklist_hidden": false,
+                    "upcoming_days": null,
                 })
             )
         );

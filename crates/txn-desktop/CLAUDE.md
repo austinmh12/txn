@@ -223,6 +223,7 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   (edit dialog label and plan) and `ImportPage::set_amount_rule` (set before the draft is restored;
   `ImportFlow::set_amount_rule` after `load_rows`/`from_draft`, as drafts don't keep it).
   `UserSettings` is no longer `Copy`.
+- **Upcoming days** (`UserSettings::upcoming_days`): the Settings page's "Upcoming Transactions" panel has a box (`UPCOMING_DAYS_LABEL`, `UNIT`, `HINT`; text = `format_upcoming_days`, blank = no limit) that applies like the pie box (`apply_upcoming_days`: `parse_upcoming_days`, then save with `upcoming_days_set`, or a `PageEvent::Error`; `apply_settings` leaves it alone while it has focus). `apply_derived_settings` calls `EntryPage::set_upcoming_days`, and the Entry page lists `Snapshot::upcoming(today, days)` under `messages::upcoming_heading(days)`.
 - Import sets `ImportBatch::with_file_name` so the undo label names the file.
 - **Import profiles** (`ui/import_page.rs`): a Profile `Select` (`profile_choices`: No profile + `Snapshot::import_profiles`)
   above the read options, Save as profile… (dialog with a name box, prefilled with the picked name; `save_profile`

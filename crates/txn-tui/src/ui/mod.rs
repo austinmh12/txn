@@ -253,6 +253,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         SettingsItem::FoldedSections => {
             "←→ pick a section · Space/Enter fold or unfold · ↑↓ select · p password · s sign out · q quit"
         }
+        SettingsItem::UpcomingDays => {
+            "Type days (1-365, blank for all) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
+        }
         SettingsItem::ChangePassword => {
             "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
         }
@@ -3035,6 +3038,20 @@ soon,PAYROLL,1500
         }
 
         #[test]
+        fn upcoming_panel_names_its_window() {
+            let mut app = loaded();
+            app.preferences.upcoming_days = Some(30);
+            assert!(screen(&draw(&app)).contains("Upcoming Transactions (next 30 days) · $500.00"));
+        }
+
+        #[test]
+        fn upcoming_panel_leaves_out_later_transactions() {
+            let mut app = loaded();
+            app.preferences.upcoming_days = Some(3);
+            assert!(screen(&draw(&app)).contains("Upcoming Transactions (next 3 days) · $0.00"));
+        }
+
+        #[test]
         fn todays_panel_shows_formatted_date() {
             assert!(screen(&draw(&loaded())).contains("11/24/2026"));
         }
@@ -3302,9 +3319,42 @@ soon,PAYROLL,1500
 
         /// Settings page with "Change password" selected.
         fn on_change_password() -> App {
+            let mut app = on_upcoming_days();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// Settings page with the upcoming days item selected.
+        fn on_upcoming_days() -> App {
             let mut app = on_folded_sections();
             app.handle_key(key(KeyCode::Down));
             app
+        }
+
+        #[test]
+        fn upcoming_days_box_is_blank_without_a_limit() {
+            assert!(
+                row_with(&on_upcoming_days(), messages::UPCOMING_DAYS_LABEL)
+                    .contains("Upcoming Transactions shows the next [] days")
+            );
+        }
+
+        #[test]
+        fn typed_upcoming_days_wait_for_enter() {
+            let mut app = on_upcoming_days();
+            app.handle_key(ch('3'));
+            assert!(screen(&draw_sized(&app, 160, 60)).contains("Enter to apply"));
+        }
+
+        #[test]
+        fn footer_explains_the_upcoming_days() {
+            let footer = lines(&draw_sized(&on_upcoming_days(), 160, 50))
+                .pop()
+                .unwrap();
+            assert!(
+                footer.contains("Type days (1-365, blank for all)"),
+                "{footer}"
+            );
         }
 
         /// Settings page with the folded sections item selected.
@@ -3781,7 +3831,7 @@ soon,PAYROLL,1500
         #[test]
         fn short_terminal_shows_a_scrollbar_only_when_clipped() {
             let clipped = screen(&draw_sized(&on_page(), 160, 20));
-            let fits = screen(&draw_sized(&on_page(), 160, 50));
+            let fits = screen(&draw_sized(&on_page(), 160, 60));
             assert!(clipped.contains('▼') && !fits.contains('▼'), "{clipped}");
         }
 

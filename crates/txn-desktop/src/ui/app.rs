@@ -824,6 +824,9 @@ impl TxnApp {
             .update(cx, |page, cx| page.set_pie_slices(settings.pie_slices, cx));
         self.summary
             .update(cx, |page, cx| page.set_settings(settings, cx));
+        self.entry.update(cx, |page, cx| {
+            page.set_upcoming_days(settings.upcoming_days, cx);
+        });
         let rule = settings.amount_rule();
         self.transactions
             .update(cx, |page, cx| page.set_amount_rule(rule.clone(), cx));

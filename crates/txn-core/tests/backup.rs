@@ -60,6 +60,7 @@ fn custom_settings() -> UserSettings {
         amount_words: vec!["Venmo".into(), "Square".into()],
         folded: vec![SummarySection::Budgets],
         checklist_hidden: true,
+        upcoming_days: Some(45),
     }
 }
 

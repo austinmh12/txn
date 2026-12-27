@@ -12,6 +12,40 @@ pub fn pie_slices_set(n: u32) -> String {
     }
 }
 
+/// Settings label before the upcoming days box: "Upcoming Transactions
+/// shows the next [30] days".
+pub const UPCOMING_DAYS_LABEL: &str = "Upcoming Transactions shows the next";
+
+/// Settings text after the upcoming days box.
+pub const UPCOMING_DAYS_UNIT: &str = "days";
+
+/// Hint under the upcoming days box.
+pub const UPCOMING_DAYS_HINT: &str =
+    "The Entry page's list of future transactions; blank shows them all, up to 365 days otherwise";
+
+/// The Entry page's Upcoming Transactions heading, naming its window:
+/// "Upcoming Transactions (next 30 days)", "… (next day)", or plain
+/// "Upcoming Transactions" without a limit.
+#[must_use]
+pub fn upcoming_heading(days: Option<u32>) -> String {
+    match days {
+        None => "Upcoming Transactions".to_owned(),
+        Some(1) => "Upcoming Transactions (next day)".to_owned(),
+        Some(n) => format!("Upcoming Transactions (next {n} days)"),
+    }
+}
+
+/// Status line after the user saves the upcoming days, e.g. "Upcoming
+/// Transactions shows the next 30 days".
+#[must_use]
+pub fn upcoming_days_set(days: Option<u32>) -> String {
+    match days {
+        None => "Upcoming Transactions shows every future transaction".to_owned(),
+        Some(1) => "Upcoming Transactions shows the next day".to_owned(),
+        Some(n) => format!("Upcoming Transactions shows the next {n} days"),
+    }
+}
+
 /// Settings label of the "match the amount too" words (a text box of
 /// comma-separated words follows it).
 pub const AMOUNT_WORDS_LABEL: &str = "Match the amount too for descriptions containing";
@@ -99,6 +133,51 @@ mod tests {
                 "List at most 20 words to match the amount for".to_owned(),
                 "\"Venmo\" is too long: words can have at most 40 characters".to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn upcoming_heading_without_a_limit() {
+        assert_eq!(upcoming_heading(None), "Upcoming Transactions");
+    }
+
+    #[test]
+    fn upcoming_heading_names_the_days() {
+        assert_eq!(
+            upcoming_heading(Some(30)),
+            "Upcoming Transactions (next 30 days)"
+        );
+    }
+
+    #[test]
+    fn upcoming_heading_for_one_day() {
+        assert_eq!(
+            upcoming_heading(Some(1)),
+            "Upcoming Transactions (next day)"
+        );
+    }
+
+    #[test]
+    fn upcoming_days_set_without_a_limit() {
+        assert_eq!(
+            upcoming_days_set(None),
+            "Upcoming Transactions shows every future transaction"
+        );
+    }
+
+    #[test]
+    fn upcoming_days_set_names_the_days() {
+        assert_eq!(
+            upcoming_days_set(Some(30)),
+            "Upcoming Transactions shows the next 30 days"
+        );
+    }
+
+    #[test]
+    fn upcoming_days_set_for_one_day() {
+        assert_eq!(
+            upcoming_days_set(Some(1)),
+            "Upcoming Transactions shows the next day"
         );
     }
 
