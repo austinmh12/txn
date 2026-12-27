@@ -261,6 +261,7 @@ main.rs loop:  draw(ui::render(&app))  →  key  →  app.handle_key(key) -> Opt
   a row of six `[x] Label` boxes, then the hint. ←/→ move `SettingsPage::fold_cursor` over `SummarySection::ALL`, Space or
   Enter toggles that section and saves at once (`SettingChange::Folding`); letters stay page shortcuts. Its title and box row
   are the rows kept in view when scrolling.
+- Upcoming days (`UserSettings::upcoming_days`, `SettingsItem::UpcomingDays` after the folded sections): `SettingsPage::upcoming_input` (`format_upcoming_days`, blank = no limit). Digits and Backspace edit it while selected; other letters stay page shortcuts. Enter runs `parse_upcoming_days` (an error goes to the status, the text is kept); a changed value returns `Reaction::SetUpcomingDays` -> `Command::SaveSettings` with `SettingChange::UpcomingDays` (status `messages::upcoming_days_set`). Esc restores the saved value. `show_upcoming_days` refreshes the box on sign-in, restore and `apply_settings` (not while it is selected); `ui/settings.rs` draws "label [days] days" plus "Enter to apply" while it is pending, else the hint. `ui/entry.rs` titles the Upcoming panel `messages::upcoming_heading(days)` and lists `Snapshot::upcoming(today, days)`.
 - Settings item `SettingsItem::TrackNewAccounts` (after the folded sections): `[x] TRACK_NEW_ACCOUNTS_LABEL` and the hint.
   Space or Enter flips `UserSettings::track_new_accounts` and saves at once (`SettingChange::TrackNewAccounts(on)`, status
   `messages::track_new_accounts_set`); letters stay page shortcuts.

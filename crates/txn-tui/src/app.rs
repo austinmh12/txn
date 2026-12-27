@@ -256,6 +256,7 @@ impl App {
         self.page = preferences.start_page.into();
         self.settings.show_pie_slices(preferences.pie_slices);
         self.settings.show_amount_words(&preferences.amount_words);
+        self.settings.show_upcoming_days(preferences.upcoming_days);
         self.set_preferences(preferences);
         self
     }
@@ -354,6 +355,10 @@ impl App {
         if !(on_settings && self.settings.selected == SettingsItem::AmountWords) {
             self.settings
                 .show_amount_words(&response.settings.amount_words);
+        }
+        if !(on_settings && self.settings.selected == SettingsItem::UpcomingDays) {
+            self.settings
+                .show_upcoming_days(response.settings.upcoming_days);
         }
         self.set_preferences(response.settings);
     }
@@ -481,6 +486,13 @@ impl App {
                     ..self.preferences.clone()
                 },
                 change: SettingChange::AmountWords(words),
+            }),
+            Reaction::SetUpcomingDays(days) => Some(Command::SaveSettings {
+                settings: UserSettings {
+                    upcoming_days: days,
+                    ..self.preferences.clone()
+                },
+                change: SettingChange::UpcomingDays(days),
             }),
         }
     }
@@ -699,6 +711,8 @@ impl App {
         self.settings.show_pie_slices(settings.settings.pie_slices);
         self.settings
             .show_amount_words(&settings.settings.amount_words);
+        self.settings
+            .show_upcoming_days(settings.settings.upcoming_days);
         self.settings.restore_done();
     }
 }
@@ -1933,6 +1947,147 @@ mod tests {
             app.poll_succeeded(&versions(4, 2), today());
             app.poll_failed("down again".into());
             assert_eq!(app.status, Some(Status::error("down again")));
+        }
+    }
+
+    mod upcoming_days_setting {
+        use txn_core::settings::UpcomingDaysError;
+
+        use super::*;
+        use crate::command::{Outcome, SettingChange};
+
+        /// "Upcoming Transactions shows the next … days" with `saved`
+        /// settings.
+        fn on_upcoming_item(saved: UserSettings) -> App {
+            let mut app = App::new(today()).with_settings(saved);
+            app.set_data(data());
+            app.page = Page::Settings;
+            app.settings.selected = SettingsItem::UpcomingDays;
+            app
+        }
+
+        /// Types `text` over the input and presses Enter.
+        fn enter(app: &mut App, text: &str) -> Option<Command> {
+            app.handle_key(ctrl('u'));
+            for c in text.chars() {
+                app.handle_key(ch(c));
+            }
+            app.handle_key(key(KeyCode::Enter))
+        }
+
+        fn limited(days: u32) -> UserSettings {
+            UserSettings {
+                upcoming_days: Some(days),
+                ..UserSettings::default()
+            }
+        }
+
+        #[test]
+        fn saved_days_are_shown() {
+            let app = App::new(today()).with_settings(limited(30));
+            assert_eq!(app.settings.upcoming_input, "30");
+        }
+
+        #[test]
+        fn no_limit_shows_a_blank_box() {
+            let app = App::new(today()).with_settings(UserSettings::default());
+            assert_eq!(app.settings.upcoming_input, "");
+        }
+
+        #[test]
+        fn enter_saves_the_days() {
+            let mut app = on_upcoming_item(UserSettings::default());
+            assert_eq!(
+                enter(&mut app, "30"),
+                Some(Command::SaveSettings {
+                    settings: limited(30),
+                    change: SettingChange::UpcomingDays(Some(30)),
+                })
+            );
+        }
+
+        #[test]
+        fn a_blank_box_saves_no_limit() {
+            let mut app = on_upcoming_item(limited(30));
+            assert_eq!(
+                enter(&mut app, ""),
+                Some(Command::SaveSettings {
+                    settings: UserSettings::default(),
+                    change: SettingChange::UpcomingDays(None),
+                })
+            );
+        }
+
+        #[test]
+        fn unchanged_value_is_not_saved() {
+            let mut app = on_upcoming_item(limited(30));
+            assert_eq!(enter(&mut app, "30"), None);
+        }
+
+        #[test]
+        fn invalid_value_shows_the_error() {
+            let mut app = on_upcoming_item(UserSettings::default());
+            enter(&mut app, "400");
+            assert_eq!(
+                app.status,
+                Some(Status::error(UpcomingDaysError.to_string()))
+            );
+        }
+
+        #[test]
+        fn esc_puts_back_the_saved_days() {
+            let mut app = on_upcoming_item(limited(30));
+            app.handle_key(ch('5'));
+            app.handle_key(key(KeyCode::Esc));
+            assert_eq!(app.settings.upcoming_input, "30");
+        }
+
+        #[test]
+        fn letters_are_not_typed() {
+            let mut app = on_upcoming_item(UserSettings::default());
+            app.handle_key(ch('x'));
+            assert_eq!(app.settings.upcoming_input, "");
+        }
+
+        #[test]
+        fn saved_days_take_effect_and_are_reported() {
+            let mut app = on_upcoming_item(UserSettings::default());
+            let command = enter(&mut app, "7").unwrap();
+            app.complete(
+                &command,
+                Ok(Completion {
+                    data: None,
+                    outcome: Outcome::SettingsSaved(SettingChange::UpcomingDays(Some(7)), None),
+                }),
+            );
+            assert_eq!(
+                (app.preferences.upcoming_days, app.status),
+                (
+                    Some(7),
+                    Some(Status::info(txn_core::messages::upcoming_days_set(Some(7))))
+                )
+            );
+        }
+
+        #[test]
+        fn settings_from_another_device_update_the_box() {
+            let mut app = App::new(today()).with_settings(UserSettings::default());
+            app.apply_settings(SettingsResponse {
+                settings: limited(14),
+                settings_version: 1,
+            });
+            assert_eq!(app.settings.upcoming_input, "14");
+        }
+
+        #[test]
+        fn settings_from_another_device_leave_the_box_being_typed_in() {
+            let mut app = on_upcoming_item(UserSettings::default());
+            app.handle_key(ch('9'));
+            app.apply_settings(SettingsResponse {
+                settings: limited(14),
+                settings_version: 1,
+            });
+            assert_eq!(app.settings.upcoming_input, "9");
         }
     }
 

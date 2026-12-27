@@ -173,14 +173,17 @@ impl Snapshot {
         rows
     }
 
-    /// Transactions dated after `today`, soonest first, then in entry order
-    /// (Entry page "Upcoming Transactions").
+    /// Transactions dated after `today` and, with `days`, no later than
+    /// `today + days`, soonest first, then in entry order (Entry page
+    /// "Upcoming Transactions"; `days` is the user's
+    /// [`UserSettings::upcoming_days`](crate::UserSettings::upcoming_days)).
     #[must_use]
-    pub fn upcoming(&self, today: NaiveDate) -> Vec<&Transaction> {
+    pub fn upcoming(&self, today: NaiveDate, days: Option<u32>) -> Vec<&Transaction> {
+        let last = days.and_then(|n| today.checked_add_days(chrono::Days::new(u64::from(n))));
         let mut rows: Vec<&Transaction> = self
             .transactions
             .iter()
-            .filter(|t| t.date > today)
+            .filter(|t| t.date > today && last.is_none_or(|last| t.date <= last))
             .collect();
         rows.sort_by_key(|t| (t.date, t.id));
         rows
@@ -441,7 +444,25 @@ mod tests {
     #[test]
     fn upcoming_excludes_today_and_lists_soonest_first() {
         let snap = snapshot();
-        assert_eq!(ids(&snap.upcoming(date(2026, 11, 24))), [3, 4, 5]);
+        assert_eq!(ids(&snap.upcoming(date(2026, 11, 24), None)), [3, 4, 5]);
+    }
+
+    #[test]
+    fn upcoming_stops_after_the_given_days() {
+        let snap = snapshot();
+        assert_eq!(ids(&snap.upcoming(date(2026, 11, 24), Some(2))), [3, 4]);
+    }
+
+    #[test]
+    fn upcoming_includes_the_last_day() {
+        let snap = snapshot();
+        assert_eq!(ids(&snap.upcoming(date(2026, 11, 24), Some(4))), [3, 4, 5]);
+    }
+
+    #[test]
+    fn upcoming_for_one_day_is_tomorrow_only() {
+        let snap = snapshot();
+        assert_eq!(ids(&snap.upcoming(date(2026, 11, 25), Some(1))), [3, 4]);
     }
 
     #[test]

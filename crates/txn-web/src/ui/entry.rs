@@ -8,13 +8,23 @@ use yew::prelude::*;
 use super::widgets::{
     TransactionForm, account_input, empty_row, money_cell, transaction_cells, transaction_header,
 };
-use super::{Ctx, PageProps, on_input};
+use super::{Ctx, on_input};
 use crate::state::entry::{CheckAction, EntryAction, EntryState, EntrySubmit, apply_check};
 use crate::state::status::Status;
 
+/// Props of the Entry page.
+#[derive(Properties, Clone, PartialEq)]
+pub struct EntryProps {
+    /// Shared app context.
+    pub ctx: Ctx,
+    /// How many days ahead Upcoming Transactions looks (`None`: no limit),
+    /// from the user's settings.
+    pub upcoming_days: Option<u32>,
+}
+
 /// The Entry page.
 #[component]
-pub fn EntryPage(props: &PageProps) -> Html {
+pub fn EntryPage(props: &EntryProps) -> Html {
     let ctx = &props.ctx;
     let state = use_state(|| EntryState::new(ctx.today));
     let check = use_state(BalanceCheck::default);
@@ -94,7 +104,7 @@ pub fn EntryPage(props: &PageProps) -> Html {
     let balances = data.balances_on(ctx.today);
     let lines = balances.rows.first().map(|row| (&row.balances, row.total));
     let on_date = data.transactions_on(state.form.date);
-    let later = data.upcoming(ctx.today);
+    let later = data.upcoming(ctx.today, props.upcoming_days);
 
     html! {
         <div class="entry-grid">
@@ -132,7 +142,7 @@ pub fn EntryPage(props: &PageProps) -> Html {
             <div class="stack">
                 { listing(ctx, &format!("Today's Transactions ({})", format_date(state.form.date)),
                     &on_date, empty::on_date()) }
-                { listing(ctx, "Upcoming Transactions", &later, empty::upcoming()) }
+                { listing(ctx, &messages::upcoming_heading(props.upcoming_days), &later, empty::upcoming()) }
             </div>
         </div>
     }

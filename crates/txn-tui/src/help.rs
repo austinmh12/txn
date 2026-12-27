@@ -309,6 +309,10 @@ const SETTINGS: &[Key] = &[
         "←/→, Space",
         "On Folded sections, pick one, fold or unfold it",
     ),
+    k(
+        "0-9, Enter",
+        "On Upcoming, type the days (blank: all), apply",
+    ),
     k("Space", "On Track new accounts, turn it on or off"),
     k("p", "Change password"),
     k("t", "Two-factor sign-in: set up, turn off, devices"),
@@ -531,7 +535,9 @@ pub fn can_open(app: &App) -> bool {
                 && page.delete.is_none()
                 && !matches!(
                     page.selected,
-                    SettingsItem::PieSlices | SettingsItem::AmountWords
+                    SettingsItem::PieSlices
+                        | SettingsItem::AmountWords
+                        | SettingsItem::UpcomingDays
                 )
         }
     }

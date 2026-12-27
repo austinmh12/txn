@@ -13,7 +13,9 @@ use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
 use txn_core::messages::{
     AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL, TRACK_NEW_ACCOUNTS_HINT, TRACK_NEW_ACCOUNTS_LABEL,
+    UPCOMING_DAYS_HINT, UPCOMING_DAYS_LABEL, UPCOMING_DAYS_UNIT,
 };
+use txn_core::settings::MAX_UPCOMING_DAYS;
 use txn_core::settings::{StartPage, UserSettings};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::JsCast;
@@ -30,7 +32,8 @@ use crate::state::pages::Page;
 use crate::state::settings::{
     AmountWordsCommit, AmountWordsSetting, LEGACY_STORAGE_KEYS, PasswordEdit, PasswordField,
     PasswordForm, PasswordOutcome, PieSlicesCommit, PieSlicesSetting, SettingsEdit,
-    amount_words_commit, appearance_cache, pie_slices_commit,
+    UpcomingDaysCommit, UpcomingDaysSetting, amount_words_commit, appearance_cache,
+    pie_slices_commit, upcoming_days_commit,
 };
 use crate::state::status::Status;
 use crate::state::theme::Theme;
@@ -243,6 +246,48 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
             }
         })
     };
+    let days_setting = use_state(|| UpcomingDaysSetting::new(props.settings.upcoming_days));
+    // As with the pie count: days changed on another device must not
+    // overwrite what is being typed.
+    let days_editing = use_mut_ref(|| false);
+    let on_days_focus = {
+        let days_editing = days_editing.clone();
+        Callback::from(move |_: FocusEvent| *days_editing.borrow_mut() = true)
+    };
+    let on_days_blur = {
+        let days_editing = days_editing.clone();
+        Callback::from(move |_: FocusEvent| *days_editing.borrow_mut() = false)
+    };
+    {
+        let days_setting = days_setting.clone();
+        use_effect_with(props.settings.upcoming_days, move |&days| {
+            let mut next = (*days_setting).clone();
+            if next.follow(days, *days_editing.borrow()) {
+                days_setting.set(next);
+            }
+        });
+    }
+    let on_days_input = {
+        let days_setting = days_setting.clone();
+        Callback::from(move |event: InputEvent| {
+            let mut next = (*days_setting).clone();
+            next.set_text(input_value(&event));
+            days_setting.set(next);
+        })
+    };
+    // Committed when the box changes (Enter, leaving it or the arrows).
+    let on_days_commit = {
+        let (on_edit, notify) = (props.on_edit.clone(), props.ctx.notify.clone());
+        let current = props.settings.upcoming_days;
+        Callback::from(move |event: Event| {
+            match upcoming_days_commit(&input_value(&event), current) {
+                UpcomingDaysCommit::Save(days) => on_edit.emit(SettingsEdit::UpcomingDays(days)),
+                UpcomingDaysCommit::Unchanged => {}
+                UpcomingDaysCommit::Invalid(error) => notify.emit(Status::error(&error)),
+            }
+        })
+    };
+    let days_error = days_setting.error_text();
     let on_track_new_accounts = props
         .on_edit
         .reform(|event: Event| SettingsEdit::TrackNewAccounts(input_checked(&event)));
@@ -304,6 +349,24 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                 </label>
                 <p class="note">{ AMOUNT_WORDS_HINT }</p>
                 if let Some(error) = words_error {
+                    <p class="note error">{ error }</p>
+                }
+            </section>
+            <section class="panel">
+                <h2>{ "Upcoming Transactions" }</h2>
+                <label class="upcoming-days">
+                    { format!("{UPCOMING_DAYS_LABEL} ") }
+                    <input type="number" min="1" max={MAX_UPCOMING_DAYS.to_string()} step="1"
+                        placeholder="all"
+                        class={classes!(days_error.is_some().then_some("invalid"))}
+                        aria-invalid={days_error.is_some().to_string()}
+                        value={days_setting.text.clone()} oninput={on_days_input}
+                        onfocus={on_days_focus} onblur={on_days_blur}
+                        onchange={on_days_commit} />
+                    { format!(" {UPCOMING_DAYS_UNIT}") }
+                </label>
+                <p class="note">{ UPCOMING_DAYS_HINT }</p>
+                if let Some(error) = days_error {
                     <p class="note error">{ error }</p>
                 }
             </section>

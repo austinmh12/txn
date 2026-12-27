@@ -15,9 +15,11 @@ use txn_core::colors::{ColorRole, Rgb};
 use txn_core::details::{PieSlicesError, parse_pie_slices};
 use txn_core::messages::{
     BAD_LOGIN, PASSWORD_CHANGED, SETTINGS_SAVED, amount_words_set, pie_slices_set,
-    track_new_accounts_set,
+    track_new_accounts_set, upcoming_days_set,
 };
-use txn_core::settings::{SummarySection, UserSettings};
+use txn_core::settings::{
+    SummarySection, UpcomingDaysError, UserSettings, format_upcoming_days, parse_upcoming_days,
+};
 use txn_core::{PasswordError, validate_new_password};
 
 use super::api::ApiError;
@@ -46,6 +48,9 @@ pub enum SettingsEdit {
     PieSlices(u32),
     /// The words whose descriptions must also match the amount (already parsed).
     AmountWords(Vec<String>),
+    /// How many days ahead the Entry page's Upcoming Transactions looks
+    /// (`None`: no limit; already parsed).
+    UpcomingDays(Option<u32>),
     /// A role's custom colour, or `None` for the theme default.
     Color(ColorRole, Option<Rgb>),
     /// Fold (`true`) or unfold a Summary section.
@@ -70,6 +75,7 @@ pub fn save_message(edit: &SettingsEdit) -> String {
     match edit {
         SettingsEdit::PieSlices(n) => pie_slices_set(*n),
         SettingsEdit::AmountWords(words) => amount_words_set(words),
+        SettingsEdit::UpcomingDays(days) => upcoming_days_set(*days),
         SettingsEdit::TrackNewAccounts(on) => track_new_accounts_set(*on),
         _ => SETTINGS_SAVED.to_owned(),
     }
@@ -199,11 +205,73 @@ pub fn amount_words_commit(text: &str, current: &[String]) -> AmountWordsCommit 
     }
 }
 
+/// The "Upcoming Transactions shows the next [N] days" input (blank: no
+/// limit): what is typed and why it was refused, if it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpcomingDaysSetting {
+    /// What is in the input, exactly as typed.
+    pub text: String,
+    /// Why the current input was refused, if it was.
+    pub error: Option<UpcomingDaysError>,
+}
+
+impl UpcomingDaysSetting {
+    /// The input showing the user's saved days.
+    pub fn new(days: Option<u32>) -> Self {
+        Self {
+            text: format_upcoming_days(days),
+            error: None,
+        }
+    }
+
+    /// Records new input text and whether it is acceptable.
+    pub fn set_text(&mut self, text: String) {
+        self.error = parse_upcoming_days(&text).err();
+        self.text = text;
+    }
+
+    /// The message for refused input, shown beside it.
+    pub fn error_text(&self) -> Option<String> {
+        self.error.map(|error| error.to_string())
+    }
+
+    /// Follows days that changed elsewhere (another device) unless the
+    /// input is being edited here. Returns whether the input changed.
+    pub fn follow(&mut self, days: Option<u32>, editing: bool) -> bool {
+        if editing || parse_upcoming_days(&self.text) == Ok(days) {
+            return false;
+        }
+        *self = Self::new(days);
+        true
+    }
+}
+
+/// What committing the upcoming days input (change or leaving it) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpcomingDaysCommit {
+    /// New valid days (`None`: no limit): save them.
+    Save(Option<u32>),
+    /// Valid but already the saved days: nothing to do.
+    Unchanged,
+    /// Refused: show the error.
+    Invalid(UpcomingDaysError),
+}
+
+/// Decides what committing `text` does when `current` is saved.
+pub fn upcoming_days_commit(text: &str, current: Option<u32>) -> UpcomingDaysCommit {
+    match parse_upcoming_days(text) {
+        Ok(days) if days == current => UpcomingDaysCommit::Unchanged,
+        Ok(days) => UpcomingDaysCommit::Save(days),
+        Err(error) => UpcomingDaysCommit::Invalid(error),
+    }
+}
+
 /// `settings` with `edit` applied.
 pub fn edited(mut settings: UserSettings, edit: SettingsEdit) -> UserSettings {
     match edit {
         SettingsEdit::PieSlices(n) => settings.pie_slices = n,
         SettingsEdit::AmountWords(words) => settings.amount_words = words,
+        SettingsEdit::UpcomingDays(days) => settings.upcoming_days = days,
         SettingsEdit::Theme(theme) => settings.theme = theme.into(),
         SettingsEdit::StartPage(page) => settings.start_page = page.into(),
         SettingsEdit::Color(role, color) => settings.colors.set(role, color),

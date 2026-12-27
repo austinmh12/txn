@@ -253,6 +253,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         SettingsItem::FoldedSections => {
             "←→ pick a section · Space/Enter fold or unfold · ↑↓ select · p password · s sign out · q quit"
         }
+        SettingsItem::UpcomingDays => {
+            "Type days (1-365, blank for all) · Enter apply · Esc undo typing · ↑↓ select · s sign out · q quit"
+        }
         SettingsItem::TrackNewAccounts => {
             "Space/Enter turn on or off · ↑↓ select · p password · s sign out · q quit"
         }
@@ -3038,6 +3041,20 @@ soon,PAYROLL,1500
         }
 
         #[test]
+        fn upcoming_panel_names_its_window() {
+            let mut app = loaded();
+            app.preferences.upcoming_days = Some(30);
+            assert!(screen(&draw(&app)).contains("Upcoming Transactions (next 30 days) · $500.00"));
+        }
+
+        #[test]
+        fn upcoming_panel_leaves_out_later_transactions() {
+            let mut app = loaded();
+            app.preferences.upcoming_days = Some(3);
+            assert!(screen(&draw(&app)).contains("Upcoming Transactions (next 3 days) · $0.00"));
+        }
+
+        #[test]
         fn todays_panel_shows_formatted_date() {
             assert!(screen(&draw(&loaded())).contains("11/24/2026"));
         }
@@ -3280,7 +3297,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn page_shows_what_would_be_deleted() {
-            let text = screen(&draw_sized(&on_page(), 160, 48));
+            let text = screen(&draw_sized(&on_page(), 160, 60));
             assert!(text.contains("3 transactions"), "{text}");
         }
 
@@ -3310,11 +3327,26 @@ soon,PAYROLL,1500
             app
         }
 
-        /// Settings page with "Track new accounts" selected.
-        fn on_track_new_accounts() -> App {
+        /// Settings page with the upcoming days item selected.
+        fn on_upcoming_days() -> App {
             let mut app = on_folded_sections();
             app.handle_key(key(KeyCode::Down));
             app
+        }
+
+        /// Settings page with "Track new accounts" selected.
+        fn on_track_new_accounts() -> App {
+            let mut app = on_upcoming_days();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        #[test]
+        fn upcoming_days_box_is_blank_without_a_limit() {
+            assert!(
+                row_with(&on_upcoming_days(), messages::UPCOMING_DAYS_LABEL)
+                    .contains("Upcoming Transactions shows the next [] days")
+            );
         }
 
         #[test]
@@ -3322,6 +3354,24 @@ soon,PAYROLL,1500
             assert!(
                 row_with(&on_track_new_accounts(), messages::TRACK_NEW_ACCOUNTS_LABEL)
                     .contains("[x] Track new accounts")
+            );
+        }
+
+        #[test]
+        fn typed_upcoming_days_wait_for_enter() {
+            let mut app = on_upcoming_days();
+            app.handle_key(ch('3'));
+            assert!(screen(&draw_sized(&app, 160, 60)).contains("Enter to apply"));
+        }
+
+        #[test]
+        fn footer_explains_the_upcoming_days() {
+            let footer = lines(&draw_sized(&on_upcoming_days(), 160, 50))
+                .pop()
+                .unwrap();
+            assert!(
+                footer.contains("Type days (1-365, blank for all)"),
+                "{footer}"
             );
         }
 
@@ -3483,7 +3533,7 @@ soon,PAYROLL,1500
 
         /// The screen row containing `needle`.
         fn row_with(app: &App, needle: &str) -> String {
-            lines(&draw_sized(app, 160, 48))
+            lines(&draw_sized(app, 160, 60))
                 .into_iter()
                 .find(|line| line.contains(needle))
                 .unwrap_or_else(|| panic!("`{needle}` not on screen"))
@@ -3570,7 +3620,7 @@ soon,PAYROLL,1500
 
         #[test]
         fn sign_out_is_listed() {
-            assert!(screen(&draw_sized(&on_page(), 160, 50)).contains("Sign out"));
+            assert!(screen(&draw_sized(&on_page(), 160, 60)).contains("Sign out"));
         }
 
         #[test]

@@ -66,6 +66,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     ];
     lines.extend(amount_words_lines(app));
     lines.extend(folded_sections_lines(app));
+    lines.extend(upcoming_days_lines(app));
     lines.extend(track_new_accounts_lines(app));
     lines.extend([
         item_line(
@@ -418,6 +419,33 @@ fn folded_sections_lines(app: &App) -> Vec<Line<'static>> {
             format!("    ←→ pick one · {}", messages::FOLDED_SECTIONS_HINT),
             Style::new().fg(Color::DarkGray),
         )),
+        Line::default(),
+    ]
+}
+
+/// The upcoming days item ("… shows the next [30] days"), its note and a
+/// blank line.
+fn upcoming_days_lines(app: &App) -> Vec<Line<'static>> {
+    let note = if app
+        .settings
+        .is_upcoming_pending(app.preferences.upcoming_days)
+    {
+        "    Enter to apply".to_owned()
+    } else {
+        format!("    {}", messages::UPCOMING_DAYS_HINT)
+    };
+    vec![
+        item_line(
+            app.settings.selected == SettingsItem::UpcomingDays,
+            format!(
+                "{} [{}] {}",
+                messages::UPCOMING_DAYS_LABEL,
+                app.settings.upcoming_input,
+                messages::UPCOMING_DAYS_UNIT
+            ),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Line::from(Span::styled(note, Style::new().fg(Color::DarkGray))),
         Line::default(),
     ]
 }

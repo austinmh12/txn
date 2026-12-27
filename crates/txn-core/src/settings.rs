@@ -8,6 +8,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
 
 use crate::bulk::{self, AmountRule};
 use crate::colors::Palette;
@@ -53,6 +54,52 @@ pub struct UserSettings {
     /// untracked, and those a restore brings back, keep their own flag.
     #[serde(deserialize_with = "or_true")]
     pub track_new_accounts: bool,
+    /// How many days after today the Entry page's Upcoming Transactions
+    /// lists, 1 to [`MAX_UPCOMING_DAYS`]; `None` (the default, also when
+    /// missing, 0 or unreadable) lists every future transaction. Larger
+    /// stored values are clamped.
+    #[serde(deserialize_with = "upcoming_days")]
+    pub upcoming_days: Option<u32>,
+}
+
+/// Most days Upcoming Transactions may look ahead (the Lookahead page's
+/// limit too).
+pub const MAX_UPCOMING_DAYS: u32 = crate::lookahead::MAX_DAYS;
+
+/// Why the typed number of upcoming days was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("Upcoming days must be blank (no limit) or a whole number from 1 to {MAX_UPCOMING_DAYS}")]
+pub struct UpcomingDaysError;
+
+/// Parses the "Upcoming Transactions shows the next … days" input, ignoring
+/// surrounding spaces: blank is `None` (no limit), otherwise a whole number
+/// from 1 to [`MAX_UPCOMING_DAYS`].
+///
+/// # Errors
+///
+/// [`UpcomingDaysError`] for non-numeric, zero or too-large input.
+pub fn parse_upcoming_days(text: &str) -> Result<Option<u32>, UpcomingDaysError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|n| (1..=MAX_UPCOMING_DAYS).contains(n))
+        .map(Some)
+        .ok_or(UpcomingDaysError)
+}
+
+/// The upcoming days as the Settings input shows them: blank for no limit.
+#[must_use]
+pub fn format_upcoming_days(days: Option<u32>) -> String {
+    days.map(|n| n.to_string()).unwrap_or_default()
+}
+
+/// `days` within the allowed range: 0 means no limit, more than
+/// [`MAX_UPCOMING_DAYS`] becomes the most.
+fn clamp_upcoming_days(days: Option<u32>) -> Option<u32> {
+    days.filter(|&n| n > 0).map(|n| n.min(MAX_UPCOMING_DAYS))
 }
 
 /// The JSON key of [`UserSettings::track_new_accounts`], which the store
@@ -70,6 +117,7 @@ impl Default for UserSettings {
             amount_words: default_amount_words(),
             folded: Vec::new(),
             checklist_hidden: false,
+            upcoming_days: None,
             track_new_accounts: true,
         }
     }
@@ -78,14 +126,15 @@ impl Default for UserSettings {
 impl UserSettings {
     /// These settings with `pie_slices` brought into its allowed range
     /// ([`details::clamp_pie_slices`]), `amount_words` cleaned
-    /// ([`bulk::clean_amount_words`]) and `folded` deduplicated in page
-    /// order. The store saves this form.
+    /// ([`bulk::clean_amount_words`]), `folded` deduplicated in page
+    /// order and `upcoming_days` within its range. The store saves this form.
     #[must_use]
     pub fn clamped(self) -> Self {
         Self {
             pie_slices: details::clamp_pie_slices(self.pie_slices),
             amount_words: bulk::clean_amount_words(&self.amount_words),
             folded: clean_folded(&self.folded),
+            upcoming_days: clamp_upcoming_days(self.upcoming_days),
             ..self
         }
     }
@@ -343,6 +392,15 @@ where
     Ok(T::deserialize(value).unwrap_or_default())
 }
 
+/// Reads `upcoming_days`: a number within range, or no limit when missing,
+/// 0 or not a number.
+fn upcoming_days<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(clamp_upcoming_days(
+        value.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+    ))
+}
+
 /// Reads a flag that is on by default: `true` unless the stored value is
 /// `false`. The store's SQL in `account_id` reads
 /// `TRACK_NEW_ACCOUNTS_KEY` the same way.
@@ -408,6 +466,7 @@ mod tests {
                     amount_words: vec!["PayPal".into()],
                     folded: Vec::new(),
                     checklist_hidden: false,
+                    upcoming_days: None,
                     track_new_accounts: true,
                 }
             );
@@ -703,6 +762,102 @@ mod tests {
         }
     }
 
+    mod upcoming_days {
+        use super::*;
+
+        #[test]
+        fn default_is_no_limit() {
+            assert_eq!(UserSettings::default().upcoming_days, None);
+        }
+
+        #[test]
+        fn missing_field_reads_as_no_limit() {
+            assert_eq!(read(json!({ "theme": "dark" })).upcoming_days, None);
+        }
+
+        #[test]
+        fn stored_days_are_read() {
+            assert_eq!(read(json!({ "upcoming_days": 30 })).upcoming_days, Some(30));
+        }
+
+        #[test]
+        fn null_reads_as_no_limit() {
+            assert_eq!(read(json!({ "upcoming_days": null })).upcoming_days, None);
+        }
+
+        #[test]
+        fn zero_reads_as_no_limit() {
+            assert_eq!(read(json!({ "upcoming_days": 0 })).upcoming_days, None);
+        }
+
+        #[test]
+        fn too_many_days_are_clamped() {
+            assert_eq!(
+                read(json!({ "upcoming_days": 5000 })).upcoming_days,
+                Some(MAX_UPCOMING_DAYS)
+            );
+        }
+
+        #[test]
+        fn unreadable_reads_as_no_limit() {
+            assert_eq!(read(json!({ "upcoming_days": "30" })).upcoming_days, None);
+        }
+
+        #[test]
+        fn clamped_brings_them_into_range() {
+            let settings = UserSettings {
+                upcoming_days: Some(0),
+                ..UserSettings::default()
+            };
+            assert_eq!(settings.clamped().upcoming_days, None);
+        }
+
+        #[test]
+        fn parse_reads_blank_as_no_limit() {
+            assert_eq!(parse_upcoming_days("  "), Ok(None));
+        }
+
+        #[test]
+        fn parse_reads_a_number_ignoring_spaces() {
+            assert_eq!(parse_upcoming_days(" 30 "), Ok(Some(30)));
+        }
+
+        #[test]
+        fn parse_accepts_the_ends_of_the_range() {
+            assert_eq!(
+                (parse_upcoming_days("1"), parse_upcoming_days("365")),
+                (Ok(Some(1)), Ok(Some(365)))
+            );
+        }
+
+        #[test]
+        fn parse_refuses_bad_input() {
+            for text in ["0", "366", "x", "-1", "2.5"] {
+                assert_eq!(
+                    parse_upcoming_days(text),
+                    Err(UpcomingDaysError),
+                    "{text:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn the_error_names_the_range() {
+            assert_eq!(
+                UpcomingDaysError.to_string(),
+                "Upcoming days must be blank (no limit) or a whole number from 1 to 365"
+            );
+        }
+
+        #[test]
+        fn format_is_blank_for_no_limit() {
+            assert_eq!(
+                (format_upcoming_days(None), format_upcoming_days(Some(30))),
+                (String::new(), "30".to_owned())
+            );
+        }
+    }
+
     mod track_new_accounts {
         use super::*;
 
@@ -809,6 +964,7 @@ mod tests {
             amount_words: vec!["Venmo".into(), "Square".into()],
             folded: vec![SummarySection::Chart, SummarySection::Year],
             checklist_hidden: true,
+            upcoming_days: Some(30),
             track_new_accounts: false,
         };
         let json = serde_json::to_value(&settings).unwrap();

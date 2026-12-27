@@ -58,6 +58,10 @@ use txn_core::messages::{
     AUTO_BACKUPS_BUTTON, AUTO_BACKUPS_HINT, AUTO_BACKUPS_TITLE, BACK_UP_BUTTON, RESTORE_BUTTON,
     UNDO, UNDO_BUTTON, confirm_delete_all_data,
 };
+use txn_core::messages::{
+    UPCOMING_DAYS_HINT, UPCOMING_DAYS_LABEL, UPCOMING_DAYS_UNIT, upcoming_days_set,
+};
+use txn_core::settings::{format_upcoming_days, parse_upcoming_days};
 use txn_core::undo::UndoPoint;
 use txn_core::{
     Backup, OTHER_CATEGORY, START_CATEGORY, Snapshot, SummarySection, Theme, UserSettings,
@@ -119,6 +123,11 @@ pub struct SettingsPage {
     amount_words_input: Entity<InputState>,
     /// The amount-words text last applied or rejected (as `pie_committed`).
     amount_committed: String,
+    /// The "Upcoming Transactions shows the next … days" box (blank: no
+    /// limit).
+    upcoming_input: Entity<InputState>,
+    /// The upcoming days text last applied or rejected (as `pie_committed`).
+    upcoming_committed: String,
     /// Change password: the current password, the new one and its
     /// confirmation (all masked).
     current_password: Entity<InputState>,
@@ -284,6 +293,14 @@ impl SettingsPage {
             window,
             cx,
         );
+        let upcoming_committed = format_upcoming_days(settings.upcoming_days);
+        let upcoming_input = applying_box(
+            &upcoming_committed,
+            Self::apply_upcoming_days,
+            &mut subscriptions,
+            window,
+            cx,
+        );
         let masked = |cx: &mut Context<Self>, window: &mut Window| {
             cx.new(|cx| InputState::new(window, cx).masked(true))
         };
@@ -308,6 +325,8 @@ impl SettingsPage {
             pie_committed,
             amount_words_input,
             amount_committed,
+            upcoming_input,
+            upcoming_committed,
             start_page,
             pickers,
             current_password,
@@ -409,6 +428,24 @@ impl SettingsPage {
                 let notice = amount_words_set(&words);
                 self.settings.amount_words = words;
                 self.save_and_report(notice, cx);
+            }
+            Err(error) => cx.emit(PageEvent::Error(error.to_string())),
+        }
+    }
+
+    /// Applies the typed upcoming days (blank = no limit): saves them, or
+    /// keeps the old value and reports why the text was refused. Does nothing
+    /// when the text is as last applied or rejected.
+    pub fn apply_upcoming_days(&mut self, cx: &mut Context<Self>) {
+        let text = self.upcoming_input.read(cx).value().to_string();
+        if text == self.upcoming_committed {
+            return;
+        }
+        self.upcoming_committed.clone_from(&text);
+        match parse_upcoming_days(&text) {
+            Ok(days) => {
+                self.settings.upcoming_days = days;
+                self.save_and_report(upcoming_days_set(days), cx);
             }
             Err(error) => cx.emit(PageEvent::Error(error.to_string())),
         }
@@ -551,6 +588,12 @@ impl SettingsPage {
             let words = self.amount_committed.clone();
             self.amount_words_input
                 .update(cx, |input, cx| input.set_value(words, window, cx));
+        }
+        if !self.upcoming_input.focus_handle(cx).is_focused(window) {
+            self.upcoming_committed = format_upcoming_days(self.settings.upcoming_days);
+            let days = self.upcoming_committed.clone();
+            self.upcoming_input
+                .update(cx, |input, cx| input.set_value(days, window, cx));
         }
         cx.notify();
     }
@@ -921,6 +964,32 @@ impl SettingsPage {
         )
     }
 
+    fn render_upcoming_days(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        panel("Upcoming Transactions", cx).w(px(PANEL_WIDTH)).child(
+            v_flex()
+                .gap_2()
+                .p_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child(UPCOMING_DAYS_LABEL),
+                        )
+                        .child(
+                            div()
+                                .w(px(70.))
+                                .child(Input::new(&self.upcoming_input).small()),
+                        )
+                        .child(div().text_sm().child(UPCOMING_DAYS_UNIT)),
+                )
+                .child(note(UPCOMING_DAYS_HINT, cx))
+                .child(note("Applies on Enter or when the box loses focus.", cx)),
+        )
+    }
+
     fn render_new_accounts(&self, cx: &mut Context<Self>) -> impl IntoElement {
         panel("New accounts", cx).w(px(PANEL_WIDTH)).child(
             v_flex()
@@ -1128,6 +1197,7 @@ impl Render for SettingsPage {
                     .child(self.render_startup(cx))
                     .child(self.render_pies(cx))
                     .child(self.render_amount_words(cx))
+                    .child(self.render_upcoming_days(cx))
                     .child(self.render_new_accounts(cx))
                     .child(self.render_colors(cx))
                     .child(self.render_password(cx))
@@ -1590,6 +1660,86 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(notices(&seen), ["Accent colour reset to default"]);
+    }
+
+    mod upcoming_days {
+        use txn_core::messages::upcoming_days_set;
+        use txn_core::settings::UpcomingDaysError;
+
+        use super::*;
+
+        /// Types `text` into the upcoming days box and applies it.
+        fn apply(page: &Entity<SettingsPage>, cx: &mut VisualTestContext, text: &str) {
+            let input = page.read_with(cx, |page, _| page.upcoming_input.clone());
+            input.update_in(cx, |input, window, cx| input.set_value(text, window, cx));
+            page.update_in(cx, |page, _, cx| page.apply_upcoming_days(cx));
+        }
+
+        fn limited(days: u32) -> UserSettings {
+            UserSettings {
+                upcoming_days: Some(days),
+                ..UserSettings::default()
+            }
+        }
+
+        fn shown(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String {
+            let input = page.read_with(cx, |page, _| page.upcoming_input.clone());
+            input.read_with(cx, |i, _| i.value().to_string())
+        }
+
+        #[gpui_kit::test]
+        fn shows_the_saved_days(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, limited(30));
+            assert_eq!(shown(&page, cx), "30");
+        }
+
+        #[gpui_kit::test]
+        fn shows_a_blank_box_without_a_limit(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            assert_eq!(shown(&page, cx), "");
+        }
+
+        #[gpui_kit::test]
+        fn valid_days_are_saved_and_reported(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            let seen = changes(&page, cx);
+            apply(&page, cx, "30");
+            assert_eq!(
+                (last_saved(&seen), notices(&seen)),
+                (Some(limited(30)), vec![upcoming_days_set(Some(30))])
+            );
+        }
+
+        #[gpui_kit::test]
+        fn a_blank_box_saves_no_limit(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, limited(30));
+            let seen = changes(&page, cx);
+            apply(&page, cx, "");
+            assert_eq!(last_saved(&seen), Some(UserSettings::default()));
+        }
+
+        #[gpui_kit::test]
+        fn invalid_days_are_reported_and_not_saved(cx: &mut TestAppContext) {
+            let (page, events, cx) = mount(cx, limited(30));
+            let seen = changes(&page, cx);
+            apply(&page, cx, "400");
+            assert_eq!(
+                (events.borrow().as_slice(), seen.borrow().len()),
+                (
+                    [PageEvent::Error(UpcomingDaysError.to_string())].as_slice(),
+                    0
+                )
+            );
+        }
+
+        #[gpui_kit::test]
+        fn settings_from_another_device_update_the_box(cx: &mut TestAppContext) {
+            let (page, _, cx) = mount(cx, UserSettings::default());
+            page.update_in(cx, |page, window, cx| {
+                page.apply_settings(limited(14), window, cx);
+            });
+            assert_eq!(shown(&page, cx), "14");
+        }
     }
 
     mod pie_slices {

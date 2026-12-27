@@ -16,6 +16,7 @@ use txn_core::auto_backup::{self, AutoBackup};
 use txn_core::backup::suggested_file_name;
 use txn_core::bulk::{format_amount_words, parse_amount_words};
 use txn_core::details::{self, parse_pie_slices};
+use txn_core::settings::{format_upcoming_days, parse_upcoming_days};
 use txn_core::signin::{PasswordError, validate_new_password};
 use txn_core::undo::UndoPoint;
 use txn_core::{Backup, BackupCounts, Snapshot, StartPage, SummarySection, UserSettings, messages};
@@ -44,6 +45,8 @@ pub enum SettingsItem {
     AmountWords,
     /// The Summary sections shown as just their heading.
     FoldedSections,
+    /// How many days the Entry page's Upcoming Transactions looks ahead.
+    UpcomingDays,
     /// Whether accounts made from new names start tracked.
     TrackNewAccounts,
     /// Changing the password.
@@ -68,11 +71,12 @@ pub enum SettingsItem {
 
 impl SettingsItem {
     /// Every item, in display order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::StartPage,
         Self::PieSlices,
         Self::AmountWords,
         Self::FoldedSections,
+        Self::UpcomingDays,
         Self::TrackNewAccounts,
         Self::ChangePassword,
         Self::TwoFactor,
@@ -248,6 +252,9 @@ pub struct SettingsPage {
     pub pie_input: String,
     /// Text of the "Match the amount too …" input as typed.
     pub amount_words_input: String,
+    /// Text of the "Upcoming Transactions shows the next … days" input as
+    /// typed (blank: no limit).
+    pub upcoming_input: String,
     /// The section (index into [`SummarySection::ALL`]) the folded sections
     /// item points at.
     pub fold_cursor: usize,
@@ -274,6 +281,7 @@ impl Default for SettingsPage {
             devices: None,
             pie_input: details::DEFAULT_PIE_SLICES.to_string(),
             amount_words_input: format_amount_words(&UserSettings::default().amount_words),
+            upcoming_input: String::new(),
             fold_cursor: 0,
             scroll: Cell::new(0),
         }
@@ -304,8 +312,10 @@ impl SettingsPage {
     /// on "Back up…", asks for the file to write; `r`, or Enter on
     /// "Restore…", asks for the file to read, then for the password;
     /// on the folded sections item ←/→ pick a Summary section and Space or
-    /// Enter folds or unfolds it (saved at once); on "Track new accounts"
-    /// Space or Enter turns it on or off (saved at once);
+    /// Enter folds or unfolds it (saved at once); on the upcoming days item
+    /// digits edit the box, Enter applies (blank = no limit) and Esc puts
+    /// back the saved value;
+    /// on "Track new accounts" Space or Enter turns it on or off (saved at once);
     /// `t`, or Enter on "Two-factor sign-in", opens its dialog (and fetches
     /// the status);
     /// `v`, or Enter on "Signed-in devices", opens their dialog (and
@@ -335,6 +345,11 @@ impl SettingsPage {
         }
         if self.selected == SettingsItem::AmountWords
             && let Some(reaction) = self.handle_amount_words_key(key, &preferences.amount_words)
+        {
+            return reaction;
+        }
+        if self.selected == SettingsItem::UpcomingDays
+            && let Some(reaction) = self.handle_upcoming_key(key, preferences.upcoming_days)
         {
             return reaction;
         }
@@ -639,6 +654,42 @@ impl SettingsPage {
         parse_amount_words(&self.amount_words_input).as_deref() != Ok(saved)
     }
 
+    /// The upcoming days item's keys, like the pie item's: digits edit the
+    /// box, Enter applies (blank = no limit; an invalid value is reported
+    /// and kept; the saved value changes nothing), Esc puts back the saved
+    /// value. Letters are left to the page.
+    fn handle_upcoming_key(&mut self, key: &KeyEvent, saved: Option<u32>) -> Option<Reaction> {
+        match key.code {
+            KeyCode::Enter => Some(match parse_upcoming_days(&self.upcoming_input) {
+                Ok(days) => {
+                    self.show_upcoming_days(days);
+                    if days == saved {
+                        Reaction::Handled
+                    } else {
+                        Reaction::SetUpcomingDays(days)
+                    }
+                }
+                Err(error) => Reaction::Error(error.to_string()),
+            }),
+            KeyCode::Esc => {
+                self.show_upcoming_days(saved);
+                Some(Reaction::Handled)
+            }
+            KeyCode::Char(c) if is_plain(key) && !c.is_ascii_digit() => None,
+            _ => edit_text(&mut self.upcoming_input, key).then_some(Reaction::Handled),
+        }
+    }
+
+    /// Shows the saved upcoming `days` in their input (blank: no limit).
+    pub fn show_upcoming_days(&mut self, days: Option<u32>) {
+        self.upcoming_input = format_upcoming_days(days);
+    }
+
+    /// Whether the upcoming days input differs from the `saved` days.
+    pub fn is_upcoming_pending(&self, saved: Option<u32>) -> bool {
+        parse_upcoming_days(&self.upcoming_input) != Ok(saved)
+    }
+
     /// Shows the saved pie size `slices` in the pie input.
     pub fn show_pie_slices(&mut self, slices: u32) {
         self.pie_input = slices.to_string();
@@ -839,9 +890,16 @@ mod tests {
         page
     }
 
+    /// Page with "Upcoming Transactions shows the next … days" selected.
+    fn on_upcoming_days() -> SettingsPage {
+        let mut page = on_folded_sections();
+        press(&mut page, &key(KeyCode::Down));
+        page
+    }
+
     /// Page with "Track new accounts" selected.
     fn on_track_new_accounts() -> SettingsPage {
-        let mut page = on_folded_sections();
+        let mut page = on_upcoming_days();
         press(&mut page, &key(KeyCode::Down));
         page
     }
@@ -1148,7 +1206,12 @@ mod tests {
         }
 
         #[test]
-        fn down_from_the_folded_sections_selects_track_new_accounts() {
+        fn down_from_the_folded_sections_selects_the_upcoming_days() {
+            assert_eq!(on_upcoming_days().selected, SettingsItem::UpcomingDays);
+        }
+
+        #[test]
+        fn down_from_the_upcoming_days_selects_track_new_accounts() {
             assert_eq!(
                 on_track_new_accounts().selected,
                 SettingsItem::TrackNewAccounts
@@ -1158,6 +1221,12 @@ mod tests {
         #[test]
         fn down_from_track_new_accounts_selects_change_password() {
             assert_eq!(on_change_password().selected, SettingsItem::ChangePassword);
+        }
+
+        #[test]
+        fn letters_on_the_upcoming_days_stay_page_shortcuts() {
+            let mut page = on_upcoming_days();
+            assert_eq!(press(&mut page, &ch('s')), Reaction::Run(Command::SignOut));
         }
 
         #[test]

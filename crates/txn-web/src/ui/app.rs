@@ -490,7 +490,7 @@ pub fn SignedInApp(props: &SignedInProps) -> Html {
                     settings={(*settings).clone()} {on_edit} />
             }
         }
-        Page::Entry => html! { <EntryPage ctx={ctx} /> },
+        Page::Entry => html! { <EntryPage ctx={ctx} upcoming_days={settings.upcoming_days} /> },
         Page::Lookahead => html! { <LookaheadPage ctx={ctx} state={lookahead} /> },
         Page::Repeats => html! { <RepeatsPage ctx={ctx} /> },
         Page::Categories => html! { <CategoriesPage ctx={ctx} /> },
