@@ -253,6 +253,9 @@ fn settings_hint(selected: SettingsItem) -> &'static str {
         SettingsItem::FoldedSections => {
             "←→ pick a section · Space/Enter fold or unfold · ↑↓ select · p password · s sign out · q quit"
         }
+        SettingsItem::TrackNewAccounts => {
+            "Space/Enter turn on or off · ↑↓ select · p password · s sign out · q quit"
+        }
         SettingsItem::ChangePassword => {
             "↑↓ select · Enter/p change password · d delete all data · s sign out · q quit"
         }
@@ -3302,9 +3305,42 @@ soon,PAYROLL,1500
 
         /// Settings page with "Change password" selected.
         fn on_change_password() -> App {
+            let mut app = on_track_new_accounts();
+            app.handle_key(key(KeyCode::Down));
+            app
+        }
+
+        /// Settings page with "Track new accounts" selected.
+        fn on_track_new_accounts() -> App {
             let mut app = on_folded_sections();
             app.handle_key(key(KeyCode::Down));
             app
+        }
+
+        #[test]
+        fn track_new_accounts_is_ticked_by_default() {
+            assert!(
+                row_with(&on_track_new_accounts(), messages::TRACK_NEW_ACCOUNTS_LABEL)
+                    .contains("[x] Track new accounts")
+            );
+        }
+
+        #[test]
+        fn track_new_accounts_is_unticked_when_off() {
+            let mut app = on_track_new_accounts();
+            app.preferences.track_new_accounts = false;
+            assert!(
+                row_with(&app, messages::TRACK_NEW_ACCOUNTS_LABEL)
+                    .contains("[ ] Track new accounts")
+            );
+        }
+
+        #[test]
+        fn footer_explains_track_new_accounts() {
+            let footer = lines(&draw_sized(&on_track_new_accounts(), 160, 50))
+                .pop()
+                .unwrap();
+            assert!(footer.contains("Space/Enter turn on or off"), "{footer}");
         }
 
         /// Settings page with the folded sections item selected.
@@ -3781,7 +3817,7 @@ soon,PAYROLL,1500
         #[test]
         fn short_terminal_shows_a_scrollbar_only_when_clipped() {
             let clipped = screen(&draw_sized(&on_page(), 160, 20));
-            let fits = screen(&draw_sized(&on_page(), 160, 50));
+            let fits = screen(&draw_sized(&on_page(), 160, 60));
             assert!(clipped.contains('▼') && !fits.contains('▼'), "{clipped}");
         }
 

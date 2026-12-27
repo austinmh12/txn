@@ -223,6 +223,10 @@ AutoBackupsDialog ──Download/Restore(b)──► SettingsPage ──AutoBack
   (edit dialog label and plan) and `ImportPage::set_amount_rule` (set before the draft is restored;
   `ImportFlow::set_amount_rule` after `load_rows`/`from_draft`, as drafts don't keep it).
   `UserSettings` is no longer `Copy`.
+- **Track new accounts** (`UserSettings::track_new_accounts`): the Settings page's "New accounts" panel (after
+  Matching descriptions) has a `Checkbox` (`TRACK_NEW_ACCOUNTS_LABEL`, note `TRACK_NEW_ACCOUNTS_HINT`);
+  `set_track_new_accounts(on)` saves with the notice `track_new_accounts_set(on)`. The store applies it; the app
+  only saves it.
 - Import sets `ImportBatch::with_file_name` so the undo label names the file.
 - **Import profiles** (`ui/import_page.rs`): a Profile `Select` (`profile_choices`: No profile + `Snapshot::import_profiles`)
   above the read options, Save as profile… (dialog with a name box, prefilled with the picked name; `save_profile`

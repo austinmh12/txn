@@ -39,7 +39,7 @@ use crate::model::{
 };
 use crate::money::Money;
 use crate::schedule::{MAX_OCCURRENCES, ScheduleError, horizon};
-use crate::settings::UserSettings;
+use crate::settings::{TRACK_NEW_ACCOUNTS_KEY, UserSettings};
 use crate::snapshot::Snapshot;
 use crate::suggest::{AcceptSuggestion, SuggestionKey};
 use crate::summary::Month;
@@ -2591,12 +2591,20 @@ async fn delete_upcoming(
 }
 
 /// Returns the id of the user's account called `name` (ignoring case),
-/// creating it if needed. Runs inside the caller's transaction so a failed
-/// save leaves no stray accounts behind.
+/// creating it if needed, tracked as the user's
+/// [`UserSettings::track_new_accounts`] says. Runs inside the caller's
+/// transaction so a failed save leaves no stray accounts behind.
 async fn account_id(conn: &mut PgConnection, user: UserId, name: &str) -> Result<AccountId> {
+    // The setting is read in the same statement, so a save of thousands of
+    // rows costs no extra round trips. Only a stored JSON `false` turns
+    // tracking off, matching how `UserSettings` reads the field.
     let id = sqlx::query_scalar(
         "WITH inserted AS (
-             INSERT INTO accounts (user_id, name) VALUES ($1, $2)
+             INSERT INTO accounts (user_id, name, tracked)
+             VALUES ($1, $2, NOT EXISTS (
+                 SELECT 1 FROM user_settings
+                 WHERE user_id = $1 AND settings -> $3 = 'false'::jsonb
+             ))
              ON CONFLICT (user_id, (lower(name))) DO NOTHING
              RETURNING id
          )
@@ -2607,6 +2615,7 @@ async fn account_id(conn: &mut PgConnection, user: UserId, name: &str) -> Result
     )
     .bind(user)
     .bind(name)
+    .bind(TRACK_NEW_ACCOUNTS_KEY)
     .fetch_one(conn)
     .await?;
     Ok(id)

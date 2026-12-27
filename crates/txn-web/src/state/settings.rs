@@ -15,6 +15,7 @@ use txn_core::colors::{ColorRole, Rgb};
 use txn_core::details::{PieSlicesError, parse_pie_slices};
 use txn_core::messages::{
     BAD_LOGIN, PASSWORD_CHANGED, SETTINGS_SAVED, amount_words_set, pie_slices_set,
+    track_new_accounts_set,
 };
 use txn_core::settings::{SummarySection, UserSettings};
 use txn_core::{PasswordError, validate_new_password};
@@ -51,6 +52,8 @@ pub enum SettingsEdit {
     Fold(SummarySection, bool),
     /// Hide (`true`) or show the Getting started checklist.
     ChecklistHidden(bool),
+    /// Whether accounts made from new names start tracked.
+    TrackNewAccounts(bool),
 }
 
 /// Whether saving `edit` says nothing in the status line (only an error
@@ -67,6 +70,7 @@ pub fn save_message(edit: &SettingsEdit) -> String {
     match edit {
         SettingsEdit::PieSlices(n) => pie_slices_set(*n),
         SettingsEdit::AmountWords(words) => amount_words_set(words),
+        SettingsEdit::TrackNewAccounts(on) => track_new_accounts_set(*on),
         _ => SETTINGS_SAVED.to_owned(),
     }
 }
@@ -205,6 +209,7 @@ pub fn edited(mut settings: UserSettings, edit: SettingsEdit) -> UserSettings {
         SettingsEdit::Color(role, color) => settings.colors.set(role, color),
         SettingsEdit::Fold(section, folded) => settings.set_folded(section, folded),
         SettingsEdit::ChecklistHidden(hidden) => settings.checklist_hidden = hidden,
+        SettingsEdit::TrackNewAccounts(on) => settings.track_new_accounts = on,
     }
     settings
 }

@@ -1092,7 +1092,8 @@ table.sheet tr.section th {
   min-width: 0;
 }
 
-.show-all {
+.show-all,
+.track-new-accounts {
   display: inline-flex;
   align-items: center;
   gap: 6px;

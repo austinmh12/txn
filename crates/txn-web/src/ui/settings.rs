@@ -11,7 +11,9 @@
 
 use txn_core::colors::{ColorRole, Palette, Rgb};
 use txn_core::details::{MAX_PIE_SLICES, MIN_PIE_SLICES};
-use txn_core::messages::{AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL};
+use txn_core::messages::{
+    AMOUNT_WORDS_HINT, AMOUNT_WORDS_LABEL, TRACK_NEW_ACCOUNTS_HINT, TRACK_NEW_ACCOUNTS_LABEL,
+};
 use txn_core::settings::{StartPage, UserSettings};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::wasm_bindgen::JsCast;
@@ -20,7 +22,7 @@ use yew::prelude::*;
 use super::backup::DataSection;
 use super::sessions::SessionsSection;
 use super::two_factor::TwoFactorSection;
-use super::{Ctx, input_value, select_value};
+use super::{Ctx, input_checked, input_value, select_value};
 use crate::http;
 use crate::state::api::ApiRequest;
 use crate::state::colors::{palette_properties, picker_value};
@@ -241,6 +243,9 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
             }
         })
     };
+    let on_track_new_accounts = props
+        .on_edit
+        .reform(|event: Event| SettingsEdit::TrackNewAccounts(input_checked(&event)));
     let words_error = words_setting.error_text();
     let pie_error = pie_setting.error_text();
     let colors = ColorRole::ALL.iter().map(|&role| color_row(props, role));
@@ -301,6 +306,15 @@ pub fn SettingsPage(props: &SettingsProps) -> Html {
                 if let Some(error) = words_error {
                     <p class="note error">{ error }</p>
                 }
+            </section>
+            <section class="panel">
+                <h2>{ "New accounts" }</h2>
+                <label class="track-new-accounts">
+                    <input type="checkbox" checked={props.settings.track_new_accounts}
+                        onchange={on_track_new_accounts} />
+                    { TRACK_NEW_ACCOUNTS_LABEL }
+                </label>
+                <p class="note">{ TRACK_NEW_ACCOUNTS_HINT }</p>
             </section>
             <section class="panel">
                 <h2>{ "Colours" }</h2>
